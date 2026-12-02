@@ -26,22 +26,17 @@ functions) and the rules are in docs/plan.md.
 Wrong code, a crash, or a form the language reference describes that is refused. Each was
 seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
 
-1. **A base class from another module is not seen** (src/lower/methods.xl, typing.xl
-   fieldType). With `from "./lib/base" import Base` and `class Child : Base { }`,
-   `c.bump()` of a `Base` method becomes an indirect call through a field that does not
-   exist, and the program jumps to address 0; `c.n` of a `Base` field has no type. No
-   diagnostic.
-2. **Conversion to an instance of a generic interface does not build.** With
+1. **Conversion to an instance of a generic interface does not build.** With
    `interface Getter<T> { fn get(self) -> T }` and `impl Getter<i32> for G`, the line
    `local i: Getter<i32> = g` stops with E0714 ("an expression kind the native backend does
    not lower", kind 29, `E_TO_INTERFACE`). Where the cause is, lowering or backend, is not
    known yet.
-3. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
+2. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
    reference documents them with a vptr, vtables, a drop through slot 0 and E0766; none of it
    is lowered.
-4. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
+3. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
    (`operator++`) and `a(x)` (`operator()`). `a += b` and the others work (user_operators.xl).
-5. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
+4. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
    so `f()?.length()` never drops the success value. A leak, not a crash.
 
 ## Missing checks
@@ -107,6 +102,8 @@ Any time, in commits of their own.
     methods of `impl<T>` blocks: impl_generic.xl.
 - A `?` on a path that may not run (the right side of `&&` and `||`, a `?:` branch, a later
   value or `case` of a subject-less `switch`) runs only on that path: try_paths.xl.
+- A base class of another module is seen: its methods and fields are found (the lowering read
+  the base path from the flat AST instead of `types.strs`): imported_base.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
@@ -151,8 +148,8 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs" 1 and 2 (wrong code and crashes), each with an e2e program that fails first.
-2. "Open bugs" 3 and 4 (`virtual`/`override`, the missing operators), then 5.
+1. "Open bugs" 1 (does not build), with an e2e program that fails first.
+2. "Open bugs" 2 and 3 (`virtual`/`override`, the missing operators), then 4.
 3. "Missing checks", the tried ones first; each check with a program that must be refused
    (test/e2e/diag/, a row of `diagnostics` in run.sh).
 4. e2e programs for the self-host fixes that have none yet: an array parameter across
