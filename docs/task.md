@@ -26,17 +26,12 @@ functions) and the rules are in docs/plan.md.
 Wrong code, a crash, or a form the language reference describes that is refused. Each was
 seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
 
-1. **Conversion to an instance of a generic interface does not build.** With
-   `interface Getter<T> { fn get(self) -> T }` and `impl Getter<i32> for G`, the line
-   `local i: Getter<i32> = g` stops with E0714 ("an expression kind the native backend does
-   not lower", kind 29, `E_TO_INTERFACE`). Where the cause is, lowering or backend, is not
-   known yet.
-2. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
+1. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
    reference documents them with a vptr, vtables, a drop through slot 0 and E0766; none of it
    is lowered.
-3. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
+2. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
    (`operator++`) and `a(x)` (`operator()`). `a += b` and the others work (user_operators.xl).
-4. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
+3. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
    so `f()?.length()` never drops the success value. A leak, not a crash.
 
 ## Missing checks
@@ -104,6 +99,8 @@ Any time, in commits of their own.
   value or `case` of a subject-less `switch`) runs only on that path: try_paths.xl.
 - A base class of another module is seen: its methods and fields are found (the lowering read
   the base path from the flat AST instead of `types.strs`): imported_base.xl.
+- An instance of a generic interface (`Getter<i32>`) has an interface record and its impl is
+  named after it, so a value converts to it and calls through its itable: generic_iface.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
@@ -148,20 +145,19 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs" 1 (does not build), with an e2e program that fails first.
-2. "Open bugs" 2 and 3 (`virtual`/`override`, the missing operators), then 4.
-3. "Missing checks", the tried ones first; each check with a program that must be refused
+1. "Open bugs" 1 and 2 (`virtual`/`override`, the missing operators), then 3.
+2. "Missing checks", the tried ones first; each check with a program that must be refused
    (test/e2e/diag/, a row of `diagnostics` in run.sh).
-4. e2e programs for the self-host fixes that have none yet: an array parameter across
+3. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
    `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
    name, and a lowering error in an exe build that prints the diagnostic and exits 1.
-5. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
+4. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
    `/Brepro` first.
-6. Run the `xl` tool built by xlc through its own tests (xlang repository).
-7. The gaps below, then the codegen gaps.
-8. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+5. Run the `xl` tool built by xlc through its own tests (xlang repository).
+6. The gaps below, then the codegen gaps.
+7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps
