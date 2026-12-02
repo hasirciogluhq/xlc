@@ -32,6 +32,7 @@ diagnostics=(
   "const_assign|E0716"
   "str_write|E0716"
   "iface_stack|E0760"
+  "impl_param|E0732"
 )
 for row in "${diagnostics[@]}"; do
   IFS='|' read -r name code <<<"$row"

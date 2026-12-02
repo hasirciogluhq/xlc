@@ -5,7 +5,7 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-02
 
-- e2e on macOS arm64: 219 passed, 0 failed, none skipped (Docker, Rosetta and the cross
+- e2e on macOS arm64: 237 passed, 0 failed, none skipped (Docker, Rosetta and the cross
   targets included), with the xlc built by `xl build` and with the self-built xlc of stage 3.
   The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
 - Self-host on macOS arm64 with std v1.6.2: xlc built by `xl build` (stage 1) builds xlc
@@ -60,7 +60,7 @@ were not. Seen with a program on 2026-12-02:
   builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
   that is a field is copied the same way (src/lower/own.xl moveOut).
 
-Never raised, not tried one by one: E0504, E0722, E0727, E0731, E0732, E0756, E0758, E0759,
+Never raised, not tried one by one: E0504, E0722, E0727, E0731, E0756, E0758, E0759,
 E0778, E0779, E0781, W0201, W0202, W0203, W0402, W0770, W0771. E0716 covers a `const`, a `str`
 and a read-only slice; a field of a `str` (`s.len = n`) goes through the same check. E0760
 covers `return` only, as the reference says.
@@ -102,6 +102,8 @@ Any time, in commits of their own.
   - E0760, a `return` that converts an object of the frame to an interface, also inside a
     ternary, tuple or struct literal (diagnose.xl checkEscape): iface_stack.xl.
   - E0717, a string literal longer than its byte array (was E0708): byte_array_long.xl.
+  - E0732, a type parameter of a generic impl that is no direct argument of its target
+    (impls.xl checkImplParams): impl_param.xl.
 - Unit tests: test/unit/*.test.xl on std/testing, run by test/unit/run.sh with a given xlc, in
   CI and before a release. Fixes for the xl-std suites (each with a unit test that fails
   without it):
@@ -126,6 +128,19 @@ Any time, in commits of their own.
     of it is not `void` (typing.xl payloadEnumNamed): payload_enum_local.test.xl.
   - A float, bool or `*u8` value enum member is its written constant; each was the integer 0
     (function.xl, queries.xl enumMemberConst): value_enums.test.xl.
+  - A type of the root module as the argument of a generic type of another module
+    (`Vec<Tracked>`): its name has no module key, so the other module did not find it (E0706
+    at `sizeOf(T)`) and did not see that it needs drop. A qualified name without `::` is looked
+    up in the root module (module_scope.xl entityByQName, methods.xl classLoc):
+    root_type_args.test.xl.
+  - A function of a namespace import as a value (`s.compareString`, call.xl namespaceValue),
+    and a generic function with written type arguments (`compareDefault<T>`) has the type of
+    its instance (typing.xl nameType). An argument with no type of its own no longer stops the
+    instance of an `impl<T>` method from being found (generics.xl inherentInstance, E0404):
+    fn_value_args.test.xl.
+  - A generic impl (`impl<T> Iter<T> for Cell<T>`) is copied and lowered for each instance of
+    its target, in whatever module the target is declared (impls.xl lowerGenericImpls); the
+    itable of `Cell<i32>` was never defined (a link error): generic_impls.test.xl.
 
 - Self-host and the second gate (see "State"). The fixes with an e2e program that fails
   without them (the others are in "Next"):
@@ -219,12 +234,12 @@ Any time, in commits of their own.
 5. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
    this tree these unit suites fail that pass with the release v1.0.0-rc.12, on every target.
    Each is a compiler regression since that release (the commit before MIR fails them too), not
-   a stdlib bug; the tests use forms of the current language reference. overload, strings, try
-   and enums pass now (see "Done"):
-   - collections: E0706 unknown type `Tracked` (a type of the test, seen from std/collections/vec.xl)
-   - containers: E0404 no `sortBy` fits the call
-   - generics: the itable of a generic impl (`impl<T> Iter<T> for Cell<T>`) is not emitted for
-     `Cell<i32>`; generic impls are not ported (src/lower/impls.xl)
+   a stdlib bug; the tests use forms of the current language reference. overload, strings, try,
+   enums, collections and generics pass now (see "Done"):
+   - containers: the E0404 on `sortBy` is fixed (see "Done"). The suite still does not build:
+     std/collections/deque.xl `grow` reads `fresh.capacity()` after `self.slots = fresh`, which
+     is E0780 by the reference (rc.12 did not report it). That is fixed in xl-std: with the two
+     lines swapped all 12 tests pass.
    - controlflow: "compound target evaluated once" gets 2 evaluations
    - text: "format specifiers" (the shortest large float)
    In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12 (the five
@@ -240,8 +255,10 @@ Any time, in commits of their own.
 From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
 checks" now hold. Check each in the source before starting.
 
-- Generic impls and their per-instance copies (E0732), the interface method signature check
-  (E0713): src/lower/impls.xl.
+- A method of a generic impl called on the concrete type (`cell.next()` with
+  `impl<T> Iter<T> for Cell<T>`) is E0709: `searchImpls` (src/lower/methods.xl) skips generic
+  impls. A call through the interface works. rc.12 accepts the direct call.
+- The interface method signature check (E0713): src/lower/impls.xl.
 - `switch` on a float, a string or a pointer is E0500 "not lowered yet". The reference allows
   only integers, bools and enums, so it needs a real diagnostic, not a lowering.
 - Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
