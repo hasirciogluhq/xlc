@@ -23,11 +23,8 @@ functions) and the rules are in docs/plan.md.
 
 ## Open bugs
 
-Wrong code, a crash, or a form the language reference describes that is refused. Each was
-seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
-
-1. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
-   so `f()?.length()` never drops the success value. A leak, not a crash.
+Wrong code, a crash, or a form the language reference describes that is refused. None is
+known: the ones found with probe programs on 2026-12-02 are fixed (see "Done").
 
 ## Missing checks
 
@@ -104,6 +101,9 @@ Any time, in commits of their own.
   `a++` / `a--` call `fn ++` / `fn --` (else `fn +=` with 1, else `a = a + 1`), `a += b` calls
   `fn +=` (else `a = a + b`), `a(x)` on a struct or class value calls `fn ()`:
   user_operators2.xl.
+- A droppable `?` success value is dropped once: `$ok` has a drop flag, so one only read is
+  dropped at the end of its block and one moved is dropped by its new owner; a hidden local
+  receiver is not copied into a second temporary: try_drops.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
@@ -148,19 +148,18 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs" 1 (the leak of an unused `?` result).
-2. "Missing checks", the tried ones first; each check with a program that must be refused
+1. "Missing checks", the tried ones first; each check with a program that must be refused
    (test/e2e/diag/, a row of `diagnostics` in run.sh).
-3. e2e programs for the self-host fixes that have none yet: an array parameter across
+2. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
    `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
    name, and a lowering error in an exe build that prints the diagnostic and exits 1.
-4. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
+3. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
    `/Brepro` first.
-5. Run the `xl` tool built by xlc through its own tests (xlang repository).
-6. The gaps below, then the codegen gaps.
-7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+4. Run the `xl` tool built by xlc through its own tests (xlang repository).
+5. The gaps below, then the codegen gaps.
+6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps
