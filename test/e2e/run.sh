@@ -150,6 +150,7 @@ programs=(
   "virtual_calls|0||1|"
   "user_operators2|0||1|"
   "try_drops|0||1|"
+  "literal_bitnot|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -497,7 +498,7 @@ fi
 # OrbStack the first exec from a shell inside a fresh bind mount can fail with "not found".
 linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|" "layout_attrs|0|" "many_args|0|" "atomics|0|"
   "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|" "try_leave|0|" "try_panic|0|"
-  "entry_args|0|" "layout_queries|0|")
+  "entry_args|0|" "layout_queries|0|" "literal_bitnot|0|")
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no docker"
 elif ! command -v ld.lld >/dev/null 2>&1; then
