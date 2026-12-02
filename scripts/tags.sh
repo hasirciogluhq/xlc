@@ -36,14 +36,13 @@ usage() {
 # the source alone. LC_ALL=C keeps the collation the same on every host.
 # -t: -k1,1 -k2,2n sorts by path, then by line number numerically (99 before 100).
 hits() {
-    (cd "$root" && grep -rn "@$1 " --include='*.cpp' --include='*.h' --include='*.hpp' \
-        src include 2>/dev/null || true) | LC_ALL=C sort -t: -k1,1 -k2,2n
+    (cd "$root" && grep -rn "@$1 " --include='*.xl' src 2>/dev/null || true) |
+        LC_ALL=C sort -t: -k1,1 -k2,2n
 }
 
 # Every scanned source: the compiler itself. Docs and tests never carry tags.
 sources() {
-    cd "$root" && grep -rl --include='*.cpp' --include='*.h' --include='*.hpp' '@' src \
-        include 2>/dev/null || true
+    cd "$root" && grep -rl --include='*.xl' '@' src 2>/dev/null || true
 }
 
 cmd_list() {
@@ -68,16 +67,15 @@ cmd_check() {
     status=0
 
     # 1. An unknown tag: a comment that starts with `@` and a word that is not in the vocabulary.
-    unknown=$(cd "$root" && grep -rnE '///[[:space:]]+@[a-z]+' --include='*.cpp' --include='*.h' \
-        --include='*.hpp' src include 2>/dev/null |
+    unknown=$(cd "$root" && grep -rnE '///[[:space:]]+@[a-z]+' --include='*.xl' src 2>/dev/null |
         sed -E 's/.*\/\/\/[[:space:]]+@([a-z]+).*/\1/' | sort -u)
     for word in $unknown; do
         case " $known " in
         *" $word "*) ;;
         *)
             echo "COMPILER-TAGS.md: unknown tag @$word"
-            (cd "$root" && grep -rn "/// *@$word" --include='*.cpp' --include='*.h' \
-                --include='*.hpp' src include 2>/dev/null | sed 's/^/  /') || true
+            (cd "$root" && grep -rn "/// *@$word" --include='*.xl' src 2>/dev/null |
+                sed 's/^/  /') || true
             status=1
             ;;
         esac
@@ -126,7 +124,7 @@ cmd_check() {
     fi
 
     if [ "$status" -eq 0 ]; then
-        grammar=$(cd "$root" && grep -rc "@grammar" --include='*.cpp' src 2>/dev/null |
+        grammar=$(cd "$root" && grep -rc "@grammar" --include='*.xl' src 2>/dev/null |
             awk -F: '{s += $2} END {print s + 0}')
         echo "tags ok: $(echo $known | wc -w | tr -d ' ') tags, $grammar @grammar lines, grep finds all of them"
     fi
@@ -154,8 +152,8 @@ cmd_sync() {
 
     {
         echo "$begin"
-        echo "<!-- written by scripts/tags.sh sync; every line below is a tag found in src/ and"
-        echo "     include/, grouped by tag and then by file. Do not edit inside the markers. -->"
+        echo "<!-- written by scripts/tags.sh sync; every line below is a tag found in src/,"
+        echo "     grouped by tag and then by file. Do not edit inside the markers. -->"
         echo
         total=0
         for tag in $known; do

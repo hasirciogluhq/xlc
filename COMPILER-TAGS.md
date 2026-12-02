@@ -135,91 +135,159 @@ is never edited by hand. The pre-commit hook runs the sync and stages this file 
 which keeps the view in the same commit as the tag it came from.
 
 <!-- BEGIN COLLECTED TAGS -->
-<!-- written by scripts/tags.sh sync; every line below is a tag found in src/ and
-     include/, grouped by tag and then by file. Do not edit inside the markers. -->
+<!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
+     grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (13)
-
-```
-include/xlang/lang/ast.h:21:/// @grammar the five prefix operators: `-e`, `!e`, `*e`, `&e`, `~e`
-include/xlang/lang/ast.h:24:/// @grammar the infix operators: `a + b`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
-include/xlang/lang/ast.h:25:/// @grammar `&&`, `||`, `&`, `|`, `^`, `<<`, `>>` (Go precedence, `&&`/`||` lowest above `?`)
-include/xlang/lang/lexer.h:12:/// @grammar every lexical token the parser can see; the spellings are fixed by `lexer.cpp` and
-include/xlang/lang/lexer.h:13:/// @grammar the language grammar in the parser's `@grammar` comments uses these tokens
-src/sema/lower/call/builtins.cpp:7:/// @grammar `syscall(nr, args...)`, returning `i64`: a negative result is `-errno`, so the caller checks the sign rather than a separate error out.
-src/sema/lower/call/builtins.cpp:68:/// @grammar `__builtin_atomicLoad(p, order)`, `__builtin_atomicStore(p, v, order)`, `__builtin_atomicXchg(p, v, order)`, `__builtin_atomicCas(p, expected, new, order)`, `__builtin_atomicAdd(p, v, order)`.
-src/sema/lower/call/builtins.cpp:69:/// @grammar `__builtin_read(p)`, `__builtin_write(p, v)`, `__builtin_drop(p)`, `__builtin_needsDrop<T>()`, `__builtin_fence(order)`, `__builtin_unwindPads()`, `__builtin_unwindPadCount()`, `__builtin_asm(...)`.
-src/sema/lower/call/builtins.cpp:290:/// @grammar `__builtin_asm("template", in(reg) x, out("rax") y, inout(reg) z, clobber("memory"), options(nomem|noreturn))`, with `{k}` placeholders numbered by operand order.
-src/sema/lower/expr/expr.cpp:115:/// @grammar a string literal is a `str`, or byte by byte into a `[u8; N]` when the context names one; a literal longer than N is E0717.
-src/sema/lower/item/roles.cpp:17:/// @grammar `register(panic)`, `register(alloc)`, `register(free)`, `register(unwind)`, `register(args)`: one symbol per role per group, checked structurally against the shape the role needs.
-src/sema/lower/item/roles.cpp:129:/// @grammar `@init fn`, `@fini fn`, `@entry fn`: module-level hooks that are not called by any code and are kept by reachability for that reason.
-src/sema/sema/const_eval.cpp:325:/// @grammar `sizeOf(T)`, `alignOf(T)` and `offsetOf(T, field)` are the only calls that are compile-time constants; every other call in a constant position is E0707.
-```
-
-### @invariant (17)
+### @grammar (93)
 
 ```
-include/xlang/analysis/analysis.h:14:/// @invariant findings are reported sorted by source position, never in the order the passes or functions ran.
-include/xlang/mir/build.h:13:/// @invariant the MIR never refers back to the HIR it was built from.
-src/sema/lower/call/builtins.cpp:70:/// @invariant the `__builtin_` set is closed: a name not listed here is not a builtin, and the compiler never learns a new one from the standard library.
-src/sema/lower/call/builtins.cpp:71:/// @invariant `__builtin_read` copies the value out of the pointer and drops nothing, so two reads of one pointer yield two owners of the same bytes and only the caller's discipline keeps that sound.
-src/sema/lower/call/builtins.cpp:72:/// @invariant `__builtin_write` is a statement, never a value, and moves the value through the pointer without running a destructor on the old bytes.
-src/sema/lower/call/overload.cpp:9:/// @invariant the overload key is the qualified name plus the parameter types, so two overloads of one name never share a symbol.
-src/sema/lower/expr/closure.cpp:175:/// @invariant a closure that captures nothing is a plain `fn(A) -> R` pointer and captures anything only as a struct, so a `fn(...)` position holding a capturing closure is E0773.
-src/sema/lower/expr/expr.cpp:88:/// @invariant an unsuffixed integer literal is `i32` unless the context asks for another type, and it widens to `i64` only when the value does not fit in 32 bits.
-src/sema/lower/expr/expr.cpp:101:/// @invariant an unsuffixed float literal is `f64` unless the context asks for `f32`, so `local x: f32 = 1.5` narrows at the literal, not at a cast.
-src/sema/lower/expr/expr.cpp:118:/// @invariant `b'x'` is always `u8`, never widened by the context, because the byte is the whole value.
-src/sema/lower/expr/index.cpp:7:/// @invariant a bounds check exists only under `--safety=checked`; an unchecked build emits the access with no branch.
-src/sema/lower/helpers.cpp:21:/// @invariant a negative literal of a type narrower than 64 bits keeps only its low bits of that width, which is why `-1 as u8` is 255 and not a sign-extended 64-bit value.
-src/sema/lower/item/roles.cpp:18:/// @invariant group 1 is the stdlib default and a group 2 (user) registration replaces it per role, so user code can override the allocator without changing the stdlib.
-src/sema/lower/item/roles.cpp:130:/// @invariant `@init` runs for the stdlib group before user code and for an import before its importer; `_xl_initAll` is the only caller and it is compiler-owned.
-src/sema/lower/own/drop.cpp:58:/// @invariant `needsDrop` is memoized with a `false` written before the recursion, so a type that owns itself through a pointer terminates instead of recursing forever.
-src/sema/lower/own/drop.cpp:122:/// @invariant a class dropped through a pointer to its base loses the derived destructor unless the base has a virtual drop slot; this returns the name of the lost one and is empty when nothing is lost.
-src/sema/lower/stmt/try_catch.cpp:10:/// @invariant `try` requires the `unwind` role: with no registered unwinder the program cannot catch and the form is E0501.
+src/lang/lexer/lexer.xl:52:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
+src/lang/lexer/lexer.xl:53:/// @grammar keyword, number, string, `#directive`, then punctuation
+src/lang/parser/parser.xl:420:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
+src/lang/parser/parser.xl:458:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
+src/lang/parser/parser.xl:485:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
+src/lang/parser/parser.xl:497:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
+src/lang/parser/parser.xl:521:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
+src/lang/parser/parser.xl:662:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
+src/lang/parser/parser.xl:673:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
+src/lang/parser/parser.xl:674:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
+src/lang/parser/parser.xl:675:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
+src/lang/parser/parser.xl:676:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
+src/lang/parser/parser.xl:677:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
+src/lang/parser/parser.xl:678:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
+src/lang/parser/parser.xl:875:    /// @grammar `cond ? a : b` is right associative and the lowest precedence level
+src/lang/parser/parser.xl:911:    /// @grammar `a || b`
+src/lang/parser/parser.xl:921:    /// @grammar `a && b`
+src/lang/parser/parser.xl:931:    /// @grammar `a == b`, `a != b`
+src/lang/parser/parser.xl:941:    /// @grammar `a < b`, `a <= b`, `a > b`, `a >= b`
+src/lang/parser/parser.xl:955:    /// @grammar `a + b`, `a - b`, `a | b`, `a ^ b`
+src/lang/parser/parser.xl:970:    /// @grammar `a * b`, `a / b`, `a % b`, `a & b`, `a << b`, `a >> b`
+src/lang/parser/parser.xl:987:    /// @grammar `e as T` binds tighter than every binary operator, so `a + b as i64` casts `b`
+src/lang/parser/parser.xl:988:    /// @grammar `castType` tells `parseType` that a `<` after a name may be a comparison
+src/lang/parser/parser.xl:989:    /// @grammar (`x as Idx < n`) rather than type arguments; `castTypeArgsAhead` decides
+src/lang/parser/parser.xl:1009:    /// @grammar `-e`, `!e`, `~e`, `*e`, `&e`, `&mut e`, repeated (`--x`, `*&p`)
+src/lang/parser/parser.xl:1112:    /// @grammar `Type { field: value, other }`, `Type { }`
+src/lang/parser/parser.xl:1165:    /// @grammar `name!(raw tokens...)`, the arguments are not parsed
+src/lang/parser/parser.xl:1356:    /// @grammar `f(a, b)`, `a[i]`, `a[lo..hi]`, `a[lo..]`, `e.field`, `e<T>(...)`, `e!`, `e?`
+src/lang/parser/parser.xl:1357:    /// @grammar `name!(args...)`, `in(reg) x` / `out("rax") y` / `inout(reg) z` as a call argument
+src/lang/parser/parser.xl:1358:    /// @grammar `..pack` as a call argument, chained (`a.b(c)[d]?.e`)
+src/lang/parser/parser.xl:1359:    /// @grammar the loop keeps applying suffixes while `continues()` holds, so a newline ends the
+src/lang/parser/parser.xl:1360:    /// @grammar chain unless a `(`/`[`/`{` is still open
+src/lang/parser/parser.xl:1506:    /// @grammar `fn(params) -> R { body }` as an expression
+src/lang/parser/parser.xl:1527:    /// @grammar `||`, `|a, b|`, `|a: T, b| -> R { body }`, `|x| expr`, `move |x| expr`
+src/lang/parser/parser.xl:1528:    /// @grammar `move` is a keyword only directly in front of `|`, so `a | b` and `a || b` stay
+src/lang/parser/parser.xl:1529:    /// @grammar operators
+src/lang/parser/parser.xl:1616:    /// @grammar `123`, `1.5`, `"text"`, `b'x'`, `true`, `false`, `self`, `name`, `name::name`
+src/lang/parser/parser.xl:1617:    /// @grammar `name<T, U>`, `(a)`, `(a, b)`, `[a, b]`, `[v; n]`, `new T`, `new(p) T`
+src/lang/parser/parser.xl:1618:    /// @grammar `__builtin_asm(...)`
+src/lang/parser/parser.xl:1619:    /// @grammar a name is a primary; the suffixes (`call`, `index`, `field`, `?`) are applied by
+src/lang/parser/parser.xl:1620:    /// @grammar `parsePostfix`, so `a.b(c)` is not a single primary form
+src/lang/parser/parser.xl:1747:    /// @grammar `[a, b]`, `[v; n]`, `[a, b,]`, `[]`
+src/lang/parser/parser.xl:1803:    /// @grammar `new T { fields }`, `new T(args)`, `new(p) T { fields }`, `new(p) T(args)`
+src/lang/parser/parser.xl:1864:    /// @grammar `{ stmt; stmt }`
+src/lang/parser/parser.xl:1923:    /// @grammar `@attribute` applied to a statement, before any statement form
+src/lang/parser/parser.xl:1940:    /// @grammar `label: while ...`, `label: do ... while ...`, `label: for ...`
+src/lang/parser/parser.xl:1941:    /// @grammar `switch ...`, `if ...`, `while ...`, `do ... while ...`, `for ...`
+src/lang/parser/parser.xl:1942:    /// @grammar `return e`, `return`, `break [label]`, `continue [label]`, `defer stmt`
+src/lang/parser/parser.xl:1943:    /// @grammar `try { } catch e { }`, `unsafe { }`, `{ ... }`, `local ...`
+src/lang/parser/parser.xl:1944:    /// @grammar the simple statement: assignment, compound assignment, `++`, `--`, expression
+src/lang/parser/parser.xl:2065:    /// @grammar `local name`, `local name: T`, `local name := expr`
+src/lang/parser/parser.xl:2066:    /// @grammar `local name = expr`, `local name: T = expr`
+src/lang/parser/parser.xl:2129:    /// @grammar `target = v`, `target += v` (and the other compound assignments)
+src/lang/parser/parser.xl:2130:    /// @grammar `target++`, `target--`, `expr`
+src/lang/parser/parser.xl:2206:    /// @grammar `for init; cond; step { body }` (every part optional)
+src/lang/parser/parser.xl:2207:    /// @grammar `for x in e { body }`, `for x, i in e { body }`
+src/lang/parser/parser.xl:2208:    /// @grammar `for i in lo..hi { body }`, `for i in lo..=hi { body }`
+src/lang/parser/parser.xl:2209:    /// @grammar `for` header vs `for x in` is decided by `Ident` followed by `in` or `,` on the next
+src/lang/parser/parser.xl:2210:    /// @grammar token, so `for i in 0..n` and `for x, i in s` never reach the C-style form
+src/lang/parser/parser.xl:2279:    /// @grammar `for init; cond; step { body }` and the range/foreach forms share one rule so a
+src/lang/parser/parser.xl:2280:    /// @grammar `local` in the initializer behaves exactly as in statement position
+src/lang/parser/parser.xl:2292:    /// @grammar `switch v { case a, b { ... } default { ... } }`, `switch { case cond { } ... }`
+src/lang/parser/parser.xl:2293:    /// @grammar `case a, b` takes a list; `default` takes none, at most one arm
+src/lang/parser/parser.xl:2436:    /// @grammar `fn name<T>(params) -> R { body }`, `fn +(...)` and the other operator names
+src/lang/parser/parser.xl:2437:    /// @grammar `fn name: sig`, `global name: T = c`, `const name: T = c`
+src/lang/parser/parser.xl:2438:    /// @grammar `struct`, `class`, `interface`, `enum`, `impl`, `type Name = T`, `define`
+src/lang/parser/parser.xl:2439:    /// @grammar `import`, `export name from "m"`, `export *`, a module-level `name!(...)` call
+src/lang/parser/parser.xl:2440:    /// @grammar `@attribute` before any of them, `export` / `export(c)` / `@library` modifiers
+src/lang/parser/parser.xl:2535:    /// @grammar `export`, `export(c)`, `@library` and the other item modifiers before the keyword
+src/lang/parser/parser.xl:2623:    /// @grammar the parameters and the body of a function: `(a: T, b: U) -> R { body }`
+src/lang/parser/parser.xl:2624:    /// @grammar `(self)`, `(self: *T)`, a trailing `,` before `)` allowed
+src/lang/parser/parser.xl:2697:    /// @grammar `+ - * / % & | ^ << >> == != < <= > >= ! ~ ++ -- [ ] [ ]= ( )`, as a function name
+src/lang/parser/parser.xl:2842:    /// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
+src/lang/parser/parser.xl:2878:    /// @grammar `fn name = fnType`
+src/lang/parser/parser.xl:2904:    /// @grammar `global name: T = expr`
+src/lang/parser/parser.xl:2928:    /// @grammar `const name: T = expr`
+src/lang/parser/parser.xl:2955:    /// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
+src/lang/parser/parser.xl:2982:    /// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
+src/lang/parser/parser.xl:3035:    /// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
+src/lang/parser/parser.xl:3107:    /// @grammar `[virtual|override] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
+src/lang/parser/parser.xl:3139:    /// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
+src/lang/parser/parser.xl:3192:    /// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
+src/lang/parser/parser.xl:3308:    /// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
+src/lang/parser/parser.xl:3637:    /// @grammar `type Name = T`, `type Name<T, U> = T`
+src/lang/parser/parser.xl:3666:    /// @grammar `define name: T = value`, `define name = value` (the compiler's `-D` constants)
+src/lang/parser/parser.xl:3667:    /// @grammar `define name(a: expr, b: stmt) { body }`, used as `name!(...)`
+src/lang/parser/parser.xl:3668:    /// @grammar `define name = value`
+src/lang/parser/parser.xl:3757:    /// @grammar `name`, `name as alias`, separated by `,` while the line continues
+src/lang/parser/parser.xl:3796:    /// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
+src/lang/parser/parser.xl:3797:    /// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
+src/lang/parser/parser.xl:3860:    /// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
+src/lang/parser/parser.xl:3861:    /// @grammar `export { a, b as c } from "m"`
+src/lang/parser/parser.xl:3939:    /// @grammar a module-level `name!(...)` call, or a plain call, as an item
 ```
 
-### @ownership (5)
+### @invariant (20)
 
 ```
-src/sema/lower/expr/closure.cpp:110:/// @ownership a closure without `move` borrows: the field holds a pointer to the variable, so the closure sees later writes and a write inside changes the variable.
-src/sema/lower/expr/literal.cpp:191:    /// @ownership `new T` calls the registered `alloc`; `new(p) T` places into `p` and calls no
-src/sema/lower/expr/literal.cpp:192:    /// @ownership allocator, so the memory of only the first form is owned by the pointer.
-src/sema/lower/own/moves.cpp:24:/// @ownership the drop glue takes the address of the place and leaves the place unmodified; the flag that decides whether to run it is cleared by the caller, never here.
-src/sema/lower/stmt/statement.cpp:84:/// @ownership `delete` drops the object through its class drop glue first, then calls the registered `free`; with no `free` role it is E0501, never a silent leak.
+src/lang/parser/parser.xl:522:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
+src/lang/parser/parser.xl:523:    /// @invariant cast, so `castType` is cleared here and restored on exit
+src/lang/parser/parser.xl:679:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
+src/lang/parser/parser.xl:680:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
+src/lang/parser/parser.xl:876:    /// @invariant `openTernaries` holds the token index of every `?` whose `:` is still owed, so
+src/lang/parser/parser.xl:877:    /// @invariant `ternaryColonAhead` can tell a ternary `?` from a propagating one
+src/lang/parser/parser.xl:990:    /// @invariant `castType` stays true for the whole target type and is cleared right after
+src/lang/parser/parser.xl:1010:    /// @invariant `prefixOperand` and `prefixNlBase` are raised around the operand, so a
+src/lang/parser/parser.xl:1011:    /// @invariant newline in front of a binary `&`/`*` ends the operand, not the next argument
+src/lang/parser/parser.xl:1361:    /// @invariant `noStruct` is cleared inside `(` and `[` and restored on exit, so `{` in an
+src/lang/parser/parser.xl:1362:    /// @invariant argument list is a struct literal even inside an `if` condition
+src/lang/parser/parser.xl:1530:    /// @invariant a parameter type may be omitted only where the context names a `fn(...)` type; the
+src/lang/parser/parser.xl:1531:    /// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
+src/lang/parser/parser.xl:1748:    /// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
+src/lang/parser/parser.xl:1749:    /// @invariant be a struct literal
+src/lang/parser/parser.xl:2211:    /// @invariant `noStruct` and `forHeader` are put back on every return path, including the
+src/lang/parser/parser.xl:2212:    /// @invariant two early returns of the range forms; the `for` header is not a struct context
+src/lang/parser/parser.xl:2294:    /// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
+src/lang/parser/parser.xl:2295:    /// @invariant the end-of-file error, so a raised depth never leaks past it
+src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
 ```
 
-### @layout (1)
+### @spec (12)
 
 ```
-src/sema/sema/layout.cpp:48:/// @layout `interface` is a fat pointer: 2 * pointer width, aligned to the pointer width.
+src/codegen/arm32/isel/index.xl:9:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
+src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
+src/codegen/arm64/isel/asm.xl:12:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/call.xl:20:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
+src/codegen/arm64/isel/conv.xl:17:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/conv.xl:18:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset)
+src/codegen/arm64/isel/expr.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
+src/codegen/arm64/isel/index.xl:14:// @spec https://developer.arm.com/documentation/ddi0487/latest
+src/codegen/arm64/isel/regs.xl:23:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/regs.xl:24:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 ```
 
-### @abi (14)
+### @todo (6)
 
 ```
-src/codegen/llvm/c_abi/aapcs64.cpp:64:/// @abi AAPCS64 6.8: HFA/HVA aggregates take up to four SIMD registers, other aggregates up to
-src/codegen/llvm/c_abi/aapcs64.cpp:65:/// @abi 16 bytes go in x0-x7, the rest on the stack.
-src/codegen/llvm/c_abi/classify.cpp:7:/// @abi the C convention of a target follows the architecture first, the OS second: every arm64
-src/codegen/llvm/c_abi/classify.cpp:8:/// @abi target uses AAPCS64, x86-64 uses Win64 on Windows and SysV elsewhere.
-src/codegen/llvm/c_abi/sysv_x86_64.cpp:84:/// @abi System V AMD64 3.2.3: INTEGER and SSE eightbytes go in registers, MEMORY on the stack
-src/codegen/llvm/c_abi/sysv_x86_64.cpp:85:/// @abi (6 integer and 8 SSE register slots); an aggregate over 16 bytes is always MEMORY.
-src/codegen/llvm/c_abi/win_x64.cpp:32:/// @abi Microsoft x64: an aggregate of 1, 2, 4 or 8 bytes is passed as an integer of that size,
-src/codegen/llvm/c_abi/win_x64.cpp:33:/// @abi every other aggregate goes by hidden reference; four register slots, then the stack.
-src/codegen/llvm/entry.cpp:34:/// @abi the entry symbol is `_start` on ELF and `mainCRTStartup` on PE; a user symbol with either
-src/codegen/llvm/entry.cpp:35:/// @abi name is E0726, so this lookup is the only way `@entry` becomes the program entry.
-src/sema/lower/lower.hpp:128:/// @abi the syscall number goes in one register and the arguments in the next ones: x0-x7 on
-src/sema/lower/lower.hpp:129:/// @abi arm64 and rdi/rsi/rdx/r10/r8/r9 on x86-64 Linux and macOS, which is why the limit is six.
-src/sema/lower/lower.hpp:130:/// @abi Windows NT has no `syscall` instruction: the compiler spills to the stack, so there is no
-src/sema/lower/lower.hpp:131:/// @abi argument limit there and the number is resolved by the stdlib instead.
+src/codegen/common/layout.xl:12:// @todo `@packed`, `@align(N)`, `@layout(shuffle)` and recorded layouts of `declare`d types are
+src/lang/lexer/numbers.xl:139:/// @todo replace this with a stdlib `parseFloat(str)` that handles every form the language docs
+src/lang/lexer/numbers.xl:140:/// @todo promise (rounding, subnormals, `inf`/`nan` are not reached here) and returns
+src/lang/lexer/numbers.xl:141:/// @todo `Option<f64>`. The lexer needs it only for the digits it already validated, so the
+src/lang/lexer/numbers.xl:142:/// @todo simple form below is exact for the literals the language accepts today.
+src/mir/model.xl:17:// @todo MIR does not yet carry what only code generation needs (the `asm` template and clobbers,
 ```
 
-### @spec (3)
-
-```
-src/codegen/llvm/c_abi/aapcs64.cpp:66:/// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
-src/codegen/llvm/c_abi/sysv_x86_64.cpp:86:/// @spec https://gitlab.com/x86-psABIs/x86-64-ABI
-src/codegen/llvm/c_abi/win_x64.cpp:34:/// @spec https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
-```
-
-Total: 53 tag lines.
+Total: 131 tag lines.
 <!-- END COLLECTED TAGS -->
