@@ -26,12 +26,9 @@ functions) and the rules are in docs/plan.md.
 Wrong code, a crash, or a form the language reference describes that is refused. Each was
 seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
 
-1. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
-   reference documents them with a vptr, vtables, a drop through slot 0 and E0766; none of it
-   is lowered.
-2. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
+1. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
    (`operator++`) and `a(x)` (`operator()`). `a += b` and the others work (user_operators.xl).
-3. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
+2. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
    so `f()?.length()` never drops the success value. A leak, not a crash.
 
 ## Missing checks
@@ -48,9 +45,9 @@ were not. Seen with a program on 2026-12-02:
   builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
   that is a field is copied the same way (src/lower/own.xl moveOut).
 
-Never raised, not tried one by one: E0504, E0712, E0716, E0717, E0722, E0727, E0729, E0731,
-E0732, E0752, E0756, E0758, E0759, E0760, E0766, E0778, E0779, E0781, W0201, W0202, W0203,
-W0402, W0770, W0771.
+Never raised, not tried one by one: E0504, E0716, E0717, E0722, E0727, E0729, E0731, E0732,
+E0752, E0756, E0758, E0759, E0760, E0778, E0779, E0781, W0201, W0202, W0203, W0402, W0770,
+W0771.
 
 E0740 to E0746 (manifest, lock, packages, native files) are the `xl` tool's checks, not
 xlc's (CLAUDE.md, "Scope"); their table entries can go when nothing in xlc names them.
@@ -101,6 +98,10 @@ Any time, in commits of their own.
   the base path from the flat AST instead of `types.strs`): imported_base.xl.
 - An instance of a generic interface (`Getter<i32>`) has an interface record and its impl is
   named after it, so a value converts to it and calls through its itable: generic_iface.xl.
+- `virtual` and `override` (src/lower/vtable.xl): the vtable of each class (slot 0 its drop
+  glue, then the base's slots, an `override` in its base's slot), `CallVirtual` for a call, the
+  drop through a base pointer by slot 0, E0712 and E0766; a `T(args)` construct carries its
+  class so arm64 stores the vptr: virtual_calls.xl, diag/static_drop.xl, diag/bad_override.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
@@ -145,7 +146,7 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs" 1 and 2 (`virtual`/`override`, the missing operators), then 3.
+1. "Open bugs" 1 (the missing operators), then 2.
 2. "Missing checks", the tried ones first; each check with a program that must be refused
    (test/e2e/diag/, a row of `diagnostics` in run.sh).
 3. e2e programs for the self-host fixes that have none yet: an array parameter across

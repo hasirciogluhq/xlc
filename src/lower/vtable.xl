@@ -1,0 +1,238 @@
+// Vtables of the xlang lowering pass. The xlang twin of sema/lower/item/vtable.cpp and of the
+// virtual drop of sema/lower/own/drop.cpp.
+//
+// The vtable of a class is the vtable of its base, then its own methods:
+//   - `override fn m` takes the slot of the base's `m` (E0712 when there is none, or when the
+//     signature differs);
+//   - `virtual fn m` appends a slot (E0712 when a base already has `m`);
+//   - a plain `fn m` that hides a slot is E0712.
+// A class with any slot has the vptr. Slot 0 is then `$drop`, the drop glue of the class itself
+// (a C++ virtual destructor), so a drop through `*Base` runs the drop of the object's own class.
+// A root `@repr(c)` class gets no such slot: its vtable mirrors a C++ layout.
+//
+// A call of a virtual method is `CallVirtual` with the slot as `index` (call.xl).
+from "std" import String, Vec, format
+from "../sema/sema" import Sema
+from "../sema/item" import SDecl
+from "../sema/types" import T_CLASS
+from "../sema/resolve" import resolve
+from "../sema/layout_calc" import layoutOfName
+from "../sema/layout" import TypeLayout
+from "../lang/ast/ast" import XD_CLASS, XSpan
+from "../hir/abi" import E_CALL_VIRTUAL
+from "./state" import Lowerer
+from "./methods" import ClassLoc, classLoc, baseLoc, methodsNamed
+from "./typing" import declParamsIn, declRetIn, adoptFrom
+from "./own" import needsDrop, dropCallOn, dropGlueName, ensureDropGlue
+
+/// The name of the drop slot, slot 0 of a polymorphic class.
+export const DROP_SLOT: str = "$drop"
+
+/// One vtable slot: the method name, the function it calls, and the declaration of that method
+/// (`decl` -1 for the drop slot).
+export class VSlot {
+    method: String
+    function: String
+    owner: *Sema
+    decl: i32
+
+    fn init(self, method: str, function: str, owner: *Sema, decl: i32) {
+        self.method = String(method)
+        self.function = String(function)
+        self.owner = owner
+        self.decl = decl
+    }
+}
+
+/// The vtable of the class at `at`, empty for a class without virtual methods (or not a class).
+/// With `report` the E0712 checks of the class's own methods are reported; the base classes are
+/// checked where they are lowered.
+export fn vtableOf(l: *Lowerer, at: ClassLoc, report: bool) -> Vec<*VSlot> {
+    return slotsOf(l, at, report, 0)
+}
+
+fn slotsOf(l: *Lowerer, at: ClassLoc, report: bool, depth: i32) -> Vec<*VSlot> {
+    local slots = Vec<*VSlot>()
+    if at.decl < 0 || depth > 64 { return slots }
+    local o = at.owner
+    local d = o.declAt(at.decl as usize)
+    if (*d).kind != XD_CLASS { return slots }
+    if (*d).baseCount > 0 { slots = slotsOf(l, baseLoc(o, at.decl), false, depth + 1) }
+    local say = report && o == l.s
+    local cq = o.qualify(o.text((*d).name))
+    for i in 0..(*d).methodsCount as usize {
+        local mIdx = ((*d).methodsFirst as usize + i) as i32
+        local m = o.declAt(mIdx as usize)
+        local name = o.text((*m).name)
+        local fname = format("{}.{}", cq.asStr(), name)
+        local idx = -1
+        for s in 0..slots.length() {
+            if (*(*slots.get(s))).method.asStr() == name { idx = s as i32 }
+        }
+        if (*m).isOverride != 0 {
+            if idx < 0 {
+                if say {
+                    l.err("E0712", (*m).nameSpan, format("`{}` overrides nothing", name).asStr(),
+                        "no virtual method with this name in a base class")
+                }
+                continue
+            }
+            local base = *slots.get(idx as usize)
+            if say && !sameSignature(l, o, mIdx, (*base).owner, (*base).decl) {
+                l.err("E0712", (*m).nameSpan, format("override `{}` has a different signature", name).asStr(),
+                    "parameters and return type must match the base method")
+            }
+            slots.set(idx as usize, new VSlot(name, fname.asStr(), o, mIdx))
+        } else if (*m).isVirtual != 0 {
+            if idx >= 0 {
+                if say {
+                    l.err("E0712", (*m).nameSpan, format("`{}` is already virtual in a base class", name).asStr(),
+                        "write `override fn` to replace it")
+                }
+                continue
+            }
+            slots.push(new VSlot(name, fname.asStr(), o, mIdx))
+        } else if idx >= 0 && say {
+            l.err("E0712", (*m).nameSpan, format("`{}` hides a virtual method of a base class", name).asStr(),
+                "write `override fn` to replace it")
+        }
+    }
+    if slots.length() == 0 { return slots }
+    local glue = dropGlueName(l, classTypeOf(l, at))
+    local drop = new VSlot(DROP_SLOT, glue.asStr(), o, -1)
+    if (*(*slots.get(0))).method.asStr() == DROP_SLOT {
+        slots.set(0, drop)
+    } else if !isReprC(o, d) {
+        local out = Vec<*VSlot>()
+        out.push(drop)
+        for s in 0..slots.length() { out.push(*slots.get(s)) }
+        return out
+    }
+    return slots
+}
+
+/// True when the parameters after `self` and the return types of the two methods are the same.
+fn sameSignature(l: *Lowerer, ao: *Sema, a: i32, bo: *Sema, b: i32) -> bool {
+    local pa = declParamsIn(l, ao, a)
+    local pb = declParamsIn(l, bo, b)
+    if pa.length() != pb.length() { return false }
+    // The first parameter is `self`, of each class's own type.
+    for i in 1..pa.length() {
+        if l.s.types.text(*pa.get(i)).asStr() != l.s.types.text(*pb.get(i)).asStr() { return false }
+    }
+    return l.s.types.text(declRetIn(l, ao, a)).asStr() == l.s.types.text(declRetIn(l, bo, b)).asStr()
+}
+
+fn isReprC(o: *Sema, d: *SDecl) -> bool {
+    local li = layoutOfName(o, o.text((*d).name), (*d).nameSpan)
+    if li < 0 { return false }
+    local lay: *TypeLayout = *o.layoutCache.get(li as usize)
+    return (*lay).reprC
+}
+
+/// The class at `at` as a Types index of this module.
+fn classTypeOf(l: *Lowerer, at: ClassLoc) -> i32 {
+    local segs = Vec<String>()
+    segs.push(at.owner.qualify(at.owner.text((*at.owner.declAt(at.decl as usize)).name)))
+    return l.s.types.makeAggregate(T_CLASS, segs, Vec<i32>())
+}
+
+/// The slot of method `name` in the vtable of the class at `at`, -1 when it has none.
+export fn slotOf(l: *Lowerer, at: ClassLoc, name: str) -> i32 {
+    local slots = vtableOf(l, at, false)
+    for i in 0..slots.length() {
+        if (*(*slots.get(i))).method.asStr() == name { return i as i32 }
+    }
+    return -1
+}
+
+/// Fills the vtable of the class at `at` into `methods` and `functions`, slot by slot, and makes
+/// the drop glue its slot 0 names. Reports the E0712 checks of the class.
+export fn fillVtable(l: *Lowerer, at: ClassLoc, methods: *Vec<String>, functions: *Vec<String>) {
+    local slots = vtableOf(l, at, true)
+    for i in 0..slots.length() {
+        local s = *slots.get(i)
+        (*methods).push((*s).method.clone())
+        (*functions).push((*s).function.clone())
+        if (*s).decl < 0 { ensureDropGlue(l, classTypeOf(l, at)) }
+    }
+}
+
+/// True when the class `t` (a Types index) drops through its vtable: slot 0 is its drop.
+export fn dropsVirtually(l: *Lowerer, t: i32) -> bool {
+    local at = classLoc(l.s, t)
+    if at.decl < 0 { return false }
+    local slots = vtableOf(l, at, false)
+    return slots.length() > 0 && (*(*slots.get(0))).method.asStr() == DROP_SLOT
+}
+
+/// The drop of the value `ptr` points at, of type `t`, through that pointer: `vtable[0](ptr)`
+/// for a polymorphic class, the static glue otherwise, -1 when nothing is to drop. E0766 at `at`
+/// when a static drop would skip the drop of a derived class.
+export fn dropThrough(l: *Lowerer, ptr: i32, t: i32, at: XSpan) -> i32 {
+    if dropsVirtually(l, t) {
+        local glue = dropGlueName(l, t)
+        ensureDropGlue(l, t)
+        local args = Vec<i32>()
+        args.push(ptr)
+        local range = l.b.args(args)
+        local call = l.b.call(l.keep(glue.asStr()), range.0, range.1, "void")
+        (*l.b.exprAt(call)).kind = E_CALL_VIRTUAL
+        (*l.b.exprAt(call)).index = 0
+        return call
+    }
+    local lost = derivedDropLost(l, t)
+    if lost.length() > 0 {
+        local name = l.s.types.text(t)
+        l.err("E0766", at, format("dropping through `*{}` cannot run the drop of `{}`", name.asStr(), lost.asStr()).asStr(),
+            format("make a method of `{}` `virtual` (it then drops through its vtable), or drop through `*{}`",
+                name.asStr(), lost.asStr()).asStr())
+        return -1
+    }
+    if !needsDrop(l, t) { return -1 }
+    return dropCallOn(l, ptr, t)
+}
+
+/// The qualified name of a class of the compilation whose base chain reaches the class `t` and
+/// which has a drop of its own (a `drop` method or a field that needs drop), "" when there is
+/// none or `t` drops virtually.
+fn derivedDropLost(l: *Lowerer, t: i32) -> String {
+    local target = classLoc(l.s, t)
+    if target.decl < 0 { return String("") }
+    local mods = Vec<*Sema>()
+    mods.push(l.s)
+    if l.s.peers != nil {
+        for i in 0..l.s.peers.semas.length() {
+            local peer = *l.s.peers.semas.get(i)
+            if peer != l.s { mods.push(peer) }
+        }
+    }
+    for mi in 0..mods.length() {
+        local o = *mods.get(mi)
+        for it in 0..o.items.length() {
+            local di = o.declOfItem(it as i32)
+            if di < 0 || o.genericParamsOf(it as i32).1 > 0 { continue }
+            local d = o.declAt(di as usize)
+            if (*d).kind != XD_CLASS || (*d).baseCount == 0 { continue }
+            if !hasOwnDrop(l, o, di) { continue }
+            local b = baseLoc(o, di)
+            for depth in 0..64 {
+                if b.decl < 0 { break }
+                if b.owner == target.owner && b.decl == target.decl { return o.qualify(o.text((*d).name)) }
+                b = baseLoc(b.owner, b.decl)
+            }
+        }
+    }
+    return String("")
+}
+
+/// True when the class `di` of `o` has a `drop` method or a field that needs drop.
+fn hasOwnDrop(l: *Lowerer, o: *Sema, di: i32) -> bool {
+    if methodsNamed(o, di, "drop").length() > 0 { return true }
+    local d = o.declAt(di as usize)
+    for i in 0..(*d).fieldsCount as usize {
+        local f = o.fieldAt((*d).fieldsFirst as usize + i)
+        if needsDrop(l, adoptFrom(l, o, resolve(o, (*f).ty))) { return true }
+    }
+    return false
+}

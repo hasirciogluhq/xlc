@@ -147,6 +147,7 @@ programs=(
   "try_paths|0||1|"
   "imported_base|0||1|"
   "generic_iface|0||1|"
+  "virtual_calls|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -183,6 +184,8 @@ fi
 diagnostics=(
   "memory_order|E0401"
   "syntax_error|E0002"
+  "static_drop|E0766"
+  "bad_override|E0712"
 )
 for row in "${diagnostics[@]}"; do
   IFS='|' read -r name code <<<"$row"
