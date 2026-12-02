@@ -148,6 +148,7 @@ programs=(
   "imported_base|0||1|"
   "generic_iface|0||1|"
   "virtual_calls|0||1|"
+  "user_operators2|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"

@@ -26,9 +26,7 @@ functions) and the rules are in docs/plan.md.
 Wrong code, a crash, or a form the language reference describes that is refused. Each was
 seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
 
-1. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
-   (`operator++`) and `a(x)` (`operator()`). `a += b` and the others work (user_operators.xl).
-2. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
+1. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
    so `f()?.length()` never drops the success value. A leak, not a crash.
 
 ## Missing checks
@@ -102,6 +100,10 @@ Any time, in commits of their own.
   glue, then the base's slots, an `override` in its base's slot), `CallVirtual` for a call, the
   drop through a base pointer by slot 0, E0712 and E0766; a `T(args)` construct carries its
   class so arm64 stores the vptr: virtual_calls.xl, diag/static_drop.xl, diag/bad_override.xl.
+- User operators as statements and calls (src/lower/operators.xl): `a[i] = v` calls `fn []=`,
+  `a++` / `a--` call `fn ++` / `fn --` (else `fn +=` with 1, else `a = a + 1`), `a += b` calls
+  `fn +=` (else `a = a + b`), `a(x)` on a struct or class value calls `fn ()`:
+  user_operators2.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
@@ -146,7 +148,7 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs" 1 (the missing operators), then 2.
+1. "Open bugs" 1 (the leak of an unused `?` result).
 2. "Missing checks", the tried ones first; each check with a program that must be refused
    (test/e2e/diag/, a row of `diagnostics` in run.sh).
 3. e2e programs for the self-host fixes that have none yet: an array parameter across
