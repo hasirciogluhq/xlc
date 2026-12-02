@@ -87,7 +87,7 @@ C (needs the interpreter and the unit HIR).
 
 Codegen (sub-agents, finished): arm64 macOS/Linux/generic/Windows (COFF, not run yet) and
 arm32 (armv7 Linux, A32) done;
-gaps (T32, try on arm32, PIC, Linux C stack args) in src/codegen/codegen.md.
+gaps (T32, try on arm32, GOT accesses on arm32, a register allocator) in src/codegen/codegen.md.
 
 ## Rules
 

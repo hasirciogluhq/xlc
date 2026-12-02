@@ -1,0 +1,419 @@
+// `__builtin_asm` of the arm32 selector: a small A32 assembler for the subset a runtime needs
+// (context switch, unwinder, CPU helpers) and the operand binding around it.
+//
+// Operands: `in("r0") v` loads `v` into r0 before the template runs, `in(reg) v` into a scratch
+// register of the assembler's choice (r0-r3, then r12, skipping the named ones); `out(reg) place`
+// and `inout(reg) place` store that register into `place` afterwards. `{k}` in the template
+// names the register of operand k. The selector holds no value in a register across the template
+// (gen.xl value model), so r0-r3, r12 and lr are free. A named operand in r4-r10 is saved around
+// the template; fp, sp and pc cannot be operands. Any other r4-r11 or sp write is the template's
+// own care. A 64-bit operand passes its low word; a 64-bit output gets a zero high word.
+// Instructions: nop yield wfe wfi sev, dmb dsb (sy, ish) isb, bx blx (register), mov (register
+// or immediate), movw movt, add sub (register or modified immediate), and orr eor (register),
+// ldr str ldrb strb with [rn] or [rn, #imm], push pop with a register list, vldr vstr of a d
+// register, svc, bkpt, udf.
+// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
+from "std" import String, Vec, format
+from "std/str" import fromParts
+from "../../../hir/abi" import XlcHirExpr, XlcHirAsmOperand, view, E_LOCAL_REF
+from "../encode" import R0, R1, R3, R11, R12, AL, OP_ADD, OP_SUB, OP_AND, OP_ORR, OP_EOR, OP_MOV, dpReg, dpImm,
+    modImm, movReg, movw, movt, loadConst, load, store, push, pop, bx, blx, svc, udf
+from "expr" import genExpr, genAddr, save
+from "gen" import Gen
+
+/// A parsed register: `n` is the number (-1 = not a register), `cls` 0 = core, 1 = d.
+struct Reg {
+    n: i32
+    cls: u32
+}
+
+fn isDigit(c: u8) -> bool {
+    return c >= b'0' && c <= b'9'
+}
+
+fn isBlank(c: u8) -> bool {
+    return c == b' ' || c == b'\t'
+}
+
+/// The text of `s` without leading and trailing blanks.
+fn trim(s: str) -> str {
+    local a: usize = 0
+    local b: usize = s.len
+    while a < b && isBlank(s.ptr[a]) { a += 1 }
+    while b > a && isBlank(s.ptr[b - 1]) { b -= 1 }
+    return fromParts(&s.ptr[a], b - a)
+}
+
+fn number(s: str, first: usize) -> i32 {
+    if first >= s.len { return -1 }
+    local v: i32 = 0
+    for i in first..s.len {
+        if !isDigit(s.ptr[i]) { return -1 }
+        v = v * 10 + (s.ptr[i] - b'0') as i32
+    }
+    return v
+}
+
+fn parseReg(t: str) -> Reg {
+    local s = trim(t)
+    if s == "sp" { return Reg { n: 13, cls: 0 } }
+    if s == "lr" { return Reg { n: 14, cls: 0 } }
+    if s == "pc" { return Reg { n: 15, cls: 0 } }
+    if s == "fp" { return Reg { n: 11, cls: 0 } }
+    if s == "ip" { return Reg { n: 12, cls: 0 } }
+    if s.len >= 2 && s.ptr[0] == b'r' {
+        local n = number(s, 1)
+        if n >= 0 && n < 16 { return Reg { n: n, cls: 0 } }
+    }
+    if s.len >= 2 && s.ptr[0] == b'd' {
+        local n = number(s, 1)
+        if n >= 0 && n < 32 { return Reg { n: n, cls: 1 } }
+    }
+    return Reg { n: -1, cls: 0 }
+}
+
+/// `#imm` (or a bare number): decimal or `0x` hex, an optional `-`.
+fn parseImm(t: str, out: *i64) -> bool {
+    local s = trim(t)
+    local i: usize = 0
+    if i < s.len && s.ptr[i] == b'#' { i += 1 }
+    local neg = false
+    if i < s.len && s.ptr[i] == b'-' {
+        neg = true
+        i += 1
+    }
+    if i >= s.len { return false }
+    local v: i64 = 0
+    if i + 1 < s.len && s.ptr[i] == b'0' && (s.ptr[i + 1] == b'x' || s.ptr[i + 1] == b'X') {
+        i += 2
+        if i >= s.len { return false }
+        while i < s.len {
+            local c: u8 = s.ptr[i]
+            local d: i64 = 0
+            if isDigit(c) { d = (c - b'0') as i64 }
+            else if c >= b'a' && c <= b'f' { d = (c - b'a') as i64 + 10 }
+            else if c >= b'A' && c <= b'F' { d = (c - b'A') as i64 + 10 }
+            else { return false }
+            v = v * 16 + d
+            i += 1
+        }
+    } else {
+        while i < s.len {
+            if !isDigit(s.ptr[i]) { return false }
+            v = v * 10 + (s.ptr[i] - b'0') as i64
+            i += 1
+        }
+    }
+    *out = neg ? -v : v
+    return true
+}
+
+/// `[rn]` or `[rn, #imm]`.
+fn parseMem(t: str, base: *Reg, off: *i64) -> bool {
+    local s = trim(t)
+    if s.len < 3 || s.ptr[0] != b'[' || s.ptr[s.len - 1] != b']' { return false }
+    local inner = fromParts(&s.ptr[1], s.len - 2)
+    local comma: usize = inner.len
+    for i in 0..inner.len {
+        if inner.ptr[i] == b',' {
+            comma = i
+            break
+        }
+    }
+    *base = parseReg(fromParts(inner.ptr, comma))
+    if base.n < 0 || base.cls != 0 { return false }
+    *off = 0
+    if comma == inner.len { return true }
+    return parseImm(fromParts(&inner.ptr[comma + 1], inner.len - comma - 1), off)
+}
+
+/// `{r4-r11, lr}`: the register mask.
+fn parseList(t: str, mask: *u32) -> bool {
+    local s = trim(t)
+    if s.len < 2 || s.ptr[0] != b'{' || s.ptr[s.len - 1] != b'}' { return false }
+    local inner = fromParts(&s.ptr[1], s.len - 2)
+    local m: u32 = 0
+    local start: usize = 0
+    for p in 0..inner.len + 1 {
+        if p == inner.len || inner.ptr[p] == b',' {
+            local item = fromParts(&inner.ptr[start], p - start)
+            local dash: usize = item.len
+            for i in 0..item.len {
+                if item.ptr[i] == b'-' { dash = i }
+            }
+            local lo: Reg = parseReg(fromParts(item.ptr, dash))
+            local hi: Reg = dash < item.len ? parseReg(fromParts(&item.ptr[dash + 1], item.len - dash - 1)) : lo
+            if lo.n < 0 || hi.n < lo.n || lo.cls != 0 || hi.cls != 0 { return false }
+            for r in lo.n..hi.n + 1 { m |= (1 as u32) << r as u32 }
+            start = p + 1
+        }
+    }
+    *mask = m
+    return m != 0
+}
+
+/// The operands of one instruction, split at the commas outside `[]` and `{}`.
+fn splitOperands(s: str) -> Vec<String> {
+    local out = Vec<String>()
+    local depth: i32 = 0
+    local start: usize = 0
+    for i in 0..s.len + 1 {
+        if i == s.len || (s.ptr[i] == b',' && depth == 0) {
+            local part = trim(fromParts(&s.ptr[start], i - start))
+            if part.len > 0 { out.push(String(part)) }
+            start = i + 1
+        } else if s.ptr[i] == b'[' || s.ptr[i] == b'{' {
+            depth += 1
+        } else if s.ptr[i] == b']' || s.ptr[i] == b'}' {
+            depth -= 1
+        }
+    }
+    return out
+}
+
+fn badLine(g: *Gen, line: str) -> bool {
+    g.fail(format("an arm32 `asm` instruction outside the supported subset: `{}`", trim(line)).asStr())
+    return false
+}
+
+/// `vldr`/`vstr dN, [rn, #off]` (A1, the double form): off a multiple of 4 within 1020.
+fn vmem(g: *Gen, base: u32, d: Reg, rn: Reg, off: i64) -> bool {
+    if d.cls != 1 || off % 4 != 0 || off > 1020 || off < -1020 { return false }
+    local up: u32 = off >= 0 ? 1 : 0
+    local imm8: u32 = ((off >= 0 ? off : -off) / 4) as u32
+    local dn: u32 = d.n as u32
+    g.code.push(base | (up << 23) | ((dn >> 4) << 22) | ((rn.n as u32) << 16) | ((dn & 15) << 12) | imm8)
+    return true
+}
+
+/// Assembles one line of the template; false (reported) when it is outside the subset.
+fn assembleLine(g: *Gen, raw: str) -> bool {
+    local line = trim(raw)
+    if line.len == 0 { return true }
+    local sp: usize = line.len
+    for i in 0..line.len {
+        if isBlank(line.ptr[i]) {
+            sp = i
+            break
+        }
+    }
+    local op = fromParts(line.ptr, sp)
+    local ops = splitOperands(sp < line.len ? fromParts(&line.ptr[sp + 1], line.len - sp - 1) : "")
+    local n = ops.length()
+    local code = &g.code
+    if n == 0 {
+        if op == "nop" { code.push(0xe320f000) }
+        else if op == "yield" { code.push(0xe320f001) }
+        else if op == "wfe" { code.push(0xe320f002) }
+        else if op == "wfi" { code.push(0xe320f003) }
+        else if op == "sev" { code.push(0xe320f004) }
+        else if op == "dmb" { code.push(0xf57ff05f) }
+        else if op == "dsb" { code.push(0xf57ff04f) }
+        else if op == "isb" { code.push(0xf57ff06f) }
+        else { return badLine(g, line) }
+        return true
+    }
+    if n == 1 {
+        local a = ops.get(0).asStr()
+        if op == "dmb" || op == "dsb" {
+            local ish = a == "ish"
+            if !ish && a != "sy" { return badLine(g, line) }
+            local base: u32 = op == "dmb" ? 0xf57ff050 : 0xf57ff040
+            code.push(base | (ish ? 0xb : 0xf))
+            return true
+        }
+        if op == "bx" || op == "blx" {
+            local r: Reg = parseReg(a)
+            if r.n < 0 || r.cls != 0 { return badLine(g, line) }
+            if op == "bx" { bx(code, r.n as u32) } else { blx(code, r.n as u32) }
+            return true
+        }
+        if op == "push" || op == "pop" {
+            local mask: u32 = 0
+            if !parseList(a, &mask) { return badLine(g, line) }
+            if op == "push" { push(code, mask) } else { pop(code, mask) }
+            return true
+        }
+        local v: i64 = 0
+        if !parseImm(a, &v) || v < 0 { return badLine(g, line) }
+        if op == "svc" && v < 0x1000000 { svc(code, v as u32) }
+        else if op == "bkpt" && v < 0x10000 { code.push(0xe1200070 | (((v as u32) >> 4) << 8) | ((v as u32) & 15)) }
+        else if op == "udf" && v < 0x10000 { udf(code, v as u32) }
+        else { return badLine(g, line) }
+        return true
+    }
+    local rd: Reg = parseReg(ops.get(0).asStr())
+    if n == 2 {
+        local b = ops.get(1).asStr()
+        if op == "vldr" || op == "vstr" {
+            local rn = Reg { n: -1, cls: 0 }
+            local off: i64 = 0
+            if !parseMem(b, &rn, &off) || !vmem(g, op == "vldr" ? 0xed100b00 : 0xed000b00, rd, rn, off) {
+                return badLine(g, line)
+            }
+            return true
+        }
+        if rd.n < 0 || rd.cls != 0 { return badLine(g, line) }
+        if op == "ldr" || op == "str" || op == "ldrb" || op == "strb" {
+            local rn = Reg { n: -1, cls: 0 }
+            local off: i64 = 0
+            if !parseMem(b, &rn, &off) || off > 4095 || off < -4095 { return badLine(g, line) }
+            local size: u32 = op == "ldrb" || op == "strb" ? 1 : 4
+            if op.ptr[0] == b'l' {
+                load(code, rd.n as u32, rn.n as u32, off as i32, size, false)
+            } else {
+                store(code, rd.n as u32, rn.n as u32, off as i32, size)
+            }
+            return true
+        }
+        local rm: Reg = parseReg(b)
+        if op == "mov" && rm.n >= 0 && rm.cls == 0 {
+            movReg(code, rd.n as u32, rm.n as u32)
+            return true
+        }
+        local v: i64 = 0
+        if !parseImm(b, &v) { return badLine(g, line) }
+        if op == "movw" && v >= 0 && v < 0x10000 { movw(code, AL, rd.n as u32, v as u32) }
+        else if op == "movt" && v >= 0 && v < 0x10000 { movt(code, rd.n as u32, v as u32) }
+        else if op == "mov" && v >= -0x80000000 && v <= 0xffffffff { loadConst(code, rd.n as u32, v as u32) }
+        else { return badLine(g, line) }
+        return true
+    }
+    if n == 3 {
+        local rn: Reg = parseReg(ops.get(1).asStr())
+        if rd.n < 0 || rd.cls != 0 || rn.n < 0 || rn.cls != 0 { return badLine(g, line) }
+        local dp: u32 = op == "add" ? OP_ADD : op == "sub" ? OP_SUB : op == "and" ? OP_AND : op == "orr" ? OP_ORR
+            : op == "eor" ? OP_EOR : 99
+        if dp == 99 { return badLine(g, line) }
+        local rm: Reg = parseReg(ops.get(2).asStr())
+        if rm.n >= 0 && rm.cls == 0 {
+            dpReg(code, AL, dp, false, rd.n as u32, rn.n as u32, rm.n as u32)
+            return true
+        }
+        local v: i64 = 0
+        if (dp != OP_ADD && dp != OP_SUB) || !parseImm(ops.get(2).asStr(), &v) || v < 0 || v > 0xffffffff {
+            return badLine(g, line)
+        }
+        local enc: u32 = modImm(v as u32)
+        if enc == 0xffffffff { return badLine(g, line) }
+        dpImm(code, AL, dp, false, rd.n as u32, rn.n as u32, enc)
+        return true
+    }
+    return badLine(g, line)
+}
+
+/// The register number an operand names (`"r0"`), -1 for `reg`.
+fn namedReg(op: *XlcHirAsmOperand) -> i32 {
+    local r: Reg = parseReg(view(op.reg))
+    return r.cls == 0 ? r.n : -1
+}
+
+/// Generates the `__builtin_asm` expression `e`.
+export fn genAsm(g: *Gen, e: *XlcHirExpr) {
+    local n: usize = e.operandCount as usize
+    local regs = Vec<u32>()
+    local slots = Vec<i32>()
+    local used: u32 = 0
+    for i in 0..n {
+        local r: i32 = namedReg(&g.m.operands[e.operandFirst as usize + i])
+        if r == 11 || r == 13 || r == 15 {
+            g.fail("an arm32 `asm` operand in fp, sp or pc")
+            return
+        }
+        if r >= 0 { used |= (1 as u32) << r as u32 }
+        regs.push(r >= 0 ? r as u32 : 255)
+        slots.push(0)
+    }
+    // A named operand in r4-r10 (callee-saved, and never saved by this backend) is saved around
+    // the template, with r12 as a pad so sp stays 8-aligned.
+    local keep: u32 = used & 0x7f0
+    local count: u32 = 0
+    for r in 4..11 {
+        if (keep & ((1 as u32) << r as u32)) != 0 { count += 1 }
+    }
+    if count % 2 == 1 { keep |= (1 as u32) << 12 }
+    // `reg` operands take r0-r3, then r12, skipping what a named operand uses.
+    local pool: [u32; 5] = [0, 1, 2, 3, 12]
+    local next: usize = 0
+    for i in 0..n {
+        if *regs.get(i) != 255 { continue }
+        while next < 5 && (used & ((1 as u32) << pool[next])) != 0 { next += 1 }
+        if next == 5 {
+            g.fail("an arm32 `asm` with more than five `reg` operands")
+            return
+        }
+        regs.set(i, pool[next])
+        used |= (1 as u32) << pool[next]
+        next += 1
+    }
+    // Inputs are evaluated first, each into its own slot, then loaded together.
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        if op.kind != 1 && op.value >= 0 {
+            genExpr(g, &g.m.exprs[op.value as usize])
+            slots.set(i, g.tempSlot(4, 4))
+            store(&g.code, R0, R11, *slots.get(i), 4)
+        }
+    }
+    if keep != 0 { push(&g.code, keep) }
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        if op.kind != 1 && op.value >= 0 { load(&g.code, *regs.get(i), R11, *slots.get(i), 4, false) }
+    }
+    // The template with `{k}` replaced by the register of operand k.
+    local t: str = view(e.text)
+    local text = String()
+    local i: usize = 0
+    while i < t.len {
+        local c: u8 = t.ptr[i]
+        if c == b'{' && i + 1 < t.len && isDigit(t.ptr[i + 1]) {
+            local j: usize = i + 1
+            local k: usize = 0
+            while j < t.len && isDigit(t.ptr[j]) {
+                k = k * 10 + (t.ptr[j] - b'0') as usize
+                j += 1
+            }
+            if j < t.len && t.ptr[j] == b'}' && k < n {
+                text.append(format("r{}", *regs.get(k)).asStr())
+                i = j + 1
+                continue
+            }
+        }
+        text.push(c)
+        i += 1
+    }
+    local s: str = text.asStr()
+    local start: usize = 0
+    for p in 0..s.len + 1 {
+        if p == s.len || s.ptr[p] == b'\n' {
+            if !assembleLine(g, fromParts(&s.ptr[start], p - start)) { return }
+            start = p + 1
+        }
+    }
+    // Outputs leave their registers first, then go to their places one by one.
+    for k in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + k]
+        if op.kind != 0 {
+            slots.set(k, g.tempSlot(4, 4))
+            store(&g.code, *regs.get(k), R11, *slots.get(k), 4)
+        }
+    }
+    if keep != 0 { pop(&g.code, keep) }
+    for k in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + k]
+        if op.kind == 0 || op.value < 0 { continue }
+        local place: *XlcHirExpr = &g.m.exprs[op.value as usize]
+        local pty: str = view(place.typeName)
+        load(&g.code, R0, R11, *slots.get(k), 4, false)
+        loadConst(&g.code, R1, 0)
+        if place.kind == E_LOCAL_REF && !*g.byRef.get(place.localId as usize) {
+            g.storeValue(pty, R11, *g.slot.get(place.localId as usize))
+        } else {
+            save(g)
+            genAddr(g, place)
+            movReg(&g.code, R3, R0)
+            pop(&g.code, 0x3)
+            g.storeValue(pty, R3, 0)
+        }
+    }
+}

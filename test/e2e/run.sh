@@ -78,6 +78,14 @@ programs=(
   "overloads|0||1|"
   "type_aliases|0||1|"
   "imported_enums|0||1|"
+  "layout_attrs|0||1|"
+  "many_args|0||1|"
+  "atomics|0||1|"
+  "float_to_int64|0||1|"
+  "const_globals|0||1|"
+  "f32_ops|0||1|"
+  "init_hooks|0||1|"
+  "inline_asm|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -90,6 +98,21 @@ for row in "${programs[@]}"; do
   if [ "$got" != "$code" ]; then bad "$name" "exit $got, want $code"; echo "$out"
   elif [ -n "$want" ] && ! grep -qF "$want" <<<"$out"; then bad "$name" "stdout lacks '$want'"; echo "$out"
   else ok "$name"; fi
+done
+
+# --- 2a. diagnostics ------------------------------------------------------------------------------------
+# A program the compiler must reject: it exits 1, names the code, and does not crash. These belong in
+# `xl test` once that can run a given xlc; run.sh is the one runner that uses the xlc under test.
+# file in diag/ | the error code
+diagnostics=(
+  "memory_order|E0401"
+)
+for row in "${diagnostics[@]}"; do
+  IFS='|' read -r name code <<<"$row"
+  "$xlc" "$here/diag/$name.xl" -o "$work/diag-$name$exe" >"$work/diag.err" 2>&1; got=$?
+  if [ "$got" != 1 ]; then bad "diag/$name" "exit $got, want 1"; cat "$work/diag.err"
+  elif ! grep -qF "error[$code]" "$work/diag.err"; then bad "diag/$name" "no $code"; cat "$work/diag.err"
+  else ok "diag/$name"; fi
 done
 
 # --- 2b. the C convention -------------------------------------------------------------------------------
@@ -113,6 +136,46 @@ else
     "$work/c_abi$exe"; got=$?
     if [ "$got" = 0 ]; then ok "c_abi"; else bad "c_abi" "call $got came back wrong (see c_abi.xl, c_abi.c)"; fi
   fi
+fi
+# The same on Linux arm64 (AAPCS64, 8-byte stack slots) and arm32 (AAPCS32 hard-float) from any host:
+# clang cross-builds the peer, the program runs in a container.
+if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && command -v docker >/dev/null 2>&1 &&
+   docker info >/dev/null 2>&1; then
+  for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|" \
+      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm"; do
+    IFS='|' read -r target triple platform cflags <<<"$row"
+    mkdir -p "$work/cabi-$target"
+    # shellcheck disable=SC2086
+    if ! clang --target="$triple" $cflags -ffreestanding -fno-stack-protector -O2 -c "$here/c_abi.c" \
+         -o "$work/cabi-$target/peer.o" 2>"$work/c_abi.err"; then
+      bad "c_abi/$target" "C peer"; cat "$work/c_abi.err"
+    elif ! "$xlc" "$here/c_abi.xl" "$work/cabi-$target/peer.o" --allow W0301 --target "$target" \
+         -o "$work/cabi-$target/c_abi" 2>"$work/c_abi.err"; then
+      bad "c_abi/$target" "build"; cat "$work/c_abi.err"
+    else
+      docker run --rm --platform "$platform" -v "$work/cabi-$target":/w busybox /w/c_abi; got=$?
+      if [ "$got" = 0 ]; then ok "c_abi/$target"; else bad "c_abi/$target" "call $got came back wrong"; fi
+    fi
+  done
+else
+  echo "skip [e2e/c_abi linux] needs clang, ld.lld and docker"
+fi
+
+# --- 2c. the C header -----------------------------------------------------------------------------------
+# The header of header_layout.xl must compile as C: every struct in it asserts its xlang size, so a
+# `@packed` or `@align(N)` the header leaves out fails here.
+if ! command -v "$cc_cmd" >/dev/null 2>&1; then
+  echo "skip [e2e/header_layout] no C compiler ($cc_cmd)"
+elif ! "$xlc" "$here/header_layout.xl" --emit=header -o "$work/header_layout.h" 2>"$work/h.err"; then
+  bad "header_layout" "emit"; cat "$work/h.err"
+else
+  echo '#include "header_layout.h"' >"$work/header_layout.c"
+  if [ "$os" = windows ]; then
+    (cd "$work" && clang-cl -nologo -Zs -TC header_layout.c) >"$work/h.err" 2>&1
+  else
+    (cd "$work" && "$cc_cmd" -std=c11 -fsyntax-only header_layout.c) >"$work/h.err" 2>&1
+  fi
+  if [ $? = 0 ]; then ok "header_layout"; else bad "header_layout" "the C compiler rejects it"; cat "$work/h.err"; fi
 fi
 
 # --- 3. every target ------------------------------------------------------------------------------------
@@ -150,7 +213,7 @@ fi
 if ! command -v lld-link >/dev/null 2>&1 || ! command -v llvm-dlltool >/dev/null 2>&1; then
   echo "skip [e2e/windows-arm64] no lld-link or llvm-dlltool"
 else
-  for row in "exit|42" "packs|0"; do
+  for row in "exit|42" "packs|0" "many_args|0"; do
     IFS='|' read -r name code <<<"$row"
     bin="$work/win-$name.exe"
     if ! "$xlc" "$here/$name.xl" --target aarch64-pc-windows-msvc -o "$bin" 2>"$work/w.err"; then
@@ -161,6 +224,13 @@ else
            llvm-readobj --coff-imports "$bin" | grep -q "ExitProcess"; }; then
       bad "aarch64-windows/$name" "not an ARM64 PE importing ExitProcess"; continue
     fi
+    # The functions have .pdata/.xdata unwind records that llvm-readobj decodes without a complaint.
+    if command -v llvm-readobj >/dev/null 2>&1; then
+      llvm-readobj --unwind "$bin" >"$work/w.uw" 2>&1
+      if ! grep -q "RuntimeFunction" "$work/w.uw" || grep -qi "warning\|error" "$work/w.uw"; then
+        bad "aarch64-windows/$name" "no readable unwind data"; grep -i "warning\|error" "$work/w.uw" | head -3; continue
+      fi
+    fi
     if [ "$os" = windows ] && [ "$(uname -m)" = aarch64 -o "$(uname -m)" = arm64 ]; then
       "$bin"; got=$?
       if [ "$got" = "$code" ]; then ok "aarch64-windows/$name"; else bad "aarch64-windows/$name" "exit $got, want $code"; fi
@@ -170,11 +240,78 @@ else
   done
 fi
 
+# --- 3d. shared libraries -------------------------------------------------------------------------------
+# `--emit=shared` of shared_init.xl: the loader runs its `@init` hook, so the host shared_init.c exits 7. On
+# macOS and Linux the host OS runs it; Linux arm64 and arm32 also run from any host in a glibc container (the
+# host is built without a C library, the container's loader maps the library); Windows arm64 is checked statically:
+# a DLL with an entry that exports `libReady` and holds `svc #0xf` for the constant `syscall` number.
+si_src="$here/shared_init.xl"
+case "$os" in
+  macos | linux)
+    lib="$work/libsi.dylib"; [ "$os" = linux ] && lib="$work/libsi.so"
+    if ! "$xlc" "$si_src" --emit=shared -o "$lib" 2>"$work/s.err"; then
+      bad "shared/$os" "build"; cat "$work/s.err"
+    elif ! "${CC:-cc}" -o "$work/si-host" "$here/shared_init.c" -L"$work" -lsi -Wl,-rpath,"$work" 2>"$work/s.err"; then
+      bad "shared/$os" "the C host does not link"; cat "$work/s.err"
+    else
+      "$work/si-host"; got=$?
+      if [ "$got" = 7 ]; then ok "shared/$os"; else bad "shared/$os" "exit $got, want 7 (the @init hook did not run)"; fi
+    fi ;;
+esac
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 &&
+   command -v clang >/dev/null 2>&1; then
+  # arm32: the library is position independent (pc-relative `movw`/`movt`) and marked hard-float
+  # (.ARM.attributes), or the armhf loader skips it.
+  for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|/lib/ld-linux-aarch64.so.1|" \
+      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|/lib/ld-linux-armhf.so.3|-mfloat-abi=hard -marm"; do
+    IFS='|' read -r target triple platform loader cflags <<<"$row"
+    so="$work/so-$target"
+    mkdir -p "$so"
+    if ! "$xlc" "$si_src" --emit=shared --target "$target" -o "$so/libsi.so" 2>"$work/s.err"; then
+      bad "shared/$target" "build"; cat "$work/s.err"; continue
+    fi
+    # The library's SONAME (libsi.so) is what the host needs, so /w/libsi.so is found through the rpath.
+    # shellcheck disable=SC2086
+    if ! { clang --target="$triple" $cflags -DXL_NOLIBC -fPIE -O1 -c "$here/shared_init.c" -o "$so/host.o" &&
+           ld.lld -pie -dynamic-linker "$loader" -rpath /w -o "$so/host" "$so/host.o" "$so/libsi.so"; } 2>"$work/s.err"; then
+      bad "shared/$target" "the host does not link"; cat "$work/s.err"; continue
+    fi
+    # The local busybox:glibc tag holds one platform at a time (the classic image store), and the
+    # host needs that platform's loader: pull the right one when the tag holds another.
+    want=${platform#linux/}; want=${want%%/*}
+    if [ "$(docker image inspect -f '{{.Architecture}}' busybox:glibc 2>/dev/null)" != "$want" ]; then
+      docker pull -q --platform "$platform" busybox:glibc >/dev/null 2>&1
+    fi
+    docker run --rm --platform "$platform" -v "$so":/w busybox:glibc /w/host; got=$?
+    if [ "$got" = 7 ]; then ok "shared/$target"; else bad "shared/$target" "exit $got, want 7"; fi
+  done
+else
+  echo "skip [e2e/shared/linux] needs docker, clang and ld.lld"
+fi
+if command -v lld-link >/dev/null 2>&1 && command -v llvm-dlltool >/dev/null 2>&1 && command -v llvm-readobj >/dev/null 2>&1 &&
+   command -v llvm-objdump >/dev/null 2>&1; then
+  dll="$work/si.dll"
+  if ! "$xlc" "$si_src" --emit=shared --target aarch64-pc-windows-msvc -o "$dll" 2>"$work/s.err"; then
+    bad "shared/aarch64-windows" "build"; cat "$work/s.err"
+  elif ! llvm-readobj --coff-exports "$dll" | grep -q "Name: libReady"; then
+    bad "shared/aarch64-windows" "the DLL does not export libReady"
+  elif llvm-readobj --file-headers "$dll" | grep -q "AddressOfEntryPoint: 0x0$"; then
+    bad "shared/aarch64-windows" "the DLL has no entry"
+  elif ! llvm-objdump -d "$dll" | grep -q "svc.*#0xf"; then
+    bad "shared/aarch64-windows" "no svc #0xf for syscall(0xf, ...)"
+  else
+    ok "shared/aarch64-windows (linked; run skipped: needs Windows on Arm)"
+  fi
+else
+  echo "skip [e2e/shared/aarch64-windows] needs lld-link, llvm-dlltool, llvm-readobj and llvm-objdump"
+fi
+
 # --- 3b. Linux arm64 and arm32 from any host -------------------------------------------------------------
 # The Linux and generic-OS targets cross-build static programs (own `_start`, raw syscalls, `ld.lld`)
 # and run them in a linux/arm64 or linux/arm/v7 container. Each binary is the container's command itself: under
 # OrbStack the first exec from a shell inside a fresh bind mount can fail with "not found".
-linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|")
+linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|" "layout_attrs|0|" "many_args|0|" "atomics|0|"
+  "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|")
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no docker"
 elif ! command -v ld.lld >/dev/null 2>&1; then

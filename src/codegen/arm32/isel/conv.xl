@@ -11,9 +11,16 @@
 //     address of a copy the caller made (the xlang convention, as on arm64);
 //   - result: r0, r0:r1, s0 or d0; a memory result is written through an address the caller
 //     passes in r0, and the arguments start at r1 (rule A.4).
+// The C convention (`export(c)`, `declare`) passes a value held in memory by value instead:
+//   - a homogeneous float aggregate (1 to 4 fields of one float type, a VFP CPRC) in the lowest
+//     run of free s or d registers that holds it (C.1); when there is none, every VFP register
+//     becomes unavailable and the aggregate goes to the stack (C.2);
+//   - any other composite as 4-byte words in core registers, from an even register when it is
+//     8-aligned (C.4); one that does not fit is split between the last core registers and the
+//     stack while no argument is on the stack yet (C.5), else it goes to the stack whole;
+//   - result: a composite of at most 4 bytes in r0, a homogeneous float aggregate in s0-s3 or
+//     d0-d3, anything else through the result address (B.5, C.1 of "Result Return").
 // The stack argument area is 8-aligned; the callee finds argument k at [fp + 8 + offset].
-// Not done (E0714): aggregates by value for `export(c)`/`declare` functions (the C convention
-// passes small composites in core registers).
 from "std" import Vec
 from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
 from "gen" import Gen
@@ -23,12 +30,16 @@ export const AC_PAIR: u32 = 1     // two core registers `reg`, `reg + 1`
 export const AC_S: u32 = 2        // single register `reg`
 export const AC_D: u32 = 3        // double register `reg`
 export const AC_STACK: u32 = 4    // `size` bytes at stack offset `stack`
+export const AC_COMP: u32 = 5     // C composite: `count` words in r`reg`.., then `size` bytes at `stack`
+export const AC_HFA: u32 = 6      // C float aggregate: `count` members in s`reg`.. (d`reg`.. with `dbl`)
 
 export struct ArgLoc {
     cls: u32
     reg: u32
     stack: u32
     size: u32
+    count: u32
+    dbl: bool
 }
 
 /// The allocation state of one argument list.
@@ -39,23 +50,91 @@ export struct Conv {
     vfpStacked: bool // a VFP argument went to the stack: no more back-filling
 }
 
+/// Where a result of type `ty` comes back.
+export const RC_REGS: u32 = 0     // r0, r0:r1, s0 or d0 (a scalar)
+export const RC_MEM: u32 = 1      // through the result address in r0
+export const RC_CORE: u32 = 2     // C: a composite of at most 4 bytes in r0
+export const RC_HFA: u32 = 3      // C: a float aggregate in s0.. or d0..
+
 export fn newConv(sret: bool) -> Conv {
     return Conv { ncrn: sret ? 1 : 0, nsaa: 0, sUsed: 0, vfpStacked: false }
+}
+
+fn loc(cls: u32, reg: u32, size: u32) -> ArgLoc {
+    return ArgLoc { cls: cls, reg: reg, stack: 0, size: size, count: 0, dbl: false }
 }
 
 fn stackSlot(c: *Conv, size: u32, align: u32) -> ArgLoc {
     c.nsaa = (c.nsaa + align - 1) & ~(align - 1)
     local at: u32 = c.nsaa
     c.nsaa += size
-    return ArgLoc { cls: AC_STACK, reg: 0, stack: at, size: size }
+    return ArgLoc { cls: AC_STACK, reg: 0, stack: at, size: size, count: 0, dbl: false }
 }
 
-/// Where the next argument of type `ty` goes.
-export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
+/// The result class of `ty`; `cabi` for the C convention.
+export fn resultClass(g: *Gen, ty: str, cabi: bool) -> u32 {
+    if !g.isMem(ty) { return RC_REGS }
+    if !cabi { return RC_MEM }
+    if g.lay.hfaCount(ty) > 0 { return RC_HFA }
+    return g.sizeOf(ty) <= 4 ? RC_CORE : RC_MEM
+}
+
+/// The words a C composite of type `ty` takes in registers or on the stack.
+export fn compWords(g: *Gen, ty: str) -> u32 {
+    return ((g.sizeOf(ty) + 3) / 4) as u32
+}
+
+/// A C composite (`cabi` and held in memory).
+fn composite(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
+    local align: u32 = g.alignOf(ty) >= 8 ? 8 : 4
+    local h: u32 = g.lay.hfaCount(ty)
+    if h > 0 {
+        local dbl: bool = g.lay.hfaMember(ty) == 8
+        if !c.vfpStacked {
+            local width: u32 = dbl ? 2 : 1
+            local mask: u32 = (((1 as u64) << (h * width) as u64) - 1) as u32
+            local r: u32 = 0
+            while r + h * width <= 16 {
+                if (c.sUsed & (mask << r)) == 0 {
+                    c.sUsed |= mask << r
+                    return ArgLoc { cls: AC_HFA, reg: r / width, stack: 0, size: 0, count: h, dbl: dbl }
+                }
+                r += width
+            }
+        }
+        c.vfpStacked = true
+        c.sUsed = 0xffff
+        local s: ArgLoc = stackSlot(c, compWords(g, ty) * 4, align)
+        s.cls = AC_COMP
+        return s
+    }
+    local words: u32 = compWords(g, ty)
+    if align == 8 { c.ncrn = (c.ncrn + 1) & ~(1 as u32) }
+    if c.ncrn + words <= 4 {
+        c.ncrn += words
+        return ArgLoc { cls: AC_COMP, reg: c.ncrn - words, stack: 0, size: 0, count: words, dbl: false }
+    }
+    if c.ncrn < 4 && c.nsaa == 0 {
+        local inRegs: u32 = 4 - c.ncrn
+        local rest: u32 = (words - inRegs) * 4
+        local split = ArgLoc { cls: AC_COMP, reg: c.ncrn, stack: 0, size: rest, count: inRegs, dbl: false }
+        c.ncrn = 4
+        c.nsaa = rest
+        return split
+    }
+    c.ncrn = 4
+    local whole: ArgLoc = stackSlot(c, words * 4, align)
+    whole.cls = AC_COMP
+    return whole
+}
+
+/// Where the next argument of type `ty` goes; `cabi` for the C convention.
+export fn classify(g: *Gen, ty: str, cabi: bool, c: *Conv) -> ArgLoc {
     if g.isMem(ty) {
+        if cabi { return composite(g, ty, c) }
         if c.ncrn < 4 {
             c.ncrn += 1
-            return ArgLoc { cls: AC_CORE, reg: c.ncrn - 1, stack: 0, size: 4 }
+            return loc(AC_CORE, c.ncrn - 1, 4)
         }
         return stackSlot(c, 4, 4)
     }
@@ -66,7 +145,7 @@ export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
                 for r in 0..16 as u32 {
                     if (c.sUsed & ((1 as u32) << r)) == 0 {
                         c.sUsed |= (1 as u32) << r
-                        return ArgLoc { cls: AC_S, reg: r, stack: 0, size: 4 }
+                        return loc(AC_S, r, 4)
                     }
                 }
             } else {
@@ -74,7 +153,7 @@ export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
                     local mask: u32 = (3 as u32) << (2 * d)
                     if (c.sUsed & mask) == 0 {
                         c.sUsed |= mask
-                        return ArgLoc { cls: AC_D, reg: d, stack: 0, size: 8 }
+                        return loc(AC_D, d, 8)
                     }
                 }
             }
@@ -86,14 +165,14 @@ export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
         c.ncrn = (c.ncrn + 1) & ~(1 as u32)
         if c.ncrn <= 2 {
             c.ncrn += 2
-            return ArgLoc { cls: AC_PAIR, reg: c.ncrn - 2, stack: 0, size: 8 }
+            return loc(AC_PAIR, c.ncrn - 2, 8)
         }
         c.ncrn = 4
         return stackSlot(c, 8, 8)
     }
     if c.ncrn < 4 {
         c.ncrn += 1
-        return ArgLoc { cls: AC_CORE, reg: c.ncrn - 1, stack: 0, size: 4 }
+        return loc(AC_CORE, c.ncrn - 1, 4)
     }
     return stackSlot(c, 4, 4)
 }

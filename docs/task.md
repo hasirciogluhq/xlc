@@ -92,12 +92,10 @@ Order (each needs the ones above it):
 10. E: payload-enum `switch` patterns, needs A and C.
 11. F: closures (also the 2 E0500 of hello.xl).
 12. I: recheck; then rerun both gates (hello.xl, the xl tool).
-13. `syscall` on Windows is never rejected (user decision 2026-11-17): the caller owns the
-    numbers; only the argument count is checked. Remove the rejection, update docs.
-14. Then the gaps below: virtual methods + vtable, interface E0504, cross-module bases,
+13. Then the gaps below: virtual methods + vtable, interface E0504, cross-module bases,
     `switch` widening, ownership edges, the function.xl split.
 
-## Gaps behind item 14
+## Gaps behind item 13
 
 From the audit of 2026-11-16 (the deleted memory.md). Check each in the source before starting.
 
@@ -118,8 +116,6 @@ From the audit of 2026-11-16 (the deleted memory.md). Check each in the source b
   `defer` and the cases of a `switch`.
 - Overloads: a byte-array parameter and a string literal; conversions to an interface
   (src/lower/overload.xl).
-- `@packed`, `@align(N)` and `@layout(shuffle)` are not in the flat HIR; the codegen lays such a
-  type out as plain v1.
 - Size: src/lower/function.xl has 1385 lines (split it); src/lang/parser/parser.xl has 4129.
 
 ## Codegen

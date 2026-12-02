@@ -1,0 +1,134 @@
+// Windows arm64 unwind data: one `.xdata` record per generated function and the `.pdata` table
+// that maps each function to it, so SEH, debuggers and ETW can walk through xlang frames. Spec:
+// "ARM64 exception handling", https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
+// (".xdata records", "Unwind codes"). `try` does not use them: it has its own pad table (data.xl).
+//
+// The prologue of func.xl, and the unwind code of each instruction (listed in reverse):
+//   stp x29, x30, [sp, #-16]!        save_fplr_x   10zzzzzz        z = 16 / 8 - 1
+//   mov x29, sp                      set_fp        11100001
+//   sub sp, sp, #lo                  alloc_s/m/l (nop 11100011 when lo is 0)
+//   sub sp, sp, #hi, lsl #12         alloc_m/l (nop when hi is 0)
+//   str x<19+X>, [sp, #8i]           save_reg      110100xx'xxzzzzzz
+//   str d<8+X>, [sp, #8j]            save_freg     1101110x'xxzzzzzz
+// The one epilog (the `epilog` label) restores the registers, `mov sp, x29`, `ldp x29, x30, [sp],
+// #16`, `ret`: its codes are save_reg/save_freg in that order, set_fp, save_fplr_x, end. A
+// multi-byte code is stored high byte first.
+//
+// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
+// code per prologue instruction, in reverse order; an epilog scope names its first code.
+// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
+// registers of a frame suspended there are read from shifted slots. Acceptable while `try` uses
+// its own pad table: sp is right again after set_fp, so a stack walk is not affected; it becomes
+// wrong once SEH must restore those registers. The boot stubs (data.xl) have no records.
+from "std" import Vec
+from "../../obj" import SEC_XDATA, SEC_PDATA, R_RVA32
+from "gen" import Gen, UnwindRec
+
+const SAVE_FPLR_16: u8 = 0x81
+const SET_FP: u8 = 0xe1
+const NOP: u8 = 0xe3
+const END: u8 = 0xe4
+
+/// The code of `sub sp, sp, #bytes` (a multiple of 16).
+fn alloc(codes: *Vec<u8>, bytes: u32) {
+    local n = bytes / 16
+    if n == 0 {
+        codes.push(NOP)
+    } else if n < 32 {
+        codes.push(n as u8)                          // alloc_s 000xxxxx
+    } else if n < 2048 {
+        codes.push((0xc0 | (n >> 8)) as u8)          // alloc_m 11000xxx'xxxxxxxx
+        codes.push((n & 0xff) as u8)
+    } else {
+        codes.push(0xe0)                             // alloc_l 11100000'x24
+        codes.push(((n >> 16) & 0xff) as u8)
+        codes.push(((n >> 8) & 0xff) as u8)
+        codes.push((n & 0xff) as u8)
+    }
+}
+
+/// save_reg x<reg> or save_freg d<reg> at [sp + off].
+fn save(codes: *Vec<u8>, reg: u32, off: u32, float: bool) {
+    local x: u32 = float ? reg - 8 : reg - 19
+    local z: u32 = off / 8
+    local op: u32 = float ? 0xdc : 0xd0
+    codes.push((op | (x >> 2)) as u8)
+    codes.push((((x & 3) << 6) | z) as u8)
+}
+
+/// Records the unwind data of function `fi` once its code is complete: it spans words `start` to
+/// the end of the code, the epilog starts at word `epilog`, the frame below the {x29, x30} record
+/// is `frame` bytes. A function whose frame the codes cannot describe gets no record (Windows then
+/// treats it as a leaf).
+export fn recordUnwind(g: *Gen, fi: u32, start: u32, epilog: u32, frame: u32) {
+    local saved = &g.fr.saved
+    local savedFloat = &g.fr.savedFloat
+    local count = saved.length() + savedFloat.length()
+    if count * 8 > 504 { return }
+    for i in 0..saved.length() {
+        local r = *saved.get(i)
+        if r < 19 || r > 28 { return }
+    }
+    for j in 0..savedFloat.length() {
+        local r = *savedFloat.get(j)
+        if r < 8 || r > 15 { return }
+    }
+    local codes = Vec<u8>()
+    // The prologue, last instruction first.
+    for k in 0..savedFloat.length() {
+        local j = savedFloat.length() - 1 - k
+        save(&codes, *savedFloat.get(j), ((saved.length() + j) * 8) as u32, true)
+    }
+    for k in 0..saved.length() {
+        local i = saved.length() - 1 - k
+        save(&codes, *saved.get(i), (i * 8) as u32, false)
+    }
+    alloc(&codes, frame & 0xfff000)
+    alloc(&codes, frame & 0xfff)
+    codes.push(SET_FP)
+    codes.push(SAVE_FPLR_16)
+    codes.push(END)
+    // The epilog, in its instruction order.
+    local epilogIndex = codes.length() as u32
+    for i in 0..saved.length() {
+        save(&codes, *saved.get(i), (i * 8) as u32, false)
+    }
+    for j in 0..savedFloat.length() {
+        save(&codes, *savedFloat.get(j), ((saved.length() + j) * 8) as u32, true)
+    }
+    codes.push(SET_FP)
+    codes.push(SAVE_FPLR_16)
+    codes.push(END)
+    while codes.length() % 4 != 0 { codes.push(END) }
+    local words = (codes.length() / 4) as u32
+    local length = g.code.length() as u32 - start
+    if length >= 0x40000 || words > 31 { return }
+    g.unwinds.push(UnwindRec { fnIndex: fi, at: g.xdata.length() as u32 })
+    // Header: function length in words, Vers 0, X 0 (no handler), E 0, one epilog scope, the
+    // code words. Then the scope: its start in words from the function, its first code's byte.
+    g.xdata.push(length | (1 << 22) | (words << 27))
+    g.xdata.push((epilog - start) | (epilogIndex << 22))
+    for w in 0..words as usize {
+        local v: u32 = 0
+        for b in 0..4 as usize { v = v | ((*codes.get(w * 4 + b) as u32) << ((b * 8) as u32)) }
+        g.xdata.push(v)
+    }
+}
+
+/// Writes `.xdata` and `.pdata` once the symbols are flushed (`mapped` is the object symbol of each
+/// Gen symbol). Each `.pdata` entry is two image-relative words: the function, its record.
+export fn emitWinUnwind(g: *Gen, mapped: *Vec<u32>) {
+    if g.unwinds.length() == 0 { return }
+    local xdata = g.o.addSection(SEC_XDATA, 2)
+    local pdata = g.o.addSection(SEC_PDATA, 2)
+    for i in 0..g.xdata.length() { g.o.addWord(xdata, *g.xdata.get(i)) }
+    local base = g.o.addLocal("xl$xdata", xdata, 0)
+    for i in 0..g.unwinds.length() {
+        local u = g.unwinds.get(i)
+        local at = g.o.size(pdata) as u32
+        g.o.addWord(pdata, 0)
+        g.o.addWord(pdata, u.at * 4)
+        g.o.addReloc(pdata, at, *mapped.get(g.syms.id(g.fnSymbol(u.fnIndex)) as usize), R_RVA32)
+        g.o.addReloc(pdata, at + 4, base, R_RVA32)
+    }
+}

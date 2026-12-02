@@ -261,27 +261,31 @@ src/lang/parser/parser.xl:2295:    /// @invariant the end-of-file error, so a ra
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
 ```
 
-### @spec (12)
+### @spec (14)
 
 ```
+src/codegen/arm32/isel/asm.xl:15:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
 src/codegen/arm32/isel/index.xl:9:// @spec https://developer.arm.com/documentation/ddi0406/latest
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
 src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
-src/codegen/arm64/isel/asm.xl:12:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
-src/codegen/arm64/isel/call.xl:20:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
-src/codegen/arm64/isel/conv.xl:17:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
-src/codegen/arm64/isel/conv.xl:18:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/asm.xl:13:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/call.xl:24:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
+src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset)
 src/codegen/arm64/isel/expr.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
 src/codegen/arm64/isel/index.xl:14:// @spec https://developer.arm.com/documentation/ddi0487/latest
 src/codegen/arm64/isel/regs.xl:23:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/regs.xl:24:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/winunwind.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 ```
 
-### @todo (6)
+### @todo (8)
 
 ```
-src/codegen/common/layout.xl:12:// @todo `@packed`, `@align(N)`, `@layout(shuffle)` and recorded layouts of `declare`d types are
+src/codegen/arm64/isel/winunwind.xl:19:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
+src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
+src/codegen/common/layout.xl:16:// @todo the rules above.
 src/lang/lexer/numbers.xl:139:/// @todo replace this with a stdlib `parseFloat(str)` that handles every form the language docs
 src/lang/lexer/numbers.xl:140:/// @todo promise (rounding, subnormals, `inf`/`nan` are not reached here) and returns
 src/lang/lexer/numbers.xl:141:/// @todo `Option<f64>`. The lexer needs it only for the digits it already validated, so the
@@ -289,5 +293,5 @@ src/lang/lexer/numbers.xl:142:/// @todo simple form below is exact for the liter
 src/mir/model.xl:17:// @todo MIR does not yet carry what only code generation needs (the `asm` template and clobbers,
 ```
 
-Total: 131 tag lines.
+Total: 135 tag lines.
 <!-- END COLLECTED TAGS -->

@@ -1,6 +1,7 @@
 /* e2e peer of c_abi.xl: C functions that take and return structs by value, compiled by the host C
  * compiler, plus `c_abi_run`, which calls the xlang `export(c)` functions the same way. Every struct
- * picks a different rule of the target's C convention (see src/codegen/llvm/c_abi/c_abi.hpp). No
+ * picks a different rule of the target's C convention (see src/codegen/arm64/isel/conv.xl and
+ * src/codegen/arm32/isel/conv.xl). No
  * libc: the program starts in xlang and links only these functions. */
 
 struct Pair { int a, b; };                  /* 8 bytes of integers */
@@ -45,6 +46,24 @@ long long cSpill7(long long a, long long b, long long c, long long d, long long 
     return a * 100000000 + b * 10000000 + c * 1000000 + d * 100000 + e * 10000 + g * 1000 + h * 100 + p.a * 10 + p.b + f;
 }
 
+/* Arguments past the registers: eight integers and eight doubles fill x0-x7 and d0-d7, so the
+ * rest go to the stack. Apple arm64 packs them at their own size and alignment (s1 at 0, s2 at 2,
+ * f1 at 4, s4 at 8, f2 at 16, u1 at 24); AAPCS64 on Linux and Windows gives each an 8-byte slot.
+ * 0 when every argument arrived, else the number of the first wrong one. */
+int cStack(long long a0, long long a1, long long a2, long long a3, long long a4, long long a5, long long a6,
+           long long a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
+           signed char s1, short s2, float f1, int s4, double f2, unsigned char u1) {
+    if (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 != 36) return 1;
+    if (d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 != 4.0) return 2;
+    if (s1 != -3) return 3;
+    if (s2 != 300) return 4;
+    if (f1 != 2.5f) return 5;
+    if (s4 != 70000) return 6;
+    if (f2 != 0.25) return 7;
+    if (u1 != 200) return 8;
+    return 0;
+}
+
 /* Narrow integers: the caller widens them (zeroext/signext). */
 int cWiden(signed char a, unsigned char b, short c, _Bool d) { return a + b + c + (d ? 1000 : 0); }
 signed char cNarrow(void) { return -5; }
@@ -61,6 +80,9 @@ long long xlSpill5(long long a, long long b, long long c, long long d, long long
 long long xlSpill7(long long a, long long b, long long c, long long d, long long e, long long g, long long h,
                    struct Two64 p, long long f);
 short xlSmall(signed char a, unsigned short b);
+int xlStack(long long a0, long long a1, long long a2, long long a3, long long a4, long long a5, long long a6,
+            long long a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
+            signed char s1, short s2, float f1, int s4, double f2, unsigned char u1);
 
 /* 0 when every call came back right, else the number of the first wrong one. */
 int c_abi_run(void) {
@@ -81,5 +103,7 @@ int c_abi_run(void) {
     if (xlSpill5(1, 2, 3, 4, 5, (struct Two64){6, 7}, 8) != 12345678) return 108;
     if (xlSpill7(1, 2, 3, 4, 5, 6, 7, (struct Two64){8, 9}, 1) != 123456790) return 109;
     if (xlSmall(-3, 60000) != (short)(60000 - 3)) return 110;
+    int s = xlStack(1, 2, 3, 4, 5, 6, 7, 8, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, -3, 300, 2.5f, 70000, 0.25, 200);
+    if (s != 0) return 120 + s;
     return 0;
 }

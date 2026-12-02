@@ -15,18 +15,23 @@
 //   returns.
 // - Linux and the generic OS: the number in x8, the arguments in x0..x5, `svc #0`; x0 already
 //   holds `-errno` on failure (https://man7.org/linux/man-pages/man2/syscall.2.html).
+// - Windows: the numbers are not a public interface and change between builds; the caller owns
+//   them (a user decision, 2026-11-17). ntdll's stubs are `svc #number; ret`, so
+//   the number must be a constant; it is also put in x8. The arguments in x0..x7, the NTSTATUS
+//   comes back in x0 unchanged.
 // Atomics use the LSE instructions of ARMv8.1 (arm64/atomic.xl); every one is sequentially
 // consistent, a weaker `MemoryOrder` is not distinguished.
 // @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 from "std" import Vec
 from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, view, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL,
     E_CALL_ITABLE, E_SYSCALL, E_NEW, E_CONSTRUCT, E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_ATOMIC_CAS,
-    E_ATOMIC_ADD, E_FENCE, E_ASM
+    E_ATOMIC_ADD, E_FENCE, E_ASM, E_CAST, E_INT_CONST
 from "../encode" import X0, X8, X16, SP, XZR, CC, movReg64, add64Imm, sub64Imm, sub64Reg, cbz64, bCond, blr, svc
 from "../encode/float" import fmovReg
 from "../encode/atomic" import ldar, stlr, swpal, ldaddal, casal, dmbIsh
 from "asm" import genAsm
-from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, AC_HFA, ArgLoc, Conv, classify, hfaCount, hfaMember, resultClass, word
+from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, AC_HFA, ArgLoc, Conv, classify, hfaCount, hfaMember, resultClass, word,
+    bytesScalar
 from "emit" import movConst, addOff, loadTyped, storeTyped, loadFloat, storeFloat, normalizeReg
 from "expr" import genScalar, genFloat, genInto, genPlace, storeAny, storeVptr
 from "gen" import Gen, Place
@@ -117,7 +122,7 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
     }
     // Stack arguments sit below the body's `sp` for the duration of the call; every slot offset
     // below is shifted by the bump. A landing pad restores its own `sp` from `x29` (func.xl).
-    local bump: u32 = ((conv.ns * 8) + 15) & ~15
+    local bump: u32 = (conv.ns + 15) & ~15
     if bump > 4095 {
         g.fail("a call with too many stack arguments")
         return
@@ -145,9 +150,18 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
                 loadFloat(&g.code, l.reg + j, SP, at + (j * l.member) as i64, l.dbl)
             }
         } else if l.member == 1 {
-            for j in 0..l.count {
-                loadTyped(&g.code, X16, SP, at + (j * 8) as i64, word())
-                storeTyped(&g.code, X16, SP, ((l.stack + j) * 8) as i64, word())
+            // An aggregate by value: its bytes, in words and then a 4-byte tail (an Apple HFA of
+            // f32 members may end on one); nothing past `size` is written, the next argument may
+            // start there.
+            local j: u32 = 0
+            while j + 8 <= l.size {
+                loadTyped(&g.code, X16, SP, at + j as i64, word())
+                storeTyped(&g.code, X16, SP, (l.stack + j) as i64, word())
+                j += 8
+            }
+            if j < l.size {
+                loadTyped(&g.code, X16, SP, at + j as i64, bytesScalar(4))
+                storeTyped(&g.code, X16, SP, (l.stack + j) as i64, bytesScalar(4))
             }
         } else {
             if l.ptr {
@@ -155,7 +169,7 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
             } else {
                 loadTyped(&g.code, X16, SP, at, word())
             }
-            storeTyped(&g.code, X16, SP, (l.stack * 8) as i64, word())
+            storeTyped(&g.code, X16, SP, l.stack as i64, bytesScalar(l.size))
         }
     }
     if kind == E_CALL {
@@ -215,17 +229,29 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
     g.tempTop = savedTop
 }
 
+/// The value of the integer literal `e` (through casts), or -1 when it is not one.
+fn literalValue(g: *Gen, e: *XlcHirExpr) -> i64 {
+    local x = e
+    while x.kind == E_CAST {
+        x = node(g, x.lhs)
+    }
+    if x.kind != E_INT_CONST { return -1 }
+    return x.intValue as i64
+}
+
 /// `d = syscall(number, args...)`.
 fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
     local n: usize = e.argCount as usize
-    if g.target.os.asStr() == "windows" {
-        // Windows system call numbers change between builds and are not a public interface;
-        // ntdll/kernel32 are (https://learn.microsoft.com/en-us/windows/win32/api/).
-        g.fail("`syscall` is not available on Windows (no stable system call ABI); call the OS through an `@library(\"kernel32\") declare fn` import or the stdlib instead")
+    local windows = g.target.os.asStr() == "windows"
+    if n < 1 || n > (windows ? 9 : 7) as usize {
+        g.fail(windows ? "`syscall` on Windows takes a number and up to eight arguments" : "`syscall` takes a number and up to six arguments")
         return
     }
-    if n < 1 || n > 7 {
-        g.fail("`syscall` takes a number and up to six arguments")
+    // Windows: the number is the `svc` immediate, so it must be known here. The caller owns it
+    // (the numbers change between Windows builds).
+    local number: i64 = windows ? literalValue(g, arg(g, e, 0)) : 0
+    if windows && (number < 0 || number > 0xffff) {
+        g.fail("`syscall` on Windows needs a constant number from 0 to 65535 (it is the `svc` immediate)")
         return
     }
     local top: u32 = g.tempTop
@@ -246,6 +272,10 @@ fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
         // Carry clear: success, skip the negation. Carry set: x0 holds the positive errno.
         bCond(&g.code, CC, 2)
         sub64Reg(&g.code, X0, XZR, X0)
+    } else if windows {
+        // ntdll's stubs are `svc #number; ret`; x8 gets the number too. x0 is the NTSTATUS.
+        loadTyped(&g.code, X8, SP, *slots.get(0) as i64, word())
+        svc(&g.code, number as u32)
     } else {
         // Linux and the generic OS: the number in x8, `svc #0`, `-errno` already in x0.
         loadTyped(&g.code, X8, SP, *slots.get(0) as i64, word())

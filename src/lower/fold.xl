@@ -1,0 +1,275 @@
+// Constant folding of global initializers and of the `syscall` number. The lowering accepts
+// arithmetic, casts and unary operators on literals as a constant (queries.xl isConstValue: `-2`,
+// `1 << 4`, `-1.5`, `(300 as u8) + 1`), but the code generators write only literals into the
+// data sections, and Windows encodes the `syscall` number in the instruction. This pass turns
+// each such tree into one literal, in place inside arrays, tuples and struct literals. A tree it
+// cannot fold (a division by zero, a float out of an integer's range) stays as it is, and the
+// code generator reports it.
+//
+// Integer semantics match the generated code: wrapping at the type's width, `<<`/`>>` by the width
+// or more give 0 (the sign fill for a signed `>>`), `/` and `%` truncate toward zero.
+from "std" import String
+from "../hir/abi" import view, E_INT_CONST, E_FLOAT_CONST, E_BOOL_CONST, E_UNARY, E_BINARY,
+    E_CAST, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE
+from "./state" import Lowerer
+
+/// A folded value: an integer as its 64-bit two's complement, a float, or a bool (0 or 1 in `i`).
+struct Num {
+    ok: bool
+    isFloat: bool
+    isBool: bool
+    i: u64
+    f: f64
+}
+
+fn none() -> Num {
+    return Num { ok: false, isFloat: false, isBool: false, i: 0, f: 0.0 }
+}
+
+fn intNum(v: u64) -> Num {
+    return Num { ok: true, isFloat: false, isBool: false, i: v, f: 0.0 }
+}
+
+fn floatNum(v: f64) -> Num {
+    return Num { ok: true, isFloat: true, isBool: false, i: 0, f: v }
+}
+
+fn boolNum(v: bool) -> Num {
+    return Num { ok: true, isFloat: false, isBool: true, i: v ? 1 : 0, f: 0.0 }
+}
+
+/// The width and signedness of an integer type name; false for anything else.
+fn intShape(l: *Lowerer, ty: str, bits: *u32, signed: *bool) -> bool {
+    if ty == "isize" || ty == "usize" {
+        *bits = l.s.pointerBits
+        *signed = ty == "isize"
+        return true
+    }
+    if ty.len < 2 || (ty[0] != b'i' && ty[0] != b'u') { return false }
+    local n: u32 = 0
+    for k in 1..ty.len {
+        if ty[k] < b'0' || ty[k] > b'9' { return false }
+        n = n * 10 + (ty[k] - b'0') as u32
+    }
+    if n != 8 && n != 16 && n != 32 && n != 64 { return false }
+    *bits = n
+    *signed = ty[0] == b'i'
+    return true
+}
+
+/// `v` cut to `bits` and extended back to 64 bits by `signed`.
+fn canon(v: u64, bits: u32, signed: bool) -> u64 {
+    if bits >= 64 { return v }
+    local mask: u64 = ((1 as u64) << bits as u64) - 1
+    local cut: u64 = v & mask
+    if signed && (cut >> (bits - 1) as u64) != 0 { return cut | ~mask }
+    return cut
+}
+
+/// `v` rounded to the float type `ty` (an f32 keeps only its own precision).
+fn roundTo(v: f64, ty: str) -> f64 {
+    if ty == "f32" { return (v as f32) as f64 }
+    return v
+}
+
+fn isFloatName(ty: str) -> bool {
+    return ty == "f32" || ty == "f64"
+}
+
+/// The value of HIR expression `idx` when it is a constant scalar tree.
+fn evalNum(l: *Lowerer, idx: i32) -> Num {
+    if idx < 0 { return none() }
+    local e = l.b.exprAt(idx)
+    local k = (*e).kind
+    local ty = view((*e).typeName)
+    if k == E_INT_CONST {
+        if isFloatName(ty) { return floatNum(roundTo(((*e).intValue as i64) as f64, ty)) }
+        return intNum((*e).intValue)
+    }
+    if k == E_FLOAT_CONST { return floatNum(roundTo((*e).floatValue, ty)) }
+    if k == E_BOOL_CONST { return boolNum((*e).boolValue != 0) }
+    if k == E_UNARY { return evalUnary(l, view((*e).unaryOp), (*e).lhs, ty) }
+    if k == E_BINARY { return evalBinary(l, view((*e).binaryOp), (*e).lhs, (*e).rhs, ty) }
+    if k == E_CAST { return evalCast(l, (*e).lhs, ty) }
+    return none()
+}
+
+fn evalUnary(l: *Lowerer, op: str, lhs: i32, ty: str) -> Num {
+    local a = evalNum(l, lhs)
+    if !a.ok { return none() }
+    if op == "!" && a.isBool { return boolNum(a.i == 0) }
+    if a.isFloat {
+        if op == "-" { return floatNum(roundTo(-a.f, ty)) }
+        return none()
+    }
+    local bits: u32 = 0
+    local signed = false
+    if a.isBool || !intShape(l, ty, &bits, &signed) { return none() }
+    if op == "-" { return intNum(canon(0 - a.i, bits, signed)) }
+    if op == "~" { return intNum(canon(~a.i, bits, signed)) }
+    return none()
+}
+
+fn evalBinary(l: *Lowerer, op: str, lhs: i32, rhs: i32, ty: str) -> Num {
+    local a = evalNum(l, lhs)
+    local b = evalNum(l, rhs)
+    if !a.ok || !b.ok { return none() }
+    if op == "&&" || op == "||" {
+        if !a.isBool || !b.isBool { return none() }
+        return boolNum(op == "&&" ? (a.i != 0 && b.i != 0) : (a.i != 0 || b.i != 0))
+    }
+    if a.isFloat || b.isFloat {
+        if !a.isFloat || !b.isFloat { return none() }
+        if op == "+" { return floatNum(roundTo(a.f + b.f, ty)) }
+        if op == "-" { return floatNum(roundTo(a.f - b.f, ty)) }
+        if op == "*" { return floatNum(roundTo(a.f * b.f, ty)) }
+        if op == "/" { return floatNum(roundTo(a.f / b.f, ty)) }
+        if op == "==" { return boolNum(a.f == b.f) }
+        if op == "!=" { return boolNum(a.f != b.f) }
+        if op == "<" { return boolNum(a.f < b.f) }
+        if op == "<=" { return boolNum(a.f <= b.f) }
+        if op == ">" { return boolNum(a.f > b.f) }
+        if op == ">=" { return boolNum(a.f >= b.f) }
+        return none()
+    }
+    if a.isBool || b.isBool {
+        if op == "==" { return boolNum(a.i == b.i) }
+        if op == "!=" { return boolNum(a.i != b.i) }
+        return none()
+    }
+    // The operands' type decides signedness and width; the result type the cut.
+    local bits: u32 = 0
+    local signed = false
+    if !intShape(l, view((*l.b.exprAt(lhs)).typeName), &bits, &signed) { return none() }
+    local x = canon(a.i, bits, signed)
+    local y = canon(b.i, bits, signed)
+    local sx = x as i64
+    local sy = y as i64
+    if op == "==" { return boolNum(x == y) }
+    if op == "!=" { return boolNum(x != y) }
+    if op == "<" { return boolNum(signed ? sx < sy : x < y) }
+    if op == "<=" { return boolNum(signed ? sx <= sy : x <= y) }
+    if op == ">" { return boolNum(signed ? sx > sy : x > y) }
+    if op == ">=" { return boolNum(signed ? sx >= sy : x >= y) }
+    local rbits: u32 = 0
+    local rsigned = false
+    if !intShape(l, ty, &rbits, &rsigned) { return none() }
+    local v: u64 = 0
+    if op == "+" { v = x + y }
+    else if op == "-" { v = x - y }
+    else if op == "*" { v = x * y }
+    else if op == "&" { v = x & y }
+    else if op == "|" { v = x | y }
+    else if op == "^" { v = x ^ y }
+    else if op == "/" || op == "%" {
+        if y == 0 { return none() }
+        // The one overflowing division, MIN / -1, wraps to MIN (and MIN % -1 is 0).
+        if signed && sy == -1 {
+            v = op == "/" ? 0 - x : 0
+        } else if signed {
+            v = (op == "/" ? sx / sy : sx % sy) as u64
+        } else {
+            v = op == "/" ? x / y : x % y
+        }
+    } else if op == "<<" || op == ">>" {
+        if y >= bits as u64 {
+            v = op == ">>" && signed && sx < 0 ? 0xffffffffffffffff : 0
+        } else if op == "<<" {
+            v = x << y
+        } else {
+            v = signed ? (sx >> y as i64) as u64 : x >> y
+        }
+    } else {
+        return none()
+    }
+    return intNum(canon(v, rbits, rsigned))
+}
+
+fn evalCast(l: *Lowerer, lhs: i32, ty: str) -> Num {
+    local a = evalNum(l, lhs)
+    if !a.ok { return none() }
+    if ty == "bool" {
+        if a.isBool { return a }
+        return none()
+    }
+    if isFloatName(ty) {
+        if a.isFloat { return floatNum(roundTo(a.f, ty)) }
+        if a.isBool { return none() }
+        local bits: u32 = 0
+        local signed = false
+        if !intShape(l, view((*l.b.exprAt(lhs)).typeName), &bits, &signed) { return none() }
+        local v = canon(a.i, bits, signed)
+        return floatNum(roundTo(signed ? (v as i64) as f64 : v as f64, ty))
+    }
+    local bits: u32 = 0
+    local signed = false
+    if !intShape(l, ty, &bits, &signed) { return none() }
+    if a.isBool { return intNum(a.i) }
+    if a.isFloat {
+        // Only a value the target holds: anything else is left to the code generator.
+        local t = a.f
+        if t != t { return none() }
+        if signed {
+            if t <= -9223372036854775808.0 || t >= 9223372036854775808.0 { return none() }
+            return intNum(canon((t as i64) as u64, bits, signed))
+        }
+        if t <= -1.0 || t >= 18446744073709551616.0 { return none() }
+        return intNum(canon(t as u64, bits, signed))
+    }
+    // Integer to integer: the source's value, cut to the target.
+    local fbits: u32 = 0
+    local fsigned = false
+    if !intShape(l, view((*l.b.exprAt(lhs)).typeName), &fbits, &fsigned) { return none() }
+    return intNum(canon(canon(a.i, fbits, fsigned), bits, signed))
+}
+
+/// A literal of type `ty` holding `n`.
+fn literal(l: *Lowerer, n: Num, ty: str) -> i32 {
+    local keep = String(ty)
+    if n.isFloat { return l.b.floatConst(n.f, keep.asStr()) }
+    if n.isBool { return l.b.boolConst(n.i != 0, keep.asStr()) }
+    return l.b.intConst(n.i, keep.asStr())
+}
+
+/// Folds the initializer `idx` of a global; returns the expression to keep in its place.
+export fn foldConstInit(l: *Lowerer, idx: i32) -> i32 {
+    if idx < 0 { return idx }
+    local e = l.b.exprAt(idx)
+    local k = (*e).kind
+    if k == E_UNARY || k == E_BINARY || k == E_CAST {
+        local n = evalNum(l, idx)
+        if n.ok { return literal(l, n, view((*l.b.exprAt(idx)).typeName)) }
+        // A cast of an aggregate or a pointer: fold below it.
+        if k == E_CAST {
+            local inner = foldConstInit(l, (*l.b.exprAt(idx)).lhs)
+            (*l.b.exprAt(idx)).lhs = inner
+        }
+        return idx
+    }
+    if k == E_ARRAY_REPEAT || k == E_TO_INTERFACE {
+        local inner = foldConstInit(l, (*e).lhs)
+        (*l.b.exprAt(idx)).lhs = inner
+        return idx
+    }
+    if k == E_ARRAY_LIST || k == E_TUPLE_LIT {
+        local first = (*e).argFirst as usize
+        local count = (*e).argCount as usize
+        for i in 0..count {
+            local child = *l.b.refs.get(first + i) as i32
+            local folded = foldConstInit(l, child)
+            l.b.refs.set(first + i, folded as u32)
+        }
+        return idx
+    }
+    if k == E_STRUCT_LIT {
+        local first = (*e).fieldFirst as usize
+        local count = (*e).fieldCount as usize
+        for i in 0..count {
+            local value = (*l.b.fieldInits.get(first + i)).value
+            local folded = foldConstInit(l, value)
+            (*l.b.fieldInits.get(first + i)).value = folded
+        }
+        return idx
+    }
+    return idx
+}
