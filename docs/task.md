@@ -39,8 +39,8 @@ compatibility: the HIR walk of each backend is deleted once its MIR path passes.
 State: steps 1 to 5 are done. All four selectors (arm64, x86-64, i686, arm32) read function
 bodies from MIR and their HIR walks are deleted; only the data.xl files read HIR, for the
 constant initializers of globals. e2e and test/selfhost/run.sh pass. arm32 now has `try` and
-landing pads (codegen.md "try" under the arm32 selector); the stdlib unwinder needs an arm32
-branch in the xl-std repository ("Next" 5). Open: MIR optimizations.
+landing pads (codegen.md "try" under the arm32 selector), and the stdlib (xl-std) has its
+armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
 
@@ -179,11 +179,24 @@ Any time, in commits of their own.
 3. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
    `/Brepro` first.
 4. Run the `xl` tool built by xlc through its own tests (xlang repository).
-5. Stdlib unwinder (https://github.com/hasirciogluhq/xl-std, src/runtime/unwind.xl, imported as
-   std/runtime/unwind.xl): it has no arm32 branch, so with
-   the stdlib a panic on arm32 is not caught by `try` (the compiler side is done). Add the arm32
-   branch of test/e2e/try_panic.xl there: `landHandler`, `jumpPad`, the fp read (`r11`) and
-   `udf #1`, with 4-byte words. The i686 branch is missing there too.
+5. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
+   this tree 9 unit suites fail that pass with the release v1.0.0-rc.12, on every target. Each is
+   a compiler regression since that release (the commit before MIR fails them too), not a stdlib
+   bug:
+   - collections: E0706 unknown type `Tracked` (a type of the test, seen from std/collections/vec.xl)
+   - containers: E0404 no `sortBy` fits the call
+   - enums: E0749 on `Expr.Neg(...)` with one payload name per value
+   - strings: E0708 a string literal where `[u8; 4]` is wanted
+   - try: E0706 `Result` has no lowered form
+   - generics: E0714 a reference to an unknown function (in `checks`)
+   - overload: the compiler crashes (SIGSEGV)
+   - controlflow: "compound target evaluated once" gets 2 evaluations
+   - text: "format specifiers" (the shortest large float)
+   In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12:
+   - diag_twoentry, diag_badsig, diag_init_args, diag_slice_readonly, diag_iface_stack: the build
+     succeeds without E0753, E0752, E0729, E0716, E0760 (missing checks)
+   - shared_hook load (macOS): the `@init` of a dylib does not run when it is loaded
+   - archive (macOS only): "extract count"
 6. The gaps below, then the codegen gaps.
 7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
@@ -211,8 +224,7 @@ checks" now hold. Check each in the source before starting.
 Every backend lowers every MIR statement, rvalue and terminator kind, and every `__builtin_`
 form the stdlib and the reference use is handled. The open gaps are in src/codegen/codegen.md:
 - arm32: A32 only, no T32 (Thumb-2); no GOT accesses for symbols of other shared objects; no
-  register allocator. `try` and landing pads are done; the stdlib unwinder still lacks its
-  arm32 branch ("Next" 5).
+  register allocator. `try` and landing pads are done, in the stdlib unwinder too.
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
 - Not verified: argv from the real Windows command line through the stdlib role, and
