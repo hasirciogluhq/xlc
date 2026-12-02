@@ -4,12 +4,18 @@ The goal of xlc and the features still to add. The open work, in order, is in do
 
 ## Goal
 
-Goal: the self-built xlc compiles `hello.xl` with `--import std` and runs it. One module at a
-time in dependency order, each finished, tested (test/e2e) and in the xlc binary.
+Reached on 2026-12-02 (docs/task.md, "State"):
+- First gate: the self-built xlc compiles `hello.xl` with `--import std` and runs it.
+- Second gate: the self-built xlc builds the `xl` tool (xlang repo, `src/main.xl`, std v1.6.2).
+- Self-host: xlc built by xlc builds itself to the same bytes (test/selfhost/run.sh).
 
-Second gate: the self-built xlc builds the `xl` tool (xlang repo, `src/main.xl`, std v1.6.2).
-
-After both gates: the lowering gaps listed in docs/task.md, then the tracks below.
+Now: the language as xlang-docs describes it, in this order:
+1. No wrong code: every form the docs describe is lowered as they say, or refused with a
+   diagnostic (docs/task.md, "Open bugs").
+2. Every check of the diagnostic table (src/util/diagnostics.xl) is made (docs/task.md,
+   "Missing checks").
+3. The backend gaps (src/codegen/codegen.md).
+Then the tracks below.
 
 ## Later tracks
 
@@ -85,9 +91,10 @@ C (needs the interpreter and the unit HIR).
 
 ## Codegen
 
-Codegen (sub-agents, finished): arm64 macOS/Linux/generic/Windows (COFF, not run yet) and
-arm32 (armv7 Linux, A32) done;
-gaps (T32, try on arm32, GOT accesses on arm32, a register allocator) in src/codegen/codegen.md.
+Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the windows-11-arm CI
+runner), arm32 (armv7 Linux and the generic OS, A32), x86-64 and i686 (Linux, the generic OS,
+Windows; x86-64 also macOS). Gaps in src/codegen/codegen.md: T32, `try`, GOT accesses and a
+register allocator on arm32; `--crt` and imported data on Windows.
 
 ## Rules
 

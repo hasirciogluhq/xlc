@@ -10,31 +10,75 @@ functions) and the rules are in docs/plan.md.
   The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
 - Self-host on macOS arm64 with std v1.6.2: xlc built by `xl build` (stage 1) builds xlc
   (stage 2), which builds it again (stage 3), and again (stage 4). Stages 2, 3 and 4 are the
-  same bytes. The command, from the repository root:
-  `<xlc> src/main.xl -M std=<std> --import std -DfeatureDefaultAllocator=true
-  -M github.com/hasirciogluhq/xl-std=<cache>/src -o <dir>/xlc`.
+  same bytes, and stage 3 passes e2e. test/selfhost/run.sh checks all of it; CI does not run
+  it yet.
 - First gate, `hello.xl` with `--import std`: builds and runs.
 - Second gate, the `xl` tool (xlang repository, `src/main.xl`, std v1.6.2): no error; it builds,
-  runs, and with `XLC=<stage 3>` builds xlc.
-- CI has failed on every push since 2026-11-16 (see "CI" below).
+  runs, and with `XLC=<stage 3>` builds xlc. Its own tests were not run with it.
+- CI passes on all six runners (macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm,
+  windows-2025, windows-11-arm) since 68eadd6.
+- The language is not complete: "Open bugs" lists wrong code and refused forms, "Missing
+  checks" the diagnostics never raised. Both were found on 2026-12-02 with probe programs
+  against the language reference (xlang-docs) and the diagnostic table.
 
-## First
+## Open bugs
 
-- **CI.** Fixed in the tree, not yet seen on CI:
-  - `build/` is created before `xl build` (ci.yml, release.yml).
-  - The parser does not use `try` on Windows (src/lang/parser/parser.xl): the released xlc of
-    windows-2025 rejects it. There the parser stops at the first syntax error.
-  - The x86-64 runners (macos-15-intel, ubuntu-24.04, windows-2025) have a backend for their
-    host now (src/codegen/codegen.md, "x86-64 and i686").
-  - The run of 5c98902 passed on macos-15 and macos-15-intel. Fixed after it: xlc found no
-    linker on Windows (src/driver/link.xl findTool split PATH at `:` and added no `.exe`); the
-    Linux runners had no qemu for the other CPUs' containers (ci.yml, release.yml); GNU nm reads
-    no Mach-O (run.sh checks with nm on macOS only). run.sh skips a container platform that
-    Docker cannot run. The run of cda8526 passed on all five runners.
-  - A windows-11-arm job tests the x86-64 xlc of windows-2025 on Windows on Arm (ci.yml). Its
-    first run (65e103e) passed every arm64, x86-64 and i686 PE program; c_abi failed because its
-    peer was built for arm64 while xlc built x64. Fixed in run.sh, with c_abi runs for arm64 and
-    i686 added. Not yet seen on CI.
+Wrong code, a crash, or a form the language reference describes that is refused. Each was
+seen with a small program on 2026-12-02 (stage 3 xlc, macOS arm64). In order of harm:
+
+1. **`?` on a path that may not run is run always** (src/lower/propagate.xl). `?` is hoisted
+   into the statements before the enclosing statement, so it runs even where the reference
+   says it must not: the right side of `&&` and `||`, a `?:` branch that is not chosen, a
+   `case` condition of a subject-less `switch` after a matching arm. Wrong result, no
+   diagnostic. Each of these returns the failure of `half(3)` instead of `Ok(0)`:
+   ```
+   if false && half(3)? == 1 { }      if true || half(3)? == 1 { }
+   local v = true ? 0 : half(3)?      switch { case true { } case half(3)? == 1 { } }
+   ```
+   The loop conditions are right (cond_prelude.xl).
+2. **A base class from another module is not seen** (src/lower/methods.xl, typing.xl
+   fieldType). With `from "./lib/base" import Base` and `class Child : Base { }`,
+   `c.bump()` of a `Base` method becomes an indirect call through a field that does not
+   exist, and the program jumps to address 0; `c.n` of a `Base` field has no type. No
+   diagnostic.
+3. **Conversion to an instance of a generic interface does not build.** With
+   `interface Getter<T> { fn get(self) -> T }` and `impl Getter<i32> for G`, the line
+   `local i: Getter<i32> = g` stops with E0714 ("an expression kind the native backend does
+   not lower", kind 29, `E_TO_INTERFACE`). Where the cause is, lowering or backend, is not
+   known yet.
+4. **`virtual` and `override` calls are refused** with E0709 (src/lower/call.xl). The
+   reference documents them with a vptr, vtables, a drop through slot 0 and E0766; none of it
+   is lowered.
+5. **User operators not lowered** (src/lower/operators.xl): `a[i] = v` (`operator[]=`), `a++`
+   (`operator++`) and `a(x)` (`operator()`). `a += b` and the others work (user_operators.xl).
+6. **An unused droppable `?` result leaks** (src/lower/propagate.xl): `$ok` has no drop flag,
+   so `f()?.length()` never drops the success value. A leak, not a crash.
+
+## Missing checks
+
+The diagnostic table (src/util/diagnostics.xl) describes these codes, but no check raises
+them, so the program is accepted. The table was carried over from the C++ compiler; its checks
+were not. Seen with a program on 2026-12-02:
+- E0753: two `@entry` functions build; the last one is the entry.
+- E0723: `C { v: 2 }` builds for a class with an `init`.
+- E0701: `arr[5]` on a `[i32; 2]` builds and panics at run time.
+- E0761: `defer { half(1)? }` builds.
+- E0721: `struct Holder { t: Tok }` with a droppable class `Tok` builds.
+- E0720: in `switch *p { case O.Some(t) { return t } }` the move out of a lent binding
+  builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
+  that is a field is copied the same way (src/lower/own.xl moveOut).
+
+Never raised, not tried one by one: E0504, E0712, E0716, E0717, E0722, E0727, E0729, E0731,
+E0732, E0752, E0756, E0758, E0759, E0760, E0766, E0778, E0779, E0781, W0201, W0202, W0203,
+W0402, W0770, W0771.
+
+E0740 to E0746 (manifest, lock, packages, native files) are the `xl` tool's checks, not
+xlc's (CLAUDE.md, "Scope"); their table entries can go when nothing in xlc names them.
+
+## Cleanup
+
+Any time, in commits of their own.
+
 - **Stale text.**
   - Comments that name deleted files: include/ (src/lang/preprocess/preprocess.xl,
     src/lang/macro/expand.xl, src/cli/console.xl, src/util/diagnostics.xl,
@@ -71,6 +115,13 @@ functions) and the rules are in docs/plan.md.
   - calls through a namespace import (`files.isDir(&p)`): namespace_calls.xl;
   - closures (closure.xl): closures.xl; the iterator protocol (iterate.xl): iter_protocol.xl;
     methods of `impl<T>` blocks: impl_generic.xl.
+- test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
+  test/e2e/run.sh.
+- CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
+  `xl build`; the parser avoids `try` on Windows (the released xlc there rejects it); x86-64
+  backends for the x86-64 runners; `findTool` splits PATH at `;` and adds `.exe` on Windows;
+  qemu for the foreign Linux containers; nm only on macOS; c_abi peers built for the target's
+  CPU, with arm64 and i686 runs on windows-11-arm.
 - x86-64 and i686 backends (src/codegen/x86, x86_64, i686; ELF64, ELF32, Mach-O x86_64 and COFF
   AMD64/I386 relocations): macOS, Linux, Windows and the generic OS, `syscall`, atomics, `try`,
   `__builtin_asm`. test/native/x86_encode.xl, x86_asm.xl; run.sh sections 2m, 2b, 3, 3b, 3c-x86,
@@ -108,33 +159,32 @@ functions) and the rules are in docs/plan.md.
 
 ## Next
 
-1. e2e programs for the self-host fixes that have none yet: an array parameter across
+1. "Open bugs" 1 to 3 (wrong code and crashes), each with an e2e program that fails first.
+2. "Open bugs" 4 and 5 (`virtual`/`override`, the missing operators), then 6.
+3. "Missing checks", the tried ones first; each check with a program that must be refused
+   (test/e2e/diag/, a row of `diagnostics` in run.sh).
+4. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
-   `findInherent` over peer modules, and a `declare`d or `export(c)` function linked under its
-   own name.
-2. A self-host check in CI: stage 2 and stage 3 built and compared, on each runner.
-3. Run the `xl` tool built by xlc through its own tests (xlang repository).
-4. The gaps below.
+   `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
+   name, and a lowering error in an exe build that prints the diagnostic and exits 1.
+5. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
+   `/Brepro` first.
+6. Run the `xl` tool built by xlc through its own tests (xlang repository).
+7. The gaps below, then the codegen gaps.
+8. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+   functions (C).
 
 ## Gaps
 
-From the audit of 2026-11-16 (the deleted memory.md). Check each in the source before starting.
+From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
+checks" now hold. Check each in the source before starting.
 
-- Virtual method calls are E0709 (src/lower/call.xl); no vtable calls.
-- Interfaces: the E0504 check (src/lower/interface.xl); generic interfaces.
 - Generic impls and their per-instance copies (E0732), the interface method signature check
-  (E0713) and the duplicate impl check (E0731): src/lower/impls.xl.
-- Base classes from another module: the method lookup (src/lower/methods.xl) searches only its
-  own module.
-- `switch` on a float, a string or a pointer is E0500.
-- `?`: inside a `defer` (E0761), the drop of `$ok` (an unused droppable success value leaks),
-  the right side of `&&`/`||`, a `?:` branch (src/lower/propagate.xl).
-- A payload `switch` on a field, element or pointee lends the payload: moving a binding out of
-  it is not reported (src/lower/sum.xl). A `?:` branch that is a field is copied, not reported
-  (src/lower/own.xl moveOut).
-- Ownership: E0721 for a global that needs drop, E0758; check that E0780
-  (src/analysis/moves.xl) is reported.
+  (E0713): src/lower/impls.xl.
+- `switch` on a float, a string or a pointer is E0500 "not lowered yet". The reference allows
+  only integers, bools and enums, so it needs a real diagnostic, not a lowering.
+- Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
 - Sema: `checkStatements` (src/sema/checks.xl) skips the init and step of a C-style `for`,
@@ -145,5 +195,12 @@ From the audit of 2026-11-16 (the deleted memory.md). Check each in the source b
 
 ## Codegen
 
-The open codegen gaps are in src/codegen/codegen.md: the "Gap" lines of the arm64 calling
-convention, the arm32 selector and Windows arm64, and the "Open" line of "Status".
+Every backend lowers every HIR expression and statement kind, and every `__builtin_` form the
+stdlib and the reference use is handled. The open gaps are in src/codegen/codegen.md:
+- arm32: A32 only, no T32 (Thumb-2); no `try` or landing pads, so a panic cannot be caught
+  (the stdlib unwinder has no arm32 branch either); no GOT accesses for symbols of other
+  shared objects; no register allocator.
+- Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
+- i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
+- Not verified: argv from the real Windows command line through the stdlib role, and
+  `syscall` arguments 5 to 8 on Windows.

@@ -18,6 +18,7 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    xl build src/main.xl -o build/xlc       # the compiler
    test/e2e/run.sh build/xlc               # programs built, linked and run on the host
    test/native/run.sh                      # the encoders against the system assembler
+   test/selfhost/run.sh build/xlc          # xlc builds itself to the same bytes, then e2e
    ```
    `test/e2e/run.sh` also cross-builds Linux programs and runs them in Docker when `docker` and
    `ld.lld` are present, and links Windows executables when `lld-link` is present.
