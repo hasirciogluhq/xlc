@@ -144,6 +144,7 @@ programs=(
   "closures|0||1|"
   "iter_protocol|0||1|"
   "impl_generic|0||1|"
+  "try_paths|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"

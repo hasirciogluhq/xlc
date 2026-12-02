@@ -855,22 +855,32 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             local elseIdx = l.s.refAt("expr", (*e).argsFirst as i32)
             local thenLit = isLiteralExpr(l, thenIdx)
             local elseLit = isLiteralExpr(l, elseIdx)
-            local thenValue = -1
-            local elseValue = -1
-            if pointerLiteral(l, idx, want) {
-                // `c ? "a" : nil` as a pointer: each branch converts to it like a lone literal.
-                thenValue = lowerExprAs(l, thenIdx, want)
-                elseValue = lowerExprAs(l, elseIdx, want)
+            // `c ? "a" : nil` as a pointer: each branch converts to it like a lone literal.
+            local asPointer = pointerLiteral(l, idx, want)
+            local thenWant = want
+            local elseWant = want
+            if asPointer {
             } else if thenLit && !elseLit {
-                elseValue = lowerExprWant(l, elseIdx, want)
-                thenValue = lowerExprWant(l, thenIdx, effectiveType(l, elseIdx, want))
+                thenWant = effectiveType(l, elseIdx, want)
             } else if !thenLit && elseLit {
-                thenValue = lowerExprWant(l, thenIdx, want)
-                elseValue = lowerExprWant(l, elseIdx, effectiveType(l, thenIdx, want))
+                elseWant = effectiveType(l, thenIdx, want)
             } else {
-                local ctx = thenLit && elseLit ? want : -1
-                thenValue = lowerExprWant(l, thenIdx, ctx)
-                elseValue = lowerExprWant(l, elseIdx, ctx)
+                thenWant = thenLit && elseLit ? want : -1
+                elseWant = thenWant
+            }
+            // What a branch puts in front of itself (a hoisted `?`) runs only on that branch.
+            local preThen = Vec<i32>()
+            local preElse = Vec<i32>()
+            local thenValue = asPointer ? lowerCaught(l, thenIdx, thenWant, &preThen) :
+                lowerCaughtWant(l, thenIdx, thenWant, &preThen)
+            local elseValue = asPointer ? lowerCaught(l, elseIdx, elseWant, &preElse) :
+                lowerCaughtWant(l, elseIdx, elseWant, &preElse)
+            if cond >= 0 && (preThen.length() > 0 || preElse.length() > 0) {
+                // local $sc = c; if $sc { preThen } else { preElse }; $sc ? then : else
+                local c = hiddenLocal(l, "sc", "bool")
+                l.emitted.push(l.b.localStmt(c, "", "bool", cond))
+                l.emitted.push(l.b.ifStmt(l.b.localRef(c, "bool"), preThen, preElse))
+                cond = l.b.localRef(c, "bool")
             }
             return l.b.select(cond, thenValue, elseValue, typeNameOf(l, effectiveType(l, idx, want)))
         }
@@ -964,7 +974,10 @@ export fn lowerBinaryOf(l: *Lowerer, op: i32, lhsExpr: i32, rhsExpr: i32, want: 
         local boolT = l.s.types.makeBool()
         if op == XB_AND || op == XB_OR {
             local andLhs = lowerExprAs(l, lhsExpr, boolT)
-            local andRhs = lowerExprAs(l, rhsExpr, boolT)
+            local pre = Vec<i32>()
+            local andRhs = lowerCaught(l, rhsExpr, boolT, &pre)
+            if andLhs < 0 || andRhs < 0 { return -1 }
+            if pre.length() > 0 { return shortCircuit(l, op == XB_AND, andLhs, &pre, andRhs) }
             return l.b.binary(binaryOpName(op), andLhs, andRhs, "bool")
         }
         local isCmp = op >= XB_EQ && op <= XB_GE
@@ -1439,9 +1452,14 @@ export fn endsInJump(l: *Lowerer, list: *Vec<i32>) -> bool {
 /// A subject-less `switch { case c { } default { } }`: the chain `if c { } else { }` over the
 /// conditions, which are lowered as bool. A chain of one `if` is that `if`; the C++ pass splices
 /// a longer chain into the enclosing list, which the lowering here does not do yet.
+///
+/// What a condition puts in front of itself (a hoisted `?`) runs only when that condition is
+/// tested: the statements of a later case go into the `else` of the case before it, and those
+/// of a later value of one case run only when the values before it are false.
 fn lowerConditionSwitch(l: *Lowerer, st: *XStmt) -> i32 {
     local boolT = l.s.types.makeBool()
     local conds = Vec<i32>()
+    local pres = Vec<Vec<i32>>()
     local bodies = Vec<Vec<i32>>()
     local defaultBody = Vec<i32>()
     for i in 0..(*st).casesCount as usize {
@@ -1451,19 +1469,75 @@ fn lowerConditionSwitch(l: *Lowerer, st: *XStmt) -> i32 {
             continue
         }
         local cond = -1
+        local outer = l.emitted.clone()
+        l.emitted = Vec<i32>()
         for j in 0..(*c).valuesCount as usize {
             local v = l.s.refAt("expr", ((*c).valuesFirst + j as u32) as i32)
-            local test = lowerExprAs(l, v, boolT)
-            cond = cond < 0 ? test : l.b.binary("||", cond, test, "bool")
+            local pre = Vec<i32>()
+            local test = lowerCaught(l, v, boolT, &pre)
+            if cond < 0 || test < 0 {
+                for k in 0..pre.length() { l.emitted.push(*pre.get(k)) }
+                cond = cond < 0 ? test : cond
+            } else if pre.length() > 0 {
+                cond = shortCircuit(l, false, cond, &pre, test)
+            } else {
+                cond = l.b.binary("||", cond, test, "bool")
+            }
         }
+        pres.push(l.emitted.clone())
+        l.emitted = outer
         conds.push(cond)
         bodies.push(lowerBlockInto(l, (*c).body))
     }
-    local chain = switchChain(l, &conds, &bodies, &defaultBody)
-    if conds.length() > 0 {
-        return *chain.get(0)
+    if conds.length() == 0 { return l.b.blockStmt(defaultBody) }
+    // switchChain (stmt.xl) with the statements of each case in front of its `if`.
+    local chain = defaultBody.clone()
+    for k in 0..conds.length() {
+        local i = conds.length() - 1 - k
+        local ifIdx = l.b.ifStmt(*conds.get(i), (*bodies.get(i)).clone(), chain)
+        if i == 0 {
+            for e in 0..(*pres.get(0)).length() { l.emitted.push(*(*pres.get(0)).get(e)) }
+            return ifIdx
+        }
+        chain = (*pres.get(i)).clone()
+        chain.push(ifIdx)
     }
-    return l.b.blockStmt(chain)
+    return -1
+}
+
+/// `idx` lowered as `ty`, with what it puts in front of itself (a hoisted `?`) caught in `pre`
+/// instead of `l.emitted`, for a caller that runs it only on the path the value is used on.
+fn lowerCaught(l: *Lowerer, idx: i32, ty: i32, pre: *Vec<i32>) -> i32 {
+    local outer = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local value = lowerExprAs(l, idx, ty)
+    for i in 0..l.emitted.length() { (*pre).push(*l.emitted.get(i)) }
+    l.emitted = outer
+    return value
+}
+
+/// lowerCaught with `lowerExprWant`: `want` is a hint, not a conversion.
+fn lowerCaughtWant(l: *Lowerer, idx: i32, want: i32, pre: *Vec<i32>) -> i32 {
+    local outer = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local value = lowerExprWant(l, idx, want)
+    for i in 0..l.emitted.length() { (*pre).push(*l.emitted.get(i)) }
+    l.emitted = outer
+    return value
+}
+
+/// `lhs && rhs` (`isAnd`) or `lhs || rhs` whose right side needs the statements `pre` first.
+/// They run only when the right side is evaluated, so the value is the hidden local `$sc`:
+///     local $sc = lhs;  if $sc { pre; $sc = rhs }        (`if !$sc` for `||`)
+fn shortCircuit(l: *Lowerer, isAnd: bool, lhs: i32, pre: *Vec<i32>, rhs: i32) -> i32 {
+    local c = hiddenLocal(l, "sc", "bool")
+    l.emitted.push(l.b.localStmt(c, "", "bool", lhs))
+    local body = (*pre).clone()
+    body.push(l.b.assign(l.b.localRef(c, "bool"), rhs))
+    local test = l.b.localRef(c, "bool")
+    if !isAnd { test = l.b.unary("!", test, "bool") }
+    l.emitted.push(l.b.ifStmt(test, body, Vec<i32>()))
+    return l.b.localRef(c, "bool")
 }
 
 /// The lowered argument expressions of a record's `argsFirst/argsCount` range, in order.
