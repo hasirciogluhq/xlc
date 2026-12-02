@@ -84,11 +84,28 @@ Any time, in commits of their own.
   - COMPILER-TAGS.md explains the tags with C++ examples.
   - src/codegen/codegen.md belongs in docs/ (CLAUDE.md); move it and the comments that name it.
   - .gitignore keeps `/.xmake/`, `compile_commands.json` and `/builtNewXlc`.
-- **Unit tests.** There are none in xlang. `xl test` runs the installed xlc, so it cannot test
-  this tree; it needs a way to run with a given xlc (xlang repository). Then the logic checks
-  move to `xl test` as CLAUDE.md asks.
+- **Unit tests.** test/unit runs with `XLC=<xlc> xl test` (test/unit/run.sh). The e2e programs
+  that check a result the same on every OS and CPU move there.
 
 ## Done
+
+- Unit tests: test/unit/*.test.xl on std/testing, run by test/unit/run.sh with a given xlc, in
+  CI and before a release. Fixes for the xl-std suites (each with a unit test that fails
+  without it):
+  - `fn alias = target` resolved the alias's own name again and recursed until SIGSEGV; it now
+    follows the target path (state.xl entryOf): fn_alias.test.xl.
+  - An overloaded name as a value takes the overload of the wanted `fn` type (function.xl
+    lowerName, typing.xl overloadByType): fn_values.test.xl.
+  - A generic name as a value takes the instance of its written type arguments or of the wanted
+    `fn` type (generics.xl genericValue): generic_fn_values.test.xl.
+  - A string literal where `[u8; N]` or `[i8; N]` is wanted is its bytes, then zeros; longer
+    than N is E0708 (diagnose.xl byteArrayLiteral): byte_arrays.test.xl.
+  - An untyped `const` of a string, float or bool literal has the literal's type (typing.xl
+    nameType): untyped_const.test.xl.
+  - A `?:` branch with no type of its own (`Result.Ok(x)`) takes the context type, and so does
+    the select: try_conditions.test.xl.
+  - `do { } while f()? > 0` runs what the condition hoists on every test, not once before the
+    loop (function.xl XS_DO_WHILE): do_while_try.test.xl.
 
 - Self-host and the second gate (see "State"). The fixes with an e2e program that fails
   without them (the others are in "Next"):
@@ -180,16 +197,15 @@ Any time, in commits of their own.
    `/Brepro` first.
 4. Run the `xl` tool built by xlc through its own tests (xlang repository).
 5. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
-   this tree 9 unit suites fail that pass with the release v1.0.0-rc.12, on every target. Each is
-   a compiler regression since that release (the commit before MIR fails them too), not a stdlib
-   bug:
+   this tree these unit suites fail that pass with the release v1.0.0-rc.12, on every target.
+   Each is a compiler regression since that release (the commit before MIR fails them too), not
+   a stdlib bug; the tests use forms of the current language reference. overload, strings and
+   try pass now (see "Done"):
    - collections: E0706 unknown type `Tracked` (a type of the test, seen from std/collections/vec.xl)
    - containers: E0404 no `sortBy` fits the call
    - enums: E0749 on `Expr.Neg(...)` with one payload name per value
-   - strings: E0708 a string literal where `[u8; 4]` is wanted
-   - try: E0706 `Result` has no lowered form
-   - generics: E0714 a reference to an unknown function (in `checks`)
-   - overload: the compiler crashes (SIGSEGV)
+   - generics: the itable of a generic impl (`impl<T> Iter<T> for Cell<T>`) is not emitted for
+     `Cell<i32>`; generic impls are not ported (src/lower/impls.xl)
    - controlflow: "compound target evaluated once" gets 2 evaluations
    - text: "format specifiers" (the shortest large float)
    In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12:

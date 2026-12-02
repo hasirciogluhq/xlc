@@ -23,7 +23,10 @@ from "./state" import Lowerer, ScopeEntry, ScopeStack, XlcHirLocalRec,
     SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT, SE_TYPE, SE_NAMESPACE, SE_EXTERNAL
 from "./builder" import FnBuild, XlcHirGlobalRec
 from "../lang/ast/ast" import XD_ENUM
-from "./typing" import entryOwner
+from "./typing" import entryOwner, overloadByType, declParamsIn, declRetIn, functionDecls
+from "./generics" import genericValue
+from "./helpers" import overloadKey
+from "./overload" import mangledParams
 from "./queries" import lowerLayoutQuery, enumMemberValue, enumMemberValueIn, unaryOpName, binaryOpName, lowerArrayLen,
     isConstValue
 from "./call" import lowerCall, initCall
@@ -474,8 +477,26 @@ export fn lowerStmt(l: *Lowerer, idx: i32) -> i32 {
         if (*st).kind == XS_DO_WHILE {
             // The condition is lowered after the body, as the C++ pass does.
             local body = loopBody(l, l.s.flat.strOf((*st).label), (*st).body)
+            local outer = l.emitted.clone()
+            l.emitted = Vec<i32>()
             local cond = lowerExpr(l, (*st).expr)
-            return l.b.whileStmt(cond, body, true)
+            local pre = l.emitted.clone()
+            l.emitted = outer
+            if pre.length() == 0 { return l.b.whileStmt(cond, body, true) }
+            // What the condition puts in front of itself (a `?`) runs on every test, not once
+            // before the loop: `$dw = false; while true { if $dw { pre; if !cond { break } }
+            // $dw = true; body }`. A `continue` in the body reaches the test.
+            local dw = hiddenLocal(l, "dw", "bool")
+            l.emitted.push(l.b.localStmt(dw, "", "bool", l.b.boolConst(false, "bool")))
+            local test = pre.clone()
+            local leave = Vec<i32>()
+            leave.push(l.b.breakStmt(0))
+            test.push(l.b.ifStmt(l.b.unary("!", cond, "bool"), leave, Vec<i32>()))
+            local inner = Vec<i32>()
+            inner.push(l.b.ifStmt(l.b.localRef(dw, "bool"), test, Vec<i32>()))
+            inner.push(l.b.assign(l.b.localRef(dw, "bool"), l.b.boolConst(true, "bool")))
+            inner.push(l.b.blockStmt(body))
+            return l.b.whileStmt(l.b.boolConst(true, "bool"), inner, false)
         }
         if (*st).kind == XS_DELETE {
             // `delete p`: the pointer is held once, the pointee dropped, then freed through the
@@ -868,9 +889,14 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 thenWant = effectiveType(l, elseIdx, want)
             } else if !thenLit && elseLit {
                 elseWant = effectiveType(l, thenIdx, want)
+            } else if thenLit && elseLit {
+                thenWant = want
+                elseWant = want
             } else {
-                thenWant = thenLit && elseLit ? want : -1
-                elseWant = thenWant
+                // A branch with no type of its own (`Result.Ok(x)`, a generic variant) takes
+                // the context type; a typed one keeps its own.
+                thenWant = exprType(l, thenIdx) < 0 ? want : -1
+                elseWant = exprType(l, elseIdx) < 0 ? want : -1
             }
             // What a branch puts in front of itself (a hoisted `?`) runs only on that branch.
             local preThen = Vec<i32>()
@@ -886,7 +912,9 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 l.emitted.push(l.b.ifStmt(l.b.localRef(c, "bool"), preThen, preElse))
                 cond = l.b.localRef(c, "bool")
             }
-            return l.b.select(cond, thenValue, elseValue, typeNameOf(l, effectiveType(l, idx, want)))
+            local selTy = effectiveType(l, idx, want)
+            if selTy < 0 { selTy = want }
+            return l.b.select(cond, thenValue, elseValue, typeNameOf(l, selTy))
         }
         if (*e).kind == XE_CALL {
             return lowerCall(l, idx)
@@ -1062,6 +1090,38 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
             return l.b.globalRef((*entry).qname.asStr(), tyName)
         }
         if !isConfig && (*entry).kind == SE_FUNCTION {
+            // An overloaded name as a value: the overload of the wanted `fn` type, under the
+            // key it was lowered under (items.xl).
+            if (*entry).overloads.length() > 1 {
+                local d = overloadByType(l, entry, want)
+                if d < 0 {
+                    l.err("E0404", (*l.s.exprAt(idx)).span,
+                        format("no single `{}` fits here", name).asStr(),
+                        "the overload is picked by the `fn` type the context wants")
+                    return -1
+                }
+                local params = declParamsIn(l, entryOwner(l, entry), d)
+                local mangled = mangledParams(l.s, &params)
+                local key = overloadKey((*entry).qname.asStr(), &mangled)
+                return l.b.funcRef(key.asStr(), typeNameOf(l, want))
+            }
+            // A generic function as a value: the instance of its written type arguments, else
+            // of the `fn` type the context wants.
+            local decls = functionDecls(l, entry)
+            local eo = entryOwner(l, entry)
+            if decls.length() == 1 && (*eo.declAt(*decls.get(0) as usize)).genericCount > 0 {
+                local inst = genericValue(l, idx, entry, want)
+                if inst.sym < 0 {
+                    l.err("E0724", (*l.s.exprAt(idx)).span,
+                        format("no instance of `{}` fits here", name).asStr(),
+                        format("write the type arguments: `{}<...>`", name).asStr())
+                    return -1
+                }
+                local io = inst.owner != nil ? inst.owner : l.s
+                local id = io.declOfItem(io.itemOf(inst.sym))
+                local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id))
+                return l.b.funcRef(io.qualify(io.text(inst.name)).asStr(), typeNameOf(l, ft))
+            }
             return l.b.funcRef((*entry).qname.asStr(), tyName)
         }
         if isConfig || (*entry).kind == SE_CONSTANT {
