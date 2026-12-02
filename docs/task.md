@@ -106,6 +106,13 @@ Any time, in commits of their own.
     the select: try_conditions.test.xl.
   - `do { } while f()? > 0` runs what the condition hoists on every test, not once before the
     loop (function.xl XS_DO_WHILE): do_while_try.test.xl.
+  - A pointer payload (`Neg(*Expr)`) is one value: the sema interns the payload types of a
+    variant as one record each (sema.xl, `internList`); the parts of `*T` were counted too:
+    enum_pointer_payload.test.xl.
+  - `E.V(x)` of a payload enum that is not generic has the enum's type, so an untyped `local`
+    of it is not `void` (typing.xl payloadEnumNamed): payload_enum_local.test.xl.
+  - A float, bool or `*u8` value enum member is its written constant; each was the integer 0
+    (function.xl, queries.xl enumMemberConst): value_enums.test.xl.
 
 - Self-host and the second gate (see "State"). The fixes with an e2e program that fails
   without them (the others are in "Next"):
@@ -199,11 +206,10 @@ Any time, in commits of their own.
 5. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
    this tree these unit suites fail that pass with the release v1.0.0-rc.12, on every target.
    Each is a compiler regression since that release (the commit before MIR fails them too), not
-   a stdlib bug; the tests use forms of the current language reference. overload, strings and
-   try pass now (see "Done"):
+   a stdlib bug; the tests use forms of the current language reference. overload, strings, try
+   and enums pass now (see "Done"):
    - collections: E0706 unknown type `Tracked` (a type of the test, seen from std/collections/vec.xl)
    - containers: E0404 no `sortBy` fits the call
-   - enums: E0749 on `Expr.Neg(...)` with one payload name per value
    - generics: the itable of a generic impl (`impl<T> Iter<T> for Cell<T>`) is not emitted for
      `Cell<i32>`; generic impls are not ported (src/lower/impls.xl)
    - controlflow: "compound target evaluated once" gets 2 evaluations
