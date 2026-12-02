@@ -2,9 +2,12 @@
 // rel32 fixups, symbols and relocations, frame slots, typed loads and stores, memory copies and the
 // panic path.
 //
+// Function bodies come from the MIR (src/mir), found by the function's name; declarations (types,
+// globals, tables) come from the flat HIR module.
+//
 // The value model (simple and always correct, not fast; a register allocator is a later step):
-//   - every HIR local lives in a frame slot below rbp; stack parameters stay above rbp (the caller
-//     put them there);
+//   - every MIR local lives in a frame slot below rbp, but a folded temporary, which has none
+//     (common/mirinfo.xl); stack parameters stay above rbp (the caller put them there);
 //   - an expression leaves its value in rax: every integer, bool, pointer and float (as its bits)
 //     in canonical form, i.e. sign- or zero-extended to 64 bits from its own width (`norm`); a
 //     value held in memory (str, slice, array, tuple, struct, class, interface) is its address;
@@ -23,7 +26,9 @@
 from "std" import String, Vec, format
 from "std/collections/hashmap" import HashMap
 from "std/io" import fprint
-from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, XlcHirExpr, view
+from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, view
+from "../../../mir/model" import Module as MirModule, Body
+from "../../common/mirinfo" import BodyInfo
 from "../../obj" import ObjectFile, SEC_TEXT, SEC_CSTRING, SEC_CONST, SEC_DATA, R_X86_PC32, R_X86_CALL32, R_ABS64
 from "../../target" import Target
 from "../../common/syms" import Syms
@@ -46,13 +51,6 @@ export struct Rel {
     addr: u32
     sym: u32
     kind: u32
-}
-
-/// A loop being generated: where `continue` and `break` go.
-@repr(c)
-export struct LoopRec {
-    cont: u32
-    brk: u32
 }
 
 /// One landing pad: function `fnIndex` enters label `pad`; 0 = no pad.
@@ -88,12 +86,10 @@ export fn rtName(i: u32) -> str {
         : i == RT_CHKSTK ? "xl$chkstk" : "xl$udivmod64"
 }
 
-/// Generates a call-like expression (a call, `syscall`, `new`, a construction, an atomic, asm)
-/// into rax (its address for a memory type).
-export type CallHook = fn(*Gen, *XlcHirExpr)
-
 export class Gen {
     m: *XlcHirModule
+    mir: *MirModule
+    bodyIdx: HashMap<String, u32> ///< function name -> index of its MIR body
     lay: Layouts
     o: *ObjectFile
     target: *Target
@@ -122,22 +118,30 @@ export class Gen {
 
     // The function being generated.
     f: *XlcHirFunction
-    slot: Vec<i32>         // rbp offset of each local's slot
+    body: *Body            // its MIR body
+    info: BodyInfo         // the facts about `body` (common/mirinfo.xl)
+    blockLabel: Vec<u32>   // the label of every block of `body`
+    slot: Vec<i32>         // rbp offset of each local's slot (0 for a folded temporary)
     byRef: Vec<bool>       // the slot holds the address of the value (aggregate parameters)
     frame: u32             // bytes below rbp in use (locals + temporaries), the high-water mark
     tempTop: u32
     pushed: u32            // bytes pushed above the frame by expression temporaries
-    loops: Vec<LoopRec>
     epilog: u32
     prologAt: u32          // the byte offset of the imm32 of `sub rsp, imm32`
     sretSlot: i32          // rbp offset of the saved result address, 0 = none
     cabi: bool             // the function is `export(c)` or `declare`: the C convention (conv.xl)
-    callHook: CallHook     // call.xl's generator of call-like expressions (breaks the import cycle)
     padLabel: u32          // the landing pad of this function, 0 = none
-    padAt: u32             // the byte offset of the disp32 of the pad's `lea rsp, [rbp + disp]`
 
-    fn init(self, m: *XlcHirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
+    fn init(self, m: *XlcHirModule, mir: *MirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
         self.m = m
+        self.mir = mir
+        self.bodyIdx = HashMap<String, u32>()
+        for i in 0..mir.bodies.length() {
+            self.bodyIdx.put(mir.bodies.get(i).name.clone(), i as u32)
+        }
+        self.body = nil
+        self.info = BodyInfo()
+        self.blockLabel = Vec<u32>()
         self.lay = Layouts(m, 8)
         self.o = o
         self.target = target
@@ -170,14 +174,11 @@ export class Gen {
         self.frame = 0
         self.tempTop = 0
         self.pushed = 0
-        self.loops = Vec<LoopRec>()
         self.epilog = 0
         self.prologAt = 0
         self.sretSlot = 0
         self.cabi = false
-        self.callHook = nil
         self.padLabel = 0
-        self.padAt = 0
         for i in 0..m.functionCount as usize {
             self.fnIdx.put(String(view(m.functions[i].name)), i as u32)
         }

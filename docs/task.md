@@ -21,6 +21,27 @@ functions) and the rules are in docs/plan.md.
   checks" the diagnostics never raised. Both were found on 2026-12-02 with probe programs
   against the language reference (xlang-docs) and the diagnostic table.
 
+## MIR code generation
+
+User request 2026-12-02: code generation reads MIR (src/mir), not the HIR. No backward
+compatibility: the HIR walk of each backend is deleted once its MIR path passes. Steps:
+1. MIR carries what code generation needs: the type of every projection, the `asm` template,
+   operands and clobbers, the landing pad (`unwind_body`) as blocks ending in `resume`, and the
+   tie of a body to its function. The session keeps the MIR it builds for the analyses and
+   hands it to code generation.
+2. Shared analysis for the backends (src/codegen/common/mirinfo.xl): use counts, the temporaries
+   that are folded back into the expression that reads them (so a backend selects trees, not one
+   instruction per temporary), address-taken locals, loop weights.
+3. arm64 selects from MIR; e2e and test/selfhost/run.sh pass; the HIR walk of arm64 is deleted.
+4. The same for x86-64, i686 and arm32.
+5. src/codegen/codegen.md and the MIR header comments describe the new state.
+
+State: steps 1 to 5 are done. All four selectors (arm64, x86-64, i686, arm32) read function
+bodies from MIR and their HIR walks are deleted; only the data.xl files read HIR, for the
+constant initializers of globals. e2e and test/selfhost/run.sh pass. arm32 now has `try` and
+landing pads (codegen.md "try" under the arm32 selector); the stdlib unwinder needs an arm32
+branch in the xlang repository. Open: MIR optimizations.
+
 ## Open bugs
 
 Wrong code, a crash, or a form the language reference describes that is refused. None is
@@ -158,8 +179,12 @@ Any time, in commits of their own.
 3. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
    `/Brepro` first.
 4. Run the `xl` tool built by xlc through its own tests (xlang repository).
-5. The gaps below, then the codegen gaps.
-6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+5. Stdlib unwinder (xlang repository, std/runtime/unwind.xl): it has no arm32 branch, so with
+   the stdlib a panic on arm32 is not caught by `try` (the compiler side is done). Add the arm32
+   branch of test/e2e/try_panic.xl there: `landHandler`, `jumpPad`, the fp read (`r11`) and
+   `udf #1`, with 4-byte words. The i686 branch is missing there too.
+6. The gaps below, then the codegen gaps.
+7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps
@@ -182,11 +207,11 @@ checks" now hold. Check each in the source before starting.
 
 ## Codegen
 
-Every backend lowers every HIR expression and statement kind, and every `__builtin_` form the
-stdlib and the reference use is handled. The open gaps are in src/codegen/codegen.md:
-- arm32: A32 only, no T32 (Thumb-2); no `try` or landing pads, so a panic cannot be caught
-  (the stdlib unwinder has no arm32 branch either); no GOT accesses for symbols of other
-  shared objects; no register allocator.
+Every backend lowers every MIR statement, rvalue and terminator kind, and every `__builtin_`
+form the stdlib and the reference use is handled. The open gaps are in src/codegen/codegen.md:
+- arm32: A32 only, no T32 (Thumb-2); no GOT accesses for symbols of other shared objects; no
+  register allocator. `try` and landing pads are done; the stdlib unwinder still lacks its
+  arm32 branch ("Next" 5).
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
 - Not verified: argv from the real Windows command line through the stdlib role, and

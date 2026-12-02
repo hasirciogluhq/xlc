@@ -93,7 +93,8 @@ C (needs the interpreter and the unit HIR).
 
 Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the windows-11-arm CI
 runner), arm32 (armv7 Linux and the generic OS, A32), x86-64 and i686 (Linux, the generic OS,
-Windows; x86-64 also macOS). Gaps in src/codegen/codegen.md: T32, `try`, GOT accesses and a
+Windows; x86-64 also macOS). Every selector reads function bodies from MIR. Gaps in
+src/codegen/codegen.md: T32, GOT accesses and a
 register allocator on arm32; `--crt` and imported data on Windows.
 
 ## Rules

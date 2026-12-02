@@ -1,4 +1,4 @@
-// The frame of one function and the home of every local.
+// The frame of one function and the home of every local of its MIR body.
 //
 // Frame layout (offsets from `sp`, which is constant in the body; `x29` points at the frame
 // record `[x29] = caller x29`, `[x29 + 8] = return address` just above the frame):
@@ -11,11 +11,11 @@
 //
 // Method: use-count heuristic in place of liveness-based linear scan (Poletto and Sarkar, "Linear
 // Scan Register Allocation", TOPLAS 1999). Every local is live in the whole body, so the allocation
-// is the choice of the hottest locals: a reference counts 1, times 8 for each enclosing loop
-// (capped at 8^4). The callee-saved `x19`..`x28` go to the heaviest integer-class locals whose
-// address is never taken, `d8`..`d15` to the heaviest floats; the rest keep a stack slot. A
-// register-resident local costs nothing at a use. The caller-saved `x9`..`x15`, `x0`..`x7` and
-// `d16`..`d31` carry expression values.
+// is the choice of the hottest locals: the weights of src/codegen/common/mirinfo.xl (a use counts
+// 1, times 8 for each enclosing loop, capped at 8^4). The callee-saved `x19`..`x28` go to the
+// heaviest integer-class locals whose address is never taken, `d8`..`d15` to the heaviest floats;
+// the rest keep a stack slot. A folded temporary (mirinfo.xl) has no home: it is evaluated where
+// it is read. The caller-saved `x9`..`x15`, `x0`..`x7` and `d16`..`d31` carry expression values.
 //
 // A function with a `try` or with cleanups (a landing pad) keeps every local in memory: the pad and
 // the catch block are entered by an unwinder that does not restore the callee-saved registers the
@@ -23,12 +23,9 @@
 // @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 // @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 from "std" import Vec
-from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirExpr, XlcHirStmt, view,
-    E_LOCAL_REF, E_ADDR_OF, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL,
-    E_SYSCALL, E_ASM, E_NEW, E_CONSTRUCT, E_MATERIALIZE, E_MOVE, S_LOCAL, S_ASSIGN, S_RETURN, S_EXPR, S_IF, S_WHILE,
-    S_BLOCK, S_TRY
-from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT, scalarOf
-from "../../common/layout" import Layouts, K_VOID, K_NEVER, K_INT, K_FLOAT
+from "../../../mir/model" import Body
+from "../../common/mirinfo" import BodyInfo
+from "../../common/layout" import Layouts, K_INT, K_FLOAT
 
 export const FIRST_SAVED: u32 = 19
 export const LAST_SAVED: u32 = 28
@@ -39,6 +36,7 @@ export const LAST_SAVED_FLOAT: u32 = 15
 export const LK_REG: u32 = 0    // a callee-saved register
 export const LK_SLOT: u32 = 1   // a scalar in a stack slot, accessed with its own width
 export const LK_MEM: u32 = 2    // an aggregate stored in the frame
+export const LK_NONE: u32 = 3   // a folded temporary: no home
 
 /// Bytes of the temporaries spill area: 15 integer and 16 vector pool registers, 8 bytes each.
 export const SPILL_BYTES: u32 = 248
@@ -53,7 +51,7 @@ export class Frame {
     savedFloat: Vec<u32> // callee-saved vector registers in use, stored after the integer ones
     savedBytes: u32
     localsEnd: u32
-    spillBase: u32       // sp offset of the spill area, or 0 xFFFFFFFF when the function is a leaf
+    spillBase: u32
     spillEnd: u32
     hasCalls: bool
     memOnly: bool
@@ -74,140 +72,29 @@ export class Frame {
     }
 }
 
-class Walker {
-    m: *XlcHirModule
-    weight: Vec<u64>
-    taken: Vec<bool>
-    calls: bool
-    tries: bool
-
-    fn init(self, m: *XlcHirModule, localCount: u32) {
-        self.m = m
-        self.weight = Vec<u64>()
-        self.taken = Vec<bool>()
-        self.calls = false
-        self.tries = false
-        for i in 0..localCount as usize {
-            self.weight.push(1)
-            self.taken.push(false)
-        }
-    }
-
-    fn bump(self, id: u32, by: u64) {
-        if id < self.weight.length() as u32 {
-            self.weight.set(id as usize, *self.weight.get(id as usize) + by)
-        }
-    }
-
-    /// An address-taking expression pins the local it names (or the local a field/index chain
-    /// starts at) in memory.
-    fn pin(self, index: i32) {
-        local i: i32 = index
-        while i >= 0 {
-            local e: *XlcHirExpr = &self.m.exprs[i as usize]
-            if e.kind == E_LOCAL_REF {
-                self.taken.set(e.localId as usize, true)
-                return
-            }
-            // Field, Index, Slice and Materialize walk to their base; anything else ends the chain.
-            if (e.kind == 19 && e.throughPointer == 0) || e.kind == 20 || e.kind == 21 || e.kind == E_MATERIALIZE || e.kind == E_MOVE {
-                i = e.lhs
-            } else {
-                return
-            }
-        }
-    }
-
-    fn expr(self, index: i32, mult: u64) {
-        if index < 0 {
-            return
-        }
-        local e: *XlcHirExpr = &self.m.exprs[index as usize]
-        if e.kind == E_LOCAL_REF {
-            self.bump(e.localId, mult)
-        } else if e.kind == E_ADDR_OF || e.kind == 21 || e.kind == 20 || e.kind == 19 {
-            // `&x`, a slice of a local array, or an index/field of one: the local is addressed.
-            self.pin(e.kind == E_ADDR_OF ? e.lhs : index)
-        }
-        if e.kind == E_CALL || e.kind == E_CALL_INDIRECT || e.kind == E_CALL_VIRTUAL || e.kind == E_CALL_ITABLE ||
-                e.kind == E_CALL_EXTERNAL || e.kind == E_SYSCALL || e.kind == E_ASM || e.kind == E_NEW ||
-                e.kind == E_CONSTRUCT {
-            self.calls = true
-        }
-        // An atomic or a method call takes a pointer: nothing to pin. Operands of Materialize/Move
-        // are memory locals already.
-        self.expr(e.lhs, mult)
-        self.expr(e.rhs, mult)
-        for i in 0..e.argCount as usize {
-            self.expr(self.m.refs[e.argFirst as usize + i] as i32, mult)
-        }
-        for i in 0..e.fieldCount as usize {
-            self.expr(self.m.fields[e.fieldFirst as usize + i].value, mult)
-        }
-        for i in 0..e.operandCount as usize {
-            self.expr(self.m.operands[e.operandFirst as usize + i].value, mult)
-        }
-    }
-
-    fn stmts(self, first: u32, count: u32, mult: u64) {
-        for i in 0..count as usize {
-            local s: *XlcHirStmt = &self.m.stmts[first as usize + i]
-            if s.kind == S_LOCAL {
-                if s.value >= 0 {
-                    self.bump(s.localId, mult)
-                }
-                self.expr(s.value, mult)
-            } else if s.kind == S_ASSIGN {
-                self.expr(s.target, mult)
-                self.expr(s.value, mult)
-            } else if s.kind == S_RETURN || s.kind == S_EXPR {
-                self.expr(s.value, mult)
-            } else if s.kind == S_IF {
-                self.expr(s.value, mult)
-                self.stmts(s.bodyFirst, s.bodyCount, mult)
-                self.stmts(s.elseFirst, s.elseCount, mult)
-            } else if s.kind == S_WHILE {
-                local inner: u64 = mult < 4096 ? mult * 8 : mult
-                self.expr(s.value, inner)
-                self.stmts(s.bodyFirst, s.bodyCount, inner)
-                self.stmts(s.stepFirst, s.stepCount, inner)
-            } else if s.kind == S_BLOCK {
-                self.stmts(s.bodyFirst, s.bodyCount, mult)
-            } else if s.kind == S_TRY {
-                self.tries = true
-                self.calls = true
-                self.stmts(s.bodyFirst, s.bodyCount, mult)
-                self.stmts(s.elseFirst, s.elseCount, mult)
-            }
-        }
-    }
-}
-
 fn alignUp(v: u32, a: u32) -> u32 {
     return (v + a - 1) & ~(a - 1)
 }
 
-/// Assigns a home to every local of `f`.
-export fn assignFrame(m: *XlcHirModule, lay: *Layouts, f: *XlcHirFunction) -> Frame {
-    local w: Walker = Walker(m, f.localCount)
-    w.stmts(f.bodyFirst, f.bodyCount, 1)
-    w.stmts(f.unwindFirst, f.unwindCount, 1)
+/// Assigns a home to every local of `b`.
+export fn assignFrame(lay: *Layouts, b: *Body, info: *BodyInfo) -> Frame {
     local fr: Frame = Frame()
-    fr.hasCalls = w.calls
-    fr.memOnly = w.tries || f.unwindCount > 0
-    local n: usize = f.localCount as usize
-    local mem = Vec<bool>()
+    fr.hasCalls = info.calls
+    fr.memOnly = info.tries || b.hasPad
+    local n: usize = b.locals.length()
     for i in 0..n {
-        local k: u32 = lay.kind(view(f.locals[i].typeName))
-        local isMem = lay.isMem(view(f.locals[i].typeName))
-        mem.push(isMem)
+        local ty: str = b.locals.get(i).typeName.asStr()
+        local isMem = lay.isMem(ty)
         fr.kind.push(LK_SLOT)
         fr.home.push(-1)
         fr.off.push(0)
         // An aggregate parameter arrives as an address and is held like a pointer scalar.
-        fr.via.push(isMem && i < f.paramCount as usize)
-        if isMem && i >= f.paramCount as usize {
+        fr.via.push(isMem && i < b.paramCount as usize)
+        if isMem && i >= b.paramCount as usize {
             fr.kind.set(i, LK_MEM)
+        }
+        if info.isFolded(i as u32) {
+            fr.kind.set(i, LK_NONE)
         }
     }
     // Heaviest first: repeated selection, once per register class.
@@ -220,11 +107,11 @@ export fn assignFrame(m: *XlcHirModule, lay: *Layouts, f: *XlcHirFunction) -> Fr
                 local best: i32 = -1
                 local bestWeight: u64 = 1
                 for i in 0..n {
-                    local k: u32 = lay.kind(view(f.locals[i].typeName))
+                    local k: u32 = lay.kind(b.locals.get(i).typeName.asStr())
                     local classOk: bool = isFloat ? k == K_FLOAT : (k == K_INT || *fr.via.get(i))
-                    if classOk && !*w.taken.get(i) && *fr.kind.get(i) == LK_SLOT && *w.weight.get(i) > bestWeight {
+                    if classOk && !info.isTaken(i as u32) && *fr.kind.get(i) == LK_SLOT && *info.weight.get(i) > bestWeight {
                         best = i as i32
-                        bestWeight = *w.weight.get(i)
+                        bestWeight = *info.weight.get(i)
                     }
                 }
                 if best < 0 {
@@ -244,14 +131,14 @@ export fn assignFrame(m: *XlcHirModule, lay: *Layouts, f: *XlcHirFunction) -> Fr
     fr.savedBytes = alignUp(((fr.saved.length() + fr.savedFloat.length()) as u32) * 8, 16)
     local cursor: u32 = fr.savedBytes
     for i in 0..n {
-        local spelling: str = view(f.locals[i].typeName)
-        if *fr.kind.get(i) == LK_REG {
+        local k = *fr.kind.get(i)
+        if k == LK_REG || k == LK_NONE {
             continue
         }
         local size: u64 = 8
         local align: u64 = 8
-        if *fr.kind.get(i) == LK_MEM {
-            lay.sizeAlign(spelling, &size, &align)
+        if k == LK_MEM {
+            lay.sizeAlign(b.locals.get(i).typeName.asStr(), &size, &align)
             if size == 0 {
                 size = 1
             }

@@ -510,8 +510,6 @@ else
     dockerRuns "$platform" || continue
     for row in "${linux_programs[@]}"; do
       IFS='|' read -r name code want <<<"$row"
-      # arm32 has no `try` (src/codegen/codegen.md): the try programs are not built for it.
-      [[ "$name" == try_* && "$target" == armv7* ]] && continue
       bin="$work/linux-$target-$name"
       if ! "$xlc" "$here/$name.xl" --target "$target" -o "$bin" 2>"$work/l.err"; then
         bad "$target/$name" "build"; cat "$work/l.err"; continue

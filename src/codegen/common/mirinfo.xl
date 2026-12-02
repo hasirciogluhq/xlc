@@ -1,0 +1,468 @@
+// What every native backend needs to know about one MIR body (src/mir/model.xl) before it selects
+// instructions for it:
+//   - how often each local is defined and used, and the use count weighted by loop depth (the
+//     backends give the callee-saved registers to the heaviest locals);
+//   - which locals have their address taken, so they must live in memory;
+//   - which temporaries are folded: a scalar temporary defined once and read once, later in the
+//     same block, with only other folded definitions in between. Its definition is not emitted
+//     where it stands; the backend evaluates it at its use, as one tree with the expression that
+//     reads it. The builder makes one temporary per intermediate value, so without folding every
+//     `a + b * c` would store and load three temporaries;
+//   - whether the body calls (it needs the spill area), has a `try`, or has a landing pad.
+//
+// The fold order: a backend evaluates the operands of a statement or terminator in the order
+// `refsOf` lists them, and every folded definition in that order exactly in the order the builder
+// placed them. A statement that does not fold (a root) must use every pending folded definition;
+// one left pending would run after the root, which may change what it reads, so it is not folded.
+// Unfolding repeats until nothing changes.
+from "std" import Vec
+from "../../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
+    LK_TEMP, PK_DEREF, PK_INDEX, OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST,
+    RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE, CL_BUILTIN,
+    BI_ASM
+from "layout" import Layouts, K_INT, K_FLOAT
+
+/// The facts of one body. Per-local vectors are indexed by local id.
+export class BodyInfo {
+    uses: Vec<u32>
+    defs: Vec<u32>
+    weight: Vec<u64>
+    taken: Vec<bool>
+    folded: Vec<bool>
+    defBlock: Vec<u32>  ///< a folded local: the block of its definition
+    defStmt: Vec<u32>   ///< a folded local: the statement index of its definition
+    useBlock: Vec<u32>
+    usePos: Vec<u32>    ///< the statement index of the use, the statement count for the terminator
+    depth: Vec<u32>     ///< per block: how many loops contain it
+    calls: bool
+    tries: bool
+
+    fn init(self) {
+        self.uses = Vec<u32>()
+        self.defs = Vec<u32>()
+        self.weight = Vec<u64>()
+        self.taken = Vec<bool>()
+        self.folded = Vec<bool>()
+        self.defBlock = Vec<u32>()
+        self.defStmt = Vec<u32>()
+        self.useBlock = Vec<u32>()
+        self.usePos = Vec<u32>()
+        self.depth = Vec<u32>()
+        self.calls = false
+        self.tries = false
+    }
+
+    fn isFolded(self, id: u32) -> bool {
+        return *self.folded.get(id as usize)
+    }
+
+    fn isTaken(self, id: u32) -> bool {
+        return *self.taken.get(id as usize)
+    }
+}
+
+/// The locals a place reads, in evaluation order: the root (when `root` is set), then every index
+/// local.
+fn placeRefs(p: *Place, root: bool, out: *Vec<u32>) {
+    if root {
+        out.push(p.localId)
+    }
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX {
+            out.push(pr.index)
+        }
+    }
+}
+
+fn operandRefs(o: *Operand, out: *Vec<u32>) {
+    if o.kind != OK_CONSTANT {
+        placeRefs(&o.place, true, out)
+    }
+}
+
+/// The locals an rvalue reads, in the order a backend evaluates them.
+export fn rvalueRefs(r: *Rvalue, out: *Vec<u32>) {
+    if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+        placeRefs(&r.place, true, out)
+    }
+    for i in 0..r.operands.length() {
+        operandRefs(r.operands.get(i), out)
+    }
+}
+
+/// The locals a statement reads, in the order a backend evaluates them: a scalar statement
+/// evaluates its value, then the address of its destination; an aggregate one (`mem`) the
+/// address first, so the value can be built in place.
+export fn statementRefs(s: *Statement, mem: bool, out: *Vec<u32>) {
+    local destHasPath = s.place.projections.length() > 0
+    if mem {
+        placeRefs(&s.place, destHasPath, out)
+        rvalueRefs(&s.value, out)
+        return
+    }
+    rvalueRefs(&s.value, out)
+    placeRefs(&s.place, destHasPath, out)
+}
+
+/// The locals a terminator reads, in the order a backend evaluates them.
+export fn terminatorRefs(t: *Terminator, out: *Vec<u32>) {
+    if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+        operandRefs(&t.operand, out)
+    } else if t.kind == TK_CALL {
+        if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+            operandRefs(&t.callee.value, out)
+        }
+        for i in 0..t.args.length() {
+            operandRefs(t.args.get(i), out)
+        }
+        if t.hasDestination {
+            placeRefs(&t.destination, t.destination.projections.length() > 0, out)
+        }
+    } else if t.kind == TK_DROP {
+        placeRefs(&t.place, true, out)
+    }
+}
+
+/// Whether the statement's destination type is held in memory.
+fn statementIsMem(b: *Body, lay: *Layouts, s: *Statement) -> bool {
+    return lay.isMem(placeType(b, &s.place))
+}
+
+/// The type spelling of a place: its last projection's, or its local's.
+export fn placeType(b: *Body, p: *Place) -> str {
+    local n = p.projections.length()
+    if n > 0 {
+        return p.projections.get(n - 1).typeName.asStr()
+    }
+    return b.locals.get(p.localId as usize).typeName.asStr()
+}
+
+/// The type spelling of an operand.
+export fn operandType(b: *Body, o: *Operand) -> str {
+    if o.kind == OK_CONSTANT {
+        return o.constant.typeName.asStr()
+    }
+    return placeType(b, &o.place)
+}
+
+/// Whether taking `p`'s address or slicing it takes the address of its root local: no step reads
+/// through a pointer.
+fn addressesRoot(b: *Body, p: *Place) -> bool {
+    local ty: str = b.locals.get(p.localId as usize).typeName.asStr()
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF {
+            return false
+        }
+        if pr.kind == PK_INDEX && ty.len > 0 && ty.ptr[0] == b'*' {
+            return false
+        }
+        ty = pr.typeName.asStr()
+    }
+    return true
+}
+
+class Counter {
+    b: *Body
+    info: *BodyInfo
+
+    fn init(self, b: *Body, info: *BodyInfo) {
+        self.b = b
+        self.info = info
+    }
+
+    fn use(self, id: u32, block: u32, pos: u32) {
+        local i = id as usize
+        self.info.uses.set(i, *self.info.uses.get(i) + 1)
+        local d: u32 = *self.info.depth.get(block as usize)
+        local w: u64 = 1
+        for k in 0..(d < 4 ? d : 4) {
+            w *= 8
+        }
+        self.info.weight.set(i, *self.info.weight.get(i) + w)
+        self.info.useBlock.set(i, block)
+        self.info.usePos.set(i, pos)
+    }
+
+    fn def(self, id: u32, block: u32, pos: u32) {
+        local i = id as usize
+        self.info.defs.set(i, *self.info.defs.get(i) + 1)
+        self.info.weight.set(i, *self.info.weight.get(i) + 1)
+        self.info.defBlock.set(i, block)
+        self.info.defStmt.set(i, pos)
+    }
+
+    fn take(self, id: u32) {
+        self.info.taken.set(id as usize, true)
+    }
+
+    fn refs(self, list: *Vec<u32>, block: u32, pos: u32) {
+        for i in 0..list.length() {
+            self.use(*list.get(i), block, pos)
+        }
+    }
+
+    fn block(self, bi: u32) {
+        local blk = self.b.blocks.get(bi as usize)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local list = Vec<u32>()
+            statementRefs(s, false, &list)
+            self.refs(&list, bi, si as u32)
+            if s.place.projections.length() == 0 {
+                self.def(s.place.localId, bi, si as u32)
+            }
+            if (s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE) && addressesRoot(self.b, &s.value.place) {
+                self.take(s.value.place.localId)
+            }
+        }
+        local t = &blk.terminator
+        local pos = blk.statements.length() as u32
+        local list = Vec<u32>()
+        terminatorRefs(t, &list)
+        self.refs(&list, bi, pos)
+        if t.kind == TK_CALL {
+            self.info.calls = true
+            if t.hasDestination && t.destination.projections.length() == 0 {
+                self.def(t.destination.localId, bi, pos)
+                // A call's result is defined by a terminator: it never folds.
+                self.def(t.destination.localId, bi, pos)
+            }
+        } else if t.kind == TK_DROP {
+            self.info.calls = true
+            if addressesRoot(self.b, &t.place) {
+                self.take(t.place.localId)
+            }
+        } else if t.kind == TK_TRY {
+            self.info.calls = true
+            self.info.tries = true
+            self.take(t.place.localId)
+            self.take(t.message)
+        }
+    }
+}
+
+/// The loop depth of every block: each back edge (to a block still on the depth-first stack) makes
+/// a natural loop, the header and every block that reaches the edge's source without passing it.
+fn loopDepths(b: *Body, info: *BodyInfo) {
+    local n = b.blocks.length()
+    local preds = Vec<Vec<u32>>()
+    for i in 0..n {
+        info.depth.push(0)
+        preds.push(Vec<u32>())
+    }
+    for i in 0..n {
+        local succ = b.blocks.get(i).terminator.successors()
+        for k in 0..succ.length() {
+            preds.get(*succ.get(k) as usize).push(i as u32)
+        }
+    }
+    // Iterative DFS from every root (the entry and the landing pad).
+    local state = Vec<u8>() // 0 new, 1 on stack, 2 done
+    for i in 0..n {
+        state.push(0)
+    }
+    local roots = Vec<u32>()
+    roots.push(0)
+    if b.hasPad {
+        roots.push(b.padBlock)
+    }
+    local backSrc = Vec<u32>()
+    local backDst = Vec<u32>()
+    for r in 0..roots.length() {
+        local root = *roots.get(r)
+        if *state.get(root as usize) != 0 {
+            continue
+        }
+        local stack = Vec<u32>()
+        local next = Vec<u32>()
+        stack.push(root)
+        next.push(0)
+        state.set(root as usize, 1)
+        while stack.length() > 0 {
+            local top = stack.length() - 1
+            local v = *stack.get(top)
+            local succ = b.blocks.get(v as usize).terminator.successors()
+            local k = *next.get(top)
+            if k as usize >= succ.length() {
+                state.set(v as usize, 2)
+                stack.pop()
+                next.pop()
+                continue
+            }
+            next.set(top, k + 1)
+            local w = *succ.get(k as usize)
+            local sw = *state.get(w as usize)
+            if sw == 0 {
+                state.set(w as usize, 1)
+                stack.push(w)
+                next.push(0)
+            } else if sw == 1 {
+                backSrc.push(v)
+                backDst.push(w)
+            }
+        }
+    }
+    for e in 0..backSrc.length() {
+        local header = *backDst.get(e)
+        local inLoop = Vec<bool>()
+        for i in 0..n {
+            inLoop.push(false)
+        }
+        inLoop.set(header as usize, true)
+        local work = Vec<u32>()
+        local src = *backSrc.get(e)
+        if !*inLoop.get(src as usize) {
+            inLoop.set(src as usize, true)
+            work.push(src)
+        }
+        while work.length() > 0 {
+            local v = *work.get(work.length() - 1)
+            work.pop()
+            local ps = preds.get(v as usize)
+            for k in 0..ps.length() {
+                local p = *ps.get(k)
+                if !*inLoop.get(p as usize) {
+                    inLoop.set(p as usize, true)
+                    work.push(p)
+                }
+            }
+        }
+        for i in 0..n {
+            if *inLoop.get(i) {
+                info.depth.set(i, *info.depth.get(i) + 1)
+            }
+        }
+    }
+}
+
+/// Whether the statement at `si` of block `bi` may fold into its use.
+fn foldCandidate(b: *Body, lay: *Layouts, info: *BodyInfo, bi: u32, si: u32) -> bool {
+    local s = b.blocks.get(bi as usize).statements.get(si as usize)
+    if s.place.projections.length() != 0 {
+        return false
+    }
+    local id = s.place.localId as usize
+    local l = b.locals.get(id)
+    if l.kind != LK_TEMP || *info.defs.get(id) != 1 || *info.uses.get(id) != 1 || *info.taken.get(id) {
+        return false
+    }
+    if *info.useBlock.get(id) != bi || *info.usePos.get(id) <= si {
+        return false
+    }
+    local k = lay.kind(l.typeName.asStr())
+    if k != K_INT && k != K_FLOAT {
+        return false
+    }
+    local rk = s.value.kind
+    return rk == RK_USE || rk == RK_UNARY || rk == RK_BINARY || rk == RK_CAST || rk == RK_ADDRESS_OF
+}
+
+/// Takes the folded locals of `refs` off the end of `pending`; false when they are not exactly its
+/// tail, in order (then they are unfolded, with everything pending).
+fn consume(info: *BodyInfo, pending: *Vec<u32>, refs: *Vec<u32>) -> bool {
+    local want = Vec<u32>()
+    for i in 0..refs.length() {
+        if *info.folded.get(*refs.get(i) as usize) {
+            want.push(*refs.get(i))
+        }
+    }
+    local ok = want.length() <= pending.length()
+    if ok {
+        local base = pending.length() - want.length()
+        for i in 0..want.length() {
+            if *pending.get(base + i) != *want.get(i) {
+                ok = false
+            }
+        }
+    }
+    if !ok {
+        for i in 0..want.length() {
+            info.folded.set(*want.get(i) as usize, false)
+        }
+        for i in 0..pending.length() {
+            info.folded.set(*pending.get(i) as usize, false)
+        }
+        return false
+    }
+    for i in 0..want.length() {
+        pending.pop()
+    }
+    return true
+}
+
+/// Unfolds what cannot fold in block `bi`; true when something was unfolded.
+fn checkBlock(b: *Body, lay: *Layouts, info: *BodyInfo, bi: u32) -> bool {
+    local blk = b.blocks.get(bi as usize)
+    local pending = Vec<u32>()
+    for si in 0..blk.statements.length() {
+        local s = blk.statements.get(si)
+        local refs = Vec<u32>()
+        statementRefs(s, statementIsMem(b, lay, s), &refs)
+        if !consume(info, &pending, &refs) {
+            return true
+        }
+        local isFold = s.place.projections.length() == 0 && *info.folded.get(s.place.localId as usize)
+        if isFold {
+            pending.push(s.place.localId)
+        } else if pending.length() > 0 {
+            for i in 0..pending.length() {
+                info.folded.set(*pending.get(i) as usize, false)
+            }
+            return true
+        }
+    }
+    local refs = Vec<u32>()
+    terminatorRefs(&blk.terminator, &refs)
+    if !consume(info, &pending, &refs) {
+        return true
+    }
+    if pending.length() > 0 {
+        for i in 0..pending.length() {
+            info.folded.set(*pending.get(i) as usize, false)
+        }
+        return true
+    }
+    return false
+}
+
+/// The facts of `b`. `lay` gives the class of a type spelling.
+export fn analyzeBody(b: *Body, lay: *Layouts) -> BodyInfo {
+    local info = BodyInfo()
+    local nl = b.locals.length()
+    for i in 0..nl {
+        info.uses.push(0)
+        info.defs.push(0)
+        info.weight.push(1)
+        info.taken.push(false)
+        info.folded.push(false)
+        info.defBlock.push(0)
+        info.defStmt.push(0)
+        info.useBlock.push(0)
+        info.usePos.push(0)
+    }
+    loopDepths(b, &info)
+    local c = Counter(b, &info)
+    for bi in 0..b.blocks.length() {
+        c.block(bi as u32)
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            if foldCandidate(b, lay, &info, bi as u32, si as u32) {
+                info.folded.set(blk.statements.get(si).place.localId as usize, true)
+            }
+        }
+    }
+    local changed = true
+    while changed {
+        changed = false
+        for bi in 0..b.blocks.length() {
+            while checkBlock(b, lay, &info, bi as u32) {
+                changed = true
+            }
+        }
+    }
+    return info
+}

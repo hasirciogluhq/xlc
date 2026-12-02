@@ -2,9 +2,12 @@
 // branch fixups, symbols and relocations, frame slots, typed loads and stores, memory copies and
 // the panic path.
 //
+// Function bodies come from the MIR (src/mir), found by the function's name; declarations (types,
+// globals, tables) come from the flat HIR module.
+//
 // The value model (simple and always correct, not fast; a register allocator is a later step):
-//   - every HIR local lives in a frame slot below fp (r11); stack parameters stay where the caller
-//     put them, above fp;
+//   - every MIR local but a folded temporary (common/mirinfo.xl) lives in a frame slot below fp
+//     (r11); stack parameters stay where the caller put them, above fp (copied to slots in func.xl);
 //   - an expression leaves its value in r0 (a 32-bit or narrower integer, bool, pointer, f32
 //     bits) or r0:r1 (i64/u64 low:high, f64 bits); a value held in memory (str, slice, array,
 //     tuple, struct, class, interface) is represented by its address in r0;
@@ -17,7 +20,9 @@
 from "std" import String, Vec, format
 from "std/collections/hashmap" import HashMap
 from "std/io" import fprint
-from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, XlcHirExpr, view
+from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, view
+from "../../../mir/model" import Module as MirModule, Body
+from "../../common/mirinfo" import BodyInfo
 from "../../obj" import ObjectFile, SEC_TEXT, SEC_CSTRING, SEC_CONST, SEC_DATA, R_ARM_CALL, R_ARM_JUMP24,
     R_MOVW_PREL, R_MOVT_PREL, R_ABS32
 from "../../target" import Target
@@ -42,11 +47,11 @@ export struct Rel {
     kind: u32
 }
 
-/// A loop being generated: where `continue` and `break` go.
+/// The landing pad of a generated function (`pad` its label, 0 = none).
 @repr(c)
-export struct LoopRec {
-    cont: u32
-    brk: u32
+export struct PadRec {
+    fnIndex: u32
+    pad: u32
 }
 
 /// An out-of-line panic block.
@@ -77,12 +82,10 @@ export fn rtName(i: u32) -> str {
          : i == RT_F2L ? "xl$f2l" : "xl$f2ul"
 }
 
-/// Generates a call-like expression (a call, `syscall`, `new`, a construction, an atomic) into
-/// r0[:r1], or its result's address for a memory type.
-export type CallHook = fn(*Gen, *XlcHirExpr)
-
 export class Gen {
     m: *XlcHirModule
+    mir: *MirModule
+    bodyIdx: HashMap<String, u32> ///< function name -> index of its MIR body
     lay: Layouts
     o: *ObjectFile
     target: *Target
@@ -94,6 +97,8 @@ export class Gen {
     ddata: u32
     code: Vec<u32>
     fixups: Vec<Fixup>
+    addrFixups: Vec<Fixup> // `movw`/`movt` pairs at `at` that load the pc-relative distance to `label`
+    pads: Vec<PadRec>      // one per generated function, for the unwind table (data.xl)
     labelPos: Vec<u32>
     labels: u32
     syms: Syms
@@ -110,19 +115,29 @@ export class Gen {
 
     // The function being generated.
     f: *XlcHirFunction
-    slot: Vec<i32>         // fp offset of each local's slot
+    body: *Body            // its MIR body
+    info: BodyInfo         // the facts about `body` (common/mirinfo.xl)
+    blockLabel: Vec<u32>   // the label of every block of `body`
+    slot: Vec<i32>         // fp offset of each local's slot (0 for a folded temporary)
     byRef: Vec<bool>       // the slot holds the address of the value (aggregate parameters)
     frame: u32             // bytes below fp in use (locals + temporaries), the high-water mark
     tempTop: u32
-    loops: Vec<LoopRec>
     epilog: u32
-    prologAt: u32          // the word index of the patched `movw ip, #frame`
+    frameRefs: Vec<u32>    // word indexes of the `movw ip, #frame` pairs patched after the body
+    padLabel: u32          // the landing pad, 0 = none
     sretSlot: i32          // fp offset of the saved result address, 0 = none
     cabi: bool             // the function is `export(c)` or `declare`: the C convention (conv.xl)
-    callHook: CallHook     // call.xl's generator of call-like expressions (breaks the import cycle)
 
-    fn init(self, m: *XlcHirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
+    fn init(self, m: *XlcHirModule, mir: *MirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
         self.m = m
+        self.mir = mir
+        self.bodyIdx = HashMap<String, u32>()
+        for i in 0..mir.bodies.length() {
+            self.bodyIdx.put(mir.bodies.get(i).name.clone(), i as u32)
+        }
+        self.body = nil
+        self.info = BodyInfo()
+        self.blockLabel = Vec<u32>()
         self.lay = Layouts(m, 4)
         self.o = o
         self.target = target
@@ -134,6 +149,10 @@ export class Gen {
         self.ddata = o.addSection(SEC_DATA, 3)
         self.code = Vec<u32>()
         self.fixups = Vec<Fixup>()
+        self.addrFixups = Vec<Fixup>()
+        self.pads = Vec<PadRec>()
+        self.frameRefs = Vec<u32>()
+        self.padLabel = 0
         self.labelPos = Vec<u32>()
         self.labels = m.functionCount
         self.syms = Syms()
@@ -153,12 +172,9 @@ export class Gen {
         self.byRef = Vec<bool>()
         self.frame = 0
         self.tempTop = 0
-        self.loops = Vec<LoopRec>()
         self.epilog = 0
-        self.prologAt = 0
         self.sretSlot = 0
         self.cabi = false
-        self.callHook = nil
         for i in 0..m.functionCount as usize {
             self.fnIdx.put(String(view(m.functions[i].name)), i as u32)
         }
@@ -278,6 +294,15 @@ export class Gen {
     fn branch(self, cond: u32, label: u32) {
         bCond(&self.code, cond)
         self.fixups.push(Fixup { at: (self.code.length() - 1) as u32, label: label })
+    }
+
+    /// `d` = the address of `label`: `movw d, #lo; movt d, #hi; add d, pc, d` with the distance
+    /// from the `add`'s pc (its address + 8) patched in index.xl.
+    fn labelAddrTo(self, d: u32, label: u32) {
+        self.addrFixups.push(Fixup { at: self.code.length() as u32, label: label })
+        movw(&self.code, AL, d, 0)
+        movt(&self.code, d, 0)
+        dpReg(&self.code, AL, OP_ADD, false, d, PC, d)
     }
 
     /// The byte offset of `label` in `.text` (after binding).

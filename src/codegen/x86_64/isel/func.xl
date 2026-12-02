@@ -1,30 +1,36 @@
-// One function of the x86-64 selector.
+// One function of the x86-64 selector: prolog, parameters, the blocks of its MIR body, epilog, the
+// out-of-line panic blocks and the landing pad.
 //
 //   push rbp                      the frame record; rbp points at it (the unwinder walks [rbp])
 //   mov rbp, rsp
 //   sub rsp, imm32                the frame size, patched after the body (a multiple of 16)
-//   ... the result address and the parameters to their slots, the body ...
+//   ... the result address and the parameters to their slots, the blocks ...
 // epilog:
 //   leave
 //   ret
 //   cold blocks: `panic(message)` out of line
-//   landing pad (when the function has cleanups): entered by the unwinder with rbp = the frame
-//     lea rsp, [rbp - imm32]      the frame size again, patched; the cleanups, then unwind(2)
-// Every local has a frame slot below rbp: a scalar 8 bytes, a memory value its own size rounded to 8;
-// a memory parameter's slot holds the address of the caller's copy (`byRef`) in the xlang convention,
-// or its words by value in the C convention. Stack parameters are read at [rbp + 16 + offset].
-// The pad table gets one (function, pad or 0) pair for every function (data.xl).
-from "std" import Vec
+//   landing pad (when the body has one): entered by the unwinder with rbp = the frame
+//     lea rsp, [rbp - imm32]      the frame size again, patched; the pad's blocks, unwind(2) at `resume`
+// Every local but a folded temporary (common/mirinfo.xl) has a frame slot below rbp: a scalar 8
+// bytes, a memory value its own size rounded to 8; a memory parameter's slot holds the address of
+// the caller's copy (`byRef`) in the xlang convention, or its words by value in the C convention.
+// Stack parameters are read at [rbp + 16 + offset]. The blocks reached from the entry are laid out
+// in block order; a jump to the block laid out next is left out. The pad table gets one (function,
+// pad or 0) pair for every function (data.xl).
+from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
+from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
+    TK_RETURN, TK_UNREACHABLE, TK_RESUME
 from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R10, Mem, mem, movRR, movRM, movMR, movRI, movqMX,
-    movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ALU_SUB, CC_E
+    movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ud2, ALU_SUB, CC_E
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
     resultClass, slotSize, sretReg, wordIsInt, winC
-from "gen" import Gen, Cold, LoopRec, PadRec, RT_CHKSTK
+from "gen" import Gen, Cold, PadRec, RT_CHKSTK
 from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
-from "stmt" import genStmts
-from "call" import callUnwind
-from "expr" import norm
+from "../../common/mirinfo" import analyzeBody
+from "stmt" import genStatement, genReturn, genTry
+from "call" import callUnwind, genCall, genDrop
+from "expr" import norm, genCond, localType
 
 /// Stores the canonical 8-byte form of the scalar of type `ty` held in register `reg` (an integer
 /// register, or an xmm register when `sse`) at rbp offset `at`.
@@ -40,18 +46,17 @@ fn storeScalarReg(g: *Gen, ty: str, reg: u32, sse: bool, at: i32) {
 }
 
 /// Moves the incoming parameters to their slots.
-fn genParams(g: *Gen, f: *XlcHirFunction) {
+fn genParams(g: *Gen) {
     local rmem: bool = g.sretSlot != 0
     local conv: Conv = newConv(g.cabi, rmem)
     local locs = Vec<ArgLoc>()
-    for i in 0..f.paramCount {
-        locs.push(classify(g, view(f.locals[i as usize].typeName), &conv))
+    for i in 0..g.body.paramCount {
+        locs.push(classify(g, localType(g, i), &conv))
     }
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
-        local ty: str = view(f.locals[i as usize].typeName)
+        local ty: str = localType(g, i as u32)
         local off: i32 = *g.slot.get(i as usize)
-        local byRef: bool = *g.byRef.get(i as usize)
         if l.cls == AC_STACK && l.viaAddr && g.cabi {
             // Win64 C: the stack word is the address of the caller's copy.
             movRM(&g.code, 8, RCX, mem(RBP, (16 + l.stack) as i32))
@@ -100,31 +105,142 @@ fn genParams(g: *Gen, f: *XlcHirFunction) {
     }
 }
 
+/// Marks every block reached from `root` in `seen` with `mark`.
+fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
+    local work = Vec<u32>()
+    if *seen.get(root as usize) != 0 {
+        return
+    }
+    seen.set(root as usize, mark)
+    work.push(root)
+    while work.length() > 0 {
+        local v = *work.get(work.length() - 1)
+        work.pop()
+        local succ = body.blocks.get(v as usize).terminator.successors()
+        for k in 0..succ.length() {
+            local w = *succ.get(k)
+            if *seen.get(w as usize) == 0 {
+                seen.set(w as usize, mark)
+                work.push(w)
+            }
+        }
+    }
+}
+
+/// `jmp label(target)` unless `target` is the block laid out next.
+fn jumpTo(g: *Gen, target: u32, next: i32) {
+    if next >= 0 && target == next as u32 {
+        return
+    }
+    g.jump(*g.blockLabel.get(target as usize))
+}
+
+/// The terminator of a block; `next` is the block laid out after it (-1 = none).
+fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
+    local top: u32 = g.tempTop
+    local k = t.kind
+    if k == TK_GOTO {
+        jumpTo(g, *t.targets.get(0), next)
+    } else if k == TK_BRANCH {
+        local yes = *t.targets.get(0)
+        local no = *t.targets.get(1)
+        if next >= 0 && yes == next as u32 {
+            genCond(g, &t.operand, *g.blockLabel.get(no as usize), false)
+        } else if next >= 0 && no == next as u32 {
+            genCond(g, &t.operand, *g.blockLabel.get(yes as usize), true)
+        } else {
+            genCond(g, &t.operand, *g.blockLabel.get(no as usize), false)
+            jumpTo(g, yes, -1)
+        }
+    } else if k == TK_CALL {
+        genCall(g, t)
+        if t.targets.length() > 0 {
+            jumpTo(g, *t.targets.get(0), next)
+        }
+    } else if k == TK_DROP {
+        genDrop(g, t)
+        jumpTo(g, *t.targets.get(0), next)
+    } else if k == TK_TRY {
+        genTry(g, t, *g.blockLabel.get(*t.targets.get(1) as usize))
+        jumpTo(g, *t.targets.get(0), next)
+    } else if k == TK_RETURN {
+        genReturn(g, t)
+    } else if k == TK_RESUME {
+        callUnwind(g, 2, -1, -1)
+        ud2(&g.code)
+    } else {
+        ud2(&g.code)
+    }
+    g.tempTop = top
+}
+
+/// Emits the blocks marked `mark` in `seen`, in block order.
+fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+    local order = Vec<u32>()
+    for i in 0..g.body.blocks.length() {
+        if *seen.get(i) == mark {
+            order.push(i as u32)
+        }
+    }
+    for k in 0..order.length() {
+        local bi = *order.get(k)
+        local blk = g.body.blocks.get(bi as usize)
+        g.bind(*g.blockLabel.get(bi as usize))
+        for si in 0..blk.statements.length() {
+            genStatement(g, blk.statements.get(si))
+        }
+        local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
+        genTerminator(g, &blk.terminator, next)
+    }
+}
+
+/// Generates function `fi`, which has a body.
 export fn genFunction(g: *Gen, fi: u32) {
     local f: *XlcHirFunction = &g.m.functions[fi as usize]
     g.f = f
+    local found = g.bodyIdx.get(String(view(f.name)))
+    if found.isNone() {
+        g.fail("a function without a MIR body")
+        return
+    }
+    g.body = g.mir.bodies.get(*found.unwrap() as usize)
+    g.info = analyzeBody(g.body, &g.lay)
     g.frame = 0
     g.tempTop = 0
     g.pushed = 0
-    g.loops = Vec<LoopRec>()
     g.cold = Vec<Cold>()
     g.slot = Vec<i32>()
     g.byRef = Vec<bool>()
     g.epilog = g.newLabel()
     g.cabi = f.exportC != 0 || f.declared != 0
-    for i in 0..f.localCount {
-        local ty: str = view(f.locals[i as usize].typeName)
+    for i in 0..g.body.locals.length() {
+        local ty: str = localType(g, i as u32)
         // A memory parameter is the address of the caller's copy, except in the C convention,
         // where its words arrive by value into a slot of whole words.
-        local ref: bool = i < f.paramCount && g.isMem(ty) && !g.cabi
+        local ref: bool = i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi
+        g.byRef.push(ref)
+        if g.info.isFolded(i as u32) {
+            g.slot.push(0)
+            continue
+        }
         local mem: bool = !ref && g.isMem(ty)
         local size: u64 = mem ? (g.sizeOf(ty) + 7) & ~(7 as u64) : 8
         g.slot.push(g.tempSlot(size == 0 ? 8 : size, mem ? g.alignOf(ty) : 8))
-        g.byRef.push(ref)
     }
-    local base: u32 = g.tempTop              // the end of the locals: the pad's temporaries start here
-    g.sretSlot = resultClass(g, view(f.ret), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
-    g.padLabel = f.unwindCount > 0 ? g.newLabel() : 0
+    g.sretSlot = resultClass(g, g.body.ret.asStr(), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
+    g.padLabel = g.body.hasPad ? g.newLabel() : 0
+    g.blockLabel = Vec<u32>()
+    for i in 0..g.body.blocks.length() {
+        g.blockLabel.push(g.newLabel())
+    }
+    local seen = Vec<u8>()
+    for i in 0..g.body.blocks.length() {
+        seen.push(0)
+    }
+    reach(g.body, 0, &seen, 1)
+    if g.body.hasPad {
+        reach(g.body, g.body.padBlock, &seen, 2)
+    }
 
     g.bind(fi)
     push(&g.code, RBP)
@@ -156,9 +272,10 @@ export fn genFunction(g: *Gen, fi: u32) {
         movMR(&g.code, 8, mem(RBP, saves), RDI)
         movMR(&g.code, 8, mem(RBP, saves + 8), RSI)
     }
+    local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
     if g.sretSlot != 0 { movMR(&g.code, 8, mem(RBP, g.sretSlot), sretReg(g, g.cabi)) }
-    genParams(g, f)
-    genStmts(g, f.bodyFirst, f.bodyCount)
+    genParams(g)
+    genBlocks(g, &seen, 1)
 
     g.bind(g.epilog)
     if saves != 0 {
@@ -181,10 +298,13 @@ export fn genFunction(g: *Gen, fi: u32) {
         padAt = g.code.length() as u32
         for k in 0..4 { g.code.push(0) }
         g.tempTop = base
-        genStmts(g, f.unwindFirst, f.unwindCount)
-        callUnwind(g, 2, -1, -1)
-        g.code.push(0x0f)
-        g.code.push(0x0b)
+        g.pushed = 0
+        local cold0 = g.cold.length()
+        genBlocks(g, &seen, 2)
+        for i in cold0..g.cold.length() {
+            g.bind(g.cold.get(i).label)
+            g.panicCall(g.cold.get(i).message.asStr())
+        }
     }
     g.pads.push(PadRec { fnIndex: fi, pad: g.padLabel })
     local total: u32 = (g.frame + 15) & ~(15 as u32)

@@ -21,12 +21,23 @@ codegen change.
 - **coff/** The COFF writer, `writeCoff(o)`: IMAGE_FILE_MACHINE_ARM64 objects for Windows. Owns
   the IMAGE_REL_ARM64_* numbers, section symbols, weak externals and the `__imp_` rewrite of
   GOT-style accesses (see "Windows arm64").
+- **Input.** Every selector reads function bodies from the MIR (src/mir/model.xl), found by the
+  function's name, and the declarations (types, globals and their constant initializers, vtables,
+  itables, roles) from the flat HIR module. No selector walks a HIR body.
 - **common/** What every selector shares: layout.xl (`Layouts(m, ptrBytes)`: sizes, alignments,
   field offsets at the target's pointer width), types.xl (`scalarOfW(m, ty, ptrBits)`),
-  syms.xl (the `Syms` table and `flushSyms` into the object).
+  syms.xl (the `Syms` table and `flushSyms` into the object), mirinfo.xl (`analyzeBody`: use
+  counts, the folded temporaries that get no slot and are evaluated where they are read,
+  address-taken locals, the type of a place or operand).
+- **Body shape, all selectors.** func.xl lays out the blocks reached from block 0 in block order
+  (a jump to the block laid out next is left out; a branch tests the inverse condition when its
+  true target comes next), then the landing pad's blocks after the epilog. stmt.xl generates
+  `place = rvalue` (scalar: value, then place; aggregate: the place's address first, then the
+  value, built in place when no operand reads the destination). Calls are only terminators, so no
+  call happens inside an expression; call.xl writes a memory result straight to the destination.
 - **arm64/encode/** The A64 instruction encoders (index.xl integer and memory, float.xl, atomic.xl).
-- **arm64/isel/** The A64 instruction selector over the flat HIR (frames, expressions,
-  statements, calls, conventions, data, boot). The OS shows in `syscall` (call.xl), the boot
+- **arm64/isel/** The A64 instruction selector over MIR (frames, operands, rvalues, statements,
+  terminators, calls, conventions, data, boot). The OS shows in `syscall` (call.xl), the boot
   code (data.xl), the C convention's stack arguments (conv.xl) and the Windows unwind data
   (winunwind.xl), all switched on `g.target.os`.
 - **arm32/encode/** The A32 (ARM state) encoders: index.xl integer, memory, branches, ldrex/strex;
@@ -162,9 +173,10 @@ codegen change.
 
 ## arm32 selector
 
-- Value model (simple, correct, not fast): every local in an fp-relative frame slot; an
-  expression leaves its value in r0 or r0:r1 (floats as bits), a memory value as its address in
-  r0; a binary operation keeps the left value with `push {r0, r1}`. r2, r3, r12, lr scratch;
+- Value model (simple, correct, not fast): every MIR local but a folded temporary in an
+  fp-relative frame slot; an operand or rvalue leaves its value in r0 or r0:r1 (floats as bits), a
+  memory value as its address in r0; a binary operation keeps the left value with `push {r0, r1}`.
+  See "try" below for the snapshot and the landing pad. r2, r3, r12, lr scratch;
   r4-r10 unused except around `svc` (r4-r7 saved there) and in `main`/udivmod64 (saved).
 - Frame: `push {r11, lr}; mov r11, sp; movw/movt ip, #frame; sub sp, sp, ip`, epilog
   `mov sp, r11; pop {r11, pc}`. Stack parameters at [fp + 8].
@@ -191,10 +203,17 @@ codegen change.
   same way (it may hold a local); x18 and x29 cannot be operands there. An operand passes one
   word (the low word of a 64-bit value; a 64-bit output gets a zero high word). The A32 subset is
   listed in the file header; anything else is reported as an error (test/e2e/inline_asm.xl).
-- **Gaps (E0714 or wrong):** T32 (Thumb-2) encoding: only A32 is emitted; `try` and landing pads
-  (the unwind table lists every function with no pad; the stdlib unwinder, std/runtime/unwind.xl,
-  has no arm32 branch either); GOT accesses for symbols of other shared objects; a register
-  allocator.
+- **try:** the snapshot (the `[usize; 32]` try local) holds 4-byte words: 0 the catch address
+  (gen.xl `labelAddrTo`: `movw`/`movt` of the pc-relative distance, patched in index.xl), 1 sp,
+  2 fp (r11), 3..9 r4-r10, then d8-d15 at bytes 40..103 (the callee-saved registers, AAPCS32
+  5.1.1 and 5.1.2.1). stmt.xl `genTry` writes it and calls unwind(1). The frame record is
+  [fp] = the caller's fp, [fp + 4] = the return address. A function with a pad gets one after its
+  cold blocks: `movw/movt ip, #frame; sub sp, r11, ip`, the pad's blocks, unwind(2), `udf`. The
+  unwind table holds a (function, pad) pair per function (pad 0 for none). The stdlib unwinder
+  has no arm32 branch yet (an xlang repository change; not here): test/e2e/try_panic.xl carries
+  its own, and runs on arm32 in Docker.
+- **Gaps (E0714 or wrong):** T32 (Thumb-2) encoding: only A32 is emitted; GOT accesses for
+  symbols of other shared objects; a register allocator.
 
 ## Entry and boot
 
@@ -307,7 +326,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   absolute `[disp32]` in 32-bit mode.
 - **Assembler** (x86/asm): `__builtin_asm` templates in Intel syntax, both modes. Not yet:
   ah..bh, shld/shrd, SSE and x87 mnemonics, symbols.
-- **Value model:** the arm32 model: every local in a frame-pointer slot; an expression in rax
+- **Value model:** the arm32 model: every MIR local but a folded temporary in a frame-pointer
+  slot; an operand or rvalue in rax
   (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686 returns a
   float result in st0 at the C boundary only). Frames keep `push rbp; mov rbp, rsp`. Calls keep the
   stack 16-byte aligned (x86-64 all OSes, i686 Linux); the pushed depth is tracked statically.

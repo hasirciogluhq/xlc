@@ -1,13 +1,12 @@
-// Call-like expressions of the native backend: direct, virtual, itable and indirect calls, the
-// `syscall` builtin, `new` and `T(args)` (the allocation and the `init` call), and the atomics.
-// `installCalls` hangs the generator on `Gen.callHook`, the seam expr.xl calls through (xlang has no
-// cyclic imports).
+// The `Call` and `Drop` terminators of the arm64 backend over MIR: direct, virtual, interface and
+// indirect calls, `syscall`, the builtins (`alloc`, atomics, fences, `asm`, the unwind table) and
+// the drop glue.
 //
-// A call is staged: every argument is evaluated, left to right, into a frame slot (an aggregate is
-// built in a fresh copy there, which is what "the callee owns its argument" means). Only then are the
-// live temporaries saved (they sit in registers the call clobbers), the argument registers loaded
-// from the slots, the stack arguments stored below `sp`, and the call made. The result is moved into
-// the destination register before the live temporaries come back. Conventions: conv.xl.
+// A call is staged: every argument operand is evaluated, left to right, into a frame slot (an
+// aggregate is copied into a fresh slot there, which is what "the callee owns its argument" means).
+// Only then are the live temporaries saved (they sit in registers the call clobbers), the argument
+// registers loaded from the slots, the stack arguments stored below `sp`, and the call made. The
+// result is stored at the call's destination. Conventions: conv.xl.
 //
 // `syscall` per OS (codegen.md, "System calls"):
 // - macOS: the number in x16, the arguments in x0..x5, `svc #0x80`; the kernel reports an error
@@ -22,42 +21,49 @@
 // Atomics use the LSE instructions of ARMv8.1 (arm64/atomic.xl); every one is sequentially
 // consistent, a weaker `MemoryOrder` is not distinguished.
 // @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
-from "std" import Vec
-from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, view, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL,
-    E_CALL_ITABLE, E_SYSCALL, E_NEW, E_CONSTRUCT, E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_ATOMIC_CAS,
-    E_ATOMIC_ADD, E_FENCE, E_ASM, E_CAST, E_INT_CONST
-from "../encode" import X0, X8, X16, SP, XZR, CC, movReg64, add64Imm, sub64Imm, sub64Reg, cbz64, bCond, blr, svc
+from "std" import Vec, String
+from "../../../hir/abi" import view
+from "../../../mir/model" import Terminator, Operand, Place as MPlace, CL_DIRECT, CL_INDIRECT,
+    CL_VIRTUAL, CL_INTERFACE, CL_SYSCALL, CL_BUILTIN, BI_ALLOC, BI_ATOMIC_LOAD, BI_ATOMIC_STORE,
+    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, BI_UNWIND_PADS,
+    BI_UNWIND_PAD_COUNT
+from "../encode" import X0, X8, X16, SP, XZR, CC, movReg64, add64Imm, sub64Imm, sub64Reg, bCond, blr,
+    svc, ldr64Imm
 from "../encode/float" import fmovReg
 from "../encode/atomic" import ldar, stlr, swpal, ldaddal, casal, dmbIsh
 from "asm" import genAsm
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, AC_HFA, ArgLoc, Conv, classify, hfaCount, hfaMember, resultClass, word,
     bytesScalar
 from "emit" import movConst, addOff, loadTyped, storeTyped, loadFloat, storeFloat, normalizeReg
-from "expr" import genScalar, genFloat, genInto, genPlace, storeAny, storeVptr
+from "expr" import genOperandI, genOperandF, genPlace, storeOperand, operandPlace, operandConst, sizeOfType
 from "gen" import Gen, Place
-from "../../common/layout" import K_VOID, K_NEVER, K_INT, K_FLOAT
-from "mem" import zeroMem, copyMem
+from "../../common/layout" import K_INT, K_FLOAT
+from "../../common/mirinfo" import operandType, placeType
+from "mem" import copyMem
+from "regs" import LK_MEM
 from "../../common/types" import Scalar, KIND_BOOL, scalarOf
 
-/// One argument of a call: an expression, or (`e` nil) a word already staged at frame slot `slot`.
+/// How a call reaches its callee.
+const VIA_SYMBOL: u32 = 0    ///< `callee` = the function index
+const VIA_VTABLE: u32 = 1    ///< `vindex` = the vtable slot; the first argument is `self`
+const VIA_ITABLE: u32 = 2    ///< `extra` = the slot of the itable address; the first argument is the data word
+const VIA_POINTER: u32 = 3   ///< `extra` = the slot of the function address
+
+/// One argument of a call: an operand, or (`o` nil) a word already staged at frame slot `slot`.
 struct ArgSrc {
-    e: *XlcHirExpr
+    o: *Operand
     slot: u32
 }
 
-fn node(g: *Gen, i: i32) -> *XlcHirExpr {
-    return &g.m.exprs[i as usize]
+/// Where a call's result goes: nowhere, a MIR place, or an integer register.
+struct ResultDest {
+    hasPlace: bool
+    place: *MPlace
+    reg: u32  ///< 255 = none
 }
 
-fn arg(g: *Gen, e: *XlcHirExpr, i: usize) -> *XlcHirExpr {
-    return &g.m.exprs[g.m.refs[e.argFirst as usize + i] as usize]
-}
-
-/// The arguments of `e` as call sources.
-fn argsOf(g: *Gen, e: *XlcHirExpr, srcs: *Vec<ArgSrc>) {
-    for i in 0..e.argCount as usize {
-        srcs.push(ArgSrc { e: arg(g, e, i), slot: 0 })
-    }
+fn noResult() -> ResultDest {
+    return ResultDest { hasPlace: false, place: nil, reg: 255 }
 }
 
 /// Stores integer register `r` in a fresh frame slot and returns the slot.
@@ -67,22 +73,52 @@ fn stageWord(g: *Gen, r: u32) -> u32 {
     return slot
 }
 
-/// The whole call sequence. `kind` is E_CALL (`callee` = the function index), E_CALL_VIRTUAL
-/// (`vindex` = the vtable slot, the first source is `self`), E_CALL_ITABLE (`extra` = the slot that
-/// holds the itable address, the first source is the data word) or E_CALL_INDIRECT (`extra` = the slot
-/// of the function address). An integer or pointer result lands in `d`, a float in `f`, an aggregate
-/// at `p`.
-fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, srcs: *Vec<ArgSrc>,
-          extra: u32, d: u32, f: u32, p: *Place) {
+/// The arguments of `t` as call sources.
+fn argsOf(t: *Terminator, srcs: *Vec<ArgSrc>) {
+    for i in 0..t.args.length() {
+        srcs.push(ArgSrc { o: t.args.get(i), slot: 0 })
+    }
+}
+
+/// Stores pool register `r` (a scalar of type `ty`, allocated by the caller) at the destination
+/// `dest` and frees it.
+fn storeResultI(g: *Gen, dest: *MPlace, ty: str, r: u32) {
+    if dest.isLocal() && *g.fr.kind.get(dest.localId as usize) != LK_MEM {
+        g.storeLocalI(r, dest.localId)
+    } else {
+        local a: u32 = g.allocI()
+        local p: Place = genPlace(g, dest, a)
+        storeTyped(&g.code, r, p.reg, p.off, scalarOf(g.m, ty))
+        g.freeI(a)
+    }
+    g.freeI(r)
+}
+
+/// The same for vector pool register `f`.
+fn storeResultF(g: *Gen, dest: *MPlace, ty: str, f: u32) {
+    if dest.isLocal() && *g.fr.kind.get(dest.localId as usize) != LK_MEM {
+        g.storeLocalF(f, dest.localId)
+    } else {
+        local a: u32 = g.allocI()
+        local p: Place = genPlace(g, dest, a)
+        storeFloat(&g.code, f, p.reg, p.off, scalarOf(g.m, ty).bits == 64)
+        g.freeI(a)
+    }
+    g.freeF(f)
+}
+
+/// The whole call sequence; see `VIA_` for `via`. The result of type `retTy` goes to `rd`.
+fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, srcs: *Vec<ArgSrc>,
+          extra: u32, rd: ResultDest) {
     local savedTop: u32 = g.tempTop
     local slots = Vec<u32>()
     local locs = Vec<ArgLoc>()
     local conv = Conv { nx: 0, nd: 0, ns: 0 }
     for i in 0..srcs.length() {
         local s: *ArgSrc = srcs.get(i)
-        local ty: str = s.e == nil ? "*u8" : view(s.e.typeName)
+        local ty: str = s.o == nil ? "*u8" : operandType(g.body, s.o)
         locs.push(classify(g, ty, cabi, &conv))
-        if s.e == nil {
+        if s.o == nil {
             slots.push(s.slot)
             continue
         }
@@ -93,17 +129,17 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
             local align: u64 = 1
             g.lay.sizeAlign(ty, &size, &align)
             slot = g.tempSlot(size, align)
-            genInto(g, s.e, Place { reg: SP, off: slot as i64 })
+            storeOperand(g, s.o, ty, Place { reg: SP, off: slot as i64 })
         } else if k == K_FLOAT {
             slot = g.tempSlot(8, 8)
             local r: u32 = g.allocF()
-            genFloat(g, s.e, r)
+            genOperandF(g, s.o, r)
             storeFloat(&g.code, r, SP, slot as i64, scalarOf(g.m, ty).bits == 64)
             g.freeF(r)
         } else {
             slot = g.tempSlot(8, 8)
             local r: u32 = g.allocI()
-            genScalar(g, s.e, r)
+            genOperandI(g, s.o, r)
             storeTyped(&g.code, r, SP, slot as i64, word())
             g.freeI(r)
         }
@@ -112,14 +148,17 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
     local rk: u32 = g.lay.kind(retTy)
     local rmem: bool = g.lay.isMem(retTy)
     local rc: u32 = rmem ? resultClass(g, retTy, cabi) : 0
-    g.spillLive()
     if rmem && rc == 2 {
-        if p == nil {
+        if !rd.hasPlace {
             g.fail("an aggregate result with no destination")
             return
         }
+        local a: u32 = g.allocI()
+        local p: Place = genPlace(g, rd.place, a)
         addOff(&g.code, X8, p.reg, p.off)
+        g.freeI(a)
     }
+    g.spillLive()
     // Stack arguments sit below the body's `sp` for the duration of the call; every slot offset
     // below is shifted by the bump. A landing pad restores its own `sp` from `x29` (func.xl).
     local bump: u32 = (conv.ns + 15) & ~15
@@ -172,14 +211,14 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
             storeTyped(&g.code, X16, SP, l.stack as i64, bytesScalar(l.size))
         }
     }
-    if kind == E_CALL {
+    if via == VIA_SYMBOL {
         g.callSym(g.syms.id(g.fnSymbol(callee as u32)))
-    } else if kind == E_CALL_VIRTUAL {
+    } else if via == VIA_VTABLE {
         // `self` is the first integer argument, x0: its first word is the vtable.
         loadTyped(&g.code, X16, X0, 0, word())
         loadTyped(&g.code, X16, X16, (vindex * 8) as i64, word())
         blr(&g.code, X16)
-    } else if kind == E_CALL_ITABLE {
+    } else if via == VIA_ITABLE {
         loadTyped(&g.code, X16, SP, (extra + bump) as i64, word())
         loadTyped(&g.code, X16, X16, (vindex * 8) as i64, word())
         blr(&g.code, X16)
@@ -211,37 +250,68 @@ fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, cabi: bool, 
     }
     local skipI: u32 = 255
     local skipF: u32 = 255
-    if rk == K_INT {
-        skipI = d
+    local ri: u32 = 255
+    local rf: u32 = 255
+    if rk == K_INT && rd.hasPlace {
+        ri = g.allocI()
+        skipI = ri
         if cabi {
-            normalizeReg(&g.code, d, X0, scalarOf(g.m, retTy))
-        } else if d != X0 {
-            movReg64(&g.code, d, X0)
+            normalizeReg(&g.code, ri, X0, scalarOf(g.m, retTy))
+        } else if ri != X0 {
+            movReg64(&g.code, ri, X0)
         }
-    } else if rk == K_FLOAT {
-        skipF = f
-        fmovReg(&g.code, scalarOf(g.m, retTy).bits == 64, f, 0)
+    } else if rk == K_FLOAT && rd.hasPlace {
+        rf = g.allocF()
+        skipF = rf
+        fmovReg(&g.code, scalarOf(g.m, retTy).bits == 64, rf, 0)
     }
     g.reloadLive(skipI, skipF)
-    if small != 0 && p != nil {
-        copyMem(g, *p, Place { reg: SP, off: small as i64 }, size)
+    if rd.hasPlace {
+        if ri != 255 {
+            storeResultI(g, rd.place, retTy, ri)
+        } else if rf != 255 {
+            storeResultF(g, rd.place, retTy, rf)
+        } else if small != 0 {
+            local a: u32 = g.allocI()
+            local p: Place = genPlace(g, rd.place, a)
+            copyMem(g, p, Place { reg: SP, off: small as i64 }, size)
+            g.freeI(a)
+        }
     }
     g.tempTop = savedTop
 }
 
-/// The value of the integer literal `e` (through casts), or -1 when it is not one.
-fn literalValue(g: *Gen, e: *XlcHirExpr) -> i64 {
-    local x = e
-    while x.kind == E_CAST {
-        x = node(g, x.lhs)
+/// The function a direct call or a role names; -1 (reported) when there is none.
+fn functionIndex(g: *Gen, name: str, what: str) -> i32 {
+    local idx: i32 = g.findFunction(name)
+    if idx < 0 {
+        g.fail(what)
     }
-    if x.kind != E_INT_CONST { return -1 }
-    return x.intValue as i64
+    return idx
 }
 
-/// `d = syscall(number, args...)`.
-fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
-    local n: usize = e.argCount as usize
+/// Whether function `idx` follows the C convention.
+fn isCabi(g: *Gen, idx: i32) -> bool {
+    local cf = &g.m.functions[idx as usize]
+    return cf.exportC != 0 || cf.declared != 0
+}
+
+/// The destination of call `t`.
+fn destOf(t: *Terminator) -> ResultDest {
+    if !t.hasDestination {
+        return noResult()
+    }
+    return ResultDest { hasPlace: true, place: &t.destination, reg: 255 }
+}
+
+/// The type of the call's result: its destination's, `void` without one.
+fn resultType(g: *Gen, t: *Terminator) -> str {
+    return t.hasDestination ? placeType(g.body, &t.destination) : "void"
+}
+
+/// `syscall(number, args...)`; the result goes to the destination.
+fn genSyscall(g: *Gen, t: *Terminator) {
+    local n: usize = t.args.length()
     local windows = g.target.os.asStr() == "windows"
     if n < 1 || n > (windows ? 9 : 7) as usize {
         g.fail(windows ? "`syscall` on Windows takes a number and up to eight arguments" : "`syscall` takes a number and up to six arguments")
@@ -249,8 +319,8 @@ fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
     }
     // Windows: the number is the `svc` immediate, so it must be known here. The caller owns it
     // (the numbers change between Windows builds).
-    local number: i64 = windows ? literalValue(g, arg(g, e, 0)) : 0
-    if windows && (number < 0 || number > 0xffff) {
+    local number: u64 = 0
+    if windows && (!operandConst(g, t.args.get(0), &number) || number > 0xffff) {
         g.fail("`syscall` on Windows needs a constant number from 0 to 65535 (it is the `svc` immediate)")
         return
     }
@@ -258,7 +328,7 @@ fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
     local slots = Vec<u32>()
     for i in 0..n {
         local r: u32 = g.allocI()
-        genScalar(g, arg(g, e, i), r)
+        genOperandI(g, t.args.get(i), r)
         slots.push(stageWord(g, r))
         g.freeI(r)
     }
@@ -281,104 +351,49 @@ fn genSyscall(g: *Gen, e: *XlcHirExpr, d: u32) {
         loadTyped(&g.code, X8, SP, *slots.get(0) as i64, word())
         svc(&g.code, 0)
     }
-    if d != X0 {
-        movReg64(&g.code, d, X0)
-    }
-    g.reloadLive(d, 255)
-    g.tempTop = top
-}
-
-/// Runs the `init` function `name` on the object whose address is in register `obj`.
-fn callInit(g: *Gen, name: str, obj: u32, e: *XlcHirExpr) {
-    local idx: i32 = g.findFunction(name)
-    if idx < 0 {
-        g.fail("an unknown `init` function")
-        return
-    }
-    local top: u32 = g.tempTop
-    local srcs = Vec<ArgSrc>()
-    srcs.push(ArgSrc { e: nil, slot: stageWord(g, obj) })
-    argsOf(g, e, &srcs)
-    local cf = &g.m.functions[idx as usize]
-    doCall(g, E_CALL, idx, 0, "void", cf.exportC != 0 || cf.declared != 0, &srcs, 0, 0, 0, nil)
-    g.tempTop = top
-}
-
-/// `new T(...)`: the memory from the `alloc` role (or the placement address), then, unless it is
-/// nil, zeroed, the vptr stored, the `init` run and the field initializers written. The pointer is
-/// the result in `d`.
-fn genNew(g: *Gen, e: *XlcHirExpr, d: u32) {
-    local ty: str = view(e.targetName)
-    local size: u64 = 0
-    local align: u64 = 1
-    g.lay.sizeAlign(ty, &size, &align)
-    if e.lhs >= 0 {
-        genScalar(g, node(g, e.lhs), d)
+    local r: u32 = g.allocI()
+    movReg64(&g.code, r, X0)
+    g.reloadLive(r, 255)
+    if t.hasDestination {
+        storeResultI(g, &t.destination, resultType(g, t), r)
     } else {
-        local idx: i32 = g.findFunction(view(g.m.allocFunction))
-        if idx < 0 {
-            g.fail("`new` has no registered `alloc` function")
-            return
-        }
-        local top: u32 = g.tempTop
-        local srcs = Vec<ArgSrc>()
-        local t: u32 = g.allocI()
-        movConst(&g.code, t, size)
-        srcs.push(ArgSrc { e: nil, slot: stageWord(g, t) })
-        movConst(&g.code, t, align)
-        srcs.push(ArgSrc { e: nil, slot: stageWord(g, t) })
-        g.freeI(t)
-        local cf = &g.m.functions[idx as usize]
-        doCall(g, E_CALL, idx, 0, "*u8", cf.exportC != 0 || cf.declared != 0, &srcs, 0, d, 0, nil)
-        g.tempTop = top
+        g.freeI(r)
     }
-    local done: u32 = g.newLabel()
-    cbz64(&g.code, d, 0)
-    g.fixup(done)
-    zeroMem(g, Place { reg: d, off: 0 }, size)
-    storeVptr(g, ty, Place { reg: d, off: 0 })
-    if view(e.text).len > 0 {
-        callInit(g, view(e.text), d, e)
-    }
-    for i in 0..e.fieldCount as usize {
-        local fi: *XlcHirFieldInit = &g.m.fields[e.fieldFirst as usize + i]
-        if fi.value >= 0 {
-            storeAny(g, node(g, fi.value), Place { reg: d, off: g.lay.fieldOff(ty, fi.index) as i64 })
-        }
-    }
-    g.bind(done)
+    g.tempTop = top
 }
 
-/// The atomics. `d` receives a loaded or old value.
-fn genAtomic(g: *Gen, e: *XlcHirExpr, d: u32) {
-    local ptr: *XlcHirExpr = node(g, e.lhs)
-    local elem: str = g.lay.elemOf(view(ptr.typeName)).asStr()
-    local sc: Scalar = scalarOf(g.m, elem)
+/// The atomics. A loaded or old value goes to the destination.
+fn genAtomic(g: *Gen, t: *Terminator) {
+    local bi = t.callee.builtin
+    local ptr: *Operand = t.args.get(0)
+    local elem = g.lay.elemOf(operandType(g.body, ptr))
+    local sc: Scalar = scalarOf(g.m, elem.asStr())
     local bytes: u32 = sc.kind == KIND_BOOL ? 1 : sc.bits / 8
     local size: u32 = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3
     local a: u32 = g.allocI()
-    genScalar(g, ptr, a)
-    if e.kind == E_ATOMIC_LOAD {
+    genOperandI(g, ptr, a)
+    local d: u32 = g.allocI()
+    if bi == BI_ATOMIC_LOAD {
         ldar(&g.code, size, d, a)
         normalizeReg(&g.code, d, d, sc)
-    } else if e.kind == E_ATOMIC_STORE {
+    } else if bi == BI_ATOMIC_STORE {
         local v: u32 = g.allocI()
-        genScalar(g, node(g, e.rhs), v)
+        genOperandI(g, t.args.get(1), v)
         stlr(&g.code, size, v, a)
         g.freeI(v)
-    } else if e.kind == E_ATOMIC_CAS {
+    } else if bi == BI_ATOMIC_CAS {
         local expected: u32 = g.allocI()
-        genScalar(g, node(g, e.rhs), expected)
+        genOperandI(g, t.args.get(1), expected)
         local desired: u32 = g.allocI()
-        genScalar(g, arg(g, e, 0), desired)
+        genOperandI(g, t.args.get(2), desired)
         casal(&g.code, size, expected, desired, a)
         normalizeReg(&g.code, d, expected, sc)
         g.freeI(desired)
         g.freeI(expected)
     } else {
         local v: u32 = g.allocI()
-        genScalar(g, node(g, e.rhs), v)
-        if e.kind == E_ATOMIC_XCHG {
+        genOperandI(g, t.args.get(1), v)
+        if bi == BI_ATOMIC_XCHG {
             swpal(&g.code, size, v, d, a)
         } else {
             ldaddal(&g.code, size, v, d, a)
@@ -387,98 +402,139 @@ fn genAtomic(g: *Gen, e: *XlcHirExpr, d: u32) {
         g.freeI(v)
     }
     g.freeI(a)
+    if t.hasDestination && bi != BI_ATOMIC_STORE {
+        storeResultI(g, &t.destination, resultType(g, t), d)
+    } else {
+        g.freeI(d)
+    }
 }
 
-/// The generator of every call-like expression; see `CallHook`.
-fn genCallLike(g: *Gen, e: *XlcHirExpr, d: u32, f: u32, p: *Place) {
-    local k: i32 = e.kind
-    local retTy: str = view(e.typeName)
+/// `alloc<T>`: the memory from the `alloc` role, `size` and `align` of T.
+fn genAlloc(g: *Gen, t: *Terminator) {
+    local idx: i32 = functionIndex(g, view(g.m.allocFunction), "`new` has no registered `alloc` function")
+    if idx < 0 {
+        return
+    }
+    local ty: str = t.callee.typeName.asStr()
+    local size: u64 = 0
+    local align: u64 = 1
+    g.lay.sizeAlign(ty, &size, &align)
     local top: u32 = g.tempTop
     local srcs = Vec<ArgSrc>()
-    if k == E_CALL {
-        local idx: i32 = g.findFunction(view(e.text))
+    local r: u32 = g.allocI()
+    movConst(&g.code, r, size)
+    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
+    movConst(&g.code, r, align)
+    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
+    g.freeI(r)
+    doCall(g, VIA_SYMBOL, idx, 0, "*u8", isCabi(g, idx), &srcs, 0, destOf(t))
+    g.tempTop = top
+}
+
+/// The `Call` terminator `t`.
+export fn genCall(g: *Gen, t: *Terminator) {
+    local top: u32 = g.tempTop
+    local retTy: str = resultType(g, t)
+    local srcs = Vec<ArgSrc>()
+    local ck = t.callee.kind
+    if ck == CL_DIRECT {
+        local idx: i32 = functionIndex(g, t.callee.name.asStr(), "a call of an unknown function")
         if idx < 0 {
-            g.fail("a call of an unknown function")
             return
         }
-        local cf = &g.m.functions[idx as usize]
-        argsOf(g, e, &srcs)
-        doCall(g, E_CALL, idx, 0, retTy, cf.exportC != 0 || cf.declared != 0, &srcs, 0, d, f, p)
-    } else if k == E_CALL_VIRTUAL {
-        argsOf(g, e, &srcs)
-        doCall(g, E_CALL_VIRTUAL, -1, e.index, retTy, false, &srcs, 0, d, f, p)
-    } else if k == E_CALL_ITABLE {
+        argsOf(t, &srcs)
+        doCall(g, VIA_SYMBOL, idx, 0, retTy, isCabi(g, idx), &srcs, 0, destOf(t))
+    } else if ck == CL_VIRTUAL {
+        argsOf(t, &srcs)
+        doCall(g, VIA_VTABLE, -1, t.callee.index, retTy, false, &srcs, 0, destOf(t))
+    } else if ck == CL_INTERFACE {
         // The interface value `{ data, itable }` is read once, before the arguments.
         local table: u32 = g.tempSlot(8, 8)
         local data: u32 = g.tempSlot(8, 8)
         local a: u32 = g.allocI()
-        local pl: Place = genPlace(g, node(g, e.lhs), a)
-        local t: u32 = g.allocI()
-        loadTyped(&g.code, t, pl.reg, pl.off, word())
-        storeTyped(&g.code, t, SP, data as i64, word())
-        loadTyped(&g.code, t, pl.reg, pl.off + 8, word())
-        storeTyped(&g.code, t, SP, table as i64, word())
-        g.freeI(t)
-        g.freeI(a)
-        srcs.push(ArgSrc { e: nil, slot: data })
-        argsOf(g, e, &srcs)
-        doCall(g, E_CALL_ITABLE, -1, e.index, retTy, false, &srcs, table, d, f, p)
-    } else if k == E_CALL_INDIRECT {
+        local pl: Place = operandPlace(g, &t.callee.value, a)
         local r: u32 = g.allocI()
-        genScalar(g, node(g, e.lhs), r)
+        loadTyped(&g.code, r, pl.reg, pl.off, word())
+        storeTyped(&g.code, r, SP, data as i64, word())
+        loadTyped(&g.code, r, pl.reg, pl.off + 8, word())
+        storeTyped(&g.code, r, SP, table as i64, word())
+        g.freeI(r)
+        g.freeI(a)
+        srcs.push(ArgSrc { o: nil, slot: data })
+        argsOf(t, &srcs)
+        doCall(g, VIA_ITABLE, -1, t.callee.index, retTy, false, &srcs, table, destOf(t))
+    } else if ck == CL_INDIRECT {
+        local r: u32 = g.allocI()
+        genOperandI(g, &t.callee.value, r)
         local fnSlot: u32 = stageWord(g, r)
         g.freeI(r)
-        argsOf(g, e, &srcs)
-        doCall(g, E_CALL_INDIRECT, -1, 0, retTy, false, &srcs, fnSlot, d, f, p)
-    } else if k == E_SYSCALL {
-        genSyscall(g, e, d)
-    } else if k == E_NEW {
-        genNew(g, e, d)
-    } else if k == E_CONSTRUCT {
-        if view(e.text).len > 0 {
-            local a: u32 = g.allocI()
-            addOff(&g.code, a, p.reg, p.off)
-            callInit(g, view(e.text), a, e)
-            g.freeI(a)
-        }
-    } else if k == E_FENCE {
-        dmbIsh(&g.code)
-    } else if k == E_ASM {
-        genAsm(g, e)
+        argsOf(t, &srcs)
+        doCall(g, VIA_POINTER, -1, 0, retTy, false, &srcs, fnSlot, destOf(t))
+    } else if ck == CL_SYSCALL {
+        genSyscall(g, t)
     } else {
-        genAtomic(g, e, d)
+        local bi = t.callee.builtin
+        if bi == BI_ALLOC {
+            genAlloc(g, t)
+        } else if bi == BI_FENCE {
+            dmbIsh(&g.code)
+        } else if bi == BI_ASM {
+            genAsm(g, t)
+        } else if bi == BI_UNWIND_PADS || bi == BI_UNWIND_PAD_COUNT {
+            // `symAddr` is the whole address (adrp + add): the load takes no second low-12 part.
+            local r: u32 = g.allocI()
+            g.symAddr(r, g.syms.id(bi == BI_UNWIND_PADS ? "xl$unwindPads" : "xl$unwindPadCount"), false)
+            ldr64Imm(&g.code, r, r, 0)
+            if t.hasDestination {
+                storeResultI(g, &t.destination, retTy, r)
+            } else {
+                g.freeI(r)
+            }
+        } else {
+            genAtomic(g, t)
+        }
     }
+    g.tempTop = top
+}
+
+/// The `Drop` terminator: the glue function called with the address of the place.
+export fn genDrop(g: *Gen, t: *Terminator) {
+    local idx: i32 = functionIndex(g, t.glue.asStr(), "a drop of an unknown glue function")
+    if idx < 0 {
+        return
+    }
+    local top: u32 = g.tempTop
+    local r: u32 = g.allocI()
+    local p: Place = genPlace(g, &t.place, r)
+    addOff(&g.code, r, p.reg, p.off)
+    local srcs = Vec<ArgSrc>()
+    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
+    g.freeI(r)
+    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, 0, noResult())
     g.tempTop = top
 }
 
 /// Calls the `unwind` role: `unwind(op, &snap, &msg)` with the addresses of two locals (-1 = null).
 export fn callUnwind(g: *Gen, op: u32, snap: i32, msg: i32) {
-    local idx: i32 = g.findFunction(view(g.m.unwindFunction))
+    local idx: i32 = functionIndex(g, view(g.m.unwindFunction), "`try` has no registered `unwind` function")
     if idx < 0 {
-        g.fail("`try` has no registered `unwind` function")
         return
     }
     local top: u32 = g.tempTop
     local srcs = Vec<ArgSrc>()
-    local t: u32 = g.allocI()
-    movConst(&g.code, t, op as u64)
-    srcs.push(ArgSrc { e: nil, slot: stageWord(g, t) })
+    local r: u32 = g.allocI()
+    movConst(&g.code, r, op as u64)
+    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
     for k in 0..2 {
         local id: i32 = k == 0 ? snap : msg
         if id >= 0 {
-            g.localAddr(t, id as u32)
+            g.localAddr(r, id as u32)
         } else {
-            movConst(&g.code, t, 0)
+            movConst(&g.code, r, 0)
         }
-        srcs.push(ArgSrc { e: nil, slot: stageWord(g, t) })
+        srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
     }
-    g.freeI(t)
-    local cf = &g.m.functions[idx as usize]
-    doCall(g, E_CALL, idx, 0, "void", cf.exportC != 0 || cf.declared != 0, &srcs, 0, 0, 0, nil)
+    g.freeI(r)
+    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, 0, noResult())
     g.tempTop = top
-}
-
-/// Installs the call generator on `g`.
-export fn installCalls(g: *Gen) {
-    g.callHook = genCallLike
 }
