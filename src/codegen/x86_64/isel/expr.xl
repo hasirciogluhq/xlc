@@ -1,0 +1,744 @@
+// Expressions of the x86-64 selector (value model: gen.xl). `genExpr` leaves a value in rax (the
+// address in rax for a memory type), `genAddr` the address of a place in rax, `genCond` branches on
+// a condition without materializing it.
+//
+// Integer semantics: wrapping arithmetic at the type's width (every result is `norm`alized to its
+// canonical 64-bit form); `<<`/`>>` by the width or more give 0 (the sign fill for a signed `>>`); a
+// checked division by zero panics; a signed division by -1 negates instead of trapping (x86 #DE on
+// the minimum value, which the language defines as wrapping). Floats travel as bits in rax; each
+// operation moves them into xmm0/xmm1, computes, and moves the result back.
+from "std" import String, Vec, format
+from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, view, E_INT_CONST, E_FLOAT_CONST, E_BOOL_CONST,
+    E_STR_CONST, E_NIL, E_LOCAL_REF, E_GLOBAL_REF, E_FUNC_REF, E_EXTERNAL, E_UNARY, E_BINARY, E_SELECT, E_CAST,
+    E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL, E_SYSCALL, E_FIELD, E_INDEX, E_SLICE,
+    E_DEREF, E_ADDR_OF, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_NEW, E_TO_INTERFACE,
+    E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_ATOMIC_CAS, E_ATOMIC_ADD, E_FENCE, E_ASM, E_CONSTRUCT,
+    E_MOVE, E_MATERIALIZE, E_RAW_READ, E_UNWIND_PADS, E_UNWIND_PAD_COUNT
+from "../../common/layout" import K_STR, K_SLICE, K_ARRAY, K_INTERFACE
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
+from "../../x86/encode" import RAX, RCX, RDX, RSP, RBP, R10, R11, Mem, mem, memIdx, CC_E, CC_NE, CC_B, CC_BE, CC_A,
+    CC_AE, CC_L, CC_LE, CC_G, CC_GE, CC_S, CC_NS, CC_P, CC_NP, ALU_ADD, ALU_OR, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP,
+    SH_SHL, SH_SHR, SH_SAR, SSE_ADD, SSE_SUB, SSE_MUL, SSE_DIV, movRR, movRM, movMR, movRI, movMI, movzxRR, movsxRR,
+    movzxRM, movsxRM, lea, aluRR, aluRI, aluRM, testRR, setcc, negR, notR, imulRR, imulRRI, divR, idivR, signExtAx,
+    shiftCl, shiftI, cmov, movqToXmm, movqFromXmm, sseOp, ucomis, cvtsi2s, cvtts2si, cvts2s, jccRel, jmpRel
+from "gen" import Gen, RT_F2L, RT_F2UL, RT_STREQ
+from "../../common/syms" import Syms
+
+// Operator codes, decoded once from the spelling in the HIR.
+const OP_PLUS: u32 = 1
+const OP_MINUS: u32 = 2
+const OP_MUL: u32 = 3
+const OP_DIV: u32 = 4
+const OP_MOD: u32 = 5
+const OP_BAND: u32 = 6
+const OP_BOR: u32 = 7
+const OP_BXOR: u32 = 8
+const OP_SHL: u32 = 9
+const OP_SHR: u32 = 10
+const OP_EQ: u32 = 11
+const OP_NE: u32 = 12
+const OP_LT: u32 = 13
+const OP_LE: u32 = 14
+const OP_GT: u32 = 15
+const OP_GE: u32 = 16
+const OP_LAND: u32 = 17
+const OP_LOR: u32 = 18
+
+fn opCode(s: str) -> u32 {
+    if s.len == 0 { return 0 }
+    local c: u8 = s.ptr[0]
+    local c1: u8 = s.len > 1 ? s.ptr[1] : 0
+    if s.len == 1 {
+        return c == b'+' ? OP_PLUS : c == b'-' ? OP_MINUS : c == b'*' ? OP_MUL : c == b'/' ? OP_DIV
+             : c == b'%' ? OP_MOD : c == b'&' ? OP_BAND : c == b'|' ? OP_BOR : c == b'^' ? OP_BXOR
+             : c == b'<' ? OP_LT : c == b'>' ? OP_GT : 0
+    }
+    if c1 == b'=' {
+        return c == b'=' ? OP_EQ : c == b'!' ? OP_NE : c == b'<' ? OP_LE : c == b'>' ? OP_GE : 0
+    }
+    return c == b'<' && c1 == b'<' ? OP_SHL : c == b'>' && c1 == b'>' ? OP_SHR
+         : c == b'&' && c1 == b'&' ? OP_LAND : c == b'|' && c1 == b'|' ? OP_LOR : 0
+}
+
+fn isCompare(op: u32) -> bool {
+    return op >= OP_EQ && op <= OP_GE
+}
+
+export fn node(g: *Gen, i: i32) -> *XlcHirExpr {
+    return &g.m.exprs[i as usize]
+}
+
+export fn arg(g: *Gen, e: *XlcHirExpr, i: usize) -> *XlcHirExpr {
+    return &g.m.exprs[g.m.refs[e.argFirst as usize + i] as usize]
+}
+
+/// True for the kinds call.xl generates.
+fn isCallLike(k: i32) -> bool {
+    return k == E_CALL || k == E_CALL_INDIRECT || k == E_CALL_VIRTUAL || k == E_CALL_ITABLE || k == E_SYSCALL ||
+        k == E_NEW || k == E_CONSTRUCT || k == E_ATOMIC_LOAD || k == E_ATOMIC_STORE || k == E_ATOMIC_XCHG ||
+        k == E_ATOMIC_CAS || k == E_ATOMIC_ADD || k == E_FENCE || k == E_ASM
+}
+
+fn ty(e: *XlcHirExpr) -> str {
+    return view(e.typeName)
+}
+
+/// The value of an integer or float constant of scalar type `s`, as the canonical 64-bit pattern.
+export fn canon64(v: u64, s: Scalar) -> u64 {
+    if s.kind == KIND_BOOL { return v & 1 }
+    if s.bits >= 64 { return v }
+    local x: u64 = v & (((1 as u64) << (s.bits as u64)) - 1)
+    if s.kind == KIND_INT && s.signed && ((x >> ((s.bits - 1) as u64)) & 1) != 0 {
+        x = x | ~(((1 as u64) << (s.bits as u64)) - 1)
+    }
+    return x
+}
+
+/// rd = the 64-bit constant `v`.
+fn movImm(g: *Gen, rd: u32, v: u64) {
+    movRI(&g.code, 8, rd, v as i64)
+}
+
+/// Brings rax into the canonical form of `s`: a bool is 0 or 1, a narrower integer is sign- or
+/// zero-extended from its width.
+export fn norm(g: *Gen, s: Scalar) {
+    if s.kind == KIND_BOOL {
+        aluRI(&g.code, 4, ALU_AND, RAX, 1)
+    } else if s.kind == KIND_INT && s.bits < 64 {
+        if s.signed {
+            movsxRR(&g.code, 8, (s.bits / 8) as u32, RAX, RAX)
+        } else if s.bits == 32 {
+            movRR(&g.code, 4, RAX, RAX)
+        } else {
+            movzxRR(&g.code, 4, (s.bits / 8) as u32, RAX, RAX)
+        }
+    }
+}
+
+/// Saves rax on the machine stack while another value is computed.
+export fn save(g: *Gen) {
+    g.pushReg(RAX)
+}
+
+/// The left operand (already pushed) back into rax and the right one (in rax) into rcx.
+fn restoreRight(g: *Gen) {
+    movRR(&g.code, 8, RCX, RAX)
+    g.popReg(RAX)
+}
+
+/// Stores the zero (`v` false) or one byte of a drop flag local.
+fn setFlag(g: *Gen, id: u32, v: bool) {
+    movMI(&g.code, 1, mem(RBP, *g.slot.get(id as usize)), v ? 1 : 0)
+}
+
+// -------------------------------------------------------------------------------------------
+// Places
+
+/// rax = the address of the place (or value) `e`.
+export fn genAddr(g: *Gen, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    if k == E_LOCAL_REF {
+        g.localAddr(RAX, e.localId)
+    } else if k == E_GLOBAL_REF {
+        local gi: i32 = g.findGlobal(view(e.text))
+        if gi < 0 {
+            g.fail("a reference to an unknown global")
+            return
+        }
+        g.symAddr(RAX, g.syms.id(g.globSymbol(gi as u32)))
+    } else if k == E_FIELD {
+        local lhs = node(g, e.lhs)
+        local agg = String()
+        if e.throughPointer != 0 {
+            genExpr(g, lhs)
+            agg = g.lay.elemOf(ty(lhs))
+        } else {
+            genAddr(g, lhs)
+            agg = String(ty(lhs))
+        }
+        addConst(g, RAX, g.lay.fieldOff(agg.asStr(), e.index) as i64)
+    } else if k == E_INDEX {
+        indexAddr(g, e)
+    } else if k == E_DEREF || k == E_RAW_READ {
+        genExpr(g, node(g, e.lhs))
+    } else if k == E_MOVE {
+        genAddr(g, node(g, e.lhs))
+        if e.localId != 0 { setFlag(g, e.localId, false) }
+    } else if k == E_MATERIALIZE {
+        genExpr(g, e)
+        g.localAddr(RAX, e.localId)
+    } else if g.isMem(ty(e)) {
+        genExpr(g, e)
+    } else {
+        // A scalar rvalue used as a place: stored in a temporary.
+        genExpr(g, e)
+        local t: i32 = g.tempSlot(8, 8)
+        movMR(&g.code, 8, mem(RBP, t), RAX)
+        lea(&g.code, 8, RAX, mem(RBP, t))
+    }
+}
+
+/// rax += `d` (a signed displacement), no-op for 0.
+fn addConst(g: *Gen, r: u32, d: i64) {
+    if d != 0 { aluRI(&g.code, 8, ALU_ADD, r, d as i32) }
+}
+
+fn log2Exact(v: u64) -> i32 {
+    for k in 0..4 { if v == ((1 as u64) << (k as u64)) { return k as i32 } }
+    return -1
+}
+
+/// rax = rax + rcx * es (rcx is an index already).
+fn scaleAdd(g: *Gen, es: u64) {
+    local sh: i32 = log2Exact(es)
+    if sh >= 0 {
+        lea(&g.code, 8, RAX, memIdx(RAX, RCX, (1 << sh) as u32, 0))
+    } else {
+        imulRRI(&g.code, 8, RCX, RCX, es as i32)
+        aluRR(&g.code, 8, ALU_ADD, RAX, RCX)
+    }
+}
+
+/// rax = the address of `lhs[rhs]`: an array, a `str`/slice view or a pointer, bounds-checked when
+/// the access is checked (an unsigned compare also rejects a negative index).
+fn indexAddr(g: *Gen, e: *XlcHirExpr) {
+    local lhs = node(g, e.lhs)
+    local lk: u32 = g.lay.kind(ty(lhs))
+    local elem: String = g.lay.elemOf(ty(lhs))
+    local es: u64 = lk == K_STR ? 1 : g.sizeOf(elem.asStr())
+    local viewLike = lk == K_STR || lk == K_SLICE
+    if lk == K_ARRAY || viewLike { genAddr(g, lhs) } else { genExpr(g, lhs) }
+    save(g)
+    genExpr(g, node(g, e.rhs))
+    restoreRight(g)
+    if viewLike {
+        if e.checked != 0 {
+            aluRM(&g.code, 8, ALU_CMP, RCX, mem(RAX, 8))
+            g.branch(CC_AE, g.coldPanic(lk == K_STR ? "str index out of bounds" : "slice index out of bounds"))
+        }
+        movRM(&g.code, 8, RAX, mem(RAX, 0))
+    } else if lk == K_ARRAY && e.checked != 0 {
+        movImm(g, RDX, g.lay.arrayLen(ty(lhs)))
+        aluRR(&g.code, 8, ALU_CMP, RCX, RDX)
+        g.branch(CC_AE, g.coldPanic("array index out of bounds"))
+    }
+    scaleAdd(g, es)
+}
+
+// -------------------------------------------------------------------------------------------
+// Values
+
+/// rax = the value of `e` (the address of a memory value).
+export fn genExpr(g: *Gen, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    local t: str = ty(e)
+    if k == E_INT_CONST || k == E_BOOL_CONST || k == E_NIL {
+        local s: Scalar = g.scalar(t)
+        if s.kind == KIND_FLOAT {
+            movImm(g, RAX, floatBits((e.intValue as i64) as f64, s.bits == 64))
+        } else {
+            local v: u64 = k == E_BOOL_CONST ? e.boolValue as u64 : k == E_NIL ? 0 : canon64(e.intValue, s)
+            movImm(g, RAX, v)
+        }
+    } else if k == E_FLOAT_CONST {
+        local s: Scalar = g.scalar(t)
+        movImm(g, RAX, floatBits(e.floatValue, s.bits == 64))
+    } else if k == E_STR_CONST {
+        g.symAddr(RAX, g.literal(view(e.text)))
+        if t == "str" {
+            local at: i32 = g.tempSlot(16, 8)
+            movMR(&g.code, 8, mem(RBP, at), RAX)
+            movImm(g, RCX, view(e.text).len as u64)
+            movMR(&g.code, 8, mem(RBP, at + 8), RCX)
+            lea(&g.code, 8, RAX, mem(RBP, at))
+        }
+    } else if k == E_LOCAL_REF && !*g.byRef.get(e.localId as usize) {
+        g.loadValue(t, RBP, *g.slot.get(e.localId as usize))
+    } else if k == E_LOCAL_REF || k == E_GLOBAL_REF || k == E_FIELD || k == E_INDEX || k == E_DEREF || k == E_RAW_READ {
+        genAddr(g, e)
+        g.loadValue(t, RAX, 0)
+    } else if k == E_FUNC_REF {
+        local fi: i32 = g.findFunction(view(e.text))
+        if fi < 0 {
+            g.fail("a reference to an unknown function")
+            return
+        }
+        g.symAddr(RAX, g.syms.id(g.fnSymbol(fi as u32)))
+    } else if k == E_ADDR_OF {
+        genAddr(g, node(g, e.lhs))
+    } else if k == E_UNARY {
+        genUnary(g, e)
+    } else if k == E_BINARY {
+        genBinary(g, e)
+    } else if k == E_SELECT {
+        local elseL: u32 = g.newLabel()
+        local endL: u32 = g.newLabel()
+        genCond(g, node(g, e.lhs), elseL, false)
+        genExpr(g, node(g, e.rhs))
+        g.jump(endL)
+        g.bind(elseL)
+        genExpr(g, arg(g, e, 0))
+        g.bind(endL)
+    } else if k == E_CAST {
+        genCast(g, e)
+    } else if k == E_STRUCT_LIT || k == E_TUPLE_LIT || k == E_ARRAY_LIST || k == E_ARRAY_REPEAT ||
+            k == E_TO_INTERFACE || k == E_SLICE {
+        local at: i32 = g.tempSlot(g.sizeOf(t), g.alignOf(t))
+        buildInto(g, e, at)
+        lea(&g.code, 8, RAX, mem(RBP, at))
+    } else if k == E_MOVE {
+        genExpr(g, node(g, e.lhs))
+        if e.localId != 0 { setFlag(g, e.localId, false) }
+    } else if k == E_MATERIALIZE {
+        genExpr(g, node(g, e.lhs))
+        local off: i32 = *g.slot.get(e.localId as usize)
+        g.storeValue(t, RBP, off)
+        setFlag(g, e.index, true)
+        g.loadValue(t, RBP, off)
+    } else if k == E_UNWIND_PADS || k == E_UNWIND_PAD_COUNT {
+        local id: u32 = g.syms.id(k == E_UNWIND_PADS ? "xl$unwindPads" : "xl$unwindPadCount")
+        g.symAddr(RAX, id)
+        movRM(&g.code, 8, RAX, mem(RAX, 0))
+    } else if isCallLike(k) {
+        g.callHook(g, e)
+    } else {
+        g.fail(format("expression kind {} is not supported on x86_64 yet", k).asStr())
+    }
+}
+
+fn floatBits(v: f64, dbl: bool) -> u64 {
+    if dbl {
+        local x: f64 = v
+        return *(&x as *u64)
+    }
+    local y: f32 = v as f32
+    return *(&y as *u32) as u64
+}
+
+/// Writes the aggregate literal `e` (struct, tuple, array, interface value, slice) into the frame
+/// slot at rbp offset `at`.
+export fn buildInto(g: *Gen, e: *XlcHirExpr, at: i32) {
+    local k: i32 = e.kind
+    local t: str = ty(e)
+    if k == E_STRUCT_LIT {
+        lea(&g.code, 8, RDX, mem(RBP, at))
+        g.zero(RDX, g.sizeOf(t))
+        storeVptr(g, t, RBP, at)
+        for i in 0..e.fieldCount as usize {
+            local f: *XlcHirFieldInit = &g.m.fields[e.fieldFirst as usize + i]
+            if f.value >= 0 {
+                local v = node(g, f.value)
+                genExpr(g, v)
+                g.storeValue(ty(v), RBP, at + g.lay.fieldOff(t, f.index) as i32)
+            }
+        }
+    } else if k == E_TUPLE_LIT {
+        for i in 0..e.argCount as usize {
+            local v = arg(g, e, i)
+            genExpr(g, v)
+            g.storeValue(ty(v), RBP, at + g.lay.fieldOff(t, i as u32) as i32)
+        }
+    } else if k == E_ARRAY_LIST || k == E_ARRAY_REPEAT {
+        local elem: String = g.lay.elemOf(t)
+        local es: u64 = g.sizeOf(elem.asStr())
+        local n: usize = k == E_ARRAY_LIST ? e.argCount as usize : e.intValue as usize
+        if k == E_ARRAY_REPEAT && n > 16 {
+            // A long repeat: compute the element once into the first slot, then copy it forward.
+            genExpr(g, node(g, e.lhs))
+            g.storeValue(elem.asStr(), RBP, at)
+            for i in 1..n {
+                lea(&g.code, 8, RAX, mem(RBP, at))
+                lea(&g.code, 8, RDX, mem(RBP, at + (es * i as u64) as i32))
+                g.copy(RDX, RAX, es)
+            }
+            return
+        }
+        for i in 0..n {
+            local v = k == E_ARRAY_LIST ? arg(g, e, i) : node(g, e.lhs)
+            genExpr(g, v)
+            g.storeValue(elem.asStr(), RBP, at + (es * i as u64) as i32)
+        }
+    } else if k == E_TO_INTERFACE {
+        // `{ data, itable }`: the object pointer, then the table of the implementation.
+        genExpr(g, node(g, e.lhs))
+        movMR(&g.code, 8, mem(RBP, at), RAX)
+        g.symAddr(RAX, g.syms.id(format("itable.{}|{}", view(e.text), t).asStr()))
+        movMR(&g.code, 8, mem(RBP, at + 8), RAX)
+    } else if k == E_SLICE {
+        genSlice(g, e, at)
+    }
+}
+
+/// Stores the vtable pointer of class `name` at [base + at] (`base` is not rax).
+export fn storeVptr(g: *Gen, name: str, base: u32, at: i32) {
+    local l = g.lay.of(name)
+    if l == nil || !l.hasVptr { return }
+    g.symAddr(RAX, g.syms.id(format("vtable.{}", name).asStr()))
+    local a = g.lay.aggregate(name)
+    // An `@repr(c)` class has the Itanium two leading words (offset-to-top, typeinfo) before the
+    // functions; its vptr points past them.
+    if a != nil && a.reprC != 0 { addConst(g, RAX, 16) }
+    movMR(&g.code, 8, mem(base, at), RAX)
+}
+
+/// rax = 0 when the signed value in rax is negative (a bound below 0 is an empty start).
+fn clampNonNeg(g: *Gen) {
+    local skip: u32 = g.newLabel()
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(CC_NS, skip)
+    aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    g.bind(skip)
+}
+
+/// `lhs[lo..hi]` into the slot at `at`: `{ data + lo * step, hi - lo }`, a bound below 0 clamped to
+/// 0; checked: panics when `lo > hi` or `hi > len`.
+fn genSlice(g: *Gen, e: *XlcHirExpr, at: i32) {
+    local lhs = node(g, e.lhs)
+    local lk: u32 = g.lay.kind(ty(lhs))
+    local step: u64 = lk == K_STR ? 1 : g.sizeOf(g.lay.elemOf(ty(lhs)).asStr())
+    genAddr(g, lhs)
+    if lk == K_STR || lk == K_SLICE {
+        movRM(&g.code, 8, RCX, mem(RAX, 8))
+        movRM(&g.code, 8, RAX, mem(RAX, 0))
+    } else {
+        movImm(g, RCX, g.lay.arrayLen(ty(lhs)))
+    }
+    movMR(&g.code, 8, mem(RBP, at), RAX)
+    movMR(&g.code, 8, mem(RBP, at + 8), RCX)
+    // lo, clamped at 0; it waits in the machine stack while hi is computed.
+    if e.argCount == 0 {
+        aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    } else {
+        genExpr(g, arg(g, e, 0))
+        clampNonNeg(g)
+    }
+    save(g)
+    if e.rhs >= 0 {
+        genExpr(g, node(g, e.rhs))
+        clampNonNeg(g)
+    } else {
+        movRM(&g.code, 8, RAX, mem(RBP, at + 8))
+    }
+    g.popReg(RDX)                          // rdx = lo, rax = hi
+    if e.checked != 0 {
+        aluRR(&g.code, 8, ALU_CMP, RDX, RAX)
+        g.branch(CC_A, g.coldPanic("slice start past its end"))
+        movRM(&g.code, 8, RCX, mem(RBP, at + 8))
+        aluRR(&g.code, 8, ALU_CMP, RAX, RCX)
+        g.branch(CC_A, g.coldPanic("slice end past the length"))
+    }
+    aluRR(&g.code, 8, ALU_SUB, RAX, RDX)   // rax = hi - lo
+    movMR(&g.code, 8, mem(RBP, at + 8), RAX)
+    movRM(&g.code, 8, RCX, mem(RBP, at))
+    if step != 1 { imulRRI(&g.code, 8, RDX, RDX, step as i32) }
+    aluRR(&g.code, 8, ALU_ADD, RCX, RDX)
+    movMR(&g.code, 8, mem(RBP, at), RCX)
+}
+
+fn genUnary(g: *Gen, e: *XlcHirExpr) {
+    local s: Scalar = g.scalar(ty(e))
+    local c: u8 = view(e.unaryOp).ptr[0]
+    genExpr(g, node(g, e.lhs))
+    if c == b'-' {
+        if s.kind == KIND_FLOAT {
+            // Flip the sign bit.
+            if s.bits == 64 {
+                movImm(g, RCX, 0x8000000000000000)
+                aluRR(&g.code, 8, ALU_XOR, RAX, RCX)
+            } else {
+                movImm(g, RCX, 0x80000000)
+                aluRR(&g.code, 4, ALU_XOR, RAX, RCX)
+            }
+        } else {
+            negR(&g.code, 8, RAX)
+            norm(g, s)
+        }
+    } else {
+        // Bitwise NOT for `~`; on a bool the normalization keeps bit 0: the logical NOT.
+        notR(&g.code, 8, RAX)
+        norm(g, s)
+    }
+}
+
+/// Evaluates both operands of `e`: the left into rax, the right into rcx.
+fn operands(g: *Gen, e: *XlcHirExpr) {
+    genExpr(g, node(g, e.lhs))
+    save(g)
+    genExpr(g, node(g, e.rhs))
+    restoreRight(g)
+}
+
+/// Compares rax with rcx (integer or pointer operands of type `t`) and returns the condition code
+/// under which `op` holds. Floats are compared by `floatCompare`.
+fn compare(g: *Gen, t: str, op: u32) -> u32 {
+    local s: Scalar = g.scalar(t)
+    local signed = s.kind == KIND_INT && s.signed
+    aluRR(&g.code, 8, ALU_CMP, RAX, RCX)
+    if op == OP_EQ { return CC_E }
+    if op == OP_NE { return CC_NE }
+    if signed { return op == OP_LT ? CC_L : op == OP_LE ? CC_LE : op == OP_GT ? CC_G : CC_GE }
+    return op == OP_LT ? CC_B : op == OP_LE ? CC_BE : op == OP_GT ? CC_A : CC_AE
+}
+
+/// rax = 1 when `op` holds for the floats in rax and rcx (bits of f32 or f64), else 0. An
+/// unordered compare is false for every operator but `!=`.
+fn floatCompare(g: *Gen, dbl: bool, op: u32) {
+    movqToXmm(&g.code, dbl ? 8 : 4, 0, RAX)
+    movqToXmm(&g.code, dbl ? 8 : 4, 1, RCX)
+    if op == OP_EQ {
+        ucomis(&g.code, dbl, 0, 1)
+        setcc(&g.code, CC_E, RAX)
+        setcc(&g.code, CC_NP, RCX)
+        aluRR(&g.code, 1, ALU_AND, RAX, RCX)
+    } else if op == OP_NE {
+        ucomis(&g.code, dbl, 0, 1)
+        setcc(&g.code, CC_NE, RAX)
+        setcc(&g.code, CC_P, RCX)
+        aluRR(&g.code, 1, ALU_OR, RAX, RCX)
+    } else if op == OP_LT || op == OP_LE {
+        ucomis(&g.code, dbl, 1, 0)           // b > a, b >= a: false when unordered (CF set)
+        setcc(&g.code, op == OP_LT ? CC_A : CC_AE, RAX)
+    } else {
+        ucomis(&g.code, dbl, 0, 1)
+        setcc(&g.code, op == OP_GT ? CC_A : CC_AE, RAX)
+    }
+    movzxRR(&g.code, 4, 1, RAX, RAX)
+}
+
+/// Branches to `label` when the truth of `e` equals `jumpIf`.
+export fn genCond(g: *Gen, e: *XlcHirExpr, label: u32, jumpIf: bool) {
+    if e.kind == E_UNARY && view(e.unaryOp).ptr[0] == b'!' {
+        genCond(g, node(g, e.lhs), label, !jumpIf)
+        return
+    }
+    if e.kind == E_BOOL_CONST {
+        if (e.boolValue != 0) == jumpIf { g.jump(label) }
+        return
+    }
+    if e.kind == E_BINARY {
+        local op: u32 = opCode(view(e.binaryOp))
+        if op == OP_LAND || op == OP_LOR {
+            // `a && b` jumps on false as soon as a is false; `a || b` on true as soon as a is true.
+            local shortOn: bool = op == OP_LOR
+            if jumpIf == shortOn {
+                genCond(g, node(g, e.lhs), label, jumpIf)
+                genCond(g, node(g, e.rhs), label, jumpIf)
+            } else {
+                local skip: u32 = g.newLabel()
+                genCond(g, node(g, e.lhs), skip, shortOn)
+                genCond(g, node(g, e.rhs), label, jumpIf)
+                g.bind(skip)
+            }
+            return
+        }
+        local lt: str = ty(node(g, e.lhs))
+        if isCompare(op) && g.lay.kind(lt) != K_STR && g.scalar(lt).kind != KIND_FLOAT {
+            operands(g, e)
+            local cc: u32 = compare(g, lt, op)
+            g.branch(jumpIf ? cc : cc ^ 1, label)
+            return
+        }
+    }
+    genExpr(g, e)
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(jumpIf ? CC_NE : CC_E, label)
+}
+
+/// rax = 1 when `cc` holds, else 0.
+fn setBool(g: *Gen, cc: u32) {
+    setcc(&g.code, cc, RAX)
+    movzxRR(&g.code, 4, 1, RAX, RAX)
+}
+
+fn genBinary(g: *Gen, e: *XlcHirExpr) {
+    local op: u32 = opCode(view(e.binaryOp))
+    local lhs = node(g, e.lhs)
+    local lt: str = ty(lhs)
+    if op == OP_LAND || op == OP_LOR {
+        local f: u32 = g.newLabel()
+        local end: u32 = g.newLabel()
+        genCond(g, e, f, false)
+        movImm(g, RAX, 1)
+        g.jump(end)
+        g.bind(f)
+        movImm(g, RAX, 0)
+        g.bind(end)
+        return
+    }
+    if isCompare(op) && g.lay.kind(lt) == K_STR {
+        // `str == str`: the runtime compares the lengths, then the bytes.
+        genAddr(g, lhs)
+        save(g)
+        genAddr(g, node(g, e.rhs))
+        restoreRight(g)
+        g.callRt(RT_STREQ)
+        if op == OP_NE { aluRI(&g.code, 4, ALU_XOR, RAX, 1) }
+        return
+    }
+    operands(g, e)
+    local ls: Scalar = g.scalar(lt)
+    if isCompare(op) {
+        if ls.kind == KIND_FLOAT {
+            floatCompare(g, ls.bits == 64, op)
+        } else {
+            setBool(g, compare(g, lt, op))
+        }
+        return
+    }
+    local s: Scalar = g.scalar(ty(e))
+    if s.kind == KIND_FLOAT {
+        local dbl = s.bits == 64
+        local o: u32 = op == OP_PLUS ? SSE_ADD : op == OP_MINUS ? SSE_SUB : op == OP_MUL ? SSE_MUL : SSE_DIV
+        if op != OP_PLUS && op != OP_MINUS && op != OP_MUL && op != OP_DIV {
+            g.fail("this float operator")
+            return
+        }
+        movqToXmm(&g.code, dbl ? 8 : 4, 0, RAX)
+        movqToXmm(&g.code, dbl ? 8 : 4, 1, RCX)
+        sseOp(&g.code, dbl, o, 0, 1)
+        movqFromXmm(&g.code, dbl ? 8 : 4, RAX, 0)
+        return
+    }
+    integerOp(g, e, op, s)
+}
+
+fn integerOp(g: *Gen, e: *XlcHirExpr, op: u32, s: Scalar) {
+    if op == OP_PLUS { aluRR(&g.code, 8, ALU_ADD, RAX, RCX) }
+    else if op == OP_MINUS { aluRR(&g.code, 8, ALU_SUB, RAX, RCX) }
+    else if op == OP_MUL { imulRR(&g.code, 8, RAX, RCX) }
+    else if op == OP_BAND { aluRR(&g.code, 8, ALU_AND, RAX, RCX) }
+    else if op == OP_BOR { aluRR(&g.code, 8, ALU_OR, RAX, RCX) }
+    else if op == OP_BXOR { aluRR(&g.code, 8, ALU_XOR, RAX, RCX) }
+    else if op == OP_SHL || op == OP_SHR {
+        // A count of 64 or more (unsigned compare: a negative count too) gives 0, or the sign fill
+        // for a signed `>>`; the narrow result is normalized below.
+        local ok: u32 = g.newLabel()
+        local done: u32 = g.newLabel()
+        aluRI(&g.code, 8, ALU_CMP, RCX, 64)
+        g.branch(CC_B, ok)
+        if op == OP_SHR && s.signed {
+            movImm(g, RCX, 63)
+        } else {
+            aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+            g.jump(done)
+        }
+        g.bind(ok)
+        local sh: u32 = op == OP_SHL ? SH_SHL : (s.signed ? SH_SAR : SH_SHR)
+        shiftCl(&g.code, 8, sh, RAX)
+        g.bind(done)
+    } else if op == OP_DIV || op == OP_MOD {
+        if e.checked != 0 {
+            testRR(&g.code, 8, RCX, RCX)
+            g.branch(CC_E, g.coldPanic("division by zero"))
+        }
+        // Signed: the quotient of the minimum by -1 wraps (negate), the remainder is 0; x86
+        // `idiv` would trap instead.
+        local normal: u32 = g.newLabel()
+        local done: u32 = g.newLabel()
+        if s.signed {
+            aluRI(&g.code, 8, ALU_CMP, RCX, -1)
+            g.branch(CC_NE, normal)
+            if op == OP_MOD {
+                aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+            } else {
+                negR(&g.code, 8, RAX)
+            }
+            g.jump(done)
+            g.bind(normal)
+            signExtAx(&g.code, 8)
+            idivR(&g.code, 8, RCX)
+        } else {
+            aluRR(&g.code, 4, ALU_XOR, RDX, RDX)
+            divR(&g.code, 8, RCX)
+        }
+        if op == OP_MOD { movRR(&g.code, 8, RAX, RDX) }
+        g.bind(done)
+    } else {
+        g.fail("this operator")
+    }
+    norm(g, s)
+}
+
+/// `lhs as T`.
+fn genCast(g: *Gen, e: *XlcHirExpr) {
+    local lhs = node(g, e.lhs)
+    local src: Scalar = g.scalar(ty(lhs))
+    local to: Scalar = g.scalar(ty(e))
+    genExpr(g, lhs)
+    if src.kind == KIND_OTHER || to.kind == KIND_OTHER {
+        return   // a memory value or an identity: the address passes through
+    }
+    if to.kind == KIND_BOOL {
+        if src.kind == KIND_FLOAT {
+            // Any bit but the sign: +0 and -0 are false.
+            shiftI(&g.code, 8, SH_SHL, RAX, 1)
+        }
+        testRR(&g.code, 8, RAX, RAX)
+        setBool(g, CC_NE)
+        return
+    }
+    if src.kind == KIND_FLOAT && to.kind == KIND_FLOAT {
+        if src.bits == to.bits { return }
+        movqToXmm(&g.code, src.bits == 64 ? 8 : 4, 0, RAX)
+        cvts2s(&g.code, to.bits == 64, 0, 0)
+        movqFromXmm(&g.code, to.bits == 64 ? 8 : 4, RAX, 0)
+        return
+    }
+    if src.kind == KIND_FLOAT {
+        floatToInt(g, src, to)
+        return
+    }
+    if to.kind == KIND_FLOAT {
+        local dbl = to.bits == 64
+        if src.bits == 64 && !(src.kind == KIND_INT && src.signed) && src.kind != KIND_OTHER {
+            // u64 above 2^63: halve (keeping the low bit for rounding), convert, double.
+            local big: u32 = g.newLabel()
+            local done: u32 = g.newLabel()
+            testRR(&g.code, 8, RAX, RAX)
+            g.branch(CC_S, big)
+            cvtsi2s(&g.code, dbl, 8, 0, RAX)
+            g.jump(done)
+            g.bind(big)
+            movRR(&g.code, 8, RCX, RAX)
+            shiftI(&g.code, 8, SH_SHR, RCX, 1)
+            aluRI(&g.code, 4, ALU_AND, RAX, 1)
+            aluRR(&g.code, 8, ALU_OR, RCX, RAX)
+            cvtsi2s(&g.code, dbl, 8, 0, RCX)
+            sseOp(&g.code, dbl, SSE_ADD, 0, 0)
+            g.bind(done)
+        } else {
+            // Canonical 64-bit: a signed conversion is exact for every narrower integer.
+            cvtsi2s(&g.code, dbl, 8, 0, RAX)
+        }
+        movqFromXmm(&g.code, dbl ? 8 : 4, RAX, 0)
+        return
+    }
+    // Integer to integer (pointers and bools are unsigned integers here): the canonical form of
+    // the target from the 64-bit pattern.
+    norm(g, to)
+}
+
+/// rax = the integer of type `to` (canonical) from the float of type `src` in rax. Saturating like
+/// arm64 `fcvtzs`/`fcvtzu`: NaN gives 0, out-of-range values give the nearest bound of the target.
+fn floatToInt(g: *Gen, src: Scalar, to: Scalar) {
+    if src.bits == 32 {
+        movqToXmm(&g.code, 4, 0, RAX)
+        cvts2s(&g.code, true, 0, 0)
+        movqFromXmm(&g.code, 8, RAX, 0)
+    }
+    if to.bits == 64 {
+        g.callRt(to.signed ? RT_F2L : RT_F2UL)
+        return
+    }
+    // A narrower target: the 64-bit signed conversion, then the bounds of the target.
+    g.callRt(RT_F2L)
+    local lo: i64 = to.signed ? -((1 as i64) << ((to.bits - 1) as i64)) : 0
+    local hi: i64 = to.signed ? ((1 as i64) << ((to.bits - 1) as i64)) - 1 : ((1 as i64) << (to.bits as i64)) - 1
+    movRI(&g.code, 8, RCX, lo)
+    movRI(&g.code, 8, RDX, hi)
+    aluRR(&g.code, 8, ALU_CMP, RAX, RCX)
+    cmov(&g.code, 8, CC_L, RAX, RCX)
+    aluRR(&g.code, 8, ALU_CMP, RAX, RDX)
+    cmov(&g.code, 8, CC_G, RAX, RDX)
+    norm(g, to)
+}

@@ -86,6 +86,10 @@ programs=(
   "f32_ops|0||1|"
   "init_hooks|0||1|"
   "inline_asm|0||1|"
+  "literal_ptr|0||1|"
+  "try_leave|0||1|"
+  "try_panic|0||1|"
+  "entry_args|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -100,12 +104,28 @@ for row in "${programs[@]}"; do
   else ok "$name"; fi
 done
 
+# --- 2m. macOS x86-64 under Rosetta ---------------------------------------------------------------------
+# On an Intel Mac section 2 already runs the host target natively; on an arm64 Mac the x86-64 programs run
+# under Rosetta (`arch -x86_64`).
+if [ "$os" = macos ] && [ "$(uname -m)" = arm64 ]; then
+  for row in "exit|42" "packs|0" "many_args|0" "atomics|0" "try_leave|0" "try_panic|0" "entry_args|0"; do
+    IFS='|' read -r name code <<<"$row"
+    bin="$work/x86-$name"
+    if ! "$xlc" "$here/$name.xl" --target x86_64-apple-darwin -o "$bin" 2>"$work/m.err"; then
+      bad "x86_64-macos/$name" "build"; cat "$work/m.err"; continue
+    fi
+    arch -x86_64 "$bin" >/dev/null 2>&1; got=$?
+    if [ "$got" = "$code" ]; then ok "x86_64-macos/$name (Rosetta)"; else bad "x86_64-macos/$name" "exit $got, want $code"; fi
+  done
+fi
+
 # --- 2a. diagnostics ------------------------------------------------------------------------------------
 # A program the compiler must reject: it exits 1, names the code, and does not crash. These belong in
 # `xl test` once that can run a given xlc; run.sh is the one runner that uses the xlc under test.
 # file in diag/ | the error code
 diagnostics=(
   "memory_order|E0401"
+  "syntax_error|E0002"
 )
 for row in "${diagnostics[@]}"; do
   IFS='|' read -r name code <<<"$row"
@@ -142,7 +162,9 @@ fi
 if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && command -v docker >/dev/null 2>&1 &&
    docker info >/dev/null 2>&1; then
   for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|" \
-      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm"; do
+      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm" \
+      "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|" \
+      "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|"; do
     IFS='|' read -r target triple platform cflags <<<"$row"
     mkdir -p "$work/cabi-$target"
     # shellcheck disable=SC2086
@@ -180,12 +202,14 @@ fi
 
 # --- 3. every target ------------------------------------------------------------------------------------
 for target in aarch64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown armv7-unknown-linux-gnueabihf armv7-unknown \
-    aarch64-pc-windows-msvc aarch64-windows; do
+    aarch64-pc-windows-msvc aarch64-windows \
+    x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown x86_64-pc-windows-msvc \
+    i686-unknown-linux-gnu i686-unknown i686-pc-windows-msvc; do
   if "$xlc" "$here/object.xl" --emit=obj --target "$target" -o "$work/t-$target.o" 2>"$work/t.err" && [ -s "$work/t-$target.o" ]; then
     # A malformed object fails here: llvm-readobj (any format) must read its symbols without an error.
     if command -v llvm-readobj >/dev/null 2>&1 && ! llvm-readobj --symbols "$work/t-$target.o" >"$work/t.err" 2>&1; then
       bad "object-$target" "malformed object"; tail -3 "$work/t.err"
-    elif command -v nm >/dev/null 2>&1 && [ "$target" = aarch64-apple-darwin ] && ! nm "$work/t-$target.o" >"$work/t.err" 2>&1; then
+    elif command -v nm >/dev/null 2>&1 && [[ "$target" == *-apple-darwin ]] && ! nm "$work/t-$target.o" >"$work/t.err" 2>&1; then
       bad "object-$target" "nm rejects it"; tail -3 "$work/t.err"
     else
       ok "object-$target"
@@ -204,6 +228,18 @@ if command -v llvm-readobj >/dev/null 2>&1; then
   fi
 else
   echo "skip [e2e/coff-readobj] no llvm-readobj"
+fi
+# The x86 COFF objects read back with their machine and the data relocation of answer (AMD64 ADDR64,
+# I386 DIR32); the i386 symbols carry the cdecl `_` prefix.
+if command -v llvm-readobj >/dev/null 2>&1; then
+  if llvm-readobj --file-headers -r "$work/t-x86_64-pc-windows-msvc.o" 2>&1 | grep -q "IMAGE_FILE_MACHINE_AMD64" &&
+     llvm-readobj -r "$work/t-x86_64-pc-windows-msvc.o" 2>&1 | grep -q "IMAGE_REL_AMD64_ADDR64 answer" &&
+     llvm-readobj --file-headers "$work/t-i686-pc-windows-msvc.o" 2>&1 | grep -q "IMAGE_FILE_MACHINE_I386" &&
+     llvm-readobj -r "$work/t-i686-pc-windows-msvc.o" 2>&1 | grep -q "IMAGE_REL_I386_DIR32 _answer"; then
+    ok "coff-readobj/x86"
+  else
+    bad "coff-readobj/x86" "the x86 COFF objects lack the machine, the ADDR64/DIR32 relocation of answer, or the _ prefix"
+  fi
 fi
 
 # --- 3c. Windows arm64 from any host --------------------------------------------------------------------
@@ -240,6 +276,35 @@ else
   done
 fi
 
+# --- 3c-x86. Windows x64 and i686 ----------------------------------------------------------------------
+# The same programs as 3c for the x86-64 and i386 PE targets: the image must have the right machine and import
+# ExitProcess. On Windows the programs run (i686 through WOW64 on a 64-bit Windows); elsewhere they are only linked.
+if ! command -v lld-link >/dev/null 2>&1 || ! command -v llvm-dlltool >/dev/null 2>&1; then
+  echo "skip [e2e/windows-x86] no lld-link or llvm-dlltool"
+else
+  for row in "x86_64-pc-windows-msvc|AMD64" "i686-pc-windows-msvc|I386"; do
+    IFS='|' read -r target machine <<<"$row"
+    for row2 in "exit|42" "packs|0" "many_args|0" "try_leave|0" "try_panic|0" "entry_args|0" "win_api|0"; do
+      IFS='|' read -r name code <<<"$row2"
+      bin="$work/win-$target-$name.exe"
+      if ! "$xlc" "$here/$name.xl" --target "$target" -o "$bin" 2>"$work/w.err"; then
+        bad "$target/$name" "build"; cat "$work/w.err"; continue
+      fi
+      if command -v llvm-readobj >/dev/null 2>&1 &&
+         ! { llvm-readobj --file-headers "$bin" | grep -q "IMAGE_FILE_MACHINE_$machine" &&
+             llvm-readobj --coff-imports "$bin" | grep -q "ExitProcess"; }; then
+        bad "$target/$name" "not a $machine PE importing ExitProcess"; continue
+      fi
+      if [ "$os" = windows ]; then
+        "$bin"; got=$?
+        if [ "$got" = "$code" ]; then ok "$target/$name"; else bad "$target/$name" "exit $got, want $code"; fi
+      else
+        ok "$target/$name (linked; run skipped: needs Windows)"
+      fi
+    done
+  done
+fi
+
 # --- 3d. shared libraries -------------------------------------------------------------------------------
 # `--emit=shared` of shared_init.xl: the loader runs its `@init` hook, so the host shared_init.c exits 7. On
 # macOS and Linux the host OS runs it, and its exit runs the `@fini` hook too; Linux arm64 and arm32 also run
@@ -268,7 +333,9 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
   # arm32: the library is position independent (pc-relative `movw`/`movt`) and marked hard-float
   # (.ARM.attributes), or the armhf loader skips it.
   for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|/lib/ld-linux-aarch64.so.1|" \
-      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|/lib/ld-linux-armhf.so.3|-mfloat-abi=hard -marm"; do
+      "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|/lib/ld-linux-armhf.so.3|-mfloat-abi=hard -marm" \
+      "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|/lib64/ld-linux-x86-64.so.2|" \
+      "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|/lib/ld-linux.so.2|"; do
     IFS='|' read -r target triple platform loader cflags <<<"$row"
     so="$work/so-$target"
     mkdir -p "$so"
@@ -281,13 +348,16 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
            ld.lld -pie -dynamic-linker "$loader" -rpath /w -o "$so/host" "$so/host.o" "$so/libsi.so"; } 2>"$work/s.err"; then
       bad "shared/$target" "the host does not link"; cat "$work/s.err"; continue
     fi
-    # The local busybox:glibc tag holds one platform at a time (the classic image store), and the
-    # host needs that platform's loader: pull the right one when the tag holds another.
+    # The host needs the platform's loader. busybox:glibc ships only the 32-bit loader for amd64, so the
+    # x86-64 row uses debian:bookworm-slim (it has /lib64/ld-linux-x86-64.so.2). The busybox:glibc tag
+    # holds one platform at a time: pull the right one when it holds another.
+    image=busybox:glibc
+    [ "$target" = x86_64-unknown-linux-gnu ] && image=debian:bookworm-slim
     want=${platform#linux/}; want=${want%%/*}
-    if [ "$(docker image inspect -f '{{.Architecture}}' busybox:glibc 2>/dev/null)" != "$want" ]; then
-      docker pull -q --platform "$platform" busybox:glibc >/dev/null 2>&1
+    if [ "$(docker image inspect -f '{{.Architecture}}' "$image" 2>/dev/null)" != "$want" ]; then
+      docker pull -q --platform "$platform" "$image" >/dev/null 2>&1
     fi
-    docker run --rm --platform "$platform" -v "$so":/w busybox:glibc /w/host; got=$?
+    docker run --rm --platform "$platform" -v "$so":/w "$image" /w/host; got=$?
     if [ "$got" = 7 ]; then ok "shared/$target"; else bad "shared/$target" "exit $got, want 7"; fi
   done
 else
@@ -310,23 +380,63 @@ if command -v lld-link >/dev/null 2>&1 && command -v llvm-dlltool >/dev/null 2>&
 else
   echo "skip [e2e/shared/aarch64-windows] needs lld-link, llvm-dlltool, llvm-readobj and llvm-objdump"
 fi
+# The x86 PE DLLs: x86-64 keeps `libRawClose` (its NT syscall stub holds `syscall`); i686 has no
+# `syscall` (E0714, WOW64 has no direct interface), so shared_init.xl leaves `libRawClose` out there.
+# The x86-64 DLL entry is called by the loader under Win64, where rdi and rsi are callee-saved; the
+# hooks it calls use them as xlang argument registers, so it must save both before its first call.
+entryHead() {
+  local hdr ep base
+  hdr=$(llvm-readobj --file-headers "$1")
+  ep=$(awk '/AddressOfEntryPoint:/ { print $2 }' <<<"$hdr")
+  base=$(awk '/ImageBase:/ { print $2 }' <<<"$hdr")
+  llvm-objdump -d --x86-asm-syntax=intel --start-address=$((base + ep)) --stop-address=$((base + ep + 64)) "$1" |
+    awk '/^ *[0-9a-f]+:/ { print } /\tcall\t/ { exit }'
+}
+if command -v lld-link >/dev/null 2>&1 && command -v llvm-readobj >/dev/null 2>&1 &&
+   command -v llvm-objdump >/dev/null 2>&1; then
+  for target in x86_64-pc-windows-msvc i686-pc-windows-msvc; do
+    dll="$work/si-$target.dll"
+    if ! "$xlc" "$si_src" --emit=shared --target "$target" -o "$dll" 2>"$work/s.err"; then
+      bad "shared/$target" "build"; cat "$work/s.err"
+    elif ! llvm-readobj --coff-exports "$dll" | grep -q "Name: libReady"; then
+      bad "shared/$target" "the DLL does not export libReady"
+    elif llvm-readobj --file-headers "$dll" | grep -q "AddressOfEntryPoint: 0x0$"; then
+      bad "shared/$target" "the DLL has no entry"
+    elif [ "$target" = x86_64-pc-windows-msvc ] && ! llvm-objdump -d "$dll" | grep -q "syscall$"; then
+      bad "shared/$target" "no syscall stub for libRawClose"
+    elif [ "$target" = x86_64-pc-windows-msvc ] &&
+         ! { head=$(entryHead "$dll") && grep -q "push[[:space:]]*rdi" <<<"$head" && grep -q "push[[:space:]]*rsi" <<<"$head"; }; then
+      bad "shared/$target" "the DLL entry does not save rdi and rsi (callee-saved on Win64)"
+    elif [ "$target" = i686-pc-windows-msvc ] && llvm-readobj --coff-exports "$dll" | grep -q "Name: libRawClose"; then
+      bad "shared/$target" "the i686 DLL exports libRawClose, which has no syscall on WOW64"
+    else
+      ok "shared/$target (linked; run skipped: needs Windows)"
+    fi
+  done
+else
+  echo "skip [e2e/shared/x86-windows] needs lld-link, llvm-readobj and llvm-objdump"
+fi
 
 # --- 3b. Linux arm64 and arm32 from any host -------------------------------------------------------------
 # The Linux and generic-OS targets cross-build static programs (own `_start`, raw syscalls, `ld.lld`)
 # and run them in a linux/arm64 or linux/arm/v7 container. Each binary is the container's command itself: under
 # OrbStack the first exec from a shell inside a fresh bind mount can fail with "not found".
 linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|" "layout_attrs|0|" "many_args|0|" "atomics|0|"
-  "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|")
+  "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|" "try_leave|0|" "try_panic|0|"
+  "entry_args|0|" "layout_queries|0|")
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no docker"
 elif ! command -v ld.lld >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no ld.lld"
 else
-  for target in aarch64-unknown-linux-gnu aarch64-unknown armv7-unknown-linux-gnueabihf armv7-unknown; do
+  for target in aarch64-unknown-linux-gnu aarch64-unknown armv7-unknown-linux-gnueabihf armv7-unknown \
+      x86_64-unknown-linux-gnu x86_64-unknown i686-unknown-linux-gnu i686-unknown; do
     platform=linux/arm64
-    case "$target" in armv7*) platform=linux/arm/v7 ;; esac
+    case "$target" in armv7*) platform=linux/arm/v7 ;; x86_64*) platform=linux/amd64 ;; i686*) platform=linux/386 ;; esac
     for row in "${linux_programs[@]}"; do
       IFS='|' read -r name code want <<<"$row"
+      # arm32 has no `try` (src/codegen/codegen.md): the try programs are not built for it.
+      [[ "$name" == try_* && "$target" == armv7* ]] && continue
       bin="$work/linux-$target-$name"
       if ! "$xlc" "$here/$name.xl" --target "$target" -o "$bin" 2>"$work/l.err"; then
         bad "$target/$name" "build"; cat "$work/l.err"; continue

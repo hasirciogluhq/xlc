@@ -13,6 +13,11 @@ struct Quad { double a, b, c, d; };         /* 32 bytes: an HFA on arm64, memory
 struct Big { long long a, b, c, d; };       /* 32 bytes: memory everywhere */
 struct Two64 { long long a, b; };           /* two registers or none */
 
+/* The MSVC CRT defines the float marker that a float use references; with no CRT the peer does. */
+#if defined(_WIN32)
+int _fltused = 0;
+#endif
+
 /* The stdlib provides these to xlang programs (xl-std/mem); this one has no stdlib. Volatile, so the
  * C compiler does not turn the loops back into calls of themselves. */
 typedef __SIZE_TYPE__ size_t;

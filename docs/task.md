@@ -5,7 +5,8 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-02
 
-- e2e on macOS arm64: 38 passed, 0 failed (with the alias and imported enum fixes).
+- e2e on macOS arm64: 197 passed, 0 failed, none skipped (Docker, Rosetta and the cross
+  targets included). The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
 - First gate, `hello.xl` with `--import std`: 15 errors. 13 are E0709 on `for x in` over a
   `Vec` (group D), 2 are E0500 on closures (group F).
 - Second gate, the `xl` tool: 216 errors on 2026-11-17 (groups below), not counted since.
@@ -13,11 +14,12 @@ functions) and the rules are in docs/plan.md.
 
 ## First
 
-- **CI.**
-  - windows-2025: the released xlc rc.12 rejects `try` on windows/x86_64 (E0714 x3; `try` is
-    used in src/lang/parser/parser.xl).
-  - The x86-64 runners (macos-15-intel, ubuntu-24.04, windows-2025) build an xlc that has no
-    x86-64 backend. Decide what they run; release.yml has the same matrix.
+- **CI.** Fixed in the tree, not yet seen on CI:
+  - `build/` is created before `xl build` (ci.yml, release.yml).
+  - The parser does not use `try` on Windows (src/lang/parser/parser.xl): the released xlc of
+    windows-2025 rejects it. There the parser stops at the first syntax error.
+  - The x86-64 runners (macos-15-intel, ubuntu-24.04, windows-2025) have a backend for their
+    host now (src/codegen/codegen.md, "x86-64 and i686").
 - **Stale text.**
   - Comments that name deleted files: include/ (src/lang/preprocess/preprocess.xl,
     src/lang/macro/expand.xl, src/cli/console.xl, src/util/diagnostics.xl,
@@ -38,6 +40,16 @@ functions) and the rules are in docs/plan.md.
 
 ## Done
 
+- x86-64 and i686 backends (src/codegen/x86, x86_64, i686; ELF64, ELF32, Mach-O x86_64 and COFF
+  AMD64/I386 relocations): macOS, Linux, Windows and the generic OS, `syscall`, atomics, `try`,
+  `__builtin_asm`. test/native/x86_encode.xl, x86_asm.xl; run.sh sections 2m, 2b, 3, 3b, 3c-x86,
+  3d.
+- A string literal where a `*u8` is wanted is typed as that pointer in the HIR (function.xl); the
+  callee got the address of the `str` view. test/e2e/literal_ptr.xl.
+- `Enum.Member` has the enum's type (typing.xl fieldType): `local c = Color.Green` was declared
+  `void`. test/e2e/imported_enums.xl on the x86 targets.
+- arm64 loaded `__builtin_unwindPads` and `__builtin_unwindPadCount` with a second low-12
+  relocation (arm64/isel/expr.xl), so a panic found no landing pad. test/e2e/try_panic.xl.
 - Type aliases keep their target: `parseTypeAlias` sets `hasType`, so sema interns the target
   (every alias resolved to nothing before, with wrong code and no diagnostic).
   test/e2e/type_aliases.xl.

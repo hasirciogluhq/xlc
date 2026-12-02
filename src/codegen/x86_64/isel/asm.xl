@@ -1,0 +1,182 @@
+// `__builtin_asm` of the x86-64 selector: the operand binding around an Intel-syntax template that
+// the shared assembler (src/codegen/x86/asm) turns into bytes.
+//
+// Operands: `in("rdi") v` loads `v` into rdi before the template runs, `in(reg) v` into a register of
+// the selector's choice; `out(reg) place` / `inout(reg) place` store that register into `place`
+// afterwards. `{k}` in the template is replaced by the 64-bit register name of operand k. The
+// selector's own values never live in a register across a statement, so the template may write
+// any scratch register (rax, rcx, rdx, rsi, rdi, r8-r11). A named callee-saved operand (rbx,
+// r12-r15) is pushed around the template and restored after it; rbp and rsp cannot be operands.
+// Any other callee-saved register the template writes is its own care.
+// The places of out operands are evaluated before the template (their addresses wait in frame
+// slots), so the template cannot disturb them.
+from "std" import String, Vec, format
+from "std/str" import fromParts
+from "../../../hir/abi" import XlcHirExpr, XlcHirAsmOperand, view
+from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, RBX, R8, R9, R10, R11, R12, R13, R14, R15, mem,
+    movRM, movMR, movRR
+from "../../x86/asm" import assemble
+from "gen" import Gen
+from "expr" import genExpr, genAddr, save
+from "../../common/types" import Scalar, KIND_BOOL
+
+/// The 64-bit register number of a name, -1 when `s` is not one.
+fn regNumber(s: str) -> i32 {
+    if s == "rax" { return 0 } if s == "rcx" { return 1 } if s == "rdx" { return 2 } if s == "rbx" { return 3 }
+    if s == "rsp" { return 4 } if s == "rbp" { return 5 } if s == "rsi" { return 6 } if s == "rdi" { return 7 }
+    if s == "r8" { return 8 } if s == "r9" { return 9 } if s == "r10" { return 10 } if s == "r11" { return 11 }
+    if s == "r12" { return 12 } if s == "r13" { return 13 } if s == "r14" { return 14 } if s == "r15" { return 15 }
+    return -1
+}
+
+fn regName(n: u32) -> str {
+    if n == 0 { return "rax" } if n == 1 { return "rcx" } if n == 2 { return "rdx" } if n == 3 { return "rbx" }
+    if n == 4 { return "rsp" } if n == 5 { return "rbp" } if n == 6 { return "rsi" } if n == 7 { return "rdi" }
+    if n == 8 { return "r8" } if n == 9 { return "r9" } if n == 10 { return "r10" } if n == 11 { return "r11" }
+    if n == 12 { return "r12" } if n == 13 { return "r13" } if n == 14 { return "r14" }
+    return "r15"
+}
+
+/// The text of `s` without the quotes a named register may carry.
+fn unquote(s: str) -> str {
+    if s.len >= 2 && s.ptr[0] == b'"' { return fromParts(&s.ptr[1], s.len - 2) }
+    return s
+}
+
+/// The scratch pool of operands without a name, in order.
+fn poolReg(i: u32) -> u32 {
+    return i == 0 ? RCX : i == 1 ? RDX : i == 2 ? RSI : i == 3 ? RDI : i == 4 ? R8 : i == 5 ? R9 : i == 6 ? R10 : R11
+}
+
+/// The first scratch register no operand (named or pooled) uses.
+fn freeScratch(used: u32) -> u32 {
+    local order = Vec<u32>()
+    order.push(RAX)
+    order.push(RDX)
+    order.push(RCX)
+    order.push(RSI)
+    order.push(RDI)
+    order.push(R8)
+    order.push(R9)
+    order.push(R10)
+    order.push(R11)
+    for i in 0..order.length() {
+        local r: u32 = *order.get(i)
+        if (used & ((1 as u32) << r)) == 0 { return r }
+    }
+    return R11
+}
+
+/// Callee-saved registers a named operand may take: pushed around the template.
+fn isSavedReg(r: u32) -> bool {
+    return r == RBX || r == R12 || r == R13 || r == R14 || r == R15
+}
+
+export fn genAsm(g: *Gen, e: *XlcHirExpr) {
+    local n: usize = e.operandCount as usize
+    local regs = Vec<u32>()
+    local slots = Vec<i32>()     // rbp offset of an input's value
+    local addrs = Vec<i32>()     // rbp offset of an output's place address
+    local used: u32 = 0
+    local next: u32 = 0
+    // The register of each operand: a named one, else the next pool register not named.
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        // `reg` is the class marker of an operand the selector chooses; anything else is a name.
+        local name: str = unquote(view(op.reg))
+        if name == "reg" { name = "" }
+        local r: i32 = name.len == 0 ? -1 : regNumber(name)
+        if r < 0 && name.len > 0 {
+            g.fail("an x86_64 `asm` operand that is not a 64-bit register")
+            return
+        }
+        if r == 4 || r == 5 {
+            g.fail("an x86_64 `asm` operand in rsp or rbp")
+            return
+        }
+        if r >= 0 { used |= (1 as u32) << (r as u32) }
+        regs.push(r >= 0 ? r as u32 : 255)
+    }
+    for i in 0..n {
+        if *regs.get(i) == 255 {
+            while next < 8 && (used & ((1 as u32) << poolReg(next))) != 0 { next += 1 }
+            regs.set(i, poolReg(next))
+            used |= (1 as u32) << poolReg(next)
+            next += 1
+        }
+    }
+    // Inputs (kind 0 and 2) are evaluated first, each value into its slot; out places (kind 1 and 2)
+    // then, each address into its slot.
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        slots.push(0)
+        addrs.push(0)
+        if op.value < 0 { continue }
+        local place: *XlcHirExpr = &g.m.exprs[op.value as usize]
+        if op.kind != 1 {
+            genExpr(g, place)
+            slots.set(i, g.tempSlot(8, 8))
+            movMR(&g.code, 8, mem(RBP, *slots.get(i)), RAX)
+        }
+    }
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        if op.kind == 0 || op.value < 0 { continue }
+        genAddr(g, &g.m.exprs[op.value as usize])
+        addrs.set(i, g.tempSlot(8, 8))
+        movMR(&g.code, 8, mem(RBP, *addrs.get(i)), RAX)
+    }
+    // Named callee-saved registers are saved: the template may write them.
+    local saved = Vec<u32>()
+    for i in 0..n {
+        local r: u32 = *regs.get(i)
+        if isSavedReg(r) {
+            g.pushReg(r)
+            saved.push(r)
+        }
+    }
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        if op.kind != 1 && op.value >= 0 {
+            movRM(&g.code, 8, *regs.get(i), mem(RBP, *slots.get(i)))
+        }
+    }
+    // The template with `{k}` replaced by the register of operand k.
+    local t: str = view(e.text)
+    local text = String()
+    local i: usize = 0
+    while i < t.len {
+        local c: u8 = t.ptr[i]
+        if c == b'{' {
+            local j: usize = i + 1
+            local k: usize = 0
+            while j < t.len && t.ptr[j] >= b'0' && t.ptr[j] <= b'9' {
+                k = k * 10 + (t.ptr[j] - b'0') as usize
+                j += 1
+            }
+            if j < t.len && t.ptr[j] == b'}' && k < n {
+                text.append(regName(*regs.get(k)))
+                i = j + 1
+                continue
+            }
+        }
+        text.push(c)
+        i += 1
+    }
+    local err = String()
+    if !assemble(&g.code, text.asStr(), true, &err) {
+        g.fail(format("__builtin_asm: {}", err.asStr()).asStr())
+    }
+    // Out operands: the register into the place whose address waits in its slot. The address goes
+    // through a scratch register no operand uses (an output may be rcx itself).
+    local tmp: u32 = freeScratch(used)
+    for i in 0..n {
+        local op: *XlcHirAsmOperand = &g.m.operands[e.operandFirst as usize + i]
+        if op.kind == 0 || op.value < 0 { continue }
+        movRM(&g.code, 8, tmp, mem(RBP, *addrs.get(i)))
+        movMR(&g.code, 8, mem(tmp, 0), *regs.get(i))
+    }
+    for k in 0..saved.length() {
+        g.popReg(*saved.get(saved.length() - 1 - k))
+    }
+}

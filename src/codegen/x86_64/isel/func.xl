@@ -1,0 +1,199 @@
+// One function of the x86-64 selector.
+//
+//   push rbp                      the frame record; rbp points at it (the unwinder walks [rbp])
+//   mov rbp, rsp
+//   sub rsp, imm32                the frame size, patched after the body (a multiple of 16)
+//   ... the result address and the parameters to their slots, the body ...
+// epilog:
+//   leave
+//   ret
+//   cold blocks: `panic(message)` out of line
+//   landing pad (when the function has cleanups): entered by the unwinder with rbp = the frame
+//     lea rsp, [rbp - imm32]      the frame size again, patched; the cleanups, then unwind(2)
+// Every local has a frame slot below rbp: a scalar 8 bytes, a memory value its own size rounded to 8;
+// a memory parameter's slot holds the address of the caller's copy (`byRef`) in the xlang convention,
+// or its words by value in the C convention. Stack parameters are read at [rbp + 16 + offset].
+// The pad table gets one (function, pad or 0) pair for every function (data.xl).
+from "std" import Vec
+from "../../../hir/abi" import XlcHirFunction, view
+from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R10, Mem, mem, movRR, movRM, movMR, movRI, movqMX,
+    movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ALU_SUB, CC_E
+from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
+    resultClass, slotSize, sretReg, wordIsInt, winC
+from "gen" import Gen, Cold, LoopRec, PadRec, RT_CHKSTK
+from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
+from "stmt" import genStmts
+from "call" import callUnwind
+from "expr" import norm
+
+/// Stores the canonical 8-byte form of the scalar of type `ty` held in register `reg` (an integer
+/// register, or an xmm register when `sse`) at rbp offset `at`.
+fn storeScalarReg(g: *Gen, ty: str, reg: u32, sse: bool, at: i32) {
+    local s: Scalar = g.scalar(ty)
+    if sse {
+        movqFromXmm(&g.code, s.bits == 64 ? 8 : 4, RAX, reg)
+    } else {
+        movRR(&g.code, 8, RAX, reg)
+        norm(g, s)
+    }
+    movMR(&g.code, 8, mem(RBP, at), RAX)
+}
+
+/// Moves the incoming parameters to their slots.
+fn genParams(g: *Gen, f: *XlcHirFunction) {
+    local rmem: bool = g.sretSlot != 0
+    local conv: Conv = newConv(g.cabi, rmem)
+    local locs = Vec<ArgLoc>()
+    for i in 0..f.paramCount {
+        locs.push(classify(g, view(f.locals[i as usize].typeName), &conv))
+    }
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        local ty: str = view(f.locals[i as usize].typeName)
+        local off: i32 = *g.slot.get(i as usize)
+        local byRef: bool = *g.byRef.get(i as usize)
+        if l.cls == AC_STACK && l.viaAddr && g.cabi {
+            // Win64 C: the stack word is the address of the caller's copy.
+            movRM(&g.code, 8, RCX, mem(RBP, (16 + l.stack) as i32))
+            for w in 0..(l.size / 8) {
+                movRM(&g.code, 8, RAX, mem(RCX, (w * 8) as i32))
+                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
+            }
+            continue
+        }
+        if l.cls == AC_STACK {
+            // A stack argument: its words from [rbp + 16 + offset] into the slot; a narrow scalar
+            // is normalized (a C caller may leave its upper bits undefined).
+            for w in 0..(l.size / 8) {
+                movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack + w * 8) as i32))
+                if w == 0 && !g.isMem(ty) { norm(g, g.scalar(ty)) }
+                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
+            }
+            continue
+        }
+        if l.viaAddr && g.cabi {
+            // Win64 C: the caller's copy of an aggregate, copied into the slot.
+            for w in 0..(l.size / 8) {
+                movRM(&g.code, 8, RAX, mem(l.r0, (w * 8) as i32))
+                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
+            }
+            continue
+        }
+        if l.viaAddr {
+            movMR(&g.code, 8, mem(RBP, off), l.r0)
+            continue
+        }
+        if !g.isMem(ty) {
+            storeScalarReg(g, ty, l.r0, l.k0 == PK_SSE, off)
+            continue
+        }
+        // A C aggregate in registers: its eightbytes into the slot.
+        for p in 0..l.n {
+            local kind2: u32 = p == 0 ? l.k0 : l.k1
+            local reg: u32 = p == 0 ? l.r0 : l.r1
+            if kind2 == PK_INT {
+                movMR(&g.code, 8, mem(RBP, off + (p * 8) as i32), reg)
+            } else {
+                movqMX(&g.code, mem(RBP, off + (p * 8) as i32), reg)
+            }
+        }
+    }
+}
+
+export fn genFunction(g: *Gen, fi: u32) {
+    local f: *XlcHirFunction = &g.m.functions[fi as usize]
+    g.f = f
+    g.frame = 0
+    g.tempTop = 0
+    g.pushed = 0
+    g.loops = Vec<LoopRec>()
+    g.cold = Vec<Cold>()
+    g.slot = Vec<i32>()
+    g.byRef = Vec<bool>()
+    g.epilog = g.newLabel()
+    g.cabi = f.exportC != 0 || f.declared != 0
+    for i in 0..f.localCount {
+        local ty: str = view(f.locals[i as usize].typeName)
+        // A memory parameter is the address of the caller's copy, except in the C convention,
+        // where its words arrive by value into a slot of whole words.
+        local ref: bool = i < f.paramCount && g.isMem(ty) && !g.cabi
+        local mem: bool = !ref && g.isMem(ty)
+        local size: u64 = mem ? (g.sizeOf(ty) + 7) & ~(7 as u64) : 8
+        g.slot.push(g.tempSlot(size == 0 ? 8 : size, mem ? g.alignOf(ty) : 8))
+        g.byRef.push(ref)
+    }
+    local base: u32 = g.tempTop              // the end of the locals: the pad's temporaries start here
+    g.sretSlot = resultClass(g, view(f.ret), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
+    g.padLabel = f.unwindCount > 0 ? g.newLabel() : 0
+
+    g.bind(fi)
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    if g.target.os.asStr() == "windows" {
+        // mov eax, imm32 (b8 imm32): the frame size, patched below; call xl$chkstk probes the
+        // frame's pages; sub rsp, rax (48 29 c4).
+        g.code.push(0xb8)
+        g.prologAt = g.code.length() as u32
+        for k in 0..4 { g.code.push(0) }
+        g.callRt(RT_CHKSTK)
+        g.code.push(0x48)
+        g.code.push(0x29)
+        g.code.push(0xc4)
+    } else {
+        // sub rsp, imm32 (48 81 ec imm32): the immediate is patched below.
+        g.code.push(0x48)
+        g.code.push(0x81)
+        g.code.push(0xec)
+        g.prologAt = g.code.length() as u32
+        for k in 0..4 { g.code.push(0) }
+    }
+    // Win64 C: rdi and rsi are callee-saved and the selector uses them, so they are saved. The
+    // selector never writes xmm6-15: its SSE code uses xmm0 and xmm1, and a Win64 float argument
+    // is in xmm0-3 at most. So those registers need no save (and a partial save would be wrong).
+    local saves: i32 = 0
+    if winC(g, g.cabi) {
+        saves = g.tempSlot(16, 8)
+        movMR(&g.code, 8, mem(RBP, saves), RDI)
+        movMR(&g.code, 8, mem(RBP, saves + 8), RSI)
+    }
+    if g.sretSlot != 0 { movMR(&g.code, 8, mem(RBP, g.sretSlot), sretReg(g, g.cabi)) }
+    genParams(g, f)
+    genStmts(g, f.bodyFirst, f.bodyCount)
+
+    g.bind(g.epilog)
+    if saves != 0 {
+        movRM(&g.code, 8, RDI, mem(RBP, saves))
+        movRM(&g.code, 8, RSI, mem(RBP, saves + 8))
+    }
+    leave(&g.code)
+    ret(&g.code)
+    for i in 0..g.cold.length() {
+        g.bind(g.cold.get(i).label)
+        g.panicCall(g.cold.get(i).message.asStr())
+    }
+    local padAt: u32 = 0
+    if g.padLabel != 0 {
+        g.bind(g.padLabel)
+        // lea rsp, [rbp + disp32] (48 8d a5 disp32): the frame size, patched below.
+        g.code.push(0x48)
+        g.code.push(0x8d)
+        g.code.push(0xa5)
+        padAt = g.code.length() as u32
+        for k in 0..4 { g.code.push(0) }
+        g.tempTop = base
+        genStmts(g, f.unwindFirst, f.unwindCount)
+        callUnwind(g, 2, -1, -1)
+        g.code.push(0x0f)
+        g.code.push(0x0b)
+    }
+    g.pads.push(PadRec { fnIndex: fi, pad: g.padLabel })
+    local total: u32 = (g.frame + 15) & ~(15 as u32)
+    if total >= 0x1000000 {
+        g.fail("a frame of 16 MiB or more")
+        return
+    }
+    patch32(&g.code, g.prologAt, total)
+    if g.padLabel != 0 {
+        patch32(&g.code, padAt, (~total) + 1)
+    }
+}

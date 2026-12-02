@@ -13,8 +13,15 @@ it (the `xl` CLI) do that and call `xlc`.
 | `aarch64-unknown-linux-gnu`, `aarch64-unknown` | Linux | ELF64 | built and run (static, `ld.lld`) |
 | `armv7-unknown-linux-gnueabihf`, `armv7-unknown` | Linux | ELF32 | built and run (static, `ld.lld`) |
 | `aarch64-pc-windows-msvc`, `aarch64-windows` | Windows | COFF | built and linked (`lld-link`), not run yet |
+| `x86_64-apple-darwin` (default on an Intel Mac) | macOS | Mach-O | built and run |
+| `x86_64-unknown-linux-gnu`, `x86_64-unknown` | Linux | ELF64 | built and run (static, `ld.lld`) |
+| `x86_64-pc-windows-msvc` | Windows | COFF | built, linked (`lld-link`) and run under Wine |
+| `i686-unknown-linux-gnu`, `i686-unknown` | Linux | ELF32 | built and run (static, `ld.lld`) |
+| `i686-pc-windows-msvc` | Windows | COFF | built, linked (`lld-link`) and run under Wine |
 
-A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU.
+A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU;
+`x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
+x86 target.
 The facts behind each target and its known gaps are in
 [src/codegen/codegen.md](src/codegen/codegen.md).
 
@@ -190,7 +197,7 @@ Docker add the Linux runs to the tests, `lld-link` and `llvm-dlltool` the Window
 
 ```
 xl build src/main.xl -o build/xlc         # the compiler
-test/native/run.sh                        # the arm64 encoders against the system assembler
+test/native/run.sh                        # the encoders against the system assembler
 test/e2e/run.sh build/xlc                 # programs built, linked and run per target
 ```
 
@@ -244,7 +251,9 @@ src/analysis/    static analyses over MIR (moves.xl, findings.xl): read only, fi
                  position
 src/codegen/     the code generator (details in codegen.md): target/ (triples), native/ (picks the
                  selector and writer per target), arm64/ and arm32/ (encode/ the instruction
-                 encoders, isel/ the instruction selectors), common/ (layout and types shared by
+                 encoders, isel/ the instruction selectors), x86/ (encode/ the x86 encoder and
+                 asm/ the `__builtin_asm` assembler, both modes), x86_64/ and i686/ (isel/ the
+                 selectors), common/ (layout and types shared by
                  the selectors), obj/ (the format-neutral object), macho/, elf/, coff/ (the
                  object writers), header.xl (the C header, `--emit=header`)
 src/driver/      the linker driver (`link.xl`): `cc` on macOS, `ld.lld` on Linux, `lld-link` on
@@ -256,6 +265,7 @@ src/cli.xl       command line parser and the run it drives
 src/cli/         the output step: `emit.xl` (the orchestration), `entry.xl` (entry-point rules),
                  `program.xl` (prune and link imports), `incremental.xl` (per-module objects and
                  cache), `path.xl` (paths), `console.xl` (terminal color)
-test/native/     the arm64 encoders checked word by word against the system assembler
+test/native/     the arm64 and x86 encoders and the x86 `__builtin_asm` assembler checked against the
+                 system assembler
 test/e2e/        the binary on the host OS: starts, links only the OS, builds and runs programs
 ```

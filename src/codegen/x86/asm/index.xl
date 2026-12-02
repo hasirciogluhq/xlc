@@ -1,0 +1,934 @@
+// The Intel-syntax assembler of `__builtin_asm` for both x86 selectors: x86-64 (x64 = true) and
+// i686 (x64 = false). It turns the template text into machine code on top of the shared encoder
+// (src/codegen/x86/encode), so every instruction is encoded by the same functions as the
+// selectors' own code.
+//
+// The selector replaces the operand placeholders `{k}` by register names before the call, so
+// the text only holds registers, immediates, memory operands and labels.
+//
+// Syntax: one instruction per line or after `;`. Operands are separated by commas, the destination
+// first (Intel order). A register is named as in the x86 manuals (rax..r15, eax..r15d, ax..r15w,
+// al..r15b, spl..dil, ah..bh). An immediate is decimal or `0x` hex, with an optional `-`. A memory
+// operand is `[base + index*scale + disp]` (scale 1, 2, 4 or 8; `rip` in 64-bit mode), with an
+// optional `byte|word|dword|qword ptr` and an optional `fs:` or `gs:` segment before the bracket.
+// A local label is `N:` (N decimal); `Nf` and `Nb` name the next and the previous definition of N.
+// Jumps and calls take a label (rel32 fields, resolved at the end of the template) or a register
+// or memory operand.
+//
+// Instructions: mov movzx movsx lea add or adc sbb and sub xor cmp test inc dec neg not mul imul
+// div idiv shl shr sar sal rol ror push pop call jmp jcc setcc cmovcc ret nop pause syscall int
+// int3 ud2 hlt cpuid xgetbv rdtsc mfence lfence sfence leave cld xchg xadd cmpxchg cmpxchg8b
+// cmpxchg16b, and the prefixes `lock` and `rep movsb` / `rep stosb`.
+// Not yet: shld/shrd, string moves other than rep movsb/stosb, SSE, x87, 16-bit addressing,
+// `ah..bh` (the encoder adds a REX prefix to byte registers 4..7), symbols.
+//
+// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
+// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+from "std" import String, Vec, format
+from "std/str" import fromParts
+from "../encode" import Mem, NOREG, RIP, movRR, movRI, movRM, movMR, movMI, movzxRR, movzxRM, movsxRR,
+    movsxRM, lea, aluRR, aluRM, aluMR, aluRI, aluMI, testRR, testRI, incR, decR, negR, notR, mulR,
+    imul1R, divR, idivR, imulRR, imulRRI, shiftCl, shiftI, push, pop, pushI, pushM, popM, callRel,
+    jmpRel, jccRel, callR, jmpR, callM, jmpM, ret, retN, leave, nop, int3, ud2, pause, syscall, intN,
+    cpuid, xgetbv, rdtsc, mfence, lfence, sfence, hlt, lock, xchgMR, xchgRR, xaddMR, cmpxchgMR,
+    cmpxchg8b, cmpxchg16b, repMovsb, repStosb, cld, setcc, cmov, encM
+
+const OP_NONE: i32 = 0
+const OP_REG: i32 = 1
+const OP_IMM: i32 = 2
+const OP_MEM: i32 = 3
+const OP_LABEL: i32 = 4
+
+/// One parsed operand. `size` is the register's width, or the size word of a memory operand
+/// (0 when none was written). `seg` is the segment prefix byte of a memory operand (0 when none).
+struct Opnd {
+    kind: i32
+    reg: i32
+    size: i32
+    hi: bool
+    seg: u8
+    imm: i64
+    m: Mem
+    label: i32
+    fwd: bool
+}
+
+/// The state of one template: the mode, the error sink, the local labels and the rel32 fields that
+/// wait for their label.
+class Ctx {
+    x64: bool
+    err: *String
+    defNum: Vec<i32>
+    defPos: Vec<usize>
+    fxField: Vec<usize>
+    fxNum: Vec<i32>
+    fxFwd: Vec<bool>
+
+    fn init(self) {
+        self.x64 = false
+        self.defNum = Vec<i32>()
+        self.defPos = Vec<usize>()
+        self.fxField = Vec<usize>()
+        self.fxNum = Vec<i32>()
+        self.fxFwd = Vec<bool>()
+    }
+}
+
+fn isDigit(c: u8) -> bool {
+    return c >= b'0' && c <= b'9'
+}
+
+fn isBlank(c: u8) -> bool {
+    return c == b' ' || c == b'\t' || c == b'\r'
+}
+
+/// The text of `s` without leading and trailing blanks.
+fn trim(s: str) -> str {
+    local a: usize = 0
+    local b: usize = s.len
+    while a < b && isBlank(s.ptr[a]) { a += 1 }
+    while b > a && isBlank(s.ptr[b - 1]) { b -= 1 }
+    return fromParts(&s.ptr[a], b - a)
+}
+
+/// The text of `s` from `first` for `n` bytes.
+fn part(s: str, first: usize, n: usize) -> str {
+    if n == 0 { return fromParts(s.ptr, 0) }
+    return fromParts(&s.ptr[first], n)
+}
+
+/// True when `s` starts with `p`.
+fn hasPrefix(s: str, p: str) -> bool {
+    return s.len >= p.len && part(s, 0, p.len) == p
+}
+
+/// The value of a decimal string, -1 when it is empty or not all digits.
+fn digits(s: str) -> i64 {
+    if s.len == 0 { return -1 }
+    local v: i64 = 0
+    for i in 0..s.len {
+        if !isDigit(s.ptr[i]) { return -1 }
+        v = v * 10 + (s.ptr[i] - b'0') as i64
+    }
+    return v
+}
+
+/// `0x` hex or decimal, with an optional `-`. False when the text is neither.
+fn parseNum(t: str, out: *i64) -> bool {
+    local s = trim(t)
+    local i: usize = 0
+    local neg = false
+    if i < s.len && s.ptr[i] == b'-' {
+        neg = true
+        i += 1
+    }
+    if i >= s.len { return false }
+    local v: i64 = 0
+    if i + 1 < s.len && s.ptr[i] == b'0' && (s.ptr[i + 1] == b'x' || s.ptr[i + 1] == b'X') {
+        i += 2
+        if i >= s.len { return false }
+        while i < s.len {
+            local c: u8 = s.ptr[i]
+            local d: i64 = 0
+            if isDigit(c) { d = (c - b'0') as i64 }
+            else if c >= b'a' && c <= b'f' { d = (c - b'a') as i64 + 10 }
+            else if c >= b'A' && c <= b'F' { d = (c - b'A') as i64 + 10 }
+            else { return false }
+            v = v * 16 + d
+            i += 1
+        }
+    } else {
+        while i < s.len {
+            if !isDigit(s.ptr[i]) { return false }
+            v = v * 10 + (s.ptr[i] - b'0') as i64
+            i += 1
+        }
+    }
+    *out = neg ? -v : v
+    return true
+}
+
+/// The base name of a register without its width letter: ax=0 cx=1 dx=2 bx=3 sp=4 bp=5 si=6 di=7.
+fn baseNum(b: str) -> i32 {
+    if b == "ax" { return 0 }
+    if b == "cx" { return 1 }
+    if b == "dx" { return 2 }
+    if b == "bx" { return 3 }
+    if b == "sp" { return 4 }
+    if b == "bp" { return 5 }
+    if b == "si" { return 6 }
+    if b == "di" { return 7 }
+    return -1
+}
+
+/// Looks `s` up as a register name. Sets `reg` (the number), `size` (1, 2, 4 or 8) and `hi` (ah..bh).
+fn regByName(s: str, reg: *i32, size: *i32, hi: *bool) -> bool {
+    *hi = false
+    // The four legacy high-byte names: ah ch dh bh (registers 4..7 without REX).
+    if s == "ah" || s == "ch" || s == "dh" || s == "bh" {
+        *reg = s == "ah" ? 4 : s == "ch" ? 5 : s == "dh" ? 6 : 7
+        *size = 1
+        *hi = true
+        return true
+    }
+    if s == "al" || s == "cl" || s == "dl" || s == "bl" {
+        *reg = s == "al" ? 0 : s == "cl" ? 1 : s == "dl" ? 2 : 3
+        *size = 1
+        return true
+    }
+    if s == "spl" || s == "bpl" || s == "sil" || s == "dil" {
+        *reg = s == "spl" ? 4 : s == "bpl" ? 5 : s == "sil" ? 6 : 7
+        *size = 1
+        return true
+    }
+    // r8..r15 with an optional width letter: r8, r8d, r8w, r8b.
+    if s.len >= 2 && s.ptr[0] == b'r' && isDigit(s.ptr[1]) {
+        local n = digits(part(s, 1, 1))
+        local w: usize = 2
+        if s.len >= 3 && isDigit(s.ptr[2]) {
+            n = digits(part(s, 1, 2))
+            w = 3
+        }
+        if n < 8 || n > 15 { return false }
+        local rest = part(s, w, s.len - w)
+        *reg = n as i32
+        if w == s.len {
+            *size = 8
+        } else if rest == "d" {
+            *size = 4
+        } else if rest == "w" {
+            *size = 2
+        } else if rest == "b" {
+            *size = 1
+        } else {
+            return false
+        }
+        return true
+    }
+    if s.len == 3 && s.ptr[0] == b'r' {
+        local n = baseNum(part(s, 1, 2))
+        if n >= 0 {
+            *reg = n
+            *size = 8
+            return true
+        }
+    }
+    if s.len == 3 && s.ptr[0] == b'e' {
+        local n = baseNum(part(s, 1, 2))
+        if n >= 0 {
+            *reg = n
+            *size = 4
+            return true
+        }
+    }
+    if s.len == 2 {
+        local n = baseNum(s)
+        if n >= 0 {
+            *reg = n
+            *size = 2
+            return true
+        }
+    }
+    return false
+}
+
+/// Parses `[base + index*scale + disp]` (the text from `[` to `]`) into the memory operand.
+fn parseBracket(cx: *Ctx, s: str, o: *Opnd) -> bool {
+    local inner = part(s, 1, s.len - 2)
+    local base: i32 = -1
+    local index: i32 = -1
+    local scale: i64 = 1
+    local disp: i64 = 0
+    local rip = false
+    local sign: i64 = 1
+    local start: usize = 0
+    for i in 0..inner.len + 1 {
+        if i == inner.len || inner.ptr[i] == b'+' || inner.ptr[i] == b'-' {
+            local term = trim(part(inner, start, i - start))
+            if term.len > 0 {
+                local star: usize = term.len
+                for j in 0..term.len {
+                    if term.ptr[j] == b'*' { star = j }
+                }
+                local r: i32 = -1
+                local sz: i32 = 0
+                local hi = false
+                if star < term.len {
+                    // index*scale or scale*index
+                    local a = trim(part(term, 0, star))
+                    local b = trim(part(term, star + 1, term.len - star - 1))
+                    local n: i64 = 0
+                    if !regByName(a, &r, &sz, &hi) {
+                        if !regByName(b, &r, &sz, &hi) || !parseNum(a, &n) { return false }
+                        scale = n
+                        index = r
+                    } else {
+                        if !parseNum(b, &n) { return false }
+                        scale = n
+                        index = r
+                    }
+                    if sign < 0 || index < 0 || index == 4 { return false }
+                    if scale != 1 && scale != 2 && scale != 4 && scale != 8 { return false }
+                } else if regByName(term, &r, &sz, &hi) {
+                    if sign < 0 { return false }
+                    if term == "rip" { rip = true }
+                    if base < 0 {
+                        base = r
+                    } else if index < 0 {
+                        index = r
+                    } else {
+                        return false
+                    }
+                } else if term == "rip" {
+                    if sign < 0 { return false }
+                    rip = true
+                    base = -2
+                } else {
+                    local v: i64 = 0
+                    if !parseNum(term, &v) { return false }
+                    disp += sign * v
+                }
+            }
+            if i < inner.len { sign = inner.ptr[i] == b'-' ? -1 : 1 }
+            start = i + 1
+        }
+    }
+    if disp < -2147483648 || disp > 2147483647 { return false }
+    if rip {
+        if cx.x64 == false { return false }
+        base = RIP as i32
+    }
+    // A memory operand with neither base nor index is the absolute address: in 32-bit mode the
+    // encoder's RIP base is that disp32 form (mod 00 rm 101); in 64-bit mode it keeps the SIB form.
+    if base < 0 && index < 0 && !cx.x64 {
+        base = RIP as i32
+    }
+    o.kind = OP_MEM
+    o.m = Mem {
+        base: base < 0 ? NOREG : base as u32,
+        index: index < 0 ? NOREG : index as u32,
+        scale: scale as u32,
+        disp: disp as i32,
+    }
+    return true
+}
+
+/// Parses one operand text into `o`; false (the caller reports) when it is none of the forms.
+fn parseOpnd(cx: *Ctx, t: str, o: *Opnd) -> bool {
+    local s = trim(t)
+    o.kind = OP_NONE
+    o.reg = -1
+    o.size = 0
+    o.hi = false
+    o.seg = 0
+    o.label = -1
+    o.fwd = false
+    if s.len == 0 { return false }
+    // Local label reference: digits then `f` or `b`.
+    if s.len >= 2 && (s.ptr[s.len - 1] == b'f' || s.ptr[s.len - 1] == b'b') {
+        local n = digits(part(s, 0, s.len - 1))
+        if n >= 0 {
+            o.kind = OP_LABEL
+            o.label = n as i32
+            o.fwd = s.ptr[s.len - 1] == b'f'
+            return true
+        }
+    }
+    local bracket: usize = s.len
+    for i in 0..s.len {
+        if s.ptr[i] == b'[' {
+            bracket = i
+            break
+        }
+    }
+    if bracket < s.len {
+        if s.ptr[s.len - 1] != b']' { return false }
+        // The prefix words: byte/word/dword/qword, ptr, fs:/gs:.
+        local pre = trim(part(s, 0, bracket))
+        local word: usize = 0
+        local start: usize = 0
+        for i in 0..pre.len + 1 {
+            if i == pre.len || isBlank(pre.ptr[i]) {
+                local tok = part(pre, start, i - start)
+                if tok.len > 0 {
+                    if tok == "byte" { o.size = 1 }
+                    else if tok == "word" { o.size = 2 }
+                    else if tok == "dword" { o.size = 4 }
+                    else if tok == "qword" { o.size = 8 }
+                    else if tok == "ptr" {
+                    }
+                    else if tok == "fs:" { o.seg = 0x64 }
+                    else if tok == "gs:" { o.seg = 0x65 }
+                    else { return false }
+                    word += 1
+                }
+                start = i + 1
+            }
+        }
+        // A segment written without a space, `fs:[...]`, ends the prefix text.
+        if pre.len >= 3 && part(pre, pre.len - 3, 3) == "fs:" { o.seg = 0x64 }
+        if pre.len >= 3 && part(pre, pre.len - 3, 3) == "gs:" { o.seg = 0x65 }
+        return parseBracket(cx, part(s, bracket, s.len - bracket), o)
+    }
+    local r: i32 = -1
+    local sz: i32 = 0
+    local hi = false
+    if regByName(s, &r, &sz, &hi) {
+        o.kind = OP_REG
+        o.reg = r
+        o.size = sz
+        o.hi = hi
+        return true
+    }
+    local v: i64 = 0
+    if parseNum(s, &v) {
+        o.kind = OP_IMM
+        o.imm = v
+        return true
+    }
+    return false
+}
+
+/// The operands of an instruction, split at the commas outside `[]`.
+fn splitOperands(s: str) -> Vec<String> {
+    local out = Vec<String>()
+    local depth: i32 = 0
+    local start: usize = 0
+    for i in 0..s.len + 1 {
+        if i == s.len || (s.ptr[i] == b',' && depth == 0) {
+            local p = trim(part(s, start, i - start))
+            if p.len > 0 { out.push(String(p)) }
+            start = i + 1
+        } else if s.ptr[i] == b'[' {
+            depth += 1
+        } else if s.ptr[i] == b']' {
+            depth -= 1
+        }
+    }
+    return out
+}
+
+/// The condition code of a suffix (`e`, `ne`, `l`, ...), -1 when it is none.
+fn ccOf(s: str) -> i32 {
+    if s == "o" { return 0 }
+    if s == "no" { return 1 }
+    if s == "b" || s == "c" || s == "nae" { return 2 }
+    if s == "ae" || s == "nb" || s == "nc" { return 3 }
+    if s == "e" || s == "z" { return 4 }
+    if s == "ne" || s == "nz" { return 5 }
+    if s == "be" || s == "na" { return 6 }
+    if s == "a" || s == "nbe" { return 7 }
+    if s == "s" { return 8 }
+    if s == "ns" { return 9 }
+    if s == "p" || s == "pe" { return 10 }
+    if s == "np" || s == "po" { return 11 }
+    if s == "l" || s == "nge" { return 12 }
+    if s == "ge" || s == "nl" { return 13 }
+    if s == "le" || s == "ng" { return 14 }
+    if s == "g" || s == "nle" { return 15 }
+    return -1
+}
+
+/// Reports `msg` for the template text `text`.
+fn fail(cx: *Ctx, text: str, msg: str) -> bool {
+    cx.err.append(format("error: `{}`: {}\n", text, msg).asStr())
+    return false
+}
+
+/// The operand width of a two-operand form: the register's, else the memory operand's size word.
+fn widthOf(a: *Opnd, b: *Opnd) -> i32 {
+    if a.kind == OP_REG { return a.size }
+    if b.kind == OP_REG { return b.size }
+    if a.kind == OP_MEM && a.size > 0 { return a.size }
+    if b.kind == OP_MEM && b.size > 0 { return b.size }
+    return 0
+}
+
+/// The segment prefix of a memory operand (none for other operands).
+fn segPrefix(c: *Vec<u8>, o: *Opnd) {
+    if o.kind == OP_MEM && o.seg != 0 { c.push(o.seg) }
+}
+
+/// The instructions with no operand. False when `op` is not one of them.
+fn zeroOp(c: *Vec<u8>, op: str) -> bool {
+    if op == "nop" {
+        nop(c)
+    } else if op == "pause" {
+        pause(c)
+    } else if op == "syscall" {
+        syscall(c)
+    } else if op == "int3" {
+        int3(c)
+    } else if op == "ud2" {
+        ud2(c)
+    } else if op == "hlt" {
+        hlt(c)
+    } else if op == "cpuid" {
+        cpuid(c)
+    } else if op == "xgetbv" {
+        xgetbv(c)
+    } else if op == "rdtsc" {
+        rdtsc(c)
+    } else if op == "mfence" {
+        mfence(c)
+    } else if op == "lfence" {
+        lfence(c)
+    } else if op == "sfence" {
+        sfence(c)
+    } else if op == "leave" {
+        leave(c)
+    } else if op == "cld" {
+        cld(c)
+    } else {
+        return false
+    }
+    return true
+}
+
+/// Assembles one instruction (not a label). False after an error report.
+fn instruction(c: *Vec<u8>, cx: *Ctx, text: str, op: str, ops: *Vec<Opnd>, n: usize) -> bool {
+    // `ops` holds three operands (the missing ones are OP_NONE); `n` is the count written.
+    local a: *Opnd = ops.get(0)
+    local b: *Opnd = ops.get(1)
+    local d: *Opnd = ops.get(2)
+    local cnt: usize = 3
+
+    // Operands that name a register must fit the mode: no r8..r15 and no 64-bit registers in
+    // 32-bit mode.
+    for i in 0..cnt {
+        local o: *Opnd = ops.get(i)
+        if o.kind == OP_REG && !cx.x64 && (o.reg >= 8 || o.size == 8) {
+            return fail(cx, text, "a 64-bit or r8..r15 register in 32-bit mode")
+        }
+        if o.kind == OP_REG && o.hi {
+            return fail(cx, text, "ah, ch, dh and bh are not encoded yet")
+        }
+    }
+
+    // Labels: jumps and calls to a local label leave a rel32 field to patch.
+    if op == "jmp" || op == "call" || (op.len >= 2 && op.ptr[0] == b'j' && ccOf(part(op, 1, op.len - 1)) >= 0) {
+        local isCall = op == "call"
+        local isJmp = op == "jmp"
+        if n != 1 { return fail(cx, text, "one operand expected") }
+        if a.kind == OP_LABEL {
+            local field: usize = 0
+            if isCall {
+                field = callRel(c) as usize
+            } else if isJmp {
+                field = jmpRel(c) as usize
+            } else {
+                field = jccRel(c, ccOf(part(op, 1, op.len - 1)) as u32) as usize
+            }
+            cx.fxField.push(field)
+            cx.fxNum.push(a.label)
+            cx.fxFwd.push(a.fwd)
+            return true
+        }
+        if isCall || isJmp {
+            if a.kind == OP_REG {
+                if a.size != (cx.x64 ? 8 : 4) { return fail(cx, text, "a register of the address size") }
+                if isCall {
+                    callR(c, a.reg as u32)
+                } else {
+                    jmpR(c, a.reg as u32)
+                }
+                return true
+            }
+            if a.kind == OP_MEM {
+                segPrefix(c, a)
+                if isCall {
+                    callM(c, a.m)
+                } else {
+                    jmpM(c, a.m)
+                }
+                return true
+            }
+        }
+        return fail(cx, text, "a local label, a register or a memory operand expected")
+    }
+
+    if op == "ret" && n == 0 {
+        ret(c)
+        return true
+    }
+    if op == "ret" && n == 1 && a.kind == OP_IMM {
+        retN(c, a.imm as u32)
+        return true
+    }
+    if n == 0 && zeroOp(c, op) {
+        return true
+    }
+    if op == "int" && n == 1 && a.kind == OP_IMM {
+        intN(c, a.imm as u32)
+        return true
+    }
+
+    if op == "push" || op == "pop" {
+        if n != 1 { return fail(cx, text, "one operand expected") }
+        local sz: i32 = cx.x64 ? 8 : 4
+        if a.kind == OP_REG {
+            if a.size != sz { return fail(cx, text, "a register of the stack width") }
+            if op == "push" { push(c, a.reg as u32) } else { pop(c, a.reg as u32) }
+            return true
+        }
+        if a.kind == OP_MEM && op == "push" {
+            segPrefix(c, a)
+            pushM(c, a.m)
+            return true
+        }
+        if a.kind == OP_MEM && op == "pop" {
+            segPrefix(c, a)
+            popM(c, a.m)
+            return true
+        }
+        if a.kind == OP_IMM && op == "push" {
+            pushI(c, a.imm as i32)
+            return true
+        }
+        return fail(cx, text, "an unsupported push or pop operand")
+    }
+
+    if op.len == 4 && hasPrefix(op, "set") && ccOf(part(op, 3, 1)) >= 0 {
+        if n != 1 || a.kind != OP_REG || a.size != 1 { return fail(cx, text, "setcc takes an 8-bit register") }
+        setcc(c, ccOf(part(op, 3, 1)) as u32, a.reg as u32)
+        return true
+    }
+    if op.len > 4 && hasPrefix(op, "set") && ccOf(part(op, 3, op.len - 3)) >= 0 {
+        if n != 1 || a.kind != OP_REG || a.size != 1 { return fail(cx, text, "setcc takes an 8-bit register") }
+        setcc(c, ccOf(part(op, 3, op.len - 3)) as u32, a.reg as u32)
+        return true
+    }
+    if op.len > 4 && hasPrefix(op, "cmov") && ccOf(part(op, 4, op.len - 4)) >= 0 {
+        if n != 2 || a.kind != OP_REG || b.kind != OP_REG || a.size != b.size {
+            return fail(cx, text, "cmovcc takes two registers of one width")
+        }
+        cmov(c, a.size as u32, ccOf(part(op, 4, op.len - 4)) as u32, a.reg as u32, b.reg as u32)
+        return true
+    }
+
+    if op == "mov" {
+        if n != 2 { return fail(cx, text, "two operands expected") }
+        local w = widthOf(a, b)
+        if w == 0 { return fail(cx, text, "an operand size is needed (byte, word, dword or qword ptr)") }
+        if a.kind == OP_REG && b.kind == OP_REG {
+            if a.size != b.size { return fail(cx, text, "operands of different sizes") }
+            movRR(c, w as u32, a.reg as u32, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_REG && b.kind == OP_IMM {
+            movRI(c, w as u32, a.reg as u32, b.imm)
+            return true
+        }
+        if a.kind == OP_REG && b.kind == OP_MEM {
+            if a.size != b.size && b.size != 0 { return fail(cx, text, "operands of different sizes") }
+            segPrefix(c, b)
+            movRM(c, w as u32, a.reg as u32, b.m)
+            return true
+        }
+        if a.kind == OP_MEM && b.kind == OP_REG {
+            if a.size != 0 && a.size != b.size { return fail(cx, text, "operands of different sizes") }
+            segPrefix(c, a)
+            movMR(c, w as u32, a.m, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_MEM && b.kind == OP_IMM {
+            if a.size == 0 { return fail(cx, text, "a size word is needed for a memory destination") }
+            segPrefix(c, a)
+            movMI(c, w as u32, a.m, b.imm as i32)
+            return true
+        }
+        return fail(cx, text, "an unsupported mov form")
+    }
+
+    if op == "movzx" || op == "movsx" {
+        if n != 2 || a.kind != OP_REG || a.size <= 1 { return fail(cx, text, "a wider register and a narrower source") }
+        local zero = op == "movzx"
+        if b.kind == OP_REG {
+            if b.size >= a.size || (b.size != 1 && b.size != 2 && (zero || b.size != 4)) {
+                return fail(cx, text, "an unsupported source width")
+            }
+            if zero { movzxRR(c, a.size as u32, b.size as u32, a.reg as u32, b.reg as u32) }
+            else { movsxRR(c, a.size as u32, b.size as u32, a.reg as u32, b.reg as u32) }
+            return true
+        }
+        if b.kind == OP_MEM {
+            local ss = b.size
+            if ss == 0 || ss >= a.size || (ss != 1 && ss != 2 && (zero || ss != 4)) {
+                return fail(cx, text, "an unsupported source width")
+            }
+            segPrefix(c, b)
+            if zero { movzxRM(c, a.size as u32, ss as u32, a.reg as u32, b.m) }
+            else { movsxRM(c, a.size as u32, ss as u32, a.reg as u32, b.m) }
+            return true
+        }
+        return fail(cx, text, "an unsupported movzx or movsx form")
+    }
+
+    if op == "lea" {
+        if n != 2 || a.kind != OP_REG || b.kind != OP_MEM { return fail(cx, text, "lea takes a register and a memory operand") }
+        lea(c, a.size as u32, a.reg as u32, b.m)
+        return true
+    }
+
+    // The two-operand ALU group.
+    local aluOp: u32 = 99
+    if op == "add" { aluOp = 0 }
+    else if op == "or" { aluOp = 1 }
+    else if op == "adc" { aluOp = 2 }
+    else if op == "sbb" { aluOp = 3 }
+    else if op == "and" { aluOp = 4 }
+    else if op == "sub" { aluOp = 5 }
+    else if op == "xor" { aluOp = 6 }
+    else if op == "cmp" { aluOp = 7 }
+    if aluOp < 8 {
+        if n != 2 { return fail(cx, text, "two operands expected") }
+        local w = widthOf(a, b)
+        if w == 0 { return fail(cx, text, "an operand size is needed (byte, word, dword or qword ptr)") }
+        if a.kind == OP_REG && b.kind == OP_REG {
+            if a.size != b.size { return fail(cx, text, "operands of different sizes") }
+            aluRR(c, w as u32, aluOp, a.reg as u32, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_REG && b.kind == OP_MEM {
+            segPrefix(c, b)
+            aluRM(c, w as u32, aluOp, a.reg as u32, b.m)
+            return true
+        }
+        if a.kind == OP_MEM && b.kind == OP_REG {
+            segPrefix(c, a)
+            aluMR(c, w as u32, aluOp, a.m, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_REG && b.kind == OP_IMM {
+            aluRI(c, w as u32, aluOp, a.reg as u32, b.imm as i32)
+            return true
+        }
+        if a.kind == OP_MEM && b.kind == OP_IMM && a.size != 0 {
+            segPrefix(c, a)
+            aluMI(c, w as u32, aluOp, a.m, b.imm as i32)
+            return true
+        }
+        return fail(cx, text, "an unsupported ALU form")
+    }
+
+    if op == "test" {
+        if n != 2 || a.kind != OP_REG { return fail(cx, text, "test takes a register first") }
+        if b.kind == OP_REG {
+            if a.size != b.size { return fail(cx, text, "operands of different sizes") }
+            testRR(c, a.size as u32, a.reg as u32, b.reg as u32)
+            return true
+        }
+        if b.kind == OP_IMM {
+            testRI(c, a.size as u32, a.reg as u32, b.imm as i32)
+            return true
+        }
+        return fail(cx, text, "an unsupported test form")
+    }
+
+    if op == "xchg" {
+        if n != 2 { return fail(cx, text, "two operands expected") }
+        if a.kind == OP_REG && b.kind == OP_REG && a.size == b.size {
+            xchgRR(c, a.size as u32, a.reg as u32, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_MEM && b.kind == OP_REG {
+            segPrefix(c, a)
+            xchgMR(c, b.size as u32, a.m, b.reg as u32)
+            return true
+        }
+        if a.kind == OP_REG && b.kind == OP_MEM {
+            segPrefix(c, b)
+            xchgMR(c, a.size as u32, b.m, a.reg as u32)
+            return true
+        }
+        return fail(cx, text, "an unsupported xchg form")
+    }
+    if op == "xadd" {
+        if n != 2 || a.kind != OP_MEM || b.kind != OP_REG { return fail(cx, text, "xadd takes a memory and a register") }
+        segPrefix(c, a)
+        xaddMR(c, b.size as u32, a.m, b.reg as u32)
+        return true
+    }
+    if op == "cmpxchg" {
+        if n != 2 || a.kind != OP_MEM || b.kind != OP_REG { return fail(cx, text, "cmpxchg takes a memory and a register") }
+        segPrefix(c, a)
+        cmpxchgMR(c, b.size as u32, a.m, b.reg as u32)
+        return true
+    }
+    if op == "cmpxchg8b" || op == "cmpxchg16b" {
+        if n != 1 || a.kind != OP_MEM { return fail(cx, text, "a memory operand expected") }
+        segPrefix(c, a)
+        if op == "cmpxchg8b" { cmpxchg8b(c, a.m) } else { cmpxchg16b(c, a.m) }
+        return true
+    }
+
+    // One-operand register forms.
+    if op == "inc" || op == "dec" || op == "neg" || op == "not" || op == "mul" || op == "div" || op == "idiv" || op == "imul" {
+        if n == 1 && a.kind == OP_MEM {
+            // The memory forms of the group: FE/FF /0 inc, /1 dec; F6/F7 /2 not, /3 neg, /4 mul,
+            // /5 imul, /6 div, /7 idiv.
+            if a.size == 0 { return fail(cx, text, "a size word is needed for a memory operand") }
+            local ext: u32 = 99
+            if op == "inc" { ext = 0 } else if op == "dec" { ext = 1 } else if op == "not" { ext = 2 } else if op == "neg" { ext = 3 } else if op == "mul" { ext = 4 } else if op == "imul" { ext = 5 } else if op == "div" { ext = 6 } else if op == "idiv" { ext = 7 }
+            if ext == 99 { return fail(cx, text, "an unsupported memory form") }
+            local incDec = op == "inc" || op == "dec"
+            local opc: u32 = incDec ? (a.size == 1 ? 0xfe : 0xff) : (a.size == 1 ? 0xf6 : 0xf7)
+            segPrefix(c, a)
+            encM(c, a.size as u32, 0, opc, ext, a.m)
+            return true
+        }
+        if n == 1 {
+            if a.kind != OP_REG { return fail(cx, text, "a register operand expected") }
+            local s = a.size as u32
+            local r = a.reg as u32
+            if op == "inc" { incR(c, s, r) }
+            else if op == "dec" { decR(c, s, r) }
+            else if op == "neg" { negR(c, s, r) }
+            else if op == "not" { notR(c, s, r) }
+            else if op == "mul" { mulR(c, s, r) }
+            else if op == "div" { divR(c, s, r) }
+            else if op == "idiv" { idivR(c, s, r) }
+            else { imul1R(c, s, r) }
+            return true
+        }
+        if op == "imul" {
+            if n == 2 && a.kind == OP_REG && b.kind == OP_REG && a.size == b.size {
+                imulRR(c, a.size as u32, a.reg as u32, b.reg as u32)
+                return true
+            }
+            if n == 3 && a.kind == OP_REG && b.kind == OP_REG && d.kind == OP_IMM && a.size == b.size {
+                imulRRI(c, a.size as u32, a.reg as u32, b.reg as u32, d.imm as i32)
+                return true
+            }
+        }
+        return fail(cx, text, "an unsupported form")
+    }
+
+    // Shifts and rotates: by an immediate or by cl.
+    local shOp: u32 = 99
+    if op == "rol" { shOp = 0 }
+    else if op == "ror" { shOp = 1 }
+    else if op == "shl" || op == "sal" { shOp = 4 }
+    else if op == "shr" { shOp = 5 }
+    else if op == "sar" { shOp = 7 }
+    if shOp < 8 {
+        if n != 2 || a.kind != OP_REG { return fail(cx, text, "a register is shifted") }
+        if b.kind == OP_IMM {
+            shiftI(c, a.size as u32, shOp, a.reg as u32, b.imm as u32)
+            return true
+        }
+        if b.kind == OP_REG && b.reg == 1 && b.size == 1 {
+            shiftCl(c, a.size as u32, shOp, a.reg as u32)
+            return true
+        }
+        return fail(cx, text, "a shift count is an immediate or cl")
+    }
+
+    // Prefixes and string instructions are handled by the caller; anything else is unknown.
+    return fail(cx, text, "an instruction outside the assembler's subset")
+}
+
+/// Assembles one statement: a label definition or one instruction (with its prefix).
+fn statement(c: *Vec<u8>, cx: *Ctx, text: str) -> bool {
+    local s = trim(text)
+    if s.len == 0 { return true }
+    // `N:` defines a local label at this offset; an instruction may follow it on the same line.
+    local colon: usize = s.len
+    for i in 0..s.len {
+        if s.ptr[i] == b':' {
+            colon = i
+            break
+        }
+    }
+    if colon < s.len && digits(trim(part(s, 0, colon))) >= 0 {
+        local num = digits(trim(part(s, 0, colon)))
+        cx.defNum.push(num as i32)
+        cx.defPos.push(c.length())
+        return statement(c, cx, part(s, colon + 1, s.len - colon - 1))
+    }
+    local sp: usize = s.len
+    for i in 0..s.len {
+        if isBlank(s.ptr[i]) {
+            sp = i
+            break
+        }
+    }
+    local op = part(s, 0, sp)
+    local rest = trim(part(s, sp, s.len - sp))
+    if op == "lock" {
+        lock(c)
+        return statement(c, cx, rest)
+    }
+    if op == "rep" {
+        if rest == "movsb" {
+            repMovsb(c)
+            return true
+        }
+        if rest == "stosb" {
+            repStosb(c)
+            return true
+        }
+        return fail(cx, s, "rep takes movsb or stosb")
+    }
+    local ops = Vec<Opnd>()
+    local parts = splitOperands(rest)
+    if parts.length() > 3 { return fail(cx, s, "more than three operands") }
+    for i in 0..3 {
+        ops.push(Opnd { kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
+            m: Mem { base: NOREG, index: NOREG, scale: 1, disp: 0 }, label: -1, fwd: false })
+    }
+    for i in 0..parts.length() {
+        local o = Opnd { kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
+            m: Mem { base: NOREG, index: NOREG, scale: 1, disp: 0 }, label: -1, fwd: false }
+        local p: *String = parts.get(i)
+        if !parseOpnd(cx, p.asStr(), &o) { return fail(cx, s, "an operand the assembler does not know") }
+        *ops.get(i) = o
+    }
+    return instruction(c, cx, s, op, &ops, parts.length())
+}
+
+/// Writes the rel32 field of every label reference: forward references take the next definition
+/// of the number, backward references the previous one.
+fn resolve(c: *Vec<u8>, cx: *Ctx) -> bool {
+    for k in 0..cx.fxField.length() {
+        local field: usize = *cx.fxField.get(k)
+        local num: i32 = *cx.fxNum.get(k)
+        local fwd: bool = *cx.fxFwd.get(k)
+        local target: i64 = -1
+        for j in 0..cx.defNum.length() {
+            local pos: usize = *cx.defPos.get(j)
+            if *cx.defNum.get(j) == num {
+                if fwd && pos > field && target < 0 { target = pos as i64 }
+                if !fwd && pos <= field { target = pos as i64 }
+            }
+        }
+        if target < 0 {
+            cx.err.append(format("error: undefined local label {}{}\n", num, fwd ? "f" : "b").asStr())
+            return false
+        }
+        local rel: i64 = target - (field as i64 + 4)
+        for j in 0..4 {
+            c.set(field + (j as usize), ((rel >> (j as i64 * 8)) & 255) as u8)
+        }
+    }
+    return true
+}
+
+/// Assembles the Intel-syntax template `text` into `code` (appended). `x64` selects the 64-bit
+/// mode. False with the reasons in `err` (one `error:` line each) when a line is outside the
+/// subset or a label is undefined.
+export fn assemble(code: *Vec<u8>, text: str, x64: bool, err: *String) -> bool {
+    local cx = Ctx()
+    cx.x64 = x64
+    cx.err = err
+    local start: usize = 0
+    local ok = true
+    for i in 0..text.len + 1 {
+        if i == text.len || text.ptr[i] == b'\n' || text.ptr[i] == b';' {
+            if !statement(code, &cx, part(text, start, i - start)) { ok = false }
+            start = i + 1
+        }
+    }
+    if !ok { return false }
+    return resolve(code, &cx)
+}

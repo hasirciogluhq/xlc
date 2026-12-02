@@ -1,0 +1,442 @@
+// Call-like expressions of the x86-64 selector: direct, virtual, itable and indirect calls, the
+// `syscall` builtin, `new`, `T(args)`, the atomics, the `try` unwind hook and `__builtin_asm`
+// (asm.xl). `installCalls` hangs the generator on `Gen.callHook`.
+//
+// A call is staged: every argument is evaluated, left to right, into a frame slot (an aggregate is
+// copied into a fresh slot there: the callee owns its argument). Only then is the outgoing stack
+// area made (`sub rsp`, padded so rsp is 16-aligned at the call, counting the expression temporaries
+// on the machine stack), the stack words stored, the register arguments loaded from the slots, the
+// call made. A memory result is written by the callee into a fresh frame slot whose address the
+// caller passes (conv.xl); rax holds that address afterwards.
+//
+// `syscall`: Linux and the generic OS take the number in rax, the arguments in rdi, rsi, rdx, r10,
+// r8, r9; `syscall` returns -errno. macOS adds 0x2000000 to the number and negates a result with the
+// carry flag set (XNU returns a positive errno with CF set). Atomics are `lock`ed read-modify-writes
+// (xchg and lock xadd/cmpxchg of 1, 2, 4 or 8 bytes); a sequentially consistent store is followed by
+// `mfence`; a load is a plain move (x86 TSO).
+from "std" import String, Vec
+from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, view, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL,
+    E_CALL_ITABLE, E_SYSCALL, E_INT_CONST, E_NEW, E_CONSTRUCT, E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_ATOMIC_CAS,
+    E_ATOMIC_ADD, E_FENCE, E_ASM
+from "../../x86/encode" import RAX, RCX, RDX, RSP, RBP, RDI, RSI, R10, R11, R8, R9, Mem, mem, CC_AE, CC_E, ALU_ADD, ALU_SUB,
+    ALU_XOR, ALU_CMP, movRR, movRM, movMR, movRI, movMI, movqXM, movqMX, movqFromXmm, lea, aluRI, aluRR, aluRM,
+    negR, callR, syscall, mfence, lock, xchgMR, xaddMR, cmpxchgMR, testRR, ALU_OR
+from "../../common/types" import Scalar, KIND_OTHER, KIND_BOOL, KIND_FLOAT
+from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, RC_REGS, RC_MEM, RC_PAIR, newConv, classify, resultClass,
+    slotSize, sretReg, wordIsInt, winC
+from "expr" import node, arg, genExpr, genAddr, norm, save, storeVptr, canon64
+from "gen" import Gen
+from "asm" import genAsm
+
+/// One argument of a call: an expression, or (`e` nil) a word already staged at rbp offset `slot`.
+struct ArgSrc {
+    e: *XlcHirExpr
+    slot: i32
+}
+
+fn argsOf(g: *Gen, e: *XlcHirExpr, srcs: *Vec<ArgSrc>) {
+    for i in 0..e.argCount as usize { srcs.push(ArgSrc { e: arg(g, e, i), slot: 0 }) }
+}
+
+/// Stores rax in a fresh 8-byte frame slot and returns its rbp offset.
+fn stageWord(g: *Gen) -> i32 {
+    local slot: i32 = g.tempSlot(8, 8)
+    movMR(&g.code, 8, mem(RBP, slot), RAX)
+    return slot
+}
+
+/// The whole call sequence. `kind` is E_CALL (`callee` = the function index), E_CALL_VIRTUAL
+/// (`vindex` = the vtable slot, the first source is `self`), E_CALL_ITABLE (`extra` = the slot
+/// holding the itable address, the first source is the data word) or E_CALL_INDIRECT (`extra` = the
+/// slot holding the function address). The result ends in rax (a memory result: its address).
+fn doCall(g: *Gen, kind: i32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<ArgSrc>, extra: i32, cabi: bool) {
+    local rc: u32 = resultClass(g, retTy, cabi)
+    local rmem: bool = rc == RC_MEM
+    local conv: Conv = newConv(cabi, rmem)
+    local slots = Vec<i32>()
+    local locs = Vec<ArgLoc>()
+    for i in 0..srcs.length() {
+        local s: *ArgSrc = srcs.get(i)
+        local ty: str = s.e == nil ? "*u8" : view(s.e.typeName)
+        local slot: i32 = s.slot
+        if s.e != nil {
+            slot = g.tempSlot(slotSize(g, ty) as u64, 8)
+            genExpr(g, s.e)
+            if g.isMem(ty) {
+                g.storeValue(ty, RBP, slot)
+            } else {
+                movMR(&g.code, 8, mem(RBP, slot), RAX)
+            }
+        }
+        slots.push(slot)
+        locs.push(classify(g, ty, &conv))
+    }
+    // The result slot: a memory result, or a C aggregate that comes back in registers.
+    local result: i32 = 0
+    if rc != RC_REGS {
+        result = g.tempSlot(slotSize(g, retTy) as u64, 8)
+    }
+    // Win64: the caller always reserves the 32 bytes of shadow space above the return address.
+    if winC(g, cabi) && conv.nsaa < 32 { conv.nsaa = 32 }
+    // The outgoing area: rsp is 16-aligned at the call (the temporaries are counted in `pushed`).
+    local stackBytes: u32 = (conv.nsaa + 15) & ~(15 as u32)
+    local bump: u32 = ((g.pushed + conv.nsaa + 15) & ~(15 as u32)) - g.pushed
+    if bump > 0 { aluRI(&g.code, 8, ALU_SUB, RSP, bump as i32) }
+    // Stack words first (they go through r10).
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        if l.cls != AC_STACK { continue }
+        local at: i32 = *slots.get(i)
+        if l.viaAddr {
+            lea(&g.code, 8, R10, mem(RBP, at))
+            movMR(&g.code, 8, mem(RSP, l.stack as i32), R10)
+        } else {
+            for w in 0..(l.size / 8) {
+                movRM(&g.code, 8, R10, mem(RBP, at + (w * 8) as i32))
+                movMR(&g.code, 8, mem(RSP, (l.stack + w * 8) as i32), R10)
+            }
+        }
+    }
+    // Register words from the slots.
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        if l.cls != AC_REGS { continue }
+        local at: i32 = *slots.get(i)
+        if l.viaAddr {
+            lea(&g.code, 8, l.r0, mem(RBP, at))
+            continue
+        }
+        for p in 0..l.n {
+            local kind2: u32 = p == 0 ? l.k0 : l.k1
+            local reg: u32 = p == 0 ? l.r0 : l.r1
+            if kind2 == PK_INT {
+                movRM(&g.code, 8, reg, mem(RBP, at + (p * 8) as i32))
+            } else {
+                movqXM(&g.code, reg, mem(RBP, at + (p * 8) as i32))
+            }
+        }
+    }
+    if rmem { lea(&g.code, 8, sretReg(g, cabi), mem(RBP, result)) }
+    // The target, loaded through r11 (no argument register).
+    if kind == E_CALL_VIRTUAL {
+        movRM(&g.code, 8, R11, mem(RBP, *slots.get(0)))
+        movRM(&g.code, 8, R11, mem(R11, 0))
+        movRM(&g.code, 8, R11, mem(R11, (vindex * 8) as i32))
+    } else if kind == E_CALL_ITABLE {
+        movRM(&g.code, 8, R11, mem(RBP, extra))
+        movRM(&g.code, 8, R11, mem(R11, (vindex * 8) as i32))
+    } else if kind == E_CALL_INDIRECT {
+        movRM(&g.code, 8, R11, mem(RBP, extra))
+    }
+    // The C convention on SysV: al = the xmm registers used (variadic callees).
+    if cabi && g.target.os.asStr() != "windows" {
+        movRI(&g.code, 4, RAX, conv.nsse as i64)
+    }
+    if kind == E_CALL {
+        g.callSym(g.syms.id(g.fnSymbol(callee as u32)))
+    } else {
+        callR(&g.code, R11)
+    }
+    if bump > 0 { aluRI(&g.code, 8, ALU_ADD, RSP, bump as i32) }
+    if rc == RC_MEM {
+        lea(&g.code, 8, RAX, mem(RBP, result))
+        return
+    }
+    if rc == RC_PAIR {
+        local ni: u32 = 0
+        local ns: u32 = 0
+        local words: u32 = slotSize(g, retTy) / 8
+        for w in 0..words {
+            if wordIsInt(g, retTy, w) {
+                movMR(&g.code, 8, mem(RBP, result + (w * 8) as i32), ni == 0 ? RAX : RDX)
+                ni += 1
+            } else {
+                movqMX(&g.code, mem(RBP, result + (w * 8) as i32), ns)
+                ns += 1
+            }
+        }
+        lea(&g.code, 8, RAX, mem(RBP, result))
+        return
+    }
+    local s: Scalar = g.scalar(retTy)
+    if s.kind == KIND_OTHER { return }
+    if s.kind == KIND_FLOAT && cabi {
+        movqFromXmm(&g.code, s.bits == 64 ? 8 : 4, RAX, 0)
+    }
+    norm(g, s)
+}
+
+/// `syscall(number, args...)` into rax.
+/// Windows x64: the NT system call of `syscall(number, args...)`, the sequence of the ntdll stubs:
+/// the number is a constant (eax), args 1..4 go to rcx, rdx, r8, r9 and rcx is copied to r10 (the
+/// `syscall` instruction does not take its first argument in rcx). Args 5.. are stored at
+/// [rsp + 0x28 + 8 * k] (k = 0 for the fifth) while rsp is lowered for them, and rsp is raised
+/// again after the instruction. Up to eight arguments, as arm64 Windows.
+fn genWinSyscall(g: *Gen, e: *XlcHirExpr) {
+    local n: usize = e.argCount as usize
+    if n < 1 || n > 9 {
+        g.fail("`syscall` on Windows takes a number and up to eight arguments")
+        return
+    }
+    local stacked: u32 = n > 5 ? (n - 5) as u32 : 0
+    local reserve: i32 = stacked == 0 ? 0 : (((0x28 + 8 * stacked) + 15) & ~(15 as u32)) as i32
+    local num: *XlcHirExpr = arg(g, e, 0)
+    if num.kind != E_INT_CONST || num.intValue < 0 || num.intValue > 0xffff {
+        g.fail("`syscall` on Windows needs a constant number from 0 to 65535 (the `mov eax` immediate)")
+        return
+    }
+    local slots = Vec<i32>()
+    for i in 1..n {
+        genExpr(g, arg(g, e, i))
+        slots.push(stageWord(g))
+    }
+    local regs: Vec<u32> = Vec<u32>()
+    regs.push(RCX)
+    regs.push(RDX)
+    regs.push(R8)
+    regs.push(R9)
+    if reserve > 0 {
+        aluRI(&g.code, 8, ALU_SUB, RSP, reserve)
+        for k in 0..stacked as usize {
+            movRM(&g.code, 8, R11, mem(RBP, *slots.get(4 + k)))
+            movMR(&g.code, 8, mem(RSP, (0x28 + 8 * k) as i32), R11)
+        }
+    }
+    local inRegs: usize = n - 1 < 4 ? n - 1 : 4
+    for i in 0..inRegs { movRM(&g.code, 8, *regs.get(i), mem(RBP, *slots.get(i))) }
+    movRR(&g.code, 8, R10, RCX)
+    movRI(&g.code, 8, RAX, num.intValue as i64)
+    syscall(&g.code)
+    if reserve > 0 { aluRI(&g.code, 8, ALU_ADD, RSP, reserve) }
+    norm(g, g.scalar(view(e.typeName)))
+}
+
+fn genSyscall(g: *Gen, e: *XlcHirExpr) {
+    if g.target.os.asStr() == "windows" {
+        genWinSyscall(g, e)
+        return
+    }
+    local n: usize = e.argCount as usize
+    if n < 1 || n > 7 {
+        g.fail("`syscall` takes a number and up to six arguments")
+        return
+    }
+    local slots = Vec<i32>()
+    for i in 0..n {
+        genExpr(g, arg(g, e, i))
+        slots.push(stageWord(g))
+    }
+    local regs: Vec<u32> = Vec<u32>()
+    regs.push(RDI)
+    regs.push(RSI)
+    regs.push(RDX)
+    regs.push(R10)
+    regs.push(R8)
+    regs.push(R9)
+    local mac: bool = g.target.os.asStr() == "macos"
+    for i in 1..n { movRM(&g.code, 8, *regs.get(i - 1), mem(RBP, *slots.get(i))) }
+    movRM(&g.code, 8, RAX, mem(RBP, *slots.get(0)))
+    if mac {
+        // BSD class: 0x2000000 | n; a carry flag means the error is a positive errno in rax.
+        aluRI(&g.code, 8, ALU_OR, RAX, 0x2000000)
+    }
+    syscall(&g.code)
+    if mac {
+        local ok: u32 = g.newLabel()
+        g.branch(CC_AE, ok)
+        negR(&g.code, 8, RAX)
+        g.bind(ok)
+    }
+    norm(g, g.scalar(view(e.typeName)))
+}
+
+/// Runs the `init` function `name` on the object whose address is staged at rbp offset `obj`.
+fn callInit(g: *Gen, name: str, obj: i32, e: *XlcHirExpr) {
+    local idx: i32 = g.findFunction(name)
+    if idx < 0 {
+        g.fail("an unknown `init` function")
+        return
+    }
+    local srcs = Vec<ArgSrc>()
+    srcs.push(ArgSrc { e: nil, slot: obj })
+    argsOf(g, e, &srcs)
+    doCall(g, E_CALL, idx, 0, "void", &srcs, 0, false)
+}
+
+/// Zeroes the object at the address staged at `obj`, stores its vptr, runs `init` and writes the
+/// field initializers of `e`.
+fn initObject(g: *Gen, e: *XlcHirExpr, ty: str, obj: i32) {
+    movRM(&g.code, 8, RDX, mem(RBP, obj))
+    g.zero(RDX, g.sizeOf(ty))
+    movRM(&g.code, 8, RDX, mem(RBP, obj))
+    storeVptr(g, ty, RDX, 0)
+    if view(e.text).len > 0 { callInit(g, view(e.text), obj, e) }
+    for i in 0..e.fieldCount as usize {
+        local fi: *XlcHirFieldInit = &g.m.fields[e.fieldFirst as usize + i]
+        if fi.value >= 0 {
+            local v = node(g, fi.value)
+            genExpr(g, v)
+            movRM(&g.code, 8, RDX, mem(RBP, obj))
+            g.storeValue(view(v.typeName), RDX, g.lay.fieldOff(ty, fi.index) as i32)
+        }
+    }
+}
+
+/// `new T(...)`: the memory from the `alloc` role (or the placement address); unless it is nil,
+/// the object is initialized. The pointer is the result.
+fn genNew(g: *Gen, e: *XlcHirExpr) {
+    local ty: str = view(e.targetName)
+    if e.lhs >= 0 {
+        genExpr(g, node(g, e.lhs))
+    } else {
+        local idx: i32 = g.findFunction(view(g.m.allocFunction))
+        if idx < 0 {
+            g.fail("`new` has no registered `alloc` function")
+            return
+        }
+        local srcs = Vec<ArgSrc>()
+        movRI(&g.code, 8, RAX, g.sizeOf(ty) as i64)
+        srcs.push(ArgSrc { e: nil, slot: stageWord(g) })
+        movRI(&g.code, 8, RAX, g.alignOf(ty) as i64)
+        srcs.push(ArgSrc { e: nil, slot: stageWord(g) })
+        doCall(g, E_CALL, idx, 0, "*u8", &srcs, 0, false)
+    }
+    local obj: i32 = stageWord(g)
+    local done: u32 = g.newLabel()
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(CC_E, done)
+    initObject(g, e, ty, obj)
+    g.bind(done)
+    movRM(&g.code, 8, RAX, mem(RBP, obj))
+}
+
+/// `T(args)` as a value: a fresh slot, initialized like `new`, its address the result.
+fn genConstruct(g: *Gen, e: *XlcHirExpr, retTy: str) {
+    local at: i32 = g.tempSlot(g.sizeOf(retTy), g.alignOf(retTy))
+    lea(&g.code, 8, RAX, mem(RBP, at))
+    initObject(g, e, retTy, stageWord(g))
+    lea(&g.code, 8, RAX, mem(RBP, at))
+}
+
+/// The atomics: the loaded or old value in rax.
+fn genAtomic(g: *Gen, e: *XlcHirExpr) {
+    local ptr = node(g, e.lhs)
+    local elem: String = g.lay.elemOf(view(ptr.typeName))
+    local sc: Scalar = g.scalar(elem.asStr())
+    local bytes: u32 = sc.kind == KIND_BOOL ? 1 : sc.bits / 8
+    if e.kind == E_ATOMIC_LOAD {
+        genExpr(g, ptr)
+        g.loadValue(elem.asStr(), RAX, 0)
+        return
+    }
+    genExpr(g, ptr)
+    save(g)
+    if e.kind == E_ATOMIC_CAS {
+        genExpr(g, node(g, e.rhs))            // expected
+        save(g)
+        genExpr(g, arg(g, e, 0))              // desired
+        movRR(&g.code, 8, RCX, RAX)
+        g.popReg(RAX)
+        g.popReg(RDX)
+        lock(&g.code)
+        cmpxchgMR(&g.code, bytes, mem(RDX, 0), RCX)
+        norm(g, sc)
+        return
+    }
+    genExpr(g, node(g, e.rhs))
+    movRR(&g.code, 8, RCX, RAX)
+    g.popReg(RDX)
+    if e.kind == E_ATOMIC_STORE {
+        movMR(&g.code, bytes, mem(RDX, 0), RCX)
+        mfence(&g.code)
+    } else if e.kind == E_ATOMIC_XCHG {
+        xchgMR(&g.code, bytes, mem(RDX, 0), RCX)
+        movRR(&g.code, 8, RAX, RCX)
+        norm(g, sc)
+    } else {
+        lock(&g.code)
+        xaddMR(&g.code, bytes, mem(RDX, 0), RCX)
+        movRR(&g.code, 8, RAX, RCX)
+        norm(g, sc)
+    }
+}
+
+/// Calls the registered `unwind` function with `op` (0 = a try body was left, 1 = a try was
+/// entered, 2 = a landing pad finished), the snapshot of the `try` local `snap` and its message local
+/// `msg` (either -1 = nil).
+export fn callUnwind(g: *Gen, op: u32, snap: i32, msg: i32) {
+    local idx: i32 = g.findFunction(view(g.m.unwindFunction))
+    if idx < 0 {
+        g.fail("`try` has no registered `unwind` function")
+        return
+    }
+    local top: u32 = g.tempTop
+    local srcs = Vec<ArgSrc>()
+    movRI(&g.code, 8, RAX, op as i64)
+    srcs.push(ArgSrc { e: nil, slot: stageWord(g) })
+    for k in 0..2 {
+        local id: i32 = k == 0 ? snap : msg
+        if id >= 0 {
+            g.localAddr(RAX, id as u32)
+        } else {
+            aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+        }
+        srcs.push(ArgSrc { e: nil, slot: stageWord(g) })
+    }
+    local cf = &g.m.functions[idx as usize]
+    doCall(g, E_CALL, idx, 0, "void", &srcs, 0, cf.exportC != 0 || cf.declared != 0)
+    g.tempTop = top
+}
+
+/// The generator of every call-like expression; see `CallHook`.
+fn genCallLike(g: *Gen, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    local retTy: str = view(e.typeName)
+    local srcs = Vec<ArgSrc>()
+    if k == E_CALL {
+        local idx: i32 = g.findFunction(view(e.text))
+        if idx < 0 {
+            g.fail("a call of an unknown function")
+            return
+        }
+        local cf = &g.m.functions[idx as usize]
+        argsOf(g, e, &srcs)
+        doCall(g, E_CALL, idx, 0, retTy, &srcs, 0, cf.exportC != 0 || cf.declared != 0)
+    } else if k == E_CALL_VIRTUAL {
+        argsOf(g, e, &srcs)
+        doCall(g, E_CALL_VIRTUAL, -1, e.index, retTy, &srcs, 0, false)
+    } else if k == E_CALL_ITABLE {
+        // The interface value `{ data, itable }` is read once, before the arguments.
+        genAddr(g, node(g, e.lhs))
+        movRM(&g.code, 8, RCX, mem(RAX, 8))
+        movRM(&g.code, 8, RAX, mem(RAX, 0))
+        local data: i32 = stageWord(g)
+        movRR(&g.code, 8, RAX, RCX)
+        local table: i32 = stageWord(g)
+        srcs.push(ArgSrc { e: nil, slot: data })
+        argsOf(g, e, &srcs)
+        doCall(g, E_CALL_ITABLE, -1, e.index, retTy, &srcs, table, false)
+    } else if k == E_CALL_INDIRECT {
+        genExpr(g, node(g, e.lhs))
+        local fnSlot: i32 = stageWord(g)
+        argsOf(g, e, &srcs)
+        doCall(g, E_CALL_INDIRECT, -1, 0, retTy, &srcs, fnSlot, false)
+    } else if k == E_SYSCALL {
+        genSyscall(g, e)
+    } else if k == E_NEW {
+        genNew(g, e)
+    } else if k == E_CONSTRUCT {
+        genConstruct(g, e, retTy)
+    } else if k == E_FENCE {
+        mfence(&g.code)
+    } else if k == E_ASM {
+        genAsm(g, e)
+    } else {
+        genAtomic(g, e)
+    }
+}
+
+/// Installs the call generator on `g`.
+export fn installCalls(g: *Gen) {
+    g.callHook = genCallLike
+}

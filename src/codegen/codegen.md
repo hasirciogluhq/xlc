@@ -37,7 +37,16 @@ codegen change.
 - **native/** The driver: target -> selector -> writer -> file. Rejects targets without a backend
   with E0714.
 - **header.xl** The C header writer (`--emit=header`).
-- Slots for later: **x86_64/** (encode, isel).
+- **x86/encode/** The shared x86 encoder for both modes (index.xl): registers, ModRM/SIB,
+  REX, the moves, ALU, shifts, branches, SSE and x87 forms. Verified against llvm-mc by
+  test/native/x86_encode.xl and x86_asm.xl.
+- **x86/asm/** The Intel-syntax assembler of `__builtin_asm` for both x86 selectors,
+  `assemble(code, text, x64, err)` on top of x86/encode; labels `N:`, `Nf`/`Nb`, rel32 fixups.
+- **x86_64/isel/** The x86-64 selector (index.xl select, gen, expr, conv, call, stmt, func, data,
+  asm). Linux, macOS, the generic OS and Windows (see "x86-64 and i686").
+- **i686/isel/** The i686 selector (32-bit, Linux and Windows): gen, conv, expr, call, stmt, func,
+  data, asm.
+- **Mach-O x86_64, ELF64/ELF32 x86, COFF AMD64/I386:** the writers below.
 - The link step is src/driver/link.xl (per OS, see "Linking").
 
 ## Targets
@@ -59,7 +68,12 @@ codegen change.
   - Bare metal: `aarch64-unknown-none`, `armv7a-none-eabi`. Rejected (no OS, no entry contract).
   - Rust target list for reference: https://doc.rust-lang.org/nightly/rustc/platform-support.html
 - **Supported now:** aarch64 on macos (Mach-O), linux (ELF) and windows (COFF), arm (32-bit) on linux (ELF32),
-  and the generic OS for both (`aarch64-unknown`, `armv7-unknown`).
+  x86-64 on macos, linux, windows (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `x86_64-pc-windows-msvc`, `x86_64-unknown`), x86 (i686, 32-bit) on linux and windows
+  (`i686-unknown-linux-gnu`, `i686-pc-windows-msvc`, `i686-unknown`), and the generic OS for
+  aarch64, arm and x86-64 (`aarch64-unknown`, `armv7-unknown`, `x86_64-unknown`).
+- x86 triples: arch words i386, i486, i586, i686, x86 (arch `x86`, pointer width 32); x86_64,
+  amd64, x64 (arch `x86_64`). No macOS i386 (rejected by target/index.xl).
 - **The generic OS rule.** A triple with no known OS word (`aarch64`, `aarch64-unknown`,
   `aarch64-unknown-unknown`) is the generic OS and behaves exactly as Linux: ELF, Linux syscalls,
   own `_start`, static link without a C library. The sources see `os == "linux"`;
@@ -278,6 +292,95 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   that exports its functions and has an entry. Not run: no Windows on Arm host. test/e2e/run.sh 3c
   runs them when it is on Windows arm64.
 
+## x86-64 and i686
+
+Sources: Intel SDM Vol. 2 (encodings), https://www.felixcloutier.com/x86/ (opcode maps); the
+System V AMD64 psABI, https://gitlab.com/x86-psABIs/x86-64-ABI; the i386 System V ABI
+(https://www.sco.com/developers/devspecs/abi386-4.pdf); the PE Format (COFF) and the x64/x86
+calling conventions of Microsoft; llvm-mc checks for every encoding (test/native).
+
+- **Encoder** (x86/encode): one encoder for both modes. `size` is the operand width (1, 2, 4,
+  8); a byte operand in registers 4..7 gets a REX prefix (spl..dil), so the i686 selector uses
+  only al..bl for byte operands. RIP as a Mem base is `[rip + disp32]` in 64-bit mode and the
+  absolute `[disp32]` in 32-bit mode.
+- **Assembler** (x86/asm): `__builtin_asm` templates in Intel syntax, both modes. Not yet:
+  ah..bh, shld/shrd, SSE and x87 mnemonics, symbols.
+- **Value model:** the arm32 model: every local in a frame-pointer slot; an expression in rax
+  (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686 returns a
+  float result in st0 at the C boundary only). Frames keep `push rbp; mov rbp, rsp`. Calls keep the
+  stack 16-byte aligned (x86-64 all OSes, i686 Linux); the pushed depth is tracked statically.
+- **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,
+  aggregates by pointer, sret in rdi. The C convention (`export(c)`, `declare`) is SysV on Linux and
+  macOS (eightbyte classes). Win64 C (x86_64 windows): the four positions rcx, rdx, r8, r9 (or
+  xmm0-3 for a float) by argument position, 32 bytes of shadow space, a composite of 1, 2, 4 or 8
+  bytes as its bits in one register or stack word, any other composite as a pointer to a copy;
+  the sret pointer takes rcx and comes back in rax; rdi and rsi are saved by the C functions and
+  by the DLL entry. The selector writes only xmm0 and xmm1 in its own code and a Win64 float
+  argument is in xmm0-3, so the callee-saved xmm6-15 need no save; a change that writes them must
+  add 16-byte saves (the encoder has no 16-byte move yet). i686: stack arguments, cdecl; ebx, esi
+  and edi are saved wherever the selector writes them. esp is reset from ebp after every C call,
+  so a stdcall callee (the Windows API, which pops its arguments) is harmless
+  (test/e2e/win_api.xl); the DLL entry is itself stdcall (`ret 12`). The language has no form for
+  a stdcall callback, so an `export(c)` function is cdecl. The entry and the hooks use the names
+  of Windows below.
+- **try:** the stdlib unwinder (std/runtime/unwind.xl) reads a snapshot of 0 = catch address,
+  1 = sp, 2 = fp, 3..7 = rbx, r12..r15 (x86-64); 0 catch, 1 sp, 2 ebp, 3 ebx, 4 esi, 5 edi
+  (i686). A landing pad is entered with rsp = callee fp + 16 and rbp = the frame's fp, so the
+  pad addresses the frame through rbp only. The i686 selector writes that snapshot in 4-byte
+  words, calls unwind(1) on entry, and gives every function a pad: `lea esp, [ebp - F]`, the
+  defers, unwind(2), ud2. The pad table holds one (function, pad) pair per function. The
+  stdlib has no i686 branch yet (an xlang repository change; not here): test/e2e/try_panic.xl
+  carries its own i686 unwinder.
+- **Relocations** (obj/index.xl): R_X86_PC32 (4-byte pc-relative field, value S + A - (P + 4),
+  A the 4 bytes in place), R_X86_CALL32 (call/jmp rel32 to a function), R_X86_GOTPC32 (x86-64
+  `mov r64, [rip + GOT]`), R_ABS32 (4-byte absolute address), R_ABS64 (8-byte pointer).
+  - ELF64 RELA: R_X86_64_PC32 2 (addend A - 4), PLT32 4 for calls, REX_GOTPCRELX 42 for GOT
+    loads, 64 1, 32 10. Verified: test/e2e objects link with ld.lld and the call reaches its
+    target.
+  - ELF32 REL: R_386_PC32 2 (the in-place word is A - 4), R_386_PLT32 4 for calls, R_386_32 1.
+  - Mach-O x86_64: X86_64_RELOC_UNSIGNED 0 (64 and 32 bit), SIGNED 1 (rip-relative data),
+    BRANCH 2 (call), GOT_LOAD 3; the addend stays in place.
+  - COFF AMD64: ADDR64 1, ADDR32 2, ADDR32NB 3, REL32 4 (GOT loads use `__imp_<sym>`). COFF I386:
+    DIR32 6, DIR32NB 7, REL32 0x14; every symbol of an i386 object has the cdecl `_` prefix
+    (`__imp__<sym>` for an import slot).
+- **Objects:** ELF64 EM_X86_64 62 and ELF32 EM_386 3 (no `$a`/`$d` symbols, no attributes, no
+  e_flags); Mach-O CPU_TYPE_X86_64 with subtype 3; COFF machine 0x8664 and 0x14c. Writers:
+  elf/, macho/ (writeMacho(o, x64)), coff/ (writeCoff(o, machine)).
+- **Entry and boot (Linux, generic OS):** the object defines `_start` (weak, the kernel's entry),
+  `main` (C convention), `_xl_initAll`, `_xl_finiAll`, `xl$entry`. i686 `_start` reads argc and
+  argv from the stack and exits with `exit_group` (int 0x80 exit_group is 252).
+- **Entry and boot (Windows):** x86-64 defines `mainCRTStartup` and `_DllMainCRTStartup`, as
+  arm64 does. The i686 selector names them `mainCRTStartup` and `DllMainCRTStartup`, and the COFF
+  I386 writer adds the `_` of every symbol, so the object holds `_mainCRTStartup` and
+  `_DllMainCRTStartup` (no @N: the writer adds no decoration). ExitProcess is called by plain name
+  (`_ExitProcess` on i386): the kernel32 import library names kernel32 exports undecorated
+  (llvm-dlltool -m i386 gives `_ExitProcess` and `__imp__ExitProcess`).
+- **Win64 boot (x86-64):** `mainCRTStartup` runs `_xl_initAll`; when the program has a
+  `register(args)` role, it calls that role with the address of argc (`[rbp - 16]`), which writes
+  argc there and returns argv; then it calls the entry with argc and argv, `_xl_finiAll`, and
+  `ExitProcess` with the entry's result. `_DllMainCRTStartup`: reason 1 (attach) runs
+  `_xl_initAll`, reason 0 (detach) runs `_xl_finiAll`; it returns TRUE, and saves rdi and rsi
+  around the hooks (callee-saved under Win64; run.sh 3d checks it). Every frame is probed by
+  `xl$chkstk` (rax = frame size; it touches each page from the top) before rsp moves, so the
+  guard page grows the stack in order.
+- **syscall on Windows (x86-64):** the NT stub sequence, `mov r10, rcx; mov eax, N; syscall`.
+  N is a constant from 0 to 0xffff. Arguments 1 to 4 go to rcx, rdx, r8, r9; arguments 5 to 8
+  go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
+  use the kernel's register sequence (macOS adds the BSD class and negates an errno).
+- **Linking:** Linux `ld.lld -m elf_x86_64` / `-m elf_i386` (static, or `-shared -Bsymbolic`
+  with `-init _xl_initAll -fini _xl_finiAll`); macOS `cc -arch x86_64`; Windows `lld-link
+  /machine:x64` or `/machine:x86` with `/entry:mainCRTStartup` (lld-link adds the `_` of an i386
+  entry itself), a DLL with `/entry:_DllMainCRTStartup` or, on i386, `/entry:DllMainCRTStartup`,
+  and import libraries from `llvm-dlltool -m i386:x86-64` or `-m i386`; i386 adds `/safeseh:no`.
+- **Status:** every test/e2e program passes on Linux x86-64 and i686 (docker linux/amd64,
+  linux/386), on macOS x86-64 (Rosetta) and, run under Wine (CrossOver), on Windows x86-64 and
+  i686, c_abi included; the shared libraries run their hooks on all of them. Open: i686 Windows
+  `syscall` is E0714 by decision: Windows has no stable system call numbers, so a program calls an
+  imported kernel32 or ntdll function instead. On Windows both stubs take argc and argv from the
+  `register(args)` role (test/e2e/entry_args.xl registers a fixed one). Not verified: argv from
+  the real Windows command line through the stdlib role, and syscall arguments 5 to 8 on Windows
+  (disassembly only).
+
 ## Language facts met while writing codegen
 
 - A line may not start with a binary operator (`||`, `+`): a newline ends the expression unless
@@ -298,8 +401,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Done: macOS arm64 as before; Linux arm64 and the generic OS (ELF writer, Linux syscalls,
   `_start`, static ld.lld link), verified in Docker by test/e2e/run.sh section 3b; Linux arm32
   and the generic OS (A32 selector, ELF32, `_start` with exit_group 248), verified the same way
-  (exit, write, packs; lazy_methods and impl_calls also pass by hand). layout_queries.xl assumes
-  64-bit pointers and is not run for arm32.
+  (exit, write, packs; lazy_methods and impl_calls also pass by hand). layout_queries.xl takes
+  the pointer width from `sizeOf(*u8)` and runs on every Linux target of section 3b.
 - Windows arm64 (COFF, lld-link): objects and linked images verified statically, not run (see
   "Windows arm64"). Mach-O fix: the segment file image now mirrors its memory image, so
   filesize == vmsize (nm rejected objects where the file padding differed); run.sh section 3
@@ -311,4 +414,4 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   laid out as v1 in the codegen. test/e2e/layout_attrs.xl, header_layout.xl.
 - Global initializers: lower/fold.xl folds arithmetic, casts and unary operators on literals
   into one literal, which the code generators can write (`global h: i16 = -2` was E0714).
-- Open: the arm32 gaps above; the Windows gaps above; x86-64.
+- Open: the arm32 gaps above; the Windows gaps above; the x86 gaps in "x86-64 and i686".

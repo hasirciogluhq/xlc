@@ -1,0 +1,285 @@
+// The calling conventions of the x86-64 backend.
+//
+// The xlang convention (internal, the same on every OS):
+//   - every scalar (integer, bool, pointer, float as its bits) in the next integer register of
+//     rdi, rsi, rdx, rcx, r8, r9, then an 8-byte stack slot;
+//   - a value held in memory (str, slice, array, tuple, struct, class, interface) travels as the
+//     address of a copy the caller made (its frame slot);
+//   - a memory result is written through an address the caller passes in rdi (the first argument);
+//     the callee also returns that address in rax;
+//   - a scalar result comes back in rax.
+//
+// The C convention (`export(c)`, `declare`), SysV AMD64 psABI (macOS, Linux, the generic OS):
+//   - integers and pointers in rdi, rsi, rdx, rcx, r8, r9; floats in xmm0-xmm7;
+//   - an aggregate of at most 16 bytes is split into eightbytes, each INTEGER (one integer register)
+//     or SSE (one xmm register) by the fields it holds; when the registers are not enough it goes to
+//     the stack whole; a larger aggregate is MEMORY: copied to the stack;
+//   - a memory result goes through a hidden pointer in rdi (returned in rax); an aggregate of up to
+//     16 bytes comes back in rax/rdx and xmm0/xmm1 by eightbyte class;
+//   - the stack arguments are 8-byte slots in order; the caller sets al to the number of xmm
+//     registers it used (variadic calls); rsp is 16-byte aligned at the call.
+//   https://gitlab.com/x86-psABI/x86-64-ABI, section 3.2.3 "Parameter Passing"
+// Win64 (Windows): see the bottom of this file (the step after SysV works).
+from "std" import String, Vec
+from "../../../hir/abi" import view
+from "../../common/layout" import K_STRUCT, K_TUPLE, K_ARRAY, K_FLOAT, K_STR, K_SLICE, K_INT, K_INTERFACE
+from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
+from "../../x86/encode" import RAX, RDX, RDI, RSI, RCX, R8, R9
+from "gen" import Gen
+
+// The locations of one argument or parameter.
+export const AC_REGS: u32 = 0    // in registers: `n` pieces (k0/r0, k1/r1)
+export const AC_STACK: u32 = 1   // on the stack at `stack`, `size` bytes (a multiple of 8)
+
+// The kind of one register piece.
+export const PK_INT: u32 = 0     // an integer register, the number in r
+export const PK_SSE: u32 = 1     // an xmm register, the number in r
+
+/// Where one argument or parameter goes.
+export struct ArgLoc {
+    cls: u32
+    n: u32           // register pieces (AC_REGS): 1 or 2
+    k0: u32
+    r0: u32
+    k1: u32
+    r1: u32
+    stack: u32       // AC_STACK: the offset in the outgoing area
+    size: u32        // the bytes of the value's slot (a multiple of 8)
+    viaAddr: bool    // the register or stack word holds the address of the value (xlang memory value)
+}
+
+/// The allocation state of one argument list.
+export struct Conv {
+    nint: u32        // integer registers used
+    nsse: u32        // xmm registers used
+    nsaa: u32        // stack bytes used
+    cabi: bool
+}
+
+/// Where a result of type `ty` comes back.
+export const RC_REGS: u32 = 0    // a scalar: rax (an integer or float bits, or xmm0 for a C float)
+export const RC_MEM: u32 = 1     // through the hidden pointer (rdi); the callee returns it in rax
+export const RC_PAIR: u32 = 2    // C: an aggregate of at most 16 bytes in rax/rdx and xmm0/xmm1
+
+/// The integer argument registers in order (SysV and the xlang convention).
+fn intArgReg(i: u32) -> u32 {
+    return i == 0 ? RDI : i == 1 ? RSI : i == 2 ? RDX : i == 3 ? RCX : i == 4 ? R8 : R9
+}
+
+export fn newConv(cabi: bool, sret: bool) -> Conv {
+    return Conv { nint: sret ? 1 : 0, nsse: 0, nsaa: 0, cabi: cabi }
+}
+
+/// The integer register that carries the hidden result pointer: rcx in the Win64 C convention, rdi
+/// otherwise.
+export fn sretReg(g: *Gen, cabi: bool) -> u32 {
+    return winC(g, cabi) ? RCX : RDI
+}
+
+/// True for the Win64 C convention (`export(c)`, `declare` on a Windows target).
+export fn winC(g: *Gen, cabi: bool) -> bool {
+    return cabi && g.target.os.asStr() == "windows"
+}
+
+/// The Win64 integer argument register of position `i` (rcx, rdx, r8, r9): one position per argument
+/// whatever its class.
+fn winArgReg(i: u32) -> u32 {
+    return i == 0 ? RCX : i == 1 ? RDX : i == 2 ? R8 : R9
+}
+
+/// A stack argument at position `pos` (4 and up): 32 bytes of shadow space come first.
+fn winStack(c: *Conv, pos: u32, size: u32) -> ArgLoc {
+    local at: u32 = 32 + (pos - 4) * 8
+    if at + size > c.nsaa { c.nsaa = at + size }
+    return ArgLoc { cls: AC_STACK, n: 0, k0: 0, r0: 0, k1: 0, r1: 0, stack: at, size: size, viaAddr: false }
+}
+
+/// Win64 C: argument `pos` is the position in the argument list (rcx/xmm0 first). A composite of 1,
+/// 2, 4 or 8 bytes travels in an integer register or stack word as its bits; any other composite
+/// travels as a pointer to a copy the caller made. A float is in the xmm register of its position.
+fn classifyWin(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
+    local pos: u32 = c.nint
+    c.nint += 1
+    if g.isMem(ty) {
+        local size: u64 = g.sizeOf(ty)
+        local bits: bool = size == 1 || size == 2 || size == 4 || size == 8
+        if bits {
+            if pos < 4 {
+                return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: winArgReg(pos), k1: 0, r1: 0, stack: 0,
+                    size: 8, viaAddr: false }
+            }
+            return winStack(c, pos, 8)
+        }
+        local slot: u32 = slotSize(g, ty)
+        if pos < 4 {
+            return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: winArgReg(pos), k1: 0, r1: 0, stack: 0,
+                size: slot, viaAddr: true }
+        }
+        local s: ArgLoc = winStack(c, pos, 8)
+        s.viaAddr = true
+        s.size = slot
+        return s
+    }
+    local s2: Scalar = g.scalar(ty)
+    if s2.kind == KIND_FLOAT {
+        if pos < 4 {
+            return ArgLoc { cls: AC_REGS, n: 1, k0: PK_SSE, r0: pos, k1: 0, r1: 0, stack: 0, size: 8, viaAddr: false }
+        }
+        return winStack(c, pos, 8)
+    }
+    if pos < 4 {
+        return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: winArgReg(pos), k1: 0, r1: 0, stack: 0, size: 8,
+            viaAddr: false }
+    }
+    return winStack(c, pos, 8)
+}
+
+fn stackSlot(c: *Conv, size: u32) -> ArgLoc {
+    local at: u32 = c.nsaa
+    c.nsaa += size
+    return ArgLoc { cls: AC_STACK, n: 0, k0: 0, r0: 0, k1: 0, r1: 0, stack: at, size: size, viaAddr: false }
+}
+
+/// The 8-byte-rounded size of a value of type `ty` (its slot).
+export fn slotSize(g: *Gen, ty: str) -> u32 {
+    local s: u64 = (g.sizeOf(ty) + 7) & ~(7 as u64)
+    return s == 0 ? 8 : s as u32
+}
+
+/// The eightbyte class masks of a C aggregate or scalar `ty` at byte `base`: bit k of `ints` when the
+/// eightbyte k holds an integer-class field, of `sses` when only float fields.
+fn classWords(g: *Gen, ty: str, base: u64, ints: *u32, sses: *u32) {
+    local k: u32 = g.lay.kind(ty)
+    if k == K_STRUCT {
+        local a = g.lay.aggregate(ty)
+        if a == nil { return }
+        for i in 0..a.fieldCount as usize {
+            classWords(g, view(a.fields[i].typeName), base + g.lay.fieldOff(ty, i as u32), ints, sses)
+        }
+    } else if k == K_TUPLE {
+        local elems: Vec<String> = g.lay.tupleElems(ty)
+        for i in 0..elems.length() {
+            classWords(g, (*elems.get(i)).asStr(), base + g.lay.fieldOff(ty, i as u32), ints, sses)
+        }
+    } else if k == K_ARRAY {
+        local es: u64 = g.sizeOf(g.lay.elemOf(ty).asStr())
+        local elem: String = g.lay.elemOf(ty)
+        local n: u64 = g.lay.arrayLen(ty)
+        for i in 0..n { classWords(g, elem.asStr(), base + es * i, ints, sses) }
+    } else {
+        local sc: Scalar = g.scalar(ty)
+        local size: u64 = g.sizeOf(ty)
+        local first: u64 = base / 8
+        local last: u64 = (base + (size == 0 ? 1 : size) - 1) / 8
+        for w in first..last + 1 {
+            if sc.kind == KIND_FLOAT {
+                *sses = *sses | ((1 as u32) << (w as u32))
+            } else {
+                *ints = *ints | ((1 as u32) << (w as u32))
+            }
+        }
+    }
+}
+
+/// The class of eightbyte `w` of an aggregate: true for INTEGER.
+fn isIntegerWord(ints: u32, w: u32) -> bool {
+    return (ints & ((1 as u32) << w)) != 0
+}
+
+/// Where the next argument of type `ty` goes. For the xlang convention a memory value is its
+/// address (one integer register or one 8-byte word).
+export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
+    if winC(g, c.cabi) { return classifyWin(g, ty, c) }
+    local slot: u32 = slotSize(g, ty)
+    if g.isMem(ty) && !c.cabi {
+        if c.nint < 6 {
+            c.nint += 1
+            return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: intArgReg(c.nint - 1), k1: 0, r1: 0, stack: 0,
+                size: slot, viaAddr: true }
+        }
+        local s: ArgLoc = stackSlot(c, 8)
+        s.viaAddr = true
+        s.size = slot
+        return s
+    }
+    if !c.cabi {
+        if c.nint < 6 {
+            c.nint += 1
+            return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: intArgReg(c.nint - 1), k1: 0, r1: 0, stack: 0,
+                size: 8, viaAddr: false }
+        }
+        return stackSlot(c, 8)
+    }
+    // C: a scalar float goes to the next xmm register, anything else to the next integer one.
+    if g.isMem(ty) {
+        local size: u64 = g.sizeOf(ty)
+        if size > 16 || size == 0 {
+            return stackSlotWhole(c, slot)
+        }
+        local ints: u32 = 0
+        local sses: u32 = 0
+        classWords(g, ty, 0, &ints, &sses)
+        local words: u32 = slot / 8
+        local needInt: u32 = 0
+        local needSse: u32 = 0
+        for w in 0..words {
+            if isIntegerWord(ints, w) { needInt += 1 } else { needSse += 1 }
+        }
+        if c.nint + needInt > 6 || c.nsse + needSse > 8 {
+            return stackSlotWhole(c, slot)
+        }
+        local loc = ArgLoc { cls: AC_REGS, n: words, k0: 0, r0: 0, k1: 0, r1: 0, stack: 0, size: slot, viaAddr: false }
+        if words >= 1 { loc.k0 = isIntegerWord(ints, 0) ? PK_INT : PK_SSE }
+        if words >= 2 { loc.k1 = isIntegerWord(ints, 1) ? PK_INT : PK_SSE }
+        for w in 0..words {
+            local kind: u32 = w == 0 ? loc.k0 : loc.k1
+            local reg: u32 = kind == PK_INT ? intArgReg(c.nint) : c.nsse
+            if kind == PK_INT { c.nint += 1 } else { c.nsse += 1 }
+            if w == 0 { loc.r0 = reg } else { loc.r1 = reg }
+        }
+        return loc
+    }
+    local s2: Scalar = g.scalar(ty)
+    if s2.kind == KIND_FLOAT {
+        if c.nsse < 8 {
+            c.nsse += 1
+            return ArgLoc { cls: AC_REGS, n: 1, k0: PK_SSE, r0: c.nsse - 1, k1: 0, r1: 0, stack: 0, size: 8,
+                viaAddr: false }
+        }
+        return stackSlot(c, 8)
+    }
+    if c.nint < 6 {
+        c.nint += 1
+        return ArgLoc { cls: AC_REGS, n: 1, k0: PK_INT, r0: intArgReg(c.nint - 1), k1: 0, r1: 0, stack: 0, size: 8,
+            viaAddr: false }
+    }
+    return stackSlot(c, 8)
+}
+
+/// A C aggregate that goes to the stack whole (MEMORY class).
+fn stackSlotWhole(c: *Conv, slot: u32) -> ArgLoc {
+    return stackSlot(c, slot)
+}
+
+/// The result class of `ty`; `cabi` for the C convention.
+export fn resultClass(g: *Gen, ty: str, cabi: bool) -> u32 {
+    if !g.isMem(ty) { return RC_REGS }
+    if !cabi { return RC_MEM }
+    local size: u64 = g.sizeOf(ty)
+    if winC(g, cabi) {
+        // Win64: 1, 2, 4 and 8 bytes come back in rax, anything else through the hidden pointer.
+        return (size == 1 || size == 2 || size == 4 || size == 8) ? RC_PAIR : RC_MEM
+    }
+    if size > 16 || size == 0 { return RC_MEM }
+    return RC_PAIR
+}
+
+/// True when eightbyte `w` of the C aggregate `ty` is INTEGER class (else SSE). Win64 returns and
+/// passes such composites in integer registers only.
+export fn wordIsInt(g: *Gen, ty: str, w: u32) -> bool {
+    if g.target.os.asStr() == "windows" { return true }
+    local ints: u32 = 0
+    local sses: u32 = 0
+    classWords(g, ty, 0, &ints, &sses)
+    return isIntegerWord(ints, w)
+}

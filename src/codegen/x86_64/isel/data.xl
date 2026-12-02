@@ -1,0 +1,522 @@
+// The data, boot code and runtime routines of the x86-64 selector.
+//
+//   globals        .data or .rodata (`const`): the constant initializer; pointers are 8-byte R_ABS64
+//   vtables        `vtable.<class>`; an `@repr(c)` class has two leading words and its vptr
+//                  points past them (expr.xl `storeVptr`)
+//   itables        `itable.<type>|<interface>`
+//   unwind table   `xl$unwindTable`: (function, pad or 0) pairs, `xl$unwindPads`, `xl$unwindPadCount`
+//   boot           `_xl_initAll`, `_xl_finiAll`, the C `main(argc, argv)`, the weak `_start` (Linux
+//                  and the generic OS), `_xl_dylibInit` (macOS)
+//   runtime        leaf routines expr.xl calls (gen.xl RT_*), emitted when used
+from "std" import String, Vec, format
+from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, XlcHirGlobal, view, E_INT_CONST, E_FLOAT_CONST,
+    E_BOOL_CONST, E_STR_CONST, E_NIL, E_FUNC_REF, E_GLOBAL_REF, E_ADDR_OF, E_FIELD, E_INDEX, E_ARRAY_LIST,
+    E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE, E_CAST
+from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R8, R10, R11, mem, movRR, movRM, movMR,
+    movRI, movqToXmm, movzxRM, aluRR, aluRI, aluMI, testRR, push, pop, ret, syscall, lea, sseOp, ucomis, cvtts2si,
+    CC_NE, CC_E, CC_P, CC_BE, CC_AE, ALU_ADD, ALU_SUB, ALU_XOR, ALU_CMP, ALU_AND, ALU_OR, SSE_SUB, int3
+from "../../common/types" import Scalar, KIND_BOOL, KIND_FLOAT, canonical
+from "../../common/layout" import K_STRUCT, K_TUPLE, K_ARRAY
+from "gen" import Gen, RT_F2L, RT_F2UL, RT_STREQ, RT_CHKSTK, RT_COUNT, rtName
+from "expr" import node
+
+/// Overwrites `n` bytes at `at` of section `sec` with the little-endian `v`.
+fn patch(g: *Gen, sec: u32, at: u64, v: u64, n: u32) {
+    g.patchBytes(sec, at, v, n)
+}
+
+/// A pointer to `sym` plus `addend` at byte `at` of section `sec` (8 bytes, R_ABS64).
+fn pointer(g: *Gen, sec: u32, at: u64, sym: u32, addend: u64) {
+    g.dataPointer(sec, at, sym, addend)
+}
+
+fn floatBits(v: f64, dbl: bool) -> u64 {
+    if dbl {
+        local x: f64 = v
+        return *(&x as *u64)
+    }
+    local y: f32 = v as f32
+    return *(&y as *u32) as u64
+}
+
+fn storeVtable(g: *Gen, sec: u32, at: u64, name: str) {
+    local l = g.lay.of(name)
+    if l == nil || !l.hasVptr { return }
+    local a = g.lay.aggregate(name)
+    pointer(g, sec, at, g.syms.id(format("vtable.{}", name).asStr()), a != nil && a.reprC != 0 ? 16 : 0)
+}
+
+/// Writes the constant `e` at byte `at` of section `sec`.
+fn writeConst(g: *Gen, sec: u32, at: u64, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    local ty: str = view(e.typeName)
+    if k == E_INT_CONST || k == E_BOOL_CONST {
+        local sc: Scalar = g.scalar(ty)
+        if sc.kind == KIND_FLOAT {
+            patch(g, sec, at, floatBits((e.intValue as i64) as f64, sc.bits == 64), sc.bits / 8)
+        } else {
+            local v: u64 = k == E_BOOL_CONST ? e.boolValue as u64 : canonical(e.intValue, sc)
+            patch(g, sec, at, v, sc.kind == KIND_BOOL ? 1 : sc.bits / 8)
+        }
+    } else if k == E_FLOAT_CONST {
+        local sc: Scalar = g.scalar(ty)
+        patch(g, sec, at, floatBits(e.floatValue, sc.bits == 64), sc.bits / 8)
+    } else if k == E_NIL {
+        return
+    } else if k == E_STR_CONST {
+        pointer(g, sec, at, g.literal(view(e.text)), 0)
+        if ty == "str" { patch(g, sec, at + 8, view(e.text).len as u64, 8) }
+    } else if k == E_FUNC_REF {
+        local fi: i32 = g.findFunction(view(e.text))
+        if fi < 0 {
+            g.fail("an unknown function in a constant")
+            return
+        }
+        pointer(g, sec, at, g.syms.id(g.fnSymbol(fi as u32)), 0)
+    } else if k == E_ADDR_OF {
+        // `&global`, `&global[const]`, `&global.field`
+        local cur: *XlcHirExpr = node(g, e.lhs)
+        local off: u64 = 0
+        while cur.kind != E_GLOBAL_REF {
+            if cur.kind == E_INDEX {
+                off += g.sizeOf(view(cur.typeName)) * node(g, cur.rhs).intValue
+                cur = node(g, cur.lhs)
+            } else if cur.kind == E_FIELD && cur.throughPointer == 0 {
+                local base: *XlcHirExpr = node(g, cur.lhs)
+                off += g.lay.fieldOff(view(base.typeName), cur.index)
+                cur = base
+            } else {
+                g.fail("an address constant that is not a global, an element or a field")
+                return
+            }
+        }
+        local gi: i32 = g.findGlobal(view(cur.text))
+        if gi < 0 {
+            g.fail("an unknown global in a constant")
+            return
+        }
+        pointer(g, sec, at, g.syms.id(g.globSymbol(gi as u32)), off)
+    } else if k == E_STRUCT_LIT {
+        storeVtable(g, sec, at, ty)
+        for i in 0..e.fieldCount as usize {
+            local f: *XlcHirFieldInit = &g.m.fields[e.fieldFirst as usize + i]
+            if f.value >= 0 { writeConst(g, sec, at + g.lay.fieldOff(ty, f.index), node(g, f.value)) }
+        }
+    } else if k == E_TUPLE_LIT {
+        for i in 0..e.argCount as usize {
+            writeConst(g, sec, at + g.lay.fieldOff(ty, i as u32), &g.m.exprs[g.m.refs[e.argFirst as usize + i] as usize])
+        }
+    } else if k == E_ARRAY_LIST || k == E_ARRAY_REPEAT {
+        local es: u64 = g.sizeOf(g.lay.elemOf(ty).asStr())
+        local n: usize = k == E_ARRAY_LIST ? e.argCount as usize : e.intValue as usize
+        for i in 0..n {
+            local el: *XlcHirExpr = k == E_ARRAY_LIST ? &g.m.exprs[g.m.refs[e.argFirst as usize + i] as usize] : node(g, e.lhs)
+            writeConst(g, sec, at + es * i as u64, el)
+        }
+    } else if k == E_TO_INTERFACE {
+        writeConst(g, sec, at, node(g, e.lhs))
+        pointer(g, sec, at + 8, g.syms.id(format("itable.{}|{}", view(e.text), ty).asStr()), 0)
+    } else if k == E_CAST {
+        local inner: *XlcHirExpr = node(g, e.lhs)
+        if inner.kind == E_INT_CONST {
+            local sc: Scalar = g.scalar(ty)
+            patch(g, sec, at, canonical(inner.intValue, sc), sc.kind == KIND_BOOL ? 1 : sc.bits / 8)
+        } else {
+            writeConst(g, sec, at, inner)
+        }
+    } else {
+        g.fail("a global initializer that is not a constant")
+    }
+}
+
+export fn emitGlobals(g: *Gen) {
+    for gi in 0..g.m.globalCount as usize {
+        local gl: *XlcHirGlobal = &g.m.globals[gi]
+        if gl.declared != 0 || !g.definedHere(view(gl.module)) { continue }
+        local ty: str = view(gl.typeName)
+        local size: u64 = g.sizeOf(ty)
+        local align: u64 = g.alignOf(ty)
+        local sec: u32 = gl.constant != 0 ? g.dconst : g.ddata
+        g.o.padTo(sec, align < 1 ? 1 : align)
+        local at: u64 = g.o.size(sec)
+        g.syms.define(g.syms.id(g.globSymbol(gi as u32)), sec, at)
+        for k in 0..(size == 0 ? 1 : size) { g.o.addByte(sec, 0) }
+        if gl.init >= 0 { writeConst(g, sec, at, node(g, gl.init)) }
+    }
+}
+
+/// A quad slot holding the address of function `name` (0 when it is unknown).
+fn functionSlot(g: *Gen, name: str) {
+    local at: u64 = g.o.size(g.dconst)
+    g.o.addQuad(g.dconst, 0)
+    local fi: i32 = g.findFunction(name)
+    if fi >= 0 { pointer(g, g.dconst, at, g.syms.id(g.fnSymbol(fi as u32)), 0) }
+}
+
+/// Defines a file-local symbol at the current end of `.rodata`.
+fn tableHere(g: *Gen, name: str) {
+    g.o.padTo(g.dconst, 8)
+    local id: u32 = g.syms.id(name)
+    g.syms.fileLocal.set(id as usize, true)
+    g.syms.define(id, g.dconst, g.o.size(g.dconst))
+}
+
+export fn emitTables(g: *Gen) {
+    for i in 0..g.m.aggregateCount as usize {
+        local a = &g.m.aggregates[i]
+        if a.isClass == 0 || a.vtableCount == 0 { continue }
+        tableHere(g, format("vtable.{}", view(a.name)).asStr())
+        if a.reprC != 0 {
+            g.o.addQuad(g.dconst, 0)
+            g.o.addQuad(g.dconst, 0)
+        }
+        for s in 0..a.vtableCount as usize { functionSlot(g, view(a.vtable[s].function)) }
+    }
+    for i in 0..g.m.implCount as usize {
+        local im = &g.m.impls[i]
+        tableHere(g, format("itable.{}|{}", view(im.typeName), view(im.interfaceName)).asStr())
+        for s in 0..im.methodCount as usize { functionSlot(g, view(g.m.strings[im.methodFirst as usize + s])) }
+    }
+}
+
+/// The unwind table: a (function, pad or 0) pair per generated function (`g.pads`), and the two
+/// words that point at it (`__builtin_unwindPads`, `__builtin_unwindPadCount`).
+export fn emitPadTable(g: *Gen) {
+    tableHere(g, "xl$unwindTable")
+    local table: u32 = g.syms.id("xl$unwindTable")
+    for i in 0..g.pads.length() {
+        local p = g.pads.get(i)
+        functionSlot(g, view(g.m.functions[p.fnIndex as usize].name))
+        if p.pad != 0 {
+            local at: u64 = g.o.size(g.dconst)
+            g.o.addQuad(g.dconst, 0)
+            local id: u32 = g.syms.id(format("xl$pad${}", i).asStr())
+            g.syms.fileLocal.set(id as usize, true)
+            g.syms.define(id, g.text, g.labelAddr(p.pad) as u64)
+            pointer(g, g.dconst, at, id, 0)
+        } else {
+            g.o.addQuad(g.dconst, 0)
+        }
+    }
+    g.o.padTo(g.ddata, 8)
+    local pads: u32 = g.syms.id("xl$unwindPads")
+    g.syms.fileLocal.set(pads as usize, true)
+    g.syms.define(pads, g.ddata, g.o.size(g.ddata))
+    g.o.addQuad(g.ddata, 0)
+    pointer(g, g.ddata, g.o.size(g.ddata) - 8, table, 0)
+    local count: u32 = g.syms.id("xl$unwindPadCount")
+    g.syms.fileLocal.set(count as usize, true)
+    g.syms.define(count, g.ddata, g.o.size(g.ddata))
+    g.o.addQuad(g.ddata, g.pads.length() as u64)
+}
+
+/// Binds a new label here and defines `name` at it.
+fn defineHere(g: *Gen, name: str) -> u32 {
+    local id: u32 = g.syms.id(name)
+    g.syms.define(id, g.text, g.code.length() as u64)
+    return id
+}
+
+fn hasEntry(g: *Gen) -> bool {
+    for fi in 0..g.m.functionCount as usize {
+        if g.m.functions[fi].isEntry != 0 && g.m.functions[fi].hasBody != 0 { return true }
+    }
+    return false
+}
+
+/// A boot hook: calls the functions named by `m.strings[first .. first + count]` (reversed when
+/// asked); weak when this object has no entry (a library part).
+fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) {
+    local id: u32 = defineHere(g, name)
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    for i in 0..count as usize {
+        local at: usize = reversed ? count as usize - 1 - i : i
+        local fi: i32 = g.findFunction(view(g.m.strings[first as usize + at]))
+        if fi >= 0 { g.callSym(g.syms.id(g.fnSymbol(fi as u32))) }
+    }
+    pop(&g.code, RBP)
+    ret(&g.code)
+    g.syms.weak.set(id as usize, !hasEntry(g))
+}
+
+/// The C `main(argc, argv)`: `_xl_initAll`, the `@entry` function (xlang convention: argc, argv in
+/// rdi, rsi), `_xl_finiAll`, and the result in eax. The frame keeps argc, argv and the result.
+fn emitMain(g: *Gen, fi: u32) {
+    defineHere(g, "main")
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    aluRI(&g.code, 8, ALU_SUB, RSP, 32)
+    movMR(&g.code, 8, mem(RBP, -8), RDI)
+    movMR(&g.code, 8, mem(RBP, -16), RSI)
+    g.callSym(g.syms.id("_xl_initAll"))
+    movRM8(g, RDI, RBP, -8)
+    movRM8(g, RSI, RBP, -16)
+    g.callSym(g.syms.id(g.fnSymbol(fi)))
+    if view(g.m.functions[fi as usize].ret) == "void" { aluRR(&g.code, 4, ALU_XOR, RAX, RAX) }
+    movMR(&g.code, 8, mem(RBP, -24), RAX)
+    g.callSym(g.syms.id("_xl_finiAll"))
+    movRM8(g, RAX, RBP, -24)
+    ret8(g)
+}
+
+fn movRM8(g: *Gen, d: u32, base: u32, off: i32) {
+    movRM(&g.code, 8, d, mem(base, off))
+}
+
+/// leave; ret
+fn ret8(g: *Gen) {
+    movRR(&g.code, 8, RSP, RBP)
+    pop(&g.code, RBP)
+    ret(&g.code)
+}
+
+/// The Linux process entry of a program linked without a C library. The kernel enters with rsp at
+/// argc, then argv (binfmt_elf.c create_elf_tables). rbp is cleared so a backtrace ends here, rsp is
+/// aligned for `main`; `main`'s result goes to `exit_group` (231). Weak: a C library's `crt1.o`
+/// `_start` wins under `--crt`.
+fn emitStart(g: *Gen) {
+    local id: u32 = defineHere(g, "_start")
+    aluRR(&g.code, 4, ALU_XOR, RBP, RBP)
+    movRM(&g.code, 8, RDI, mem(RSP, 0))
+    lea(&g.code, 8, RSI, mem(RSP, 8))
+    aluRI(&g.code, 8, ALU_AND, RSP, -16)
+    g.callSym(g.syms.id("main"))
+    movRR(&g.code, 4, RDI, RAX)
+    movRI(&g.code, 8, RAX, 231)
+    syscall(&g.code)
+    g.syms.weak.set(id as usize, true)
+}
+
+/// macOS: `_xl_dylibInit`, the `-init` function of a `-shared` link: runs `_xl_initAll`, then
+/// registers `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`.
+fn emitDylibInit(g: *Gen) {
+    local id: u32 = defineHere(g, "_xl_dylibInit")
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    g.callSym(g.syms.id("_xl_initAll"))
+    g.symAddr(RDI, g.syms.id("_xl_finiAll"))
+    aluRR(&g.code, 4, ALU_XOR, RSI, RSI)
+    g.symAddr(RDX, g.syms.id("__dso_handle"))
+    g.callSym(g.syms.id("__cxa_atexit"))
+    pop(&g.code, RBP)
+    ret(&g.code)
+    g.syms.weak.set(id as usize, true)
+}
+
+/// The boot code of a whole-program object: the hooks, `main` and the process entry.
+/// Windows: `mainCRTStartup`, the image entry (lld-link /entry). It runs the init hooks, the entry
+/// function (argc and argv from the `register(args)` role, else 0), the fini hooks, then ExitProcess (kernel32,
+/// through the import library's thunk) with the entry's result. The 32 bytes above rsp are the
+/// shadow space of the calls; the result slot is rbp - 8, below them.
+fn emitWinStart(g: *Gen, fi: u32) {
+    defineHere(g, "mainCRTStartup")
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    aluRI(&g.code, 8, ALU_SUB, RSP, 48)
+    g.callSym(g.syms.id("_xl_initAll"))
+    local args: i32 = g.findFunction(view(g.m.argsFunction))
+    if g.m.argsFunction.len > 0 && args >= 0 {
+        // The `register(args)` role gets &argc ([rbp - 16], outside the shadow space), writes argc
+        // there and returns argv (rax).
+        lea(&g.code, 8, RDI, mem(RBP, -16))
+        g.callSym(g.syms.id(g.fnSymbol(args as u32)))
+        movRR(&g.code, 8, RSI, RAX)
+        movRM8(g, RDI, RBP, -16)
+    } else {
+        movRI(&g.code, 8, RDI, 0)
+        movRI(&g.code, 8, RSI, 0)
+    }
+    g.callSym(g.syms.id(g.fnSymbol(fi)))
+    if view(g.m.functions[fi as usize].ret) == "void" { aluRR(&g.code, 4, ALU_XOR, RAX, RAX) }
+    movMR(&g.code, 8, mem(RBP, -8), RAX)
+    g.callSym(g.syms.id("_xl_finiAll"))
+    movRM8(g, RCX, RBP, -8)
+    g.callSym(g.syms.id("ExitProcess"))
+    int3(&g.code)
+}
+
+/// Windows: `_DllMainCRTStartup(HINSTANCE, DWORD reason, LPVOID)`, the DLL entry of a `-shared`
+/// link (https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain). DLL_PROCESS_ATTACH (1) runs
+/// the init hooks, DLL_PROCESS_DETACH (0) the fini hooks, the thread reasons nothing; it returns
+/// TRUE. Weak, like the other boot symbols. The loader calls it under Win64, where rdi and rsi
+/// are callee-saved; the hooks use them as xlang argument registers, so they are saved here.
+fn emitWinDll(g: *Gen) {
+    local id: u32 = defineHere(g, "_DllMainCRTStartup")
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    push(&g.code, RDI)
+    push(&g.code, RSI)
+    aluRI(&g.code, 8, ALU_SUB, RSP, 32)
+    local notAttach: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    aluRI(&g.code, 4, ALU_CMP, RDX, 1)
+    g.branch(CC_NE, notAttach)
+    g.callSym(g.syms.id("_xl_initAll"))
+    g.jump(done)
+    g.bind(notAttach)
+    testRR(&g.code, 4, RDX, RDX)
+    g.branch(CC_NE, done)
+    g.callSym(g.syms.id("_xl_finiAll"))
+    g.bind(done)
+    movRI(&g.code, 8, RAX, 1)
+    lea(&g.code, 8, RSP, mem(RBP, -16))
+    pop(&g.code, RSI)
+    pop(&g.code, RDI)
+    pop(&g.code, RBP)
+    ret(&g.code)
+    g.syms.weak.set(id as usize, true)
+}
+
+/// xl$chkstk (Windows, RT_CHKSTK): rax = the frame size. It touches every page of the new frame,
+/// from the top down, so the stack guard page grows the stack in order before rsp moves. rax and
+/// rsp are kept (the caller does `sub rsp, rax`); r10 and r11 are scratch.
+fn chkstk(g: *Gen) {
+    movRR(&g.code, 8, R10, RAX)
+    movRR(&g.code, 8, R11, RSP)
+    local top: u32 = g.newLabel()
+    local last: u32 = g.newLabel()
+    g.bind(top)
+    aluRI(&g.code, 8, ALU_CMP, R10, 4096)
+    g.branch(CC_BE, last)
+    aluRI(&g.code, 8, ALU_SUB, R11, 4096)
+    aluMI(&g.code, 8, ALU_OR, mem(R11, 0), 0)
+    aluRI(&g.code, 8, ALU_SUB, R10, 4096)
+    g.jump(top)
+    g.bind(last)
+    aluRR(&g.code, 8, ALU_SUB, R11, R10)
+    aluMI(&g.code, 8, ALU_OR, mem(R11, 0), 0)
+    ret(&g.code)
+}
+
+export fn emitBoot(g: *Gen) {
+    emitHook(g, "_xl_initAll", g.m.initFirst, g.m.initCount, false)
+    emitHook(g, "_xl_finiAll", g.m.finiFirst, g.m.finiCount, true)
+    local windows: bool = g.target.os.asStr() == "windows"
+    if g.target.os.asStr() == "macos" { emitDylibInit(g) }
+    if windows { emitWinDll(g) }
+    for fi in 0..g.m.functionCount as usize {
+        local f = &g.m.functions[fi]
+        if f.isEntry == 0 || f.hasBody == 0 { continue }
+        if windows {
+            emitWinStart(g, fi as u32)
+            return
+        }
+        emitMain(g, fi as u32)
+        if g.target.os.asStr() != "macos" { emitStart(g) }
+        return
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Runtime routines: leaf functions, the argument in rax (and rcx), the result in rax.
+
+/// xl$f2l: the f64 bits in rax -> i64, truncated toward zero, saturating; NaN gives 0. cvttsd2si
+/// gives the "integer indefinite" 0x8000000000000000 for NaN and out of range; the sign of the
+/// value tells which bound it is.
+fn f2l(g: *Gen) {
+    local nan: u32 = g.newLabel()
+    local neg: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    movqToXmm(&g.code, 8, 0, RAX)
+    ucomis(&g.code, true, 0, 0)                    // unordered when NaN
+    g.branch(CC_P, nan)
+    cvtts2si(&g.code, true, 8, RAX, 0)
+    movRI(&g.code, 8, RCX, 0x8000000000000000 as i64)
+    aluRR(&g.code, 8, ALU_CMP, RAX, RCX)
+    g.branch(CC_NE, done)
+    // The indefinite value: a positive input saturates to the maximum, a negative one stays.
+    aluRR(&g.code, 4, ALU_XOR, RDX, RDX)
+    movqToXmm(&g.code, 8, 1, RDX)
+    ucomis(&g.code, true, 0, 1)                    // x > 0: CF = 0 and ZF = 0
+    g.branch(CC_BE, neg)
+    movRI(&g.code, 8, RAX, 0x7fffffffffffffff)
+    g.jump(done)
+    g.bind(neg)
+    g.jump(done)
+    g.bind(nan)
+    aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    g.bind(done)
+    ret(&g.code)
+}
+
+/// xl$f2ul: the f64 bits in rax -> u64, truncated toward zero, saturating: NaN and values at or
+/// below 0 give 0, values at or above 2^64 give the maximum; the upper half goes through 2^63.
+fn f2ul(g: *Gen) {
+    local zero: u32 = g.newLabel()
+    local big: u32 = g.newLabel()
+    local maxL: u32 = g.newLabel()
+    movqToXmm(&g.code, 8, 0, RAX)
+    ucomis(&g.code, true, 0, 0)                    // NaN: unordered
+    g.branch(CC_P, zero)
+    aluRR(&g.code, 4, ALU_XOR, RDX, RDX)
+    movqToXmm(&g.code, 8, 1, RDX)
+    ucomis(&g.code, true, 0, 1)                    // x <= 0
+    g.branch(CC_BE, zero)
+    movRI(&g.code, 8, RCX, 0x43e0000000000000 as i64)   // 2^63
+    movqToXmm(&g.code, 8, 1, RCX)
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_AE, big)
+    cvtts2si(&g.code, true, 8, RAX, 0)
+    ret(&g.code)
+    g.bind(big)
+    movRI(&g.code, 8, RCX, 0x43f0000000000000 as i64)   // 2^64
+    movqToXmm(&g.code, 8, 1, RCX)
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_AE, maxL)
+    movRI(&g.code, 8, RCX, 0x43e0000000000000 as i64)
+    movqToXmm(&g.code, 8, 1, RCX)
+    sseOp(&g.code, true, SSE_SUB, 0, 1)            // x - 2^63 in [0, 2^63)
+    cvtts2si(&g.code, true, 8, RAX, 0)
+    movRI(&g.code, 8, RCX, 0x8000000000000000 as i64)
+    aluRR(&g.code, 8, ALU_XOR, RAX, RCX)
+    ret(&g.code)
+    g.bind(maxL)
+    movRI(&g.code, 8, RAX, -1)
+    ret(&g.code)
+    g.bind(zero)
+    aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    ret(&g.code)
+}
+
+/// xl$streq: rax, rcx = the addresses of two `str` views -> rax = 1 when the bytes are equal.
+fn streq(g: *Gen) {
+    local no: u32 = g.newLabel()
+    local yes: u32 = g.newLabel()
+    local top: u32 = g.newLabel()
+    movRM(&g.code, 8, RDX, mem(RAX, 8))
+    movRM(&g.code, 8, R8, mem(RCX, 8))
+    aluRR(&g.code, 8, ALU_CMP, RDX, R8)
+    g.branch(CC_NE, no)
+    movRM(&g.code, 8, RSI, mem(RAX, 0))
+    movRM(&g.code, 8, RDI, mem(RCX, 0))
+    g.bind(top)
+    aluRI(&g.code, 8, ALU_CMP, RDX, 0)
+    g.branch(CC_E, yes)
+    movzxRM(&g.code, 4, 1, R8, mem(RSI, 0))
+    movzxRM(&g.code, 4, 1, R10, mem(RDI, 0))
+    aluRR(&g.code, 4, ALU_CMP, R8, R10)
+    g.branch(CC_NE, no)
+    aluRI(&g.code, 8, ALU_ADD, RSI, 1)
+    aluRI(&g.code, 8, ALU_ADD, RDI, 1)
+    aluRI(&g.code, 8, ALU_SUB, RDX, 1)
+    g.jump(top)
+    g.bind(yes)
+    movRI(&g.code, 4, RAX, 1)
+    ret(&g.code)
+    g.bind(no)
+    aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    ret(&g.code)
+}
+
+/// Emits every runtime routine the generated code called.
+export fn emitRuntime(g: *Gen) {
+    for i in 0..RT_COUNT {
+        if !*g.rtUsed.get(i as usize) { continue }
+        defineHere(g, rtName(i))
+        if i == RT_F2L { f2l(g) }
+        else if i == RT_F2UL { f2ul(g) }
+        else if i == RT_STREQ { streq(g) }
+        else if i == RT_CHKSTK { chkstk(g) }
+    }
+}

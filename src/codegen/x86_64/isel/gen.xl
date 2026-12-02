@@ -1,0 +1,530 @@
+// The state of the x86-64 instruction selector and the helpers every part of it shares: labels and
+// rel32 fixups, symbols and relocations, frame slots, typed loads and stores, memory copies and the
+// panic path.
+//
+// The value model (simple and always correct, not fast; a register allocator is a later step):
+//   - every HIR local lives in a frame slot below rbp; stack parameters stay above rbp (the caller
+//     put them there);
+//   - an expression leaves its value in rax: every integer, bool, pointer and float (as its bits)
+//     in canonical form, i.e. sign- or zero-extended to 64 bits from its own width (`norm`); a
+//     value held in memory (str, slice, array, tuple, struct, class, interface) is its address;
+//   - a binary operation keeps the left value on the machine stack (`push rax`) while the right one
+//     is computed into rax; then `mov rcx, rax; pop rax`;
+//   - rcx, rdx, rsi, rdi, r8-r11 are scratch; rbx and r12-r15 are never written (so a function
+//     never saves them), rbp is the frame pointer;
+//   - floats are computed in xmm0 and xmm1 only inside one operation or one call sequence.
+// The frame is `push rbp; mov rbp, rsp; sub rsp, imm32` (frame size patched after the body, a
+// multiple of 16). `pushed` counts the bytes of expression temporaries pushed above the frame, so a
+// call can pad rsp to a 16-byte boundary (SysV, Win64 and Linux i686 all need it at a call).
+//
+// Relocations: the rel32 field of a `call`/`jmp` is R_X86_CALL32; a rip-relative data address
+// (`lea`/`mov` with [rip + disp32], the disp32 the last 4 bytes of the instruction) is R_X86_PC32; a
+// pointer in a data section is R_ABS64 (8 bytes, the addend stays in place).
+from "std" import String, Vec, format
+from "std/collections/hashmap" import HashMap
+from "std/io" import fprint
+from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, XlcHirExpr, view
+from "../../obj" import ObjectFile, SEC_TEXT, SEC_CSTRING, SEC_CONST, SEC_DATA, R_X86_PC32, R_X86_CALL32, R_ABS64
+from "../../target" import Target
+from "../../common/syms" import Syms
+from "../../common/layout" import Layouts
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT
+from "../../x86/encode" import RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, RIP, Mem, mem, ripMem, movRR,
+    movRM, movMR, movRI, movzxRM, movsxRM, movzxRR, movsxRR, lea, aluRR, aluRI, push, pop, callRel, jmpRel,
+    jccRel, callR, ret, ud2, CC_E, CC_NE, ALU_XOR, ALU_SUB, ALU_ADD, ALU_AND
+
+/// A rel32 field waiting for its label: the byte offset of the field in `code`.
+@repr(c)
+export struct Fixup {
+    at: u32
+    label: u32
+}
+
+/// A relocation in `.text` (`addr` is the byte offset of the field) or in a data section.
+@repr(c)
+export struct Rel {
+    addr: u32
+    sym: u32
+    kind: u32
+}
+
+/// A loop being generated: where `continue` and `break` go.
+@repr(c)
+export struct LoopRec {
+    cont: u32
+    brk: u32
+}
+
+/// One landing pad: function `fnIndex` enters label `pad`; 0 = no pad.
+@repr(c)
+export struct PadRec {
+    fnIndex: u32
+    pad: u32
+}
+
+/// An out-of-line panic block.
+export class Cold {
+    label: u32
+    message: String
+
+    fn init(self, label: u32, message: str) {
+        self.label = label
+        self.message = String(message)
+    }
+}
+
+// The runtime routines an object may need (data.xl emits each one used, file-local). Every routine
+// is a leaf: it takes its arguments in rax (and rcx) and returns in rax, and it may clobber rcx,
+// rdx, rsi, rdi, r8-r11 and the flags.
+export const RT_UDIV64: u32 = 0    // xl$udivmod64 unused by x86: kept for a stable numbering
+export const RT_F2L: u32 = 1       // xl$f2l: f64 bits in rax -> i64 saturating, NaN 0
+export const RT_F2UL: u32 = 2      // xl$f2ul: f64 bits in rax -> u64 saturating, NaN 0
+export const RT_STREQ: u32 = 3     // xl$streq: rax, rcx = two `str` addresses -> rax = 1 when equal
+export const RT_CHKSTK: u32 = 4    // xl$chkstk (Windows): rax = frame bytes; probes the pages, keeps rax and rsp
+export const RT_COUNT: u32 = 5
+
+export fn rtName(i: u32) -> str {
+    return i == RT_F2L ? "xl$f2l" : i == RT_F2UL ? "xl$f2ul" : i == RT_STREQ ? "xl$streq"
+        : i == RT_CHKSTK ? "xl$chkstk" : "xl$udivmod64"
+}
+
+/// Generates a call-like expression (a call, `syscall`, `new`, a construction, an atomic, asm)
+/// into rax (its address for a memory type).
+export type CallHook = fn(*Gen, *XlcHirExpr)
+
+export class Gen {
+    m: *XlcHirModule
+    lay: Layouts
+    o: *ObjectFile
+    target: *Target
+    hasOnly: bool
+    only: String
+    text: u32
+    cstr: u32
+    dconst: u32
+    ddata: u32
+    code: Vec<u8>
+    fixups: Vec<Fixup>
+    labelPos: Vec<u32>
+    labels: u32
+    syms: Syms
+    rels: Vec<Rel>
+    drels: Vec<Rel>        // R_ABS64 pointers in data sections; `drelSec` names each one's section
+    drelSec: Vec<u32>
+    lits: HashMap<String, u32>
+    cstrLen: u64
+    fnIdx: HashMap<String, u32>
+    globIdx: HashMap<String, u32>
+    cold: Vec<Cold>
+    rtUsed: Vec<bool>
+    failed: bool
+    pads: Vec<PadRec>
+
+    // The function being generated.
+    f: *XlcHirFunction
+    slot: Vec<i32>         // rbp offset of each local's slot
+    byRef: Vec<bool>       // the slot holds the address of the value (aggregate parameters)
+    frame: u32             // bytes below rbp in use (locals + temporaries), the high-water mark
+    tempTop: u32
+    pushed: u32            // bytes pushed above the frame by expression temporaries
+    loops: Vec<LoopRec>
+    epilog: u32
+    prologAt: u32          // the byte offset of the imm32 of `sub rsp, imm32`
+    sretSlot: i32          // rbp offset of the saved result address, 0 = none
+    cabi: bool             // the function is `export(c)` or `declare`: the C convention (conv.xl)
+    callHook: CallHook     // call.xl's generator of call-like expressions (breaks the import cycle)
+    padLabel: u32          // the landing pad of this function, 0 = none
+    padAt: u32             // the byte offset of the disp32 of the pad's `lea rsp, [rbp + disp]`
+
+    fn init(self, m: *XlcHirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
+        self.m = m
+        self.lay = Layouts(m, 8)
+        self.o = o
+        self.target = target
+        self.hasOnly = hasOnly
+        self.only = String(only)
+        self.text = o.addSection(SEC_TEXT, 4)
+        self.cstr = o.addSection(SEC_CSTRING, 0)
+        self.dconst = o.addSection(SEC_CONST, 3)
+        self.ddata = o.addSection(SEC_DATA, 3)
+        self.code = Vec<u8>()
+        self.fixups = Vec<Fixup>()
+        self.labelPos = Vec<u32>()
+        self.labels = m.functionCount
+        self.syms = Syms()
+        self.rels = Vec<Rel>()
+        self.drels = Vec<Rel>()
+        self.drelSec = Vec<u32>()
+        self.lits = HashMap<String, u32>()
+        self.cstrLen = 0
+        self.fnIdx = HashMap<String, u32>()
+        self.globIdx = HashMap<String, u32>()
+        self.cold = Vec<Cold>()
+        self.rtUsed = Vec<bool>()
+        for i in 0..RT_COUNT { self.rtUsed.push(false) }
+        self.failed = false
+        self.pads = Vec<PadRec>()
+        self.f = nil
+        self.slot = Vec<i32>()
+        self.byRef = Vec<bool>()
+        self.frame = 0
+        self.tempTop = 0
+        self.pushed = 0
+        self.loops = Vec<LoopRec>()
+        self.epilog = 0
+        self.prologAt = 0
+        self.sretSlot = 0
+        self.cabi = false
+        self.callHook = nil
+        self.padLabel = 0
+        self.padAt = 0
+        for i in 0..m.functionCount as usize {
+            self.fnIdx.put(String(view(m.functions[i].name)), i as u32)
+        }
+        for i in 0..m.globalCount as usize {
+            self.globIdx.put(String(view(m.globals[i].name)), i as u32)
+        }
+    }
+
+    /// Reports a construct the selector cannot lower and marks the run failed.
+    fn fail(self, what: str) {
+        self.failed = true
+        local at: str = self.f == nil ? "" : view(self.f.name)
+        fprint(2, format("error[E0714]: native code generation (x86_64): {} (in `{}`)\n", what, at).asStr())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Code emission helpers
+
+    /// Pushes `r` and counts it.
+    fn pushReg(self, r: u32) {
+        push(&self.code, r)
+        self.pushed += 8
+    }
+
+    /// Pops into `r` and uncounts it.
+    fn popReg(self, r: u32) {
+        pop(&self.code, r)
+        self.pushed -= 8
+    }
+
+    /// A relocation of `kind` against `sym` at the rel32 field `addr` of `.text`.
+    fn relAt(self, addr: u32, sym: u32, kind: u32) {
+        self.rels.push(Rel { addr: addr, sym: sym, kind: kind })
+    }
+
+    /// `call sym`.
+    fn callSym(self, sym: u32) {
+        local at: u32 = callRel(&self.code)
+        self.relAt(at, sym, R_X86_CALL32)
+    }
+
+    /// Calls runtime routine `rt` (data.xl emits it).
+    fn callRt(self, rt: u32) {
+        self.rtUsed.set(rt as usize, true)
+        local id: u32 = self.syms.id(rtName(rt))
+        self.syms.fileLocal.set(id as usize, true)
+        self.callSym(id)
+    }
+
+    /// `d = &sym`, rip-relative: `lea d, [rip + disp32]` with R_X86_PC32 on the disp32.
+    fn symAddr(self, d: u32, sym: u32) {
+        lea(&self.code, 8, d, ripMem())
+        self.relAt(self.code.length() as u32 - 4, sym, R_X86_PC32)
+    }
+
+    /// `d = &symbol` of a data object or a function, by its name.
+    fn symAddrName(self, d: u32, name: str) {
+        self.symAddr(d, self.syms.id(name))
+    }
+
+    /// The symbol of the NUL-terminated literal `text`, created on first use.
+    fn literal(self, text: str) -> u32 {
+        local key = String(text)
+        local found = self.lits.get(key.clone())
+        if found.isSome() {
+            return *found.unwrap()
+        }
+        local name = format("xl$str${}", self.lits.length())
+        local id: u32 = self.syms.id(name.asStr())
+        self.syms.fileLocal.set(id as usize, true)
+        self.syms.define(id, self.cstr, self.cstrLen)
+        for k in 0..text.len { self.o.addByte(self.cstr, text.ptr[k]) }
+        self.o.addByte(self.cstr, 0)
+        self.cstrLen += text.len as u64 + 1
+        self.lits.put(key, id)
+        return id
+    }
+
+    /// An 8-byte pointer to `sym` plus `addend` at byte `at` of data section `sec`.
+    fn dataPointer(self, sec: u32, at: u64, sym: u32, addend: u64) {
+        self.patchBytes(sec, at, addend, 8)
+        self.drels.push(Rel { addr: at as u32, sym: sym, kind: R_ABS64 })
+        self.drelSec.push(sec)
+    }
+
+    /// Overwrites `n` bytes at `at` of data section `sec` with the little-endian `v`.
+    fn patchBytes(self, sec: u32, at: u64, v: u64, n: u32) {
+        local s = self.o.sections.get(sec)
+        for k in 0..n as usize { s.code.set(at as usize + k, ((v >> (k * 8) as u64) & 0xff) as u8) }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Labels and jumps
+
+    fn newLabel(self) -> u32 {
+        local id: u32 = self.labels
+        self.labels += 1
+        return id
+    }
+
+    fn bind(self, label: u32) {
+        while self.labelPos.length() <= label as usize { self.labelPos.push(0) }
+        self.labelPos.set(label as usize, self.code.length() as u32)
+    }
+
+    /// `j{cc} label`, rel32 to be patched by `patchAll`.
+    fn branch(self, cc: u32, label: u32) {
+        local at: u32 = jccRel(&self.code, cc)
+        self.fixups.push(Fixup { at: at, label: label })
+    }
+
+    /// `jmp label`.
+    fn jump(self, label: u32) {
+        local at: u32 = jmpRel(&self.code)
+        self.fixups.push(Fixup { at: at, label: label })
+    }
+
+    /// `lea d, [rip + label]` (a code address of this object), rel32 to be patched.
+    fn leaLabel(self, d: u32, label: u32) {
+        lea(&self.code, 8, d, ripMem())
+        self.fixups.push(Fixup { at: (self.code.length() - 4) as u32, label: label })
+    }
+
+    /// Byte offset of `label` in `.text` (after binding).
+    fn labelAddr(self, label: u32) -> u32 {
+        return *self.labelPos.get(label as usize)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Symbols
+
+    fn fnSymbol(self, i: u32) -> str {
+        local f: *XlcHirFunction = &self.m.functions[i as usize]
+        if f.isEntry != 0 {
+            return "xl$entry"
+        }
+        return view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
+    }
+
+    fn globSymbol(self, i: u32) -> str {
+        local g: *XlcHirGlobal = &self.m.globals[i as usize]
+        return view(g.symbol).len > 0 ? view(g.symbol) : view(g.name)
+    }
+
+    fn findFunction(self, name: str) -> i32 {
+        local r = self.fnIdx.get(String(name))
+        return r.isSome() ? *r.unwrap() as i32 : -1
+    }
+
+    fn findGlobal(self, name: str) -> i32 {
+        local r = self.globIdx.get(String(name))
+        return r.isSome() ? *r.unwrap() as i32 : -1
+    }
+
+    fn definedHere(self, module: str) -> bool {
+        return !self.hasOnly || self.only.equals(module)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Frame
+
+    /// A frame slot of `size` bytes aligned to `align` (1..16); returns its rbp offset (negative).
+    fn tempSlot(self, size: u64, align: u64) -> i32 {
+        local a: u32 = align < 8 ? 8 : align as u32
+        local s: u32 = size == 0 ? 8 : size as u32
+        self.tempTop = (self.tempTop + s + a - 1) & ~(a - 1)
+        if self.tempTop > self.frame { self.frame = self.tempTop }
+        return -(self.tempTop as i32)
+    }
+
+    /// rd = the address of local `id`'s value.
+    fn localAddr(self, d: u32, id: u32) {
+        local off: i32 = *self.slot.get(id as usize)
+        if *self.byRef.get(id as usize) {
+            movRM(&self.code, 8, d, mem(RBP, off))
+        } else {
+            lea(&self.code, 8, d, mem(RBP, off))
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Types
+
+    fn scalar(self, ty: str) -> Scalar {
+        return self.lay.scalar(ty)
+    }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    fn alignOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return align
+    }
+
+    /// True for a type whose value is held in memory (rax is its address).
+    fn isMem(self, ty: str) -> bool {
+        return self.lay.isMem(ty)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Loads and stores
+
+    /// d = the `size`-byte integer at `m`, extended to 64 bits (sign or zero).
+    fn loadSized(self, d: u32, m: Mem, size: u32, signed: bool) {
+        if size == 8 {
+            movRM(&self.code, 8, d, m)
+        } else if size == 4 {
+            if signed { movsxRM(&self.code, 8, 4, d, m) } else { movRM(&self.code, 4, d, m) }
+        } else {
+            if signed { movsxRM(&self.code, 8, size, d, m) } else { movzxRM(&self.code, 4, size, d, m) }
+        }
+    }
+
+    /// rax = the scalar of type `ty` at [base + off]; for a memory type, rax = base + off.
+    /// `base` is not rax.
+    fn loadValue(self, ty: str, base: u32, off: i32) {
+        if self.isMem(ty) {
+            lea(&self.code, 8, RAX, mem(base, off))
+            return
+        }
+        local s: Scalar = self.scalar(ty)
+        if s.kind == KIND_OTHER {
+            if ty != "void" && ty != "never" { self.fail(format("a value of type `{}`", ty).asStr()) }
+            return
+        }
+        local size: u32 = s.kind == KIND_BOOL ? 1 : s.bits / 8
+        self.loadSized(RAX, mem(base, off), size, s.kind == KIND_INT && s.signed)
+    }
+
+    /// Stores rax (a scalar of type `ty`) at [base + off]; for a memory type, copies the value at
+    /// the address in rax into [base + off]. `base` is neither rax nor rcx; the copy clobbers rax,
+    /// rcx, r10 and r11.
+    fn storeValue(self, ty: str, base: u32, off: i32) {
+        if self.isMem(ty) {
+            lea(&self.code, 8, RCX, mem(base, off))
+            self.copy(RCX, RAX, self.sizeOf(ty))
+            return
+        }
+        local s: Scalar = self.scalar(ty)
+        if s.kind == KIND_OTHER { return }
+        local size: u32 = s.kind == KIND_BOOL ? 1 : s.bits / 8
+        movMR(&self.code, size, mem(base, off), RAX)
+    }
+
+    /// Copies `size` bytes from [src] to [dst]. Clobbers dst, src, r10 and r11 (dst and src are
+    /// neither of those). A long copy loops over qwords with r10 as the counter.
+    fn copy(self, dst: u32, src: u32, size: u64) {
+        local n: u64 = size
+        local at: i32 = 0
+        if n >= 128 {
+            movRI(&self.code, 8, R10, (n / 8) as i64)
+            local top: u32 = self.newLabel()
+            self.bind(top)
+            movRM(&self.code, 8, R11, mem(src, 0))
+            movMR(&self.code, 8, mem(dst, 0), R11)
+            aluRI(&self.code, 8, ALU_ADD, src, 8)
+            aluRI(&self.code, 8, ALU_ADD, dst, 8)
+            aluRI(&self.code, 8, ALU_SUB, R10, 1)
+            self.branch(CC_NE, top)
+            // The loop moved src and dst past the copied qwords: the tail starts at their new values.
+            n = n % 8
+        }
+        while n >= 8 {
+            movRM(&self.code, 8, R11, mem(src, at))
+            movMR(&self.code, 8, mem(dst, at), R11)
+            at += 8
+            n -= 8
+        }
+        if n >= 4 {
+            movRM(&self.code, 4, R11, mem(src, at))
+            movMR(&self.code, 4, mem(dst, at), R11)
+            at += 4
+            n -= 4
+        }
+        if n >= 2 {
+            movRM(&self.code, 2, R11, mem(src, at))
+            movMR(&self.code, 2, mem(dst, at), R11)
+            at += 2
+            n -= 2
+        }
+        if n >= 1 {
+            movRM(&self.code, 1, R11, mem(src, at))
+            movMR(&self.code, 1, mem(dst, at), R11)
+        }
+    }
+
+    /// Zeroes `size` bytes at [dst]. Clobbers dst, r10 and r11.
+    fn zero(self, dst: u32, size: u64) {
+        local n: u64 = size
+        local at: i32 = 0
+        aluRR(&self.code, 4, ALU_XOR, R11, R11)
+        if n >= 128 {
+            movRI(&self.code, 8, R10, (n / 8) as i64)
+            local top: u32 = self.newLabel()
+            self.bind(top)
+            movMR(&self.code, 8, mem(dst, 0), R11)
+            aluRI(&self.code, 8, ALU_ADD, dst, 8)
+            aluRI(&self.code, 8, ALU_SUB, R10, 1)
+            self.branch(CC_NE, top)
+            n = n % 8
+        }
+        while n >= 8 {
+            movMR(&self.code, 8, mem(dst, at), R11)
+            at += 8
+            n -= 8
+        }
+        if n >= 4 {
+            movMR(&self.code, 4, mem(dst, at), R11)
+            at += 4
+            n -= 4
+        }
+        if n >= 2 {
+            movMR(&self.code, 2, mem(dst, at), R11)
+            at += 2
+            n -= 2
+        }
+        if n >= 1 {
+            movMR(&self.code, 1, mem(dst, at), R11)
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Checks
+
+    /// `panic(message)` through the registered role, then a trap.
+    fn panicCall(self, message: str) {
+        if view(self.m.panicFunction).len > 0 {
+            local idx: i32 = self.findFunction(view(self.m.panicFunction))
+            if idx >= 0 {
+                self.symAddr(RDI, self.literal(message))
+                self.callSym(self.syms.id(self.fnSymbol(idx as u32)))
+            }
+        }
+        ud2(&self.code)
+    }
+
+    /// A label whose code (emitted after the function) panics with `message`.
+    fn coldPanic(self, message: str) -> u32 {
+        local l: u32 = self.newLabel()
+        self.cold.push(Cold(l, message))
+        return l
+    }
+}

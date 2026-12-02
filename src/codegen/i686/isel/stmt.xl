@@ -1,0 +1,176 @@
+// Statements of the i686 selector. Loops follow the arm32 layout (`top: cond -> end; body; cont:
+// step; jmp top; end`; a post-test loop tests after the step); `continue` goes to `cont`, `break` to
+// `end`, `depth` counts the enclosing loops outwards. The temporaries of a statement are released
+// after it. `try` is E0714 for now (codegen.md, "i686 selector").
+from "../../../hir/abi" import XlcHirExpr, XlcHirStmt, view, S_LOCAL, S_ASSIGN, S_RETURN, S_EXPR, S_IF, S_WHILE,
+    S_CONTINUE, S_BREAK, S_BLOCK, S_TRY, E_LOCAL_REF
+from "../../x86/encode" import EAX, ECX, EDX, EBX, ESI, EDI, EBP, ESP, mem, movRR, movRM, movMR, movMI, lea, aluRI,
+    aluRM, shiftI, SH_SHL, ALU_OR, ALU_ADD, fldM, ALU_CMP, callRel, pop, imm32
+from "conv" import RC_CORE, RC_MEM, RC_FST, resultClass
+from "../../common/types" import Scalar, KIND_FLOAT
+from "expr" import node, genExpr, genAddr, genCond, storeVptr
+from "gen" import Gen, LoopRec, Fixup, loadSized
+from "call" import callUnwind
+
+export fn genStmts(g: *Gen, first: u32, count: u32) {
+    for i in 0..count as usize { genStmt(g, &g.m.stmts[first as usize + i]) }
+}
+
+fn genLocal(g: *Gen, s: *XlcHirStmt) {
+    local i: u32 = s.localId
+    local ty: str = view(g.f.locals[i as usize].typeName)
+    local off: i32 = *g.slot.get(i as usize)
+    if s.value >= 0 {
+        genExpr(g, node(g, s.value))
+        g.storeValue(ty, EBP, off)
+    } else {
+        lea(&g.code, 4, EDX, mem(EBP, off))
+        g.zero(EDX, g.isMem(ty) ? g.sizeOf(ty) : 8)
+        storeVptr(g, ty, EBP, off)
+    }
+}
+
+fn genAssign(g: *Gen, s: *XlcHirStmt) {
+    local target: *XlcHirExpr = node(g, s.target)
+    local ty: str = view(target.typeName)
+    genExpr(g, node(g, s.value))
+    if target.kind == E_LOCAL_REF && !*g.byRef.get(target.localId as usize) {
+        g.storeValue(ty, EBP, *g.slot.get(target.localId as usize))
+        return
+    }
+    if g.isMem(ty) {
+        // The source is the address of a value: keep it, find the target, copy.
+        local src: i32 = g.tempSlot(4, 4)
+        movMR(&g.code, 4, mem(EBP, src), EAX)
+        genAddr(g, target)
+        movRR(&g.code, 4, EDX, EAX)
+        movRM(&g.code, 4, EAX, mem(EBP, src))
+        g.copy(EDX, EAX, g.sizeOf(ty))
+        return
+    }
+    local v: i32 = g.tempSlot(8, 8)
+    g.stageValue(ty, EBP, v)
+    genAddr(g, target)
+    movRR(&g.code, 4, ECX, EAX)
+    movRM(&g.code, 4, EAX, mem(EBP, v))
+    if g.scalar(ty).bits == 64 { movRM(&g.code, 4, EDX, mem(EBP, v + 4)) }
+    g.storeValue(ty, ECX, 0)
+}
+
+fn genReturn(g: *Gen, s: *XlcHirStmt) {
+    if s.value >= 0 {
+        local ty: str = view(g.f.ret)
+        genExpr(g, node(g, s.value))
+        local rc: u32 = resultClass(g, ty, g.cabi)
+        if rc == RC_CORE {
+            // A C composite of 1, 2, 4 or 8 bytes in eax (edx:eax): read it from its address.
+            local size: u64 = g.sizeOf(ty)
+            if size == 8 {
+                movRM(&g.code, 4, EDX, mem(EAX, 4))
+                movRM(&g.code, 4, EAX, mem(EAX, 0))
+            } else {
+                loadSized(&g.code, ECX, EAX, 0, size as u32, false)
+                movRR(&g.code, 4, EAX, ECX)
+            }
+        } else if rc == RC_MEM {
+            movRM(&g.code, 4, ECX, mem(EBP, g.sretSlot))
+            g.storeValue(ty, ECX, 0)
+            movRM(&g.code, 4, EAX, mem(EBP, g.sretSlot))
+        } else if rc == RC_FST {
+            // A C float: st(0). The bits are stored and loaded back by the x87.
+            local t: i32 = g.tempSlot(8, 8)
+            g.stageValue(ty, EBP, t)
+            fldM(&g.code, g.scalar(ty).bits == 64, mem(EBP, t))
+        }
+    }
+    g.jump(g.epilog)
+}
+
+/// `try { body } catch { else }`. The snapshot (the try local) holds the catch address, esp, ebp,
+/// ebx, esi and edi as 4-byte words; the unwinder restores them and jumps to the catch address.
+/// The leave call (`unwind(0)`) is the lowering's defer at the end of the body.
+fn genTry(g: *Gen, s: *XlcHirStmt) {
+    local catchL: u32 = g.newLabel()
+    local endL: u32 = g.newLabel()
+    // ecx = the address of catchL: `call +0; pop ecx; lea ecx,[ecx+disp32]` gives catchL - 7, then
+    // `add ecx, 7`. The disp32 is a label fixup, so it is patched with the other fixups.
+    callRel(&g.code)
+    pop(&g.code, ECX)
+    g.code.push(0x8d)
+    g.code.push(0x89)
+    g.fixups.push(Fixup { at: g.code.length() as u32, label: catchL })
+    imm32(&g.code, 0)
+    aluRI(&g.code, 4, ALU_ADD, ECX, 7)
+    lea(&g.code, 4, EDX, mem(EBP, *g.slot.get(s.localId as usize)))
+    movMR(&g.code, 4, mem(EDX, 0), ECX)
+    movMR(&g.code, 4, mem(EDX, 4), ESP)
+    movMR(&g.code, 4, mem(EDX, 8), EBP)
+    movMR(&g.code, 4, mem(EDX, 12), EBX)
+    movMR(&g.code, 4, mem(EDX, 16), ESI)
+    movMR(&g.code, 4, mem(EDX, 20), EDI)
+    callUnwind(g, 1, s.localId as i32, s.msgLocal as i32)
+    genStmts(g, s.bodyFirst, s.bodyCount)
+    g.jump(endL)
+    g.bind(catchL)
+    genStmts(g, s.elseFirst, s.elseCount)
+    g.bind(endL)
+}
+
+fn genWhile(g: *Gen, s: *XlcHirStmt) {
+    local top: u32 = g.newLabel()
+    local cont: u32 = g.newLabel()
+    local end: u32 = g.newLabel()
+    g.bind(top)
+    if s.postTest == 0 { genCond(g, node(g, s.value), end, false) }
+    g.loops.push(LoopRec { cont: cont, brk: end })
+    genStmts(g, s.bodyFirst, s.bodyCount)
+    g.loops.pop()
+    g.bind(cont)
+    // A `break` or `continue` in the step leaves or restarts this loop.
+    g.loops.push(LoopRec { cont: top, brk: end })
+    genStmts(g, s.stepFirst, s.stepCount)
+    g.loops.pop()
+    if s.postTest != 0 {
+        genCond(g, node(g, s.value), top, true)
+    } else {
+        g.jump(top)
+    }
+    g.bind(end)
+}
+
+export fn genStmt(g: *Gen, s: *XlcHirStmt) {
+    local top: u32 = g.tempTop
+    local k: i32 = s.kind
+    if k == S_LOCAL {
+        genLocal(g, s)
+    } else if k == S_ASSIGN {
+        genAssign(g, s)
+    } else if k == S_RETURN {
+        genReturn(g, s)
+    } else if k == S_EXPR {
+        genExpr(g, node(g, s.value))
+    } else if k == S_IF {
+        local elseL: u32 = g.newLabel()
+        genCond(g, node(g, s.value), elseL, false)
+        genStmts(g, s.bodyFirst, s.bodyCount)
+        if s.elseCount > 0 {
+            local endL: u32 = g.newLabel()
+            g.jump(endL)
+            g.bind(elseL)
+            genStmts(g, s.elseFirst, s.elseCount)
+            g.bind(endL)
+        } else {
+            g.bind(elseL)
+        }
+    } else if k == S_WHILE {
+        genWhile(g, s)
+    } else if k == S_CONTINUE || k == S_BREAK {
+        local l: *LoopRec = g.loops.get(g.loops.length() - 1 - s.depth as usize)
+        g.jump(k == S_BREAK ? l.brk : l.cont)
+    } else if k == S_BLOCK {
+        genStmts(g, s.bodyFirst, s.bodyCount)
+    } else if k == S_TRY {
+        genTry(g, s)
+    }
+    g.tempTop = top
+}

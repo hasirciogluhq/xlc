@@ -1,0 +1,130 @@
+// One function of the i686 selector.
+//
+//   push ebp                   the frame record; ebp points at it (ebp = 8 mod 16 at entry + 4 ...)
+//   mov ebp, esp
+//   sub esp, F                 F patched after the body: ((frame + outgoing + 15) & ~15) | 8
+//   ... the result address, the parameters to their slots, the body ...
+// epilog:
+//   mov esp, ebp
+//   pop ebp
+//   ret                        (ret 4 on Linux for a C composite result: the callee pops the hidden pointer)
+//   cold blocks: `panic(message)` out of line
+// Every local has a frame slot below ebp (a scalar 8 bytes, a memory value its own size; a memory
+// parameter's slot holds the address of the caller's copy (`byRef`) for the xlang convention).
+// Arguments start at [ebp + 8]. The F of `sub esp, F` and of every `lea esp, [ebp - F]` (after the
+// C calls) is patched here.
+from "std" import Vec
+from "../../../hir/abi" import XlcHirFunction, view
+from "../../x86/encode" import EAX, ECX, EDX, EBP, ESP, mem, movRM, movMR, movRR, push, pop, ret, retN, patch32,
+    ALU_SUB, aluRI, imm32
+from "conv" import AC_SLOT, AC_WIDE, AC_PTR, AC_COPY, RC_MEM, ArgLoc, newConv, classify, resultClass, calleePopsSret
+from "gen" import Gen, Cold, LoopRec, PadRec, ud2Trap
+from "stmt" import genStmts
+from "call" import callUnwind
+
+/// Moves the incoming parameters to their slots (through ecx).
+fn genParams(g: *Gen, f: *XlcHirFunction) {
+    local conv = newConv(g.sretSlot != 0)
+    local locs = Vec<ArgLoc>()
+    for i in 0..f.paramCount {
+        locs.push(classify(g, view(f.locals[i as usize].typeName), g.cabi, &conv))
+    }
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        local off: i32 = *g.slot.get(i)
+        local inAt: i32 = (8 + l.off) as i32
+        if l.cls == AC_SLOT || l.cls == AC_PTR {
+            movRM(&g.code, 4, ECX, mem(EBP, inAt))
+            movMR(&g.code, 4, mem(EBP, off), ECX)
+        } else if l.cls == AC_WIDE {
+            movRM(&g.code, 4, ECX, mem(EBP, inAt))
+            movMR(&g.code, 4, mem(EBP, off), ECX)
+            movRM(&g.code, 4, ECX, mem(EBP, inAt + 4))
+            movMR(&g.code, 4, mem(EBP, off + 4), ECX)
+        } else if l.cls == AC_COPY {
+            // A C composite: its words land in the parameter's own slot.
+            for w in 0..(l.size / 4) {
+                movRM(&g.code, 4, ECX, mem(EBP, inAt + (w * 4) as i32))
+                movMR(&g.code, 4, mem(EBP, off + (w * 4) as i32), ECX)
+            }
+        }
+    }
+}
+
+export fn genFunction(g: *Gen, fi: u32) {
+    local f: *XlcHirFunction = &g.m.functions[fi as usize]
+    g.f = f
+    g.frame = 0
+    g.tempTop = 0
+    g.outgoing = 0
+    g.loops = Vec<LoopRec>()
+    g.cold = Vec<Cold>()
+    g.slot = Vec<i32>()
+    g.byRef = Vec<bool>()
+    g.frameRefs = Vec<u32>()
+    g.epilog = g.newLabel()
+    g.padLabel = f.unwindCount > 0 ? g.newLabel() : 0
+    g.cabi = f.exportC != 0 || f.declared != 0
+    for i in 0..f.localCount {
+        local ty: str = view(f.locals[i as usize].typeName)
+        // A memory parameter is the address of the caller's copy, except in the C convention,
+        // where its words arrive by value into a slot of whole words.
+        local ref: bool = i < f.paramCount && g.isMem(ty) && !g.cabi
+        local mem_: bool = !ref && g.isMem(ty)
+        local size: u64 = mem_ ? (g.sizeOf(ty) + 3) & ~(3 as u64) : 8
+        g.slot.push(g.tempSlot(size, mem_ ? g.alignOf(ty) : 8))
+        g.byRef.push(ref)
+    }
+    local retTy: str = view(f.ret)
+    g.sretSlot = resultClass(g, retTy, g.cabi) == RC_MEM ? g.tempSlot(4, 4) : 0
+
+    g.bind(fi)
+    push(&g.code, EBP)
+    movRR(&g.code, 4, EBP, ESP)
+    // sub esp, imm32 (81 /5, modrm EC): the immediate is patched below.
+    g.code.push(0x81)
+    g.code.push(0xec)
+    g.prologAt = g.code.length() as u32
+    g.code.push(0)
+    g.code.push(0)
+    g.code.push(0)
+    g.code.push(0)
+    if g.sretSlot != 0 {
+        movRM(&g.code, 4, EAX, mem(EBP, 8))
+        movMR(&g.code, 4, mem(EBP, g.sretSlot), EAX)
+    }
+    genParams(g, f)
+    genStmts(g, f.bodyFirst, f.bodyCount)
+
+    g.bind(g.epilog)
+    movRR(&g.code, 4, ESP, EBP)
+    pop(&g.code, EBP)
+    if calleePopsSret(g, retTy, g.cabi) {
+        retN(&g.code, 4)
+    } else {
+        ret(&g.code)
+    }
+    for i in 0..g.cold.length() {
+        g.bind(g.cold.get(i).label)
+        g.panicCall(g.cold.get(i).message.asStr())
+    }
+    // Landing pad: the unwinder enters it with ebp set to this frame. It rebuilds esp, runs the
+    // cleanups (the function's defers), calls `unwind(2)` and does not return.
+    if g.padLabel != 0 {
+        g.bind(g.padLabel)
+        g.code.push(0x8d)
+        g.code.push(0xa5)
+        g.frameRefs.push(g.code.length() as u32)
+        imm32(&g.code, 0)
+        g.tempTop = 0
+        genStmts(g, f.unwindFirst, f.unwindCount)
+        callUnwind(g, 2, -1, -1)
+        ud2Trap(&g.code)
+    }
+    g.pads.push(PadRec { fnIndex: fi, pad: g.padLabel })
+    local total: u32 = (((g.frame + g.outgoing) + 15) & ~(15 as u32)) | 8
+    patch32(&g.code, g.prologAt, total)
+    for i in 0..g.frameRefs.length() {
+        patch32(&g.code, *g.frameRefs.get(i), (0 - total as i32) as u32)
+    }
+}

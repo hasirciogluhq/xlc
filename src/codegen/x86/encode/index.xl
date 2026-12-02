@@ -1,0 +1,776 @@
+// The x86 instruction encoder, shared by the x86-64 and the i686 selectors: one function per
+// instruction form, each appending its bytes to a code buffer (`Vec<u8>`; x86 instructions have
+// variable length). The reference is the Intel SDM, volume 2 (instruction formats, opcode maps):
+// https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+//
+// Layout of one instruction: [0x66] [mandatory prefix F2/F3/66] [REX] opcode [ModRM [SIB] [disp]]
+// [immediate]. REX is 0100WRXB: W selects 64-bit operands, R/X/B extend the ModRM reg, SIB index
+// and base (or ModRM rm) fields to registers 8-15.
+//
+// One encoder serves both modes. A REX byte is emitted only for a 64-bit operand size (8), a
+// register 8-15, or a byte operation on registers 4-7 (spl, bpl, sil, dil; without REX these
+// numbers mean ah, ch, dh, bh). A 32-bit selector never asks for any of these, so no REX byte
+// (which is `inc`/`dec` in 32-bit mode) reaches its code: it uses sizes 1/2/4, registers 0-7, and
+// byte operations only on al, cl, dl, bl.
+//
+// `size` is the operand size in bytes: 1, 2 (adds 0x66), 4, 8 (adds REX.W). Memory operands are a
+// `Mem`: base + index * scale + disp. `RIP` as the base is `[rip + disp32]` in 64-bit mode and the
+// absolute `[disp32]` in 32-bit mode (the same ModRM form, mod 00 rm 101); its disp32 is the place
+// of a relocation, and it is the last 4 bytes of the instruction unless an immediate follows.
+from "std" import Vec
+
+// The general registers. The 32-bit, 16-bit and 8-bit views share the numbers (EAX = RAX = 0).
+export const RAX: u32 = 0
+export const RCX: u32 = 1
+export const RDX: u32 = 2
+export const RBX: u32 = 3
+export const RSP: u32 = 4
+export const RBP: u32 = 5
+export const RSI: u32 = 6
+export const RDI: u32 = 7
+export const R8: u32 = 8
+export const R9: u32 = 9
+export const R10: u32 = 10
+export const R11: u32 = 11
+export const R12: u32 = 12
+export const R13: u32 = 13
+export const R14: u32 = 14
+export const R15: u32 = 15
+export const EAX: u32 = 0
+export const ECX: u32 = 1
+export const EDX: u32 = 2
+export const EBX: u32 = 3
+export const ESP: u32 = 4
+export const EBP: u32 = 5
+export const ESI: u32 = 6
+export const EDI: u32 = 7
+
+/// No register: `Mem.index` without an index, `Mem.base` without a base (`[index * scale + disp32]`).
+export const NOREG: u32 = 255
+/// `Mem.base`: `[rip + disp32]` in 64-bit mode, the absolute `[disp32]` in 32-bit mode.
+export const RIP: u32 = 254
+
+// The condition codes (the low nibble of `jcc`, `setcc`, `cmovcc`).
+export const CC_O: u32 = 0
+export const CC_NO: u32 = 1
+export const CC_B: u32 = 2      // below (unsigned <), carry set
+export const CC_AE: u32 = 3     // above or equal (unsigned >=), carry clear
+export const CC_E: u32 = 4      // equal, zero
+export const CC_NE: u32 = 5
+export const CC_BE: u32 = 6     // unsigned <=
+export const CC_A: u32 = 7      // unsigned >
+export const CC_S: u32 = 8
+export const CC_NS: u32 = 9
+export const CC_P: u32 = 10     // parity set: an unordered `ucomiss`/`ucomisd`
+export const CC_NP: u32 = 11
+export const CC_L: u32 = 12     // signed <
+export const CC_GE: u32 = 13
+export const CC_LE: u32 = 14
+export const CC_G: u32 = 15
+
+// The arithmetic group (the ModRM reg field of 80/81/83, and opcode bits 3..5 of the r/m forms).
+export const ALU_ADD: u32 = 0
+export const ALU_OR: u32 = 1
+export const ALU_ADC: u32 = 2
+export const ALU_SBB: u32 = 3
+export const ALU_AND: u32 = 4
+export const ALU_SUB: u32 = 5
+export const ALU_XOR: u32 = 6
+export const ALU_CMP: u32 = 7
+
+// The shift group (the ModRM reg field of C0/C1/D0-D3).
+export const SH_ROL: u32 = 0
+export const SH_ROR: u32 = 1
+export const SH_SHL: u32 = 4
+export const SH_SHR: u32 = 5
+export const SH_SAR: u32 = 7
+
+// The scalar SSE arithmetic opcodes (0F xx with F3 for single, F2 for double precision).
+export const SSE_SQRT: u32 = 0x51
+export const SSE_ADD: u32 = 0x58
+export const SSE_MUL: u32 = 0x59
+export const SSE_SUB: u32 = 0x5c
+export const SSE_MIN: u32 = 0x5d
+export const SSE_DIV: u32 = 0x5e
+export const SSE_MAX: u32 = 0x5f
+
+/// A memory operand: `[base + index * scale + disp]`. `index` NOREG for none, `scale` 1, 2, 4 or 8.
+export struct Mem {
+    base: u32
+    index: u32
+    scale: u32
+    disp: i32
+}
+
+/// `[base + disp]`.
+export fn mem(base: u32, disp: i32) -> Mem {
+    return Mem { base: base, index: NOREG, scale: 1, disp: disp }
+}
+
+/// `[base + index * scale + disp]`.
+export fn memIdx(base: u32, index: u32, scale: u32, disp: i32) -> Mem {
+    return Mem { base: base, index: index, scale: scale, disp: disp }
+}
+
+/// `[rip + 0]` (64-bit) or `[0]` (32-bit): a disp32 a relocation fills.
+export fn ripMem() -> Mem {
+    return Mem { base: RIP, index: NOREG, scale: 1, disp: 0 }
+}
+
+/// True when `v` fits a sign-extended 8-bit immediate or displacement.
+export fn fits8(v: i64) -> bool {
+    return v >= -128 && v <= 127
+}
+
+/// True when `v` fits a sign-extended 32-bit immediate.
+export fn fits32(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bytes
+
+export fn imm8(c: *Vec<u8>, v: u64) {
+    c.push((v & 0xff) as u8)
+}
+
+export fn imm16(c: *Vec<u8>, v: u64) {
+    for k in 0..2 { c.push(((v >> ((k * 8) as u64)) & 0xff) as u8) }
+}
+
+export fn imm32(c: *Vec<u8>, v: u64) {
+    for k in 0..4 { c.push(((v >> ((k * 8) as u64)) & 0xff) as u8) }
+}
+
+export fn imm64(c: *Vec<u8>, v: u64) {
+    for k in 0..8 { c.push(((v >> ((k * 8) as u64)) & 0xff) as u8) }
+}
+
+/// Overwrites the 4 bytes at `at` with `v`, little-endian (a rel32 or disp32 field).
+export fn patch32(c: *Vec<u8>, at: u32, v: u32) {
+    for k in 0..4 as u32 {
+        c.set((at + k) as usize, ((v >> (k * 8)) & 0xff) as u8)
+    }
+}
+
+/// The low 4 bytes at `at`, little-endian.
+export fn read32(c: *Vec<u8>, at: u32) -> u32 {
+    local v: u32 = 0
+    for k in 0..4 as u32 { v |= (*c.get((at + k) as usize) as u32) << (k * 8) }
+    return v
+}
+
+// ---------------------------------------------------------------------------------------------
+// The generic forms
+
+/// Bit 3 of a register number, 0 for NOREG and RIP.
+fn hi(r: u32) -> u32 {
+    return r < 16 ? (r >> 3) & 1 : 0
+}
+
+/// True when a byte operation on register `r` needs a REX byte (spl, bpl, sil, dil).
+fn byteRex(size: u32, r: u32) -> bool {
+    return size == 1 && r >= 4 && r <= 7
+}
+
+/// The prefixes, REX and opcode bytes. `op` holds 1 to 3 opcode bytes, most significant first
+/// (0x0faf is `0F AF`, 0x0f38f0 is `0F 38 F0`).
+fn head(c: *Vec<u8>, size16: bool, pfx: u32, w: bool, r: u32, x: u32, b: u32, force: bool, op: u32) {
+    if size16 { c.push(0x66) }
+    if pfx != 0 { c.push(pfx as u8) }
+    local rex: u32 = 0x40 | (w ? 8 : 0) | (hi(r) << 2) | (hi(x) << 1) | hi(b)
+    if rex != 0x40 || force { c.push(rex as u8) }
+    if op > 0xffff { c.push(((op >> 16) & 0xff) as u8) }
+    if op > 0xff { c.push(((op >> 8) & 0xff) as u8) }
+    c.push((op & 0xff) as u8)
+}
+
+/// ModRM with mod 11: register `rm` direct, `reg` the register or opcode extension field.
+fn modrmReg(c: *Vec<u8>, reg: u32, rm: u32) {
+    c.push((0xc0 | ((reg & 7) << 3) | (rm & 7)) as u8)
+}
+
+/// ModRM, SIB and displacement of memory operand `m` with `reg` in the reg field.
+fn modrmMem(c: *Vec<u8>, reg: u32, m: Mem) {
+    local r: u32 = (reg & 7) << 3
+    if m.base == RIP {
+        c.push((0x05 | r) as u8)
+        imm32(c, m.disp as u64)
+        return
+    }
+    if m.base == NOREG {
+        // [index * scale + disp32]: SIB with base 101 and mod 00.
+        c.push((0x04 | r) as u8)
+        local ix: u32 = m.index == NOREG ? 4 : m.index & 7
+        c.push(((scaleBits(m.scale) << 6) | (ix << 3) | 5) as u8)
+        imm32(c, m.disp as u64)
+        return
+    }
+    local b: u32 = m.base & 7
+    // mod 00 has no displacement, except that base 101 (rbp, r13) then means "no base": those
+    // take an explicit zero disp8.
+    local md: u32 = 2
+    if m.disp == 0 && b != 5 {
+        md = 0
+    } else if fits8(m.disp as i64) {
+        md = 1
+    }
+    if m.index == NOREG && b != 4 {
+        c.push(((md << 6) | r | b) as u8)
+    } else {
+        // SIB: needed for an index and for a base of 100 (rsp, r12).
+        local ix: u32 = m.index == NOREG ? 4 : m.index & 7
+        c.push(((md << 6) | r | 4) as u8)
+        c.push(((scaleBits(m.scale) << 6) | (ix << 3) | b) as u8)
+    }
+    if md == 1 {
+        imm8(c, m.disp as u64)
+    } else if md == 2 {
+        imm32(c, m.disp as u64)
+    }
+}
+
+fn scaleBits(s: u32) -> u32 {
+    return s == 8 ? 3 : s == 4 ? 2 : s == 2 ? 1 : 0
+}
+
+/// A register-register form: `reg` in the ModRM reg field, `rm` direct. `pfx` is a mandatory
+/// prefix (0x66, 0xf2, 0xf3) or 0.
+export fn encRR(c: *Vec<u8>, size: u32, pfx: u32, op: u32, reg: u32, rm: u32) {
+    head(c, size == 2, pfx, size == 8, reg, NOREG, rm, byteRex(size, reg) || byteRex(size, rm), op)
+    modrmReg(c, reg, rm)
+}
+
+/// A register-memory form: `reg` in the ModRM reg field, memory `m`.
+export fn encRM(c: *Vec<u8>, size: u32, pfx: u32, op: u32, reg: u32, m: Mem) {
+    head(c, size == 2, pfx, size == 8, reg, m.index, m.base, byteRex(size, reg), op)
+    modrmMem(c, reg, m)
+}
+
+/// An opcode-extension form on a register: `/ext` in the reg field, `rm` direct.
+export fn encR(c: *Vec<u8>, size: u32, pfx: u32, op: u32, ext: u32, rm: u32) {
+    head(c, size == 2, pfx, size == 8, 0, NOREG, rm, byteRex(size, rm), op)
+    modrmReg(c, ext, rm)
+}
+
+/// An opcode-extension form on memory: `/ext` in the reg field, memory `m`.
+export fn encM(c: *Vec<u8>, size: u32, pfx: u32, op: u32, ext: u32, m: Mem) {
+    head(c, size == 2, pfx, size == 8, 0, m.index, m.base, false, op)
+    modrmMem(c, ext, m)
+}
+
+/// An opcode with no ModRM (`ret`, `cqo`, `cpuid`): prefixes and opcode bytes only.
+fn plain(c: *Vec<u8>, op: u32) {
+    head(c, false, 0, false, 0, NOREG, NOREG, false, op)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Moves
+
+/// `mov d, s` (88/89 /r).
+export fn movRR(c: *Vec<u8>, size: u32, d: u32, s: u32) {
+    encRR(c, size, 0, size == 1 ? 0x88 : 0x89, s, d)
+}
+
+/// `mov d, [m]`: a load of `size` bytes (8A/8B /r). A 1- or 2-byte load keeps the upper bits of
+/// `d`; use movzx/movsx to widen.
+export fn movRM(c: *Vec<u8>, size: u32, d: u32, m: Mem) {
+    encRM(c, size, 0, size == 1 ? 0x8a : 0x8b, d, m)
+}
+
+/// `mov [m], s`: a store of the low `size` bytes of `s` (88/89 /r).
+export fn movMR(c: *Vec<u8>, size: u32, m: Mem, s: u32) {
+    encRM(c, size, 0, size == 1 ? 0x88 : 0x89, s, m)
+}
+
+/// `mov d, v` in the shortest form: for size 8, `mov r32, imm32` (zero-extends) when v fits 32
+/// unsigned bits, `mov r/m64, imm32` (sign-extends, C7 /0) when it fits 32 signed bits, else
+/// `movabs r64, imm64` (REX.W B8+r). Flags are left alone.
+export fn movRI(c: *Vec<u8>, size: u32, d: u32, v: i64) {
+    if size == 8 {
+        if v >= 0 && v <= 0xffffffff {
+            head(c, false, 0, false, 0, NOREG, d, false, 0xb8 + (d & 7))
+            imm32(c, v as u64)
+        } else if fits32(v) {
+            encR(c, 8, 0, 0xc7, 0, d)
+            imm32(c, v as u64)
+        } else {
+            head(c, false, 0, true, 0, NOREG, d, false, 0xb8 + (d & 7))
+            imm64(c, v as u64)
+        }
+        return
+    }
+    if size == 1 {
+        head(c, false, 0, false, 0, NOREG, d, byteRex(1, d), 0xb0 + (d & 7))
+        imm8(c, v as u64)
+        return
+    }
+    head(c, size == 2, 0, false, 0, NOREG, d, false, 0xb8 + (d & 7))
+    if size == 2 { imm16(c, v as u64) } else { imm32(c, v as u64) }
+}
+
+/// `mov [m], v`: a store of an immediate (C6 /0 ib, C7 /0 iw/id; size 8 sign-extends imm32).
+export fn movMI(c: *Vec<u8>, size: u32, m: Mem, v: i32) {
+    encM(c, size, 0, size == 1 ? 0xc6 : 0xc7, 0, m)
+    if size == 1 {
+        imm8(c, v as u64)
+    } else if size == 2 {
+        imm16(c, v as u64)
+    } else {
+        imm32(c, v as u64)
+    }
+}
+
+/// `movzx d, s`: zero-extends the low `ssize` (1 or 2) bytes of `s` to `dsize` (0F B6/B7). A
+/// 4-byte write clears the upper half of a 64-bit register, so `dsize` 4 serves 8 too.
+export fn movzxRR(c: *Vec<u8>, dsize: u32, ssize: u32, d: u32, s: u32) {
+    head(c, dsize == 2, 0, dsize == 8, d, NOREG, s, byteRex(ssize, s), ssize == 1 ? 0x0fb6 : 0x0fb7)
+    modrmReg(c, d, s)
+}
+
+/// `movzx d, [m]`: a zero-extending load of `ssize` (1 or 2) bytes.
+export fn movzxRM(c: *Vec<u8>, dsize: u32, ssize: u32, d: u32, m: Mem) {
+    encRM(c, dsize, 0, ssize == 1 ? 0x0fb6 : 0x0fb7, d, m)
+}
+
+/// `movsx d, s` (0F BE/BF) or, for `ssize` 4, `movsxd d, s` (REX.W 63 /r; `dsize` must be 8).
+export fn movsxRR(c: *Vec<u8>, dsize: u32, ssize: u32, d: u32, s: u32) {
+    local op: u32 = ssize == 1 ? 0x0fbe : ssize == 2 ? 0x0fbf : 0x63
+    head(c, dsize == 2, 0, dsize == 8, d, NOREG, s, byteRex(ssize, s), op)
+    modrmReg(c, d, s)
+}
+
+/// `movsx d, [m]` / `movsxd d, [m]`: a sign-extending load of `ssize` (1, 2 or 4) bytes.
+export fn movsxRM(c: *Vec<u8>, dsize: u32, ssize: u32, d: u32, m: Mem) {
+    encRM(c, dsize, 0, ssize == 1 ? 0x0fbe : ssize == 2 ? 0x0fbf : 0x63, d, m)
+}
+
+/// `lea d, [m]` (8D /r).
+export fn lea(c: *Vec<u8>, size: u32, d: u32, m: Mem) {
+    encRM(c, size, 0, 0x8d, d, m)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Integer arithmetic
+
+/// `op d, s` for the ALU_* group (00-3F: op * 8 + 0/1).
+export fn aluRR(c: *Vec<u8>, size: u32, op: u32, d: u32, s: u32) {
+    encRR(c, size, 0, (op << 3) | (size == 1 ? 0 : 1), s, d)
+}
+
+/// `op d, [m]` (op * 8 + 2/3).
+export fn aluRM(c: *Vec<u8>, size: u32, op: u32, d: u32, m: Mem) {
+    encRM(c, size, 0, (op << 3) | (size == 1 ? 2 : 3), d, m)
+}
+
+/// `op [m], s` (op * 8 + 0/1).
+export fn aluMR(c: *Vec<u8>, size: u32, op: u32, m: Mem, s: u32) {
+    encRM(c, size, 0, (op << 3) | (size == 1 ? 0 : 1), s, m)
+}
+
+/// `op d, v` (80 /op ib, 83 /op ib for a small value, 81 /op iw/id; size 8 sign-extends imm32).
+export fn aluRI(c: *Vec<u8>, size: u32, op: u32, d: u32, v: i32) {
+    if size == 1 {
+        encR(c, 1, 0, 0x80, op, d)
+        imm8(c, v as u64)
+    } else if fits8(v as i64) {
+        encR(c, size, 0, 0x83, op, d)
+        imm8(c, v as u64)
+    } else {
+        encR(c, size, 0, 0x81, op, d)
+        if size == 2 { imm16(c, v as u64) } else { imm32(c, v as u64) }
+    }
+}
+
+/// `op [m], v`.
+export fn aluMI(c: *Vec<u8>, size: u32, op: u32, m: Mem, v: i32) {
+    if size == 1 {
+        encM(c, 1, 0, 0x80, op, m)
+        imm8(c, v as u64)
+    } else if fits8(v as i64) {
+        encM(c, size, 0, 0x83, op, m)
+        imm8(c, v as u64)
+    } else {
+        encM(c, size, 0, 0x81, op, m)
+        if size == 2 { imm16(c, v as u64) } else { imm32(c, v as u64) }
+    }
+}
+
+/// `test a, b` (84/85 /r).
+export fn testRR(c: *Vec<u8>, size: u32, a: u32, b: u32) {
+    encRR(c, size, 0, size == 1 ? 0x84 : 0x85, b, a)
+}
+
+/// `test r, v` (F6 /0 ib, F7 /0 iw/id).
+export fn testRI(c: *Vec<u8>, size: u32, r: u32, v: i32) {
+    encR(c, size, 0, size == 1 ? 0xf6 : 0xf7, 0, r)
+    if size == 1 {
+        imm8(c, v as u64)
+    } else if size == 2 {
+        imm16(c, v as u64)
+    } else {
+        imm32(c, v as u64)
+    }
+}
+
+/// The F6/F7 group on a register: /2 not, /3 neg, /4 mul, /5 imul, /6 div, /7 idiv.
+fn group3(c: *Vec<u8>, size: u32, ext: u32, r: u32) {
+    encR(c, size, 0, size == 1 ? 0xf6 : 0xf7, ext, r)
+}
+
+/// `not r`.
+export fn notR(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 2, r) }
+/// `neg r`.
+export fn negR(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 3, r) }
+/// `mul r`: rdx:rax = rax * r, unsigned.
+export fn mulR(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 4, r) }
+/// `imul r`: rdx:rax = rax * r, signed.
+export fn imul1R(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 5, r) }
+/// `div r`: rax = rdx:rax / r, rdx = the remainder, unsigned.
+export fn divR(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 6, r) }
+/// `idiv r`: signed.
+export fn idivR(c: *Vec<u8>, size: u32, r: u32) { group3(c, size, 7, r) }
+
+/// `imul d, s` (0F AF /r): the low `size` bytes of d * s.
+export fn imulRR(c: *Vec<u8>, size: u32, d: u32, s: u32) {
+    encRR(c, size, 0, 0x0faf, d, s)
+}
+
+/// `imul d, s, v` (6B /r ib, 69 /r iw/id).
+export fn imulRRI(c: *Vec<u8>, size: u32, d: u32, s: u32, v: i32) {
+    if fits8(v as i64) {
+        encRR(c, size, 0, 0x6b, d, s)
+        imm8(c, v as u64)
+    } else {
+        encRR(c, size, 0, 0x69, d, s)
+        if size == 2 { imm16(c, v as u64) } else { imm32(c, v as u64) }
+    }
+}
+
+/// `inc r` (FE/FF /0).
+export fn incR(c: *Vec<u8>, size: u32, r: u32) {
+    encR(c, size, 0, size == 1 ? 0xfe : 0xff, 0, r)
+}
+
+/// `dec r` (FE/FF /1).
+export fn decR(c: *Vec<u8>, size: u32, r: u32) {
+    encR(c, size, 0, size == 1 ? 0xfe : 0xff, 1, r)
+}
+
+/// `op r, cl` for the SH_* group (D2/D3 /op).
+export fn shiftCl(c: *Vec<u8>, size: u32, op: u32, r: u32) {
+    encR(c, size, 0, size == 1 ? 0xd2 : 0xd3, op, r)
+}
+
+/// `op r, n` (D0/D1 /op for 1, C0/C1 /op ib otherwise).
+export fn shiftI(c: *Vec<u8>, size: u32, op: u32, r: u32, n: u32) {
+    if n == 1 {
+        encR(c, size, 0, size == 1 ? 0xd0 : 0xd1, op, r)
+    } else {
+        encR(c, size, 0, size == 1 ? 0xc0 : 0xc1, op, r)
+        imm8(c, n as u64)
+    }
+}
+
+/// `shld d, s, cl` (0F A5 /r): d shifted left, filled from the top of s.
+export fn shldCl(c: *Vec<u8>, size: u32, d: u32, s: u32) {
+    encRR(c, size, 0, 0x0fa5, s, d)
+}
+
+/// `shrd d, s, cl` (0F AD /r): d shifted right, filled from the bottom of s.
+export fn shrdCl(c: *Vec<u8>, size: u32, d: u32, s: u32) {
+    encRR(c, size, 0, 0x0fad, s, d)
+}
+
+/// `shld d, s, n` (0F A4 /r ib).
+export fn shldI(c: *Vec<u8>, size: u32, d: u32, s: u32, n: u32) {
+    encRR(c, size, 0, 0x0fa4, s, d)
+    imm8(c, n as u64)
+}
+
+/// `shrd d, s, n` (0F AC /r ib).
+export fn shrdI(c: *Vec<u8>, size: u32, d: u32, s: u32, n: u32) {
+    encRR(c, size, 0, 0x0fac, s, d)
+    imm8(c, n as u64)
+}
+
+/// `cwd` (2), `cdq` (4), `cqo` (8): sign-extends rax into rdx before a signed division.
+export fn signExtAx(c: *Vec<u8>, size: u32) {
+    head(c, size == 2, 0, size == 8, 0, NOREG, NOREG, false, 0x99)
+}
+
+/// `setcc r`: the byte register r = 1 when the condition holds, else 0 (0F 90+cc /0).
+export fn setcc(c: *Vec<u8>, cc: u32, r: u32) {
+    encR(c, 1, 0, 0x0f90 + cc, 0, r)
+}
+
+/// `cmovcc d, s` (0F 40+cc /r).
+export fn cmov(c: *Vec<u8>, size: u32, cc: u32, d: u32, s: u32) {
+    encRR(c, size, 0, 0x0f40 + cc, d, s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack, branches, calls
+
+/// `push r` (50+r; the operand is 64-bit in 64-bit mode, 32-bit in 32-bit mode).
+export fn push(c: *Vec<u8>, r: u32) {
+    head(c, false, 0, false, 0, NOREG, r, false, 0x50 + (r & 7))
+}
+
+/// `pop r` (58+r).
+export fn pop(c: *Vec<u8>, r: u32) {
+    head(c, false, 0, false, 0, NOREG, r, false, 0x58 + (r & 7))
+}
+
+/// `push v` (6A ib, 68 id; sign-extended to the stack width).
+export fn pushI(c: *Vec<u8>, v: i32) {
+    if fits8(v as i64) {
+        c.push(0x6a)
+        imm8(c, v as u64)
+    } else {
+        c.push(0x68)
+        imm32(c, v as u64)
+    }
+}
+
+/// `push [m]` (FF /6).
+export fn pushM(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xff, 6, m)
+}
+
+/// `pop [m]` (8F /0).
+export fn popM(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0x8f, 0, m)
+}
+
+/// `call rel32` (E8) with a zero rel32; returns the byte offset of the rel32 field. The field is
+/// patched to target - (field + 4), or carries a R_X86_CALL32 relocation.
+export fn callRel(c: *Vec<u8>) -> u32 {
+    c.push(0xe8)
+    imm32(c, 0)
+    return (c.length() - 4) as u32
+}
+
+/// `jmp rel32` (E9); returns the offset of the rel32 field.
+export fn jmpRel(c: *Vec<u8>) -> u32 {
+    c.push(0xe9)
+    imm32(c, 0)
+    return (c.length() - 4) as u32
+}
+
+/// `jcc rel32` (0F 80+cc); returns the offset of the rel32 field.
+export fn jccRel(c: *Vec<u8>, cc: u32) -> u32 {
+    c.push(0x0f)
+    c.push((0x80 + cc) as u8)
+    imm32(c, 0)
+    return (c.length() - 4) as u32
+}
+
+/// `call r` (FF /2).
+export fn callR(c: *Vec<u8>, r: u32) {
+    encR(c, 4, 0, 0xff, 2, r)
+}
+
+/// `jmp r` (FF /4).
+export fn jmpR(c: *Vec<u8>, r: u32) {
+    encR(c, 4, 0, 0xff, 4, r)
+}
+
+/// `call [m]` (FF /2): through a pointer in memory (an import slot).
+export fn callM(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xff, 2, m)
+}
+
+/// `jmp [m]` (FF /4).
+export fn jmpM(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xff, 4, m)
+}
+
+export fn ret(c: *Vec<u8>) { c.push(0xc3) }
+
+/// `ret n`: returns and pops `n` more bytes (stdcall, the i386 sret pointer).
+export fn retN(c: *Vec<u8>, n: u32) {
+    c.push(0xc2)
+    imm16(c, n as u64)
+}
+
+/// `leave`: mov rsp, rbp; pop rbp.
+export fn leave(c: *Vec<u8>) { c.push(0xc9) }
+export fn nop(c: *Vec<u8>) { c.push(0x90) }
+export fn int3(c: *Vec<u8>) { c.push(0xcc) }
+export fn hlt(c: *Vec<u8>) { c.push(0xf4) }
+export fn cld(c: *Vec<u8>) { c.push(0xfc) }
+export fn ud2(c: *Vec<u8>) { plain(c, 0x0f0b) }
+/// `pause` (F3 90): the spin-loop hint.
+export fn pause(c: *Vec<u8>) { plain(c, 0xf390) }
+/// `syscall` (0F 05): x86-64 only.
+export fn syscall(c: *Vec<u8>) { plain(c, 0x0f05) }
+export fn cpuid(c: *Vec<u8>) { plain(c, 0x0fa2) }
+export fn rdtsc(c: *Vec<u8>) { plain(c, 0x0f31) }
+/// `xgetbv` (0F 01 D0): edx:eax = XCR[ecx].
+export fn xgetbv(c: *Vec<u8>) { plain(c, 0x0f01d0) }
+export fn mfence(c: *Vec<u8>) { plain(c, 0x0faef0) }
+export fn lfence(c: *Vec<u8>) { plain(c, 0x0faee8) }
+export fn sfence(c: *Vec<u8>) { plain(c, 0x0faef8) }
+
+/// `int n` (CD ib): `int 0x80` is the i386 Linux system call.
+export fn intN(c: *Vec<u8>, n: u32) {
+    c.push(0xcd)
+    imm8(c, n as u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atomics and strings
+
+/// The `lock` prefix (F0) of the next instruction.
+export fn lock(c: *Vec<u8>) { c.push(0xf0) }
+
+/// `xchg [m], r` (86/87 /r): always locked by the processor.
+export fn xchgMR(c: *Vec<u8>, size: u32, m: Mem, r: u32) {
+    encRM(c, size, 0, size == 1 ? 0x86 : 0x87, r, m)
+}
+
+/// `xchg a, b` (86/87 /r, a in the reg field as LLVM writes it).
+export fn xchgRR(c: *Vec<u8>, size: u32, a: u32, b: u32) {
+    encRR(c, size, 0, size == 1 ? 0x86 : 0x87, a, b)
+}
+
+/// `xadd [m], r` (0F C0/C1 /r): r = the old value, [m] += r. Needs `lock`.
+export fn xaddMR(c: *Vec<u8>, size: u32, m: Mem, r: u32) {
+    encRM(c, size, 0, size == 1 ? 0x0fc0 : 0x0fc1, r, m)
+}
+
+/// `cmpxchg [m], r` (0F B0/B1 /r): if [m] == rax then [m] = r, else rax = [m]; ZF tells which.
+/// Needs `lock`.
+export fn cmpxchgMR(c: *Vec<u8>, size: u32, m: Mem, r: u32) {
+    encRM(c, size, 0, size == 1 ? 0x0fb0 : 0x0fb1, r, m)
+}
+
+/// `cmpxchg8b [m]` (0F C7 /1): if [m] == edx:eax then [m] = ecx:ebx, else edx:eax = [m].
+export fn cmpxchg8b(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0x0fc7, 1, m)
+}
+
+/// `cmpxchg16b [m]` (REX.W 0F C7 /1): the 16-byte form over rdx:rax and rcx:rbx.
+export fn cmpxchg16b(c: *Vec<u8>, m: Mem) {
+    encM(c, 8, 0, 0x0fc7, 1, m)
+}
+
+/// `rep movsb` (F3 A4): copies rcx bytes from [rsi] to [rdi].
+export fn repMovsb(c: *Vec<u8>) { plain(c, 0xf3a4) }
+
+/// `rep stosb` (F3 AA): stores al into rcx bytes at [rdi].
+export fn repStosb(c: *Vec<u8>) { plain(c, 0xf3aa) }
+
+// ---------------------------------------------------------------------------------------------
+// SSE2 scalar floating point (`dbl` picks the double-precision form: F2 / 66, else F3 / none)
+
+/// `movss`/`movsd x, [m]` (F3/F2 0F 10 /r): a load that clears the rest of x.
+export fn movsRM(c: *Vec<u8>, dbl: bool, x: u32, m: Mem) {
+    encRM(c, 4, dbl ? 0xf2 : 0xf3, 0x0f10, x, m)
+}
+
+/// `movss`/`movsd [m], x` (F3/F2 0F 11 /r).
+export fn movsMR(c: *Vec<u8>, dbl: bool, m: Mem, x: u32) {
+    encRM(c, 4, dbl ? 0xf2 : 0xf3, 0x0f11, x, m)
+}
+
+/// `movss`/`movsd d, s` (F3/F2 0F 10 /r): the low element of s into d.
+export fn movsRR(c: *Vec<u8>, dbl: bool, d: u32, s: u32) {
+    encRR(c, 4, dbl ? 0xf2 : 0xf3, 0x0f10, d, s)
+}
+
+/// `addss`, `mulsd`, ... d = d op s for the SSE_* opcodes.
+export fn sseOp(c: *Vec<u8>, dbl: bool, op: u32, d: u32, s: u32) {
+    encRR(c, 4, dbl ? 0xf2 : 0xf3, 0x0f00 | op, d, s)
+}
+
+/// The same with a memory source.
+export fn sseOpM(c: *Vec<u8>, dbl: bool, op: u32, d: u32, m: Mem) {
+    encRM(c, 4, dbl ? 0xf2 : 0xf3, 0x0f00 | op, d, m)
+}
+
+/// `ucomiss`/`ucomisd a, b` (0F 2E, 66 0F 2E): ZF, PF, CF as an unsigned compare; PF = unordered.
+export fn ucomis(c: *Vec<u8>, dbl: bool, a: u32, b: u32) {
+    encRR(c, 4, dbl ? 0x66 : 0, 0x0f2e, a, b)
+}
+
+/// `cvtsi2ss`/`cvtsi2sd x, r` (F3/F2 [REX.W] 0F 2A): the signed `isz`-byte (4 or 8) integer r.
+export fn cvtsi2s(c: *Vec<u8>, dbl: bool, isz: u32, x: u32, r: u32) {
+    encRR(c, isz, dbl ? 0xf2 : 0xf3, 0x0f2a, x, r)
+}
+
+/// `cvttss2si`/`cvttsd2si r, x` (F3/F2 [REX.W] 0F 2C): truncates toward zero to a signed
+/// `isz`-byte integer; out of range gives the "integer indefinite" (the lowest value).
+export fn cvtts2si(c: *Vec<u8>, dbl: bool, isz: u32, r: u32, x: u32) {
+    encRR(c, isz, dbl ? 0xf2 : 0xf3, 0x0f2c, r, x)
+}
+
+/// `cvtss2sd d, s` (toDbl, F3 0F 5A) or `cvtsd2ss d, s` (F2 0F 5A).
+export fn cvts2s(c: *Vec<u8>, toDbl: bool, d: u32, s: u32) {
+    encRR(c, 4, toDbl ? 0xf3 : 0xf2, 0x0f5a, d, s)
+}
+
+/// `movd x, r32` / `movq x, r64` (66 [REX.W] 0F 6E /r): the integer bits into the low element.
+export fn movqToXmm(c: *Vec<u8>, isz: u32, x: u32, r: u32) {
+    encRR(c, isz, 0x66, 0x0f6e, x, r)
+}
+
+/// `movd r32, x` / `movq r64, x` (66 [REX.W] 0F 7E /r).
+export fn movqFromXmm(c: *Vec<u8>, isz: u32, r: u32, x: u32) {
+    encRR(c, isz, 0x66, 0x0f7e, x, r)
+}
+
+/// `movq x, [m]` (F3 0F 7E /r): an 8-byte load (atomic when aligned), the rest of x cleared.
+export fn movqXM(c: *Vec<u8>, x: u32, m: Mem) {
+    encRM(c, 4, 0xf3, 0x0f7e, x, m)
+}
+
+/// `movq [m], x` (66 0F D6 /r): an 8-byte store.
+export fn movqMX(c: *Vec<u8>, m: Mem, x: u32) {
+    encRM(c, 4, 0x66, 0x0fd6, x, m)
+}
+
+export fn xorps(c: *Vec<u8>, d: u32, s: u32) { encRR(c, 4, 0, 0x0f57, d, s) }
+export fn xorpd(c: *Vec<u8>, d: u32, s: u32) { encRR(c, 4, 0x66, 0x0f57, d, s) }
+export fn andps(c: *Vec<u8>, d: u32, s: u32) { encRR(c, 4, 0, 0x0f54, d, s) }
+export fn andpd(c: *Vec<u8>, d: u32, s: u32) { encRR(c, 4, 0x66, 0x0f54, d, s) }
+
+// ---------------------------------------------------------------------------------------------
+// x87 (the i386 C convention returns floats in st(0); 64-bit integer conversions on i686)
+
+/// `fld dword/qword [m]` (D9 /0, DD /0): pushes the float.
+export fn fldM(c: *Vec<u8>, dbl: bool, m: Mem) {
+    encM(c, 4, 0, dbl ? 0xdd : 0xd9, 0, m)
+}
+
+/// `fstp dword/qword [m]` (D9 /3, DD /3): stores st(0) and pops it.
+export fn fstpM(c: *Vec<u8>, dbl: bool, m: Mem) {
+    encM(c, 4, 0, dbl ? 0xdd : 0xd9, 3, m)
+}
+
+/// `fild qword [m]` (DF /5): pushes the signed 64-bit integer.
+export fn fildM64(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xdf, 5, m)
+}
+
+/// `fistp qword [m]` (DF /7): stores st(0) as a signed 64-bit integer, rounded by the control
+/// word, and pops it.
+export fn fistpM64(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xdf, 7, m)
+}
+
+/// `fisttp qword [m]` (DD /1, SSE3): stores st(0) truncated and pops it.
+export fn fisttpM64(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xdd, 1, m)
+}
+
+/// `fnstcw [m]` (D9 /7): stores the x87 control word.
+export fn fnstcw(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xd9, 7, m)
+}
+
+/// `fldcw [m]` (D9 /5): loads the x87 control word.
+export fn fldcw(c: *Vec<u8>, m: Mem) {
+    encM(c, 4, 0, 0xd9, 5, m)
+}

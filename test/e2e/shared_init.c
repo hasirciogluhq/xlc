@@ -20,6 +20,21 @@ void _start(void) {
     for (;;) {
     }
 }
+#elif defined(XL_NOLIBC) && defined(__x86_64__)
+void _start(void) {
+    register long rdi __asm__("rdi") = libReady();
+    register long rax __asm__("rax") = 231; /* exit_group */
+    __asm__ volatile("syscall" : : "r"(rdi), "r"(rax) : "rcx", "r11", "memory");
+    for (;;) {
+    }
+}
+#elif defined(XL_NOLIBC) && defined(__i386__)
+void _start(void) {
+    long code = libReady();
+    __asm__ volatile("int $0x80" : : "a"(252), "b"(code)); /* exit_group */
+    for (;;) {
+    }
+}
 #else
 int main(void) {
     return libReady();

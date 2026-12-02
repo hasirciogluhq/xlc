@@ -1,0 +1,1203 @@
+// Expressions of the i686 selector (value model: gen.xl). `genExpr` leaves a value in eax (edx:eax
+// for 64 bits, the address in eax for a memory type); `genAddr` the address of a place in eax;
+// `genCond` branches on a condition without materializing it.
+//
+// Integer semantics: wrapping arithmetic at the type's width; `<<`/`>>` by the width or more give 0
+// (the sign fill for a signed `>>`); a checked division by zero panics. 64-bit multiply, shifts,
+// compares and division use edx:eax with the right operand in a frame temporary (memory operands);
+// 64-bit division calls the runtime routine xl$udivmod64 (call.xl / data.xl).
+// Floats travel as bits in eax (f32) or edx:eax (f64). An operation stores both operands into
+// frame temporaries, loads them into xmm0 and xmm1 (SSE2), computes and stores the result back.
+// Float to integer and integer to float conversions use x87 `fild`/`fistp` (no SSE2 64-bit
+// integer conversion exists on i686), with the control word set to truncate; saturating like the
+// arm64 `fcvtzs`/`fcvtzu`, NaN gives 0 (test/e2e/float_to_int64.xl).
+from "std" import String, Vec, format
+from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, view, E_INT_CONST, E_FLOAT_CONST, E_BOOL_CONST,
+    E_STR_CONST, E_NIL, E_LOCAL_REF, E_GLOBAL_REF, E_FUNC_REF, E_EXTERNAL, E_UNARY, E_BINARY, E_SELECT, E_CAST,
+    E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL, E_SYSCALL, E_FIELD, E_INDEX, E_SLICE,
+    E_DEREF, E_ADDR_OF, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_NEW, E_TO_INTERFACE,
+    E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_ATOMIC_CAS, E_ATOMIC_ADD, E_FENCE, E_ASM, E_CONSTRUCT,
+    E_MOVE, E_MATERIALIZE, E_RAW_READ, E_UNWIND_PADS, E_UNWIND_PAD_COUNT
+from "../../common/layout" import K_STR, K_SLICE, K_ARRAY
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
+from "../../x86/encode" import EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, Mem, mem, memIdx, CC_O, CC_B, CC_AE, CC_E,
+    CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB,
+    ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP, SH_SHL, SH_SHR, SH_SAR, SSE_ADD, SSE_SUB, SSE_MUL, movRR, movRM, movMR,
+    movMI, movRI, movzxRR, movsxRR, movzxRM, lea, aluRR, aluRM, aluMR, aluRI, aluMI, testRR, testRI, notR,
+    negR, mulR, imulRR, imulRRI, divR, shiftCl, shiftI, shldCl, shrdCl, setcc, signExtAx, idivR, jccRel, cvtsi2s,
+    cvtts2si, cvts2s, ucomis, movsRM, movsMR, sseOp, sseOpM, xorpd, fldM, fstpM, fildM64, fistpM64, fnstcw,
+    fldcw
+from "gen" import Gen, RT_UDIVMOD64, RT_STREQ
+
+// Operator codes, decoded once from the spelling in the HIR.
+const OP_PLUS: u32 = 1
+const OP_MINUS: u32 = 2
+const OP_MUL: u32 = 3
+const OP_DIV: u32 = 4
+const OP_MOD: u32 = 5
+const OP_BAND: u32 = 6
+const OP_BOR: u32 = 7
+const OP_BXOR: u32 = 8
+const OP_SHL: u32 = 9
+const OP_SHR: u32 = 10
+const OP_EQ: u32 = 11
+const OP_NE: u32 = 12
+const OP_LT: u32 = 13
+const OP_LE: u32 = 14
+const OP_GT: u32 = 15
+const OP_GE: u32 = 16
+const OP_LAND: u32 = 17
+const OP_LOR: u32 = 18
+
+fn opCode(s: str) -> u32 {
+    if s.len == 0 { return 0 }
+    local c: u8 = s.ptr[0]
+    local c1: u8 = s.len > 1 ? s.ptr[1] : 0
+    if s.len == 1 {
+        return c == b'+' ? OP_PLUS : c == b'-' ? OP_MINUS : c == b'*' ? OP_MUL : c == b'/' ? OP_DIV
+             : c == b'%' ? OP_MOD : c == b'&' ? OP_BAND : c == b'|' ? OP_BOR : c == b'^' ? OP_BXOR
+             : c == b'<' ? OP_LT : c == b'>' ? OP_GT : 0
+    }
+    if c1 == b'=' {
+        return c == b'=' ? OP_EQ : c == b'!' ? OP_NE : c == b'<' ? OP_LE : c == b'>' ? OP_GE : 0
+    }
+    return c == b'<' && c1 == b'<' ? OP_SHL : c == b'>' && c1 == b'>' ? OP_SHR
+         : c == b'&' && c1 == b'&' ? OP_LAND : c == b'|' && c1 == b'|' ? OP_LOR : 0
+}
+
+fn isCompare(op: u32) -> bool {
+    return op >= OP_EQ && op <= OP_GE
+}
+
+export fn node(g: *Gen, i: i32) -> *XlcHirExpr {
+    return &g.m.exprs[i as usize]
+}
+
+export fn arg(g: *Gen, e: *XlcHirExpr, i: usize) -> *XlcHirExpr {
+    return &g.m.exprs[g.m.refs[e.argFirst as usize + i] as usize]
+}
+
+/// True for the kinds call.xl generates.
+fn isCallLike(k: i32) -> bool {
+    return k == E_CALL || k == E_CALL_INDIRECT || k == E_CALL_VIRTUAL || k == E_CALL_ITABLE || k == E_SYSCALL ||
+        k == E_NEW || k == E_CONSTRUCT || k == E_ATOMIC_LOAD || k == E_ATOMIC_STORE || k == E_ATOMIC_XCHG ||
+        k == E_ATOMIC_CAS || k == E_ATOMIC_ADD || k == E_FENCE || k == E_ASM
+}
+
+fn ty(e: *XlcHirExpr) -> str {
+    return view(e.typeName)
+}
+
+/// Brings eax into the canonical form of `s` (gen.xl): a bool is 0 or 1, a narrower integer is
+/// sign- or zero-extended to 32 bits.
+export fn norm(g: *Gen, s: Scalar) {
+    if s.kind == KIND_BOOL {
+        aluRI(&g.code, 4, ALU_AND, EAX, 1)
+    } else if s.kind == KIND_INT && s.bits < 32 {
+        if s.signed {
+            movsxRR(&g.code, 4, s.bits / 8, EAX, EAX)
+        } else {
+            movzxRR(&g.code, 4, s.bits / 8, EAX, EAX)
+        }
+    }
+}
+
+/// eax = the low word of the value kept in frame slot `t` (and edx = the high word when `wide`).
+fn reload(g: *Gen, t: i32, wide: bool) {
+    movRM(&g.code, 4, EAX, mem(EBP, t))
+    if wide { movRM(&g.code, 4, EDX, mem(EBP, t + 4)) }
+}
+
+/// The eax (edx:eax) value stored in a fresh temporary of type `ty`; returns its slot.
+fn stash(g: *Gen, ty_: str) -> i32 {
+    local wide: bool = g.scalar(ty_).bits == 64
+    local t: i32 = g.tempSlot(8, 8)
+    g.stageValue(ty_, EBP, t)
+    return t
+}
+
+/// Stores the bool `cc` (eax = 1 when it holds, 0 otherwise).
+fn setBool(g: *Gen, cc: u32) {
+    setcc(&g.code, cc, EAX)
+    movzxRR(&g.code, 4, 1, EAX, EAX)
+}
+
+// -------------------------------------------------------------------------------------------
+// Places
+
+/// eax = the address of the place (or value) `e`.
+export fn genAddr(g: *Gen, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    if k == E_LOCAL_REF {
+        g.localAddr(EAX, e.localId)
+    } else if k == E_GLOBAL_REF {
+        local gi: i32 = g.findGlobal(view(e.text))
+        if gi < 0 {
+            g.fail("a reference to an unknown global")
+            return
+        }
+        g.symAddr(EAX, g.syms.id(g.globSymbol(gi as u32)))
+    } else if k == E_FIELD {
+        local lhs = node(g, e.lhs)
+        local agg = String()
+        if e.throughPointer != 0 {
+            genExpr(g, lhs)
+            agg = g.lay.elemOf(ty(lhs))
+        } else {
+            genAddr(g, lhs)
+            agg = String(ty(lhs))
+        }
+        addOff(g, EAX, g.lay.fieldOff(agg.asStr(), e.index) as i32)
+    } else if k == E_INDEX {
+        indexAddr(g, e)
+    } else if k == E_DEREF || k == E_RAW_READ {
+        genExpr(g, node(g, e.lhs))
+    } else if k == E_MOVE {
+        genAddr(g, node(g, e.lhs))
+        if e.localId != 0 { setFlag(g, e.localId, false) }
+    } else if k == E_MATERIALIZE {
+        genExpr(g, e)
+        g.localAddr(EAX, e.localId)
+    } else if g.isMem(ty(e)) {
+        genExpr(g, e)
+    } else {
+        // A scalar rvalue used as a place: stored in a temporary.
+        genExpr(g, e)
+        local t: i32 = g.tempSlot(8, 8)
+        g.stageValue(ty(e), EBP, t)
+        lea(&g.code, 4, EAX, mem(EBP, t))
+    }
+}
+
+/// eax = eax + off (no flags checked).
+fn addOff(g: *Gen, r: u32, off: i32) {
+    if off != 0 { lea(&g.code, 4, r, mem(r, off)) }
+}
+
+/// Stores 0 or 1 into the one-byte drop flag of local `id`.
+fn setFlag(g: *Gen, id: u32, v: bool) {
+    movMI(&g.code, 1, mem(EBP, *g.slot.get(id as usize)), v ? 1 : 0)
+}
+
+fn log2Exact(v: u64) -> i32 {
+    for k in 0..31 { if v == ((1 as u64) << (k as u64)) { return k as i32 } }
+    return -1
+}
+
+/// eax = eax + ecx * es (the index is in ecx).
+fn scaleAdd(g: *Gen, es: u64) {
+    if es == 0 { return }
+    local sh: i32 = log2Exact(es)
+    if es == 1 || es == 2 || es == 4 || es == 8 {
+        lea(&g.code, 4, EAX, memIdx(EAX, ECX, es as u32, 0))
+    } else {
+        imulRRI(&g.code, 4, ECX, ECX, es as i32)
+        aluRR(&g.code, 4, ALU_ADD, EAX, ECX)
+    }
+}
+
+/// eax = the address of `lhs[rhs]`: an array, a `str`/slice view or a pointer, bounds-checked when
+/// the access is checked (an unsigned compare also rejects a negative index).
+fn indexAddr(g: *Gen, e: *XlcHirExpr) {
+    local lhs = node(g, e.lhs)
+    local lk: u32 = g.lay.kind(ty(lhs))
+    local elem: String = g.lay.elemOf(ty(lhs))
+    local es: u64 = lk == K_STR ? 1 : g.sizeOf(elem.asStr())
+    local view_ = lk == K_STR || lk == K_SLICE
+    if lk == K_ARRAY || view_ { genAddr(g, lhs) } else { genExpr(g, lhs) }
+    local t: i32 = g.tempSlot(4, 4)
+    movMR(&g.code, 4, mem(EBP, t), EAX)
+    genExpr(g, node(g, e.rhs))
+    movRR(&g.code, 4, ECX, EAX)
+    movRM(&g.code, 4, EAX, mem(EBP, t))
+    if view_ {
+        if e.checked != 0 {
+            aluRM(&g.code, 4, ALU_CMP, ECX, mem(EAX, 4))
+            g.branch(CC_AE, g.coldPanic(lk == K_STR ? "str index out of bounds" : "slice index out of bounds"))
+        }
+        movRM(&g.code, 4, EAX, mem(EAX, 0))
+    } else if lk == K_ARRAY && e.checked != 0 {
+        aluRI(&g.code, 4, ALU_CMP, ECX, g.lay.arrayLen(ty(lhs)) as i32)
+        g.branch(CC_AE, g.coldPanic("array index out of bounds"))
+    }
+    scaleAdd(g, es)
+}
+
+// -------------------------------------------------------------------------------------------
+// Values
+
+/// eax[:edx] = the value of `e` (eax = the address of a memory value).
+export fn genExpr(g: *Gen, e: *XlcHirExpr) {
+    local k: i32 = e.kind
+    local t: str = ty(e)
+    if k == E_INT_CONST || k == E_BOOL_CONST || k == E_NIL {
+        local s: Scalar = g.scalar(t)
+        local v: u64 = k == E_BOOL_CONST ? e.boolValue as u64 : k == E_NIL ? 0 : canonical(e.intValue, s)
+        if s.kind == KIND_FLOAT { v = floatBits((e.intValue as i64) as f64, s.bits == 64) }
+        loadImm(g, s.bits == 64, v)
+    } else if k == E_FLOAT_CONST {
+        local s: Scalar = g.scalar(t)
+        loadImm(g, s.bits == 64, floatBits(e.floatValue, s.bits == 64))
+    } else if k == E_STR_CONST {
+        g.symAddr(EAX, g.literal(view(e.text)))
+        if t == "str" {
+            local at: i32 = g.tempSlot(8, 4)
+            movMR(&g.code, 4, mem(EBP, at), EAX)
+            movMI(&g.code, 4, mem(EBP, at + 4), view(e.text).len as i32)
+            lea(&g.code, 4, EAX, mem(EBP, at))
+        }
+    } else if k == E_LOCAL_REF && !*g.byRef.get(e.localId as usize) {
+        g.loadValue(t, EBP, *g.slot.get(e.localId as usize))
+    } else if k == E_LOCAL_REF || k == E_GLOBAL_REF || k == E_FIELD || k == E_INDEX || k == E_DEREF || k == E_RAW_READ {
+        genAddr(g, e)
+        g.loadValue(t, EAX, 0)
+    } else if k == E_FUNC_REF {
+        local fi: i32 = g.findFunction(view(e.text))
+        if fi < 0 {
+            g.fail("a reference to an unknown function")
+            return
+        }
+        g.symAddr(EAX, g.syms.id(g.fnSymbol(fi as u32)))
+    } else if k == E_ADDR_OF {
+        genAddr(g, node(g, e.lhs))
+    } else if k == E_UNARY {
+        genUnary(g, e)
+    } else if k == E_BINARY {
+        genBinary(g, e)
+    } else if k == E_SELECT {
+        local elseL: u32 = g.newLabel()
+        local endL: u32 = g.newLabel()
+        genCond(g, node(g, e.lhs), elseL, false)
+        genExpr(g, node(g, e.rhs))
+        g.jump(endL)
+        g.bind(elseL)
+        genExpr(g, arg(g, e, 0))
+        g.bind(endL)
+    } else if k == E_CAST {
+        genCast(g, e)
+    } else if k == E_STRUCT_LIT || k == E_TUPLE_LIT || k == E_ARRAY_LIST || k == E_ARRAY_REPEAT ||
+            k == E_TO_INTERFACE || k == E_SLICE {
+        local at: i32 = g.tempSlot(g.sizeOf(t), g.alignOf(t))
+        buildInto(g, e, at)
+        lea(&g.code, 4, EAX, mem(EBP, at))
+    } else if k == E_MOVE {
+        genExpr(g, node(g, e.lhs))
+        if e.localId != 0 { setFlag(g, e.localId, false) }
+    } else if k == E_MATERIALIZE {
+        genExpr(g, node(g, e.lhs))
+        local off: i32 = *g.slot.get(e.localId as usize)
+        g.storeValue(t, EBP, off)
+        setFlag(g, e.index, true)
+        g.loadValue(t, EBP, off)
+    } else if k == E_UNWIND_PADS || k == E_UNWIND_PAD_COUNT {
+        g.symAddr(EAX, g.syms.id(k == E_UNWIND_PADS ? "xl$unwindPads" : "xl$unwindPadCount"))
+        movRM(&g.code, 4, EAX, mem(EAX, 0))
+    } else if isCallLike(k) {
+        g.callHook(g, e)
+    } else {
+        g.fail(format("expression kind {} is not supported on i686 yet", k).asStr())
+    }
+}
+
+/// eax[:edx] = the constant `v` (64 bits when `wide`).
+fn loadImm(g: *Gen, wide: bool, v: u64) {
+    movRI(&g.code, 4, EAX, (v & 0xffffffff) as i64)
+    if wide { movRI(&g.code, 4, EDX, (v >> 32) as i64) }
+}
+
+fn floatBits(v: f64, dbl: bool) -> u64 {
+    if dbl {
+        local x: f64 = v
+        return *(&x as *u64)
+    }
+    local y: f32 = v as f32
+    return *(&y as *u32) as u64
+}
+
+/// Writes the aggregate literal `e` (struct, tuple, array, interface value, slice) into the frame
+/// slot at ebp offset `at`.
+export fn buildInto(g: *Gen, e: *XlcHirExpr, at: i32) {
+    local k: i32 = e.kind
+    local t: str = ty(e)
+    if k == E_STRUCT_LIT {
+        lea(&g.code, 4, EDX, mem(EBP, at))
+        g.zero(EDX, g.sizeOf(t))
+        storeVptr(g, t, EBP, at)
+        for i in 0..e.fieldCount as usize {
+            local f: *XlcHirFieldInit = &g.m.fields[e.fieldFirst as usize + i]
+            if f.value >= 0 {
+                local v = node(g, f.value)
+                genExpr(g, v)
+                g.storeValue(ty(v), EBP, at + g.lay.fieldOff(t, f.index) as i32)
+            }
+        }
+    } else if k == E_TUPLE_LIT {
+        for i in 0..e.argCount as usize {
+            local v = arg(g, e, i)
+            genExpr(g, v)
+            g.storeValue(ty(v), EBP, at + g.lay.fieldOff(t, i as u32) as i32)
+        }
+    } else if k == E_ARRAY_LIST || k == E_ARRAY_REPEAT {
+        local elem: String = g.lay.elemOf(t)
+        local es: u64 = g.sizeOf(elem.asStr())
+        local n: usize = k == E_ARRAY_LIST ? e.argCount as usize : e.intValue as usize
+        if k == E_ARRAY_REPEAT && n > 16 {
+            // A long repeat: compute the element once into the first slot, then copy it forward.
+            genExpr(g, node(g, e.lhs))
+            g.storeValue(elem.asStr(), EBP, at)
+            for i in 1..n {
+                lea(&g.code, 4, EAX, mem(EBP, at))
+                lea(&g.code, 4, EDX, mem(EBP, at + (es * i as u64) as i32))
+                g.copy(EDX, EAX, es)
+            }
+            return
+        }
+        for i in 0..n {
+            local v = k == E_ARRAY_LIST ? arg(g, e, i) : node(g, e.lhs)
+            genExpr(g, v)
+            g.storeValue(elem.asStr(), EBP, at + (es * i as u64) as i32)
+        }
+    } else if k == E_TO_INTERFACE {
+        // `{ data, itable }`: the object pointer, then the table of the implementation.
+        genExpr(g, node(g, e.lhs))
+        movMR(&g.code, 4, mem(EBP, at), EAX)
+        g.symAddr(EAX, g.syms.id(format("itable.{}|{}", view(e.text), t).asStr()))
+        movMR(&g.code, 4, mem(EBP, at + 4), EAX)
+    } else if k == E_SLICE {
+        genSlice(g, e, at)
+    }
+}
+
+/// Stores the vtable pointer of class `name` at [base + at] (`base` is ebp or ecx, never eax).
+export fn storeVptr(g: *Gen, name: str, base: u32, at: i32) {
+    local l = g.lay.of(name)
+    if l == nil || !l.hasVptr { return }
+    g.symAddr(EAX, g.syms.id(format("vtable.{}", name).asStr()))
+    local a = g.lay.aggregate(name)
+    // An `@repr(c)` class has the Itanium two leading words (offset-to-top, typeinfo) before the
+    // functions; its vptr points past them.
+    if a != nil && a.reprC != 0 { addOff(g, EAX, 8) }
+    movMR(&g.code, 4, mem(base, at), EAX)
+}
+
+/// `lhs[lo..hi]` into the slot at `at`: `{ data + lo * step, hi - lo }`, a bound clamped at 0;
+/// checked: panics when `lo > hi` or `hi > len`.
+fn genSlice(g: *Gen, e: *XlcHirExpr, at: i32) {
+    local lhs = node(g, e.lhs)
+    local lk: u32 = g.lay.kind(ty(lhs))
+    local step: u64 = lk == K_STR ? 1 : g.sizeOf(g.lay.elemOf(ty(lhs)).asStr())
+    genAddr(g, lhs)
+    if lk == K_STR || lk == K_SLICE {
+        movRM(&g.code, 4, EDX, mem(EAX, 4))
+        movRM(&g.code, 4, EAX, mem(EAX, 0))
+    } else {
+        movRI(&g.code, 4, EDX, g.lay.arrayLen(ty(lhs)) as i64)
+    }
+    movMR(&g.code, 4, mem(EBP, at), EAX)
+    movMR(&g.code, 4, mem(EBP, at + 4), EDX)
+    // lo, clamped at 0, to a temporary; hi, clamped to len.
+    local tLo: i32 = g.tempSlot(4, 4)
+    if e.argCount == 0 {
+        movRI(&g.code, 4, EAX, 0)
+    } else {
+        genExpr(g, arg(g, e, 0))
+        local pos: u32 = g.newLabel()
+        testRR(&g.code, 4, EAX, EAX)
+        g.branch(CC_NS, pos)
+        movRI(&g.code, 4, EAX, 0)
+        g.bind(pos)
+    }
+    movMR(&g.code, 4, mem(EBP, tLo), EAX)
+    if e.rhs >= 0 {
+        genExpr(g, node(g, e.rhs))
+        local ok: u32 = g.newLabel()
+        testRR(&g.code, 4, EAX, EAX)
+        g.branch(CC_NS, ok)
+        movRM(&g.code, 4, EAX, mem(EBP, at + 4))
+        g.bind(ok)
+    } else {
+        movRM(&g.code, 4, EAX, mem(EBP, at + 4))
+    }
+    movRR(&g.code, 4, EDX, EAX)                          // edx = hi
+    movRM(&g.code, 4, ECX, mem(EBP, tLo))                // ecx = lo
+    if e.checked != 0 {
+        aluRR(&g.code, 4, ALU_CMP, ECX, EDX)
+        g.branch(CC_A, g.coldPanic("slice start past its end"))
+        aluRM(&g.code, 4, ALU_CMP, EDX, mem(EBP, at + 4))
+        g.branch(CC_A, g.coldPanic("slice end past the length"))
+    }
+    aluRR(&g.code, 4, ALU_SUB, EDX, ECX)                 // edx = hi - lo
+    movMR(&g.code, 4, mem(EBP, at + 4), EDX)
+    movRM(&g.code, 4, EAX, mem(EBP, at))
+    scaleAdd(g, step)
+    movMR(&g.code, 4, mem(EBP, at), EAX)
+}
+
+fn genUnary(g: *Gen, e: *XlcHirExpr) {
+    local s: Scalar = g.scalar(ty(e))
+    local c: u8 = view(e.unaryOp).ptr[0]
+    genExpr(g, node(g, e.lhs))
+    if c == b'-' {
+        if s.kind == KIND_FLOAT {
+            // The sign bit: bit 31 of the low word (f32) or of the high word (f64).
+            if s.bits == 64 {
+                aluRI(&g.code, 4, ALU_XOR, EDX, -2147483648)
+            } else {
+                aluRI(&g.code, 4, ALU_XOR, EAX, -2147483648)
+            }
+        } else if s.bits == 64 {
+            negR(&g.code, 4, EAX)
+            aluRI(&g.code, 4, ALU_ADC, EDX, 0)
+            negR(&g.code, 4, EDX)
+        } else {
+            negR(&g.code, 4, EAX)
+            norm(g, s)
+        }
+    } else {
+        // Bitwise NOT for `~`; on a bool the normalization keeps bit 0: the logical NOT.
+        notR(&g.code, 4, EAX)
+        if s.bits == 64 { notR(&g.code, 4, EDX) }
+        norm(g, s)
+    }
+}
+
+/// Stores the operands of `e`: the left into a fresh slot (eax:edx of its type), the right into
+/// another; returns both slots. Floats use the same slots.
+fn stashBoth(g: *Gen, e: *XlcHirExpr, lt: str, rt: str, tl: *i32, tr: *i32) {
+    genExpr(g, node(g, e.lhs))
+    *tl = g.tempSlot(8, 8)
+    g.stageValue(lt, EBP, *tl)
+    genExpr(g, node(g, e.rhs))
+    *tr = g.tempSlot(8, 8)
+    g.stageValue(rt, EBP, *tr)
+}
+
+/// Narrow operands: eax = left, ecx = right (both 32-bit words).
+fn narrowOperands(g: *Gen, e: *XlcHirExpr) {
+    local lt: str = ty(node(g, e.lhs))
+    genExpr(g, node(g, e.lhs))
+    local tl: i32 = g.tempSlot(4, 4)
+    movMR(&g.code, 4, mem(EBP, tl), EAX)
+    genExpr(g, node(g, e.rhs))
+    movRR(&g.code, 4, ECX, EAX)
+    movRM(&g.code, 4, EAX, mem(EBP, tl))
+}
+
+/// Wide operands: edx:eax = left; right stored at the returned slot.
+fn wideOperands(g: *Gen, e: *XlcHirExpr) -> i32 {
+    genExpr(g, node(g, e.lhs))
+    local tl: i32 = g.tempSlot(8, 8)
+    movMR(&g.code, 4, mem(EBP, tl), EAX)
+    movMR(&g.code, 4, mem(EBP, tl + 4), EDX)
+    genExpr(g, node(g, e.rhs))
+    local tr: i32 = g.tempSlot(8, 8)
+    movMR(&g.code, 4, mem(EBP, tr), EAX)
+    movMR(&g.code, 4, mem(EBP, tr + 4), EDX)
+    movRM(&g.code, 4, EAX, mem(EBP, tl))
+    movRM(&g.code, 4, EDX, mem(EBP, tl + 4))
+    return tr
+}
+
+/// Compares the operands (see narrowOperands / wideOperands) of type `t` and returns the condition
+/// code under which `op` holds. The 64-bit forms compare with memory operands at `tr`.
+fn compareInt(g: *Gen, t: str, op: u32, tr: i32) -> u32 {
+    local s: Scalar = g.scalar(t)
+    local signed = s.kind == KIND_INT && s.signed
+    if s.bits == 64 {
+        if op == OP_EQ || op == OP_NE {
+            aluRM(&g.code, 4, ALU_XOR, EAX, mem(EBP, tr))
+            aluRM(&g.code, 4, ALU_XOR, EDX, mem(EBP, tr + 4))
+            aluRR(&g.code, 4, ALU_OR, EAX, EDX)
+            return op == OP_EQ ? CC_E : CC_NE
+        }
+        // a - b through the borrow chain sets SF/OF (signed) and CF (unsigned) of the 64-bit
+        // difference; `>` and `<=` swap the operands (b - a from memory).
+        local swap = op == OP_GT || op == OP_LE
+        if swap {
+            aluMR(&g.code, 4, ALU_CMP, mem(EBP, tr), EAX)
+            aluMR(&g.code, 4, ALU_SBB, mem(EBP, tr + 4), EDX)
+        } else {
+            aluRM(&g.code, 4, ALU_CMP, EAX, mem(EBP, tr))
+            aluRM(&g.code, 4, ALU_SBB, EDX, mem(EBP, tr + 4))
+        }
+        local less: bool = op == OP_LT || op == OP_GT
+        return signed ? (less ? CC_L : CC_GE) : (less ? CC_B : CC_AE)
+    }
+    aluRR(&g.code, 4, ALU_CMP, EAX, ECX)
+    if op == OP_EQ { return CC_E }
+    if op == OP_NE { return CC_NE }
+    if signed { return op == OP_LT ? CC_L : op == OP_LE ? CC_LE : op == OP_GT ? CC_G : CC_GE }
+    return op == OP_LT ? CC_B : op == OP_LE ? CC_BE : op == OP_GT ? CC_A : CC_AE
+}
+
+/// Floats: eax = the bool of `a op b` (the operands in the frame slots `tl`, `tr`). An unordered
+/// compare is false for every operator but `!=`.
+fn floatCompare(g: *Gen, t: str, op: u32, tl: i32, tr: i32) {
+    local dbl: bool = g.scalar(t).bits == 64
+    movsRM(&g.code, dbl, 0, mem(EBP, tl))
+    movsRM(&g.code, dbl, 1, mem(EBP, tr))
+    if op == OP_LT || op == OP_LE {
+        ucomis(&g.code, dbl, 1, 0)
+        setBool(g, op == OP_LT ? CC_A : CC_AE)
+    } else if op == OP_GT || op == OP_GE {
+        ucomis(&g.code, dbl, 0, 1)
+        setBool(g, op == OP_GT ? CC_A : CC_AE)
+    } else {
+        ucomis(&g.code, dbl, 0, 1)
+        setcc(&g.code, op == OP_EQ ? CC_E : CC_NE, EAX)
+        setcc(&g.code, op == OP_EQ ? CC_NP : CC_P, ECX)
+        movzxRR(&g.code, 4, 1, EAX, EAX)
+        movzxRR(&g.code, 4, 1, ECX, ECX)
+        aluRR(&g.code, 4, op == OP_EQ ? ALU_AND : ALU_OR, EAX, ECX)
+    }
+}
+
+/// Branches to `label` when the truth of `e` equals `jumpIf`.
+export fn genCond(g: *Gen, e: *XlcHirExpr, label: u32, jumpIf: bool) {
+    if e.kind == E_UNARY && view(e.unaryOp).ptr[0] == b'!' {
+        genCond(g, node(g, e.lhs), label, !jumpIf)
+        return
+    }
+    if e.kind == E_BOOL_CONST {
+        if (e.boolValue != 0) == jumpIf { g.jump(label) }
+        return
+    }
+    if e.kind == E_BINARY {
+        local op: u32 = opCode(view(e.binaryOp))
+        if op == OP_LAND || op == OP_LOR {
+            // `a && b` jumps on false as soon as a is false; `a || b` on true as soon as a is true.
+            local shortOn: bool = op == OP_LOR
+            if jumpIf == shortOn {
+                genCond(g, node(g, e.lhs), label, jumpIf)
+                genCond(g, node(g, e.rhs), label, jumpIf)
+            } else {
+                local skip: u32 = g.newLabel()
+                genCond(g, node(g, e.lhs), skip, shortOn)
+                genCond(g, node(g, e.rhs), label, jumpIf)
+                g.bind(skip)
+            }
+            return
+        }
+        local lt: str = ty(node(g, e.lhs))
+        local ls: Scalar = g.scalar(lt)
+        if isCompare(op) && g.lay.kind(lt) != K_STR && ls.kind != KIND_FLOAT {
+            local cc: u32 = 0
+            if ls.bits == 64 {
+                cc = compareInt(g, lt, op, wideOperands(g, e))
+            } else {
+                narrowOperands(g, e)
+                cc = compareInt(g, lt, op, 0)
+            }
+            g.branch(jumpIf ? cc : (cc ^ 1), label)
+            return
+        }
+    }
+    genExpr(g, e)
+    testRR(&g.code, 4, EAX, EAX)
+    g.branch(jumpIf ? CC_NE : CC_E, label)
+}
+
+fn genBinary(g: *Gen, e: *XlcHirExpr) {
+    local op: u32 = opCode(view(e.binaryOp))
+    local lhs = node(g, e.lhs)
+    local lt: str = ty(lhs)
+    if op == OP_LAND || op == OP_LOR {
+        local f: u32 = g.newLabel()
+        local end: u32 = g.newLabel()
+        genCond(g, e, f, false)
+        movRI(&g.code, 4, EAX, 1)
+        g.jump(end)
+        g.bind(f)
+        movRI(&g.code, 4, EAX, 0)
+        g.bind(end)
+        return
+    }
+    if isCompare(op) && g.lay.kind(lt) == K_STR {
+        // `str == str`: the runtime compares the lengths, then the bytes.
+        genAddr(g, lhs)
+        local tl: i32 = g.tempSlot(4, 4)
+        movMR(&g.code, 4, mem(EBP, tl), EAX)
+        genAddr(g, node(g, e.rhs))
+        g.needOutgoing(8)
+        movMR(&g.code, 4, mem(ESP, 4), EAX)
+        movRM(&g.code, 4, ECX, mem(EBP, tl))
+        movMR(&g.code, 4, mem(ESP, 0), ECX)
+        g.callRt(RT_STREQ)
+        if op == OP_NE { aluRI(&g.code, 4, ALU_XOR, EAX, 1) }
+        return
+    }
+    local s: Scalar = g.scalar(ty(e))
+    local ls: Scalar = g.scalar(lt)
+    if ls.kind == KIND_FLOAT {
+        local tl: i32 = 0
+        local tr: i32 = 0
+        stashBoth(g, e, lt, ty(node(g, e.rhs)), &tl, &tr)
+        if isCompare(op) {
+            floatCompare(g, lt, op, tl, tr)
+            return
+        }
+        local dbl = ls.bits == 64
+        movsRM(&g.code, dbl, 0, mem(EBP, tl))
+        movsRM(&g.code, dbl, 1, mem(EBP, tr))
+        if op == OP_PLUS { sseOp(&g.code, dbl, SSE_ADD, 0, 1) }
+        else if op == OP_MINUS { sseOp(&g.code, dbl, SSE_SUB, 0, 1) }
+        else if op == OP_MUL { sseOp(&g.code, dbl, SSE_MUL, 0, 1) }
+        else if op == OP_DIV { sseOp(&g.code, dbl, 0x5e, 0, 1) }
+        else { g.fail("this float operator") }
+        movsMR(&g.code, dbl, mem(EBP, tl), 0)
+        g.loadValue(lt, EBP, tl)
+        return
+    }
+    if isCompare(op) {
+        local cc: u32 = 0
+        if ls.bits == 64 {
+            cc = compareInt(g, lt, op, wideOperands(g, e))
+        } else {
+            narrowOperands(g, e)
+            cc = compareInt(g, lt, op, 0)
+        }
+        setBool(g, cc)
+        return
+    }
+    if s.bits == 64 {
+        wideOp(g, e, op, s)
+    } else {
+        narrowOp(g, e, op, s)
+    }
+}
+
+/// 64-bit arithmetic: edx:eax = left, the right at memory `tr` (set by wideOperands).
+fn wideOp(g: *Gen, e: *XlcHirExpr, op: u32, s: Scalar) {
+    if op == OP_SHL || op == OP_SHR {
+        wideShift(g, e, op, s)
+        return
+    }
+    local tr: i32 = wideOperands(g, e)
+    if op == OP_PLUS {
+        aluRM(&g.code, 4, ALU_ADD, EAX, mem(EBP, tr))
+        aluRM(&g.code, 4, ALU_ADC, EDX, mem(EBP, tr + 4))
+    } else if op == OP_MINUS {
+        aluRM(&g.code, 4, ALU_SUB, EAX, mem(EBP, tr))
+        aluRM(&g.code, 4, ALU_SBB, EDX, mem(EBP, tr + 4))
+    } else if op == OP_MUL {
+        wideMul(g, tr)
+    } else if op == OP_BAND || op == OP_BOR || op == OP_BXOR {
+        local o: u32 = op == OP_BAND ? ALU_AND : op == OP_BOR ? ALU_OR : ALU_XOR
+        aluRM(&g.code, 4, o, EAX, mem(EBP, tr))
+        aluRM(&g.code, 4, o, EDX, mem(EBP, tr + 4))
+    } else if op == OP_DIV || op == OP_MOD {
+        wideDivide(g, e, op, s, tr)
+    } else {
+        g.fail("this 64-bit operator")
+    }
+}
+
+/// edx:eax = (edx:eax) * the 64-bit value at `tr`, mod 2^64. The left operand is still in memory at
+/// the slot the wide operands came from; here it is the register pair, so it is kept in a temp.
+fn wideMul(g: *Gen, tr: i32) {
+    // a = edx:eax (left), b at tr. lo = a.lo * b.lo (full); hi = hi(a.lo*b.lo) + a.lo*b.hi + a.hi*b.lo.
+    local ta: i32 = g.tempSlot(8, 8)
+    movMR(&g.code, 4, mem(EBP, ta), EAX)
+    movMR(&g.code, 4, mem(EBP, ta + 4), EDX)
+    local tlo: i32 = g.tempSlot(4, 4)
+    movRM(&g.code, 4, ECX, mem(EBP, tr))
+    mulR(&g.code, 4, ECX)                                // edx:eax = a.lo * b.lo (ecx = b.lo)
+    movMR(&g.code, 4, mem(EBP, tlo), EAX)
+    movRR(&g.code, 4, ECX, EDX)                          // ecx = hi(a.lo * b.lo)
+    movRM(&g.code, 4, EAX, mem(EBP, ta))
+    movRM(&g.code, 4, EDX, mem(EBP, tr + 4))
+    imulRR(&g.code, 4, EAX, EDX)                         // eax = a.lo * b.hi (low word)
+    aluRR(&g.code, 4, ALU_ADD, ECX, EAX)
+    movRM(&g.code, 4, EAX, mem(EBP, ta + 4))
+    movRM(&g.code, 4, EDX, mem(EBP, tr))
+    imulRR(&g.code, 4, EAX, EDX)                         // eax = a.hi * b.lo (low word)
+    aluRR(&g.code, 4, ALU_ADD, ECX, EAX)
+    movRM(&g.code, 4, EAX, mem(EBP, tlo))
+    movRR(&g.code, 4, EDX, ECX)
+}
+
+/// Division and remainder of 64 bits: the left in edx:eax, the right at `tr`. Unsigned: the
+/// runtime routine xl$udivmod64 with the operands as stack arguments (remainder at [esp + 16]).
+/// Signed: the magnitudes divide, then the quotient is negated when the signs differ and the
+/// remainder takes the dividend's sign (truncating division).
+fn wideDivide(g: *Gen, e: *XlcHirExpr, op: u32, s: Scalar, tr: i32) {
+    local tl: i32 = g.tempSlot(8, 8)
+    movMR(&g.code, 4, mem(EBP, tl), EAX)
+    movMR(&g.code, 4, mem(EBP, tl + 4), EDX)
+    if e.checked != 0 {
+        movRM(&g.code, 4, ECX, mem(EBP, tr))
+        aluRM(&g.code, 4, ALU_OR, ECX, mem(EBP, tr + 4))
+        g.branch(CC_E, g.coldPanic("division by zero"))
+    }
+    g.needOutgoing(24)
+    // The sign words: 0 or -1 for each operand (signed only).
+    local sa: i32 = g.tempSlot(4, 4)
+    local sb: i32 = g.tempSlot(4, 4)
+    if s.signed {
+        movRM(&g.code, 4, EAX, mem(EBP, tl + 4))
+        shiftI(&g.code, 4, SH_SAR, EAX, 31)
+        movMR(&g.code, 4, mem(EBP, sa), EAX)
+        movRM(&g.code, 4, EAX, mem(EBP, tr + 4))
+        shiftI(&g.code, 4, SH_SAR, EAX, 31)
+        movMR(&g.code, 4, mem(EBP, sb), EAX)
+        // Magnitudes: x = (x ^ s) - s.
+        absInto(g, tl, sa, 0)
+        absInto(g, tr, sb, 8)
+    } else {
+        copyWordTo(g, tl, 0)
+        copyWordTo(g, tl + 4, 4)
+        copyWordTo(g, tr, 8)
+        copyWordTo(g, tr + 4, 12)
+    }
+    g.callRt(RT_UDIVMOD64)
+    if s.signed {
+        if op == OP_DIV {
+            movRM(&g.code, 4, ECX, mem(EBP, sa))
+            aluRM(&g.code, 4, ALU_XOR, ECX, mem(EBP, sb))
+        } else {
+            movRM(&g.code, 4, ECX, mem(EBP, sa))
+            movRM(&g.code, 4, EAX, mem(ESP, 16))
+            movRM(&g.code, 4, EDX, mem(ESP, 20))
+        }
+        negIf(g, ECX)
+        return
+    }
+    if op == OP_MOD {
+        movRM(&g.code, 4, EAX, mem(ESP, 16))
+        movRM(&g.code, 4, EDX, mem(ESP, 20))
+    }
+}
+
+/// [esp + off] = [ebp + src] (a word).
+fn copyWordTo(g: *Gen, src: i32, off: i32) {
+    movRM(&g.code, 4, ECX, mem(EBP, src))
+    movMR(&g.code, 4, mem(ESP, off), ECX)
+}
+
+/// Stores the magnitude of the 64-bit value at `src` (sign word `sign`) into the outgoing word
+/// pair at `off`: x = (x ^ s) - s with s = 0 or -1, done in edx:eax.
+fn absInto(g: *Gen, src: i32, sign: i32, off: i32) {
+    movRM(&g.code, 4, EAX, mem(EBP, src))
+    movRM(&g.code, 4, EDX, mem(EBP, src + 4))
+    movRM(&g.code, 4, ECX, mem(EBP, sign))
+    aluRR(&g.code, 4, ALU_XOR, EAX, ECX)
+    aluRR(&g.code, 4, ALU_XOR, EDX, ECX)
+    aluRR(&g.code, 4, ALU_SUB, EAX, ECX)
+    aluRR(&g.code, 4, ALU_SBB, EDX, ECX)
+    movMR(&g.code, 4, mem(ESP, off), EAX)
+    movMR(&g.code, 4, mem(ESP, off + 4), EDX)
+}
+
+/// edx:eax = -(edx:eax) when the sign word in ecx is -1 (0: unchanged).
+fn negIf(g: *Gen, sign: u32) {
+    aluRR(&g.code, 4, ALU_XOR, EAX, sign)
+    aluRR(&g.code, 4, ALU_XOR, EDX, sign)
+    aluRR(&g.code, 4, ALU_SUB, EAX, sign)
+    aluRR(&g.code, 4, ALU_SBB, EDX, sign)
+}
+
+/// 64-bit shifts: the left in edx:eax, the count from the right operand (a count of 64 or more
+/// gives 0, or the sign fill for a signed `>>`).
+fn wideShift(g: *Gen, e: *XlcHirExpr, op: u32, s: Scalar) {
+    local tl: i32 = g.tempSlot(8, 8)
+    genExpr(g, node(g, e.lhs))
+    movMR(&g.code, 4, mem(EBP, tl), EAX)
+    movMR(&g.code, 4, mem(EBP, tl + 4), EDX)
+    genExpr(g, node(g, e.rhs))
+    movRR(&g.code, 4, ECX, EAX)
+    if g.scalar(ty(node(g, e.rhs))).bits == 64 {
+        local small: u32 = g.newLabel()
+        testRR(&g.code, 4, EDX, EDX)
+        g.branch(CC_E, small)
+        movRI(&g.code, 4, ECX, 64)
+        g.bind(small)
+    }
+    movRM(&g.code, 4, EAX, mem(EBP, tl))
+    movRM(&g.code, 4, EDX, mem(EBP, tl + 4))
+    local inRange: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    aluRI(&g.code, 4, ALU_CMP, ECX, 64)
+    g.branch(CC_B, inRange)
+    if op == OP_SHR && s.signed {
+        shiftI(&g.code, 4, SH_SAR, EDX, 31)
+        movRR(&g.code, 4, EAX, EDX)
+    } else {
+        movRI(&g.code, 4, EAX, 0)
+        movRI(&g.code, 4, EDX, 0)
+    }
+    g.jump(done)
+    g.bind(inRange)
+    local low: u32 = g.newLabel()
+    if op == OP_SHL {
+        shldCl(&g.code, 4, EDX, EAX)
+        shiftCl(&g.code, 4, SH_SHL, EAX)
+        testRI(&g.code, 4, ECX, 32)
+        g.branch(CC_E, low)
+        movRR(&g.code, 4, EDX, EAX)
+        movRI(&g.code, 4, EAX, 0)
+    } else {
+        shrdCl(&g.code, 4, EAX, EDX)
+        shiftCl(&g.code, 4, s.signed ? SH_SAR : SH_SHR, EDX)
+        testRI(&g.code, 4, ECX, 32)
+        g.branch(CC_E, low)
+        movRR(&g.code, 4, EAX, EDX)
+        if s.signed {
+            shiftI(&g.code, 4, SH_SAR, EDX, 31)
+        } else {
+            movRI(&g.code, 4, EDX, 0)
+        }
+    }
+    g.bind(low)
+    g.bind(done)
+}
+
+/// 64-bit multiply is `wideMul` (above) on the operands of wideOperands.
+
+fn narrowOp(g: *Gen, e: *XlcHirExpr, op: u32, s: Scalar) {
+    if op == OP_SHL || op == OP_SHR {
+        // A count of 32 or more gives 0 (or the sign fill for a signed `>>`); a 64-bit count whose
+        // high word is not 0 is at least 2^32, so it counts as 64.
+        local tl: i32 = g.tempSlot(4, 4)
+        genExpr(g, node(g, e.lhs))
+        movMR(&g.code, 4, mem(EBP, tl), EAX)
+        genExpr(g, node(g, e.rhs))
+        movRR(&g.code, 4, ECX, EAX)
+        if g.scalar(ty(node(g, e.rhs))).bits == 64 {
+            local small: u32 = g.newLabel()
+            testRR(&g.code, 4, EDX, EDX)
+            g.branch(CC_E, small)
+            movRI(&g.code, 4, ECX, 64)
+            g.bind(small)
+        }
+        movRM(&g.code, 4, EAX, mem(EBP, tl))
+        local inRange: u32 = g.newLabel()
+        local done: u32 = g.newLabel()
+        aluRI(&g.code, 4, ALU_CMP, ECX, 32)
+        g.branch(CC_B, inRange)
+        if op == OP_SHR && s.signed {
+            shiftI(&g.code, 4, SH_SAR, EAX, 31)
+        } else {
+            movRI(&g.code, 4, EAX, 0)
+        }
+        g.jump(done)
+        g.bind(inRange)
+        shiftCl(&g.code, 4, op == OP_SHL ? SH_SHL : s.signed ? SH_SAR : SH_SHR, EAX)
+        g.bind(done)
+        norm(g, s)
+        return
+    }
+    narrowOperands(g, e)
+    if op == OP_PLUS { aluRR(&g.code, 4, ALU_ADD, EAX, ECX) }
+    else if op == OP_MINUS { aluRR(&g.code, 4, ALU_SUB, EAX, ECX) }
+    else if op == OP_MUL { imulRR(&g.code, 4, EAX, ECX) }
+    else if op == OP_BAND { aluRR(&g.code, 4, ALU_AND, EAX, ECX) }
+    else if op == OP_BOR { aluRR(&g.code, 4, ALU_OR, EAX, ECX) }
+    else if op == OP_BXOR { aluRR(&g.code, 4, ALU_XOR, EAX, ECX) }
+    else if op == OP_DIV || op == OP_MOD {
+        if e.checked != 0 {
+            testRR(&g.code, 4, ECX, ECX)
+            g.branch(CC_E, g.coldPanic("division by zero"))
+        }
+        if s.signed {
+            // INT_MIN / -1 traps on x86: its result is the wrapped negation (remainder 0).
+            local normal: u32 = g.newLabel()
+            local done: u32 = g.newLabel()
+            aluRI(&g.code, 4, ALU_CMP, ECX, -1)
+            g.branch(CC_NE, normal)
+            if op == OP_DIV {
+                negR(&g.code, 4, EAX)
+            } else {
+                movRI(&g.code, 4, EAX, 0)
+            }
+            g.jump(done)
+            g.bind(normal)
+            signExtAx(&g.code, 4)
+            divSigned(g, op)
+            g.bind(done)
+        } else {
+            movRI(&g.code, 4, EDX, 0)
+            divR(&g.code, 4, ECX)
+            if op == OP_MOD { movRR(&g.code, 4, EAX, EDX) }
+        }
+    } else {
+        g.fail("this operator")
+    }
+    norm(g, s)
+}
+
+/// idiv ecx; the quotient in eax, or the remainder moved there for `%`.
+fn divSigned(g: *Gen, op: u32) {
+    idivR(&g.code, 4, ECX)
+    if op == OP_MOD { movRR(&g.code, 4, EAX, EDX) }
+}
+
+/// `lhs as T`.
+fn genCast(g: *Gen, e: *XlcHirExpr) {
+    local lhs = node(g, e.lhs)
+    local src: Scalar = g.scalar(ty(lhs))
+    local to: Scalar = g.scalar(ty(e))
+    genExpr(g, lhs)
+    if src.kind == KIND_OTHER || to.kind == KIND_OTHER {
+        return   // a memory value or an identity: the address passes through
+    }
+    if to.kind == KIND_BOOL {
+        if src.kind == KIND_FLOAT {
+            // A float is true unless its magnitude is zero (NaN is true).
+            if src.bits == 64 {
+                aluRI(&g.code, 4, ALU_AND, EDX, 0x7fffffff)
+                aluRR(&g.code, 4, ALU_OR, EAX, EDX)
+            } else {
+                aluRI(&g.code, 4, ALU_AND, EAX, 0x7fffffff)
+            }
+        } else if src.bits == 64 {
+            aluRR(&g.code, 4, ALU_OR, EAX, EDX)
+        }
+        testRR(&g.code, 4, EAX, EAX)
+        setBool(g, CC_NE)
+        return
+    }
+    if src.kind == KIND_FLOAT && to.kind == KIND_FLOAT {
+        if src.bits == to.bits { return }
+        local tmp: i32 = g.tempSlot(8, 8)
+        g.stageValue(ty(lhs), EBP, tmp)
+        movsRM(&g.code, src.bits == 64, 0, mem(EBP, tmp))
+        cvts2s(&g.code, to.bits == 64, 0, 0)
+        movsMR(&g.code, to.bits == 64, mem(EBP, tmp), 0)
+        g.loadValue(ty(e), EBP, tmp)
+        return
+    }
+    if src.kind == KIND_FLOAT {
+        floatToInt(g, src.bits == 64, to)
+        return
+    }
+    local srcSigned = src.kind == KIND_INT && src.signed
+    if to.kind == KIND_FLOAT {
+        intToFloat(g, src, srcSigned, to)
+        return
+    }
+    // Integer to integer (pointers and bools are unsigned integers here).
+    if to.bits == 64 {
+        if src.bits < 64 {
+            movRR(&g.code, 4, EDX, EAX)
+            if srcSigned {
+                shiftI(&g.code, 4, SH_SAR, EDX, 31)
+            } else {
+                movRI(&g.code, 4, EDX, 0)
+            }
+        }
+        return
+    }
+    local widens: bool = src.bits < to.bits && (!srcSigned || (to.kind == KIND_INT && to.signed))
+    if !widens { norm(g, to) }
+}
+
+/// The integer in eax[:edx] (of type `src`) to a float of type `to`: through the x87 for a value
+/// that does not fit a signed 32-bit word; the result is stored as the float's bits in eax[:edx].
+fn intToFloat(g: *Gen, src: Scalar, srcSigned: bool, to: Scalar) {
+    local dbl: bool = to.bits == 64
+    local d: i32 = g.tempSlot(8, 8)
+    if src.bits < 64 && (srcSigned || src.bits < 32) {
+        cvtsi2s(&g.code, true, 4, 0, EAX)
+    } else {
+        // Through fild: a 64-bit value (u32 zero-extended, u64 in two halves).
+        local w: i32 = g.tempSlot(8, 8)
+        if src.bits < 64 {
+            movMR(&g.code, 4, mem(EBP, w), EAX)
+            movMI(&g.code, 4, mem(EBP, w + 4), 0)
+            fildM64(&g.code, mem(EBP, w))
+            fstpM(&g.code, true, mem(EBP, d))
+            movsRM(&g.code, true, 0, mem(EBP, d))
+        } else if srcSigned {
+            movMR(&g.code, 4, mem(EBP, w), EAX)
+            movMR(&g.code, 4, mem(EBP, w + 4), EDX)
+            fildM64(&g.code, mem(EBP, w))
+            fstpM(&g.code, true, mem(EBP, d))
+            movsRM(&g.code, true, 0, mem(EBP, d))
+        } else {
+            // u64: hi * 2^32 + lo, both halves exact in a double, one rounding in the sum.
+            local hiD: i32 = g.tempSlot(8, 8)
+            local loD: i32 = g.tempSlot(8, 8)
+            local k: i32 = g.tempSlot(8, 8)
+            movMR(&g.code, 4, mem(EBP, w), EDX)
+            movMI(&g.code, 4, mem(EBP, w + 4), 0)
+            fildM64(&g.code, mem(EBP, w))
+            fstpM(&g.code, true, mem(EBP, hiD))
+            movMR(&g.code, 4, mem(EBP, w), EAX)
+            movMI(&g.code, 4, mem(EBP, w + 4), 0)
+            fildM64(&g.code, mem(EBP, w))
+            fstpM(&g.code, true, mem(EBP, loD))
+            movMI(&g.code, 4, mem(EBP, k), 0)
+            movMI(&g.code, 4, mem(EBP, k + 4), 0x41f00000)          // 2^32 as an f64
+            movsRM(&g.code, true, 0, mem(EBP, hiD))
+            sseOpM(&g.code, true, SSE_MUL, 0, mem(EBP, k))
+            sseOpM(&g.code, true, SSE_ADD, 0, mem(EBP, loD))
+            movsMR(&g.code, true, mem(EBP, d), 0)
+        }
+    }
+    if !dbl {
+        cvts2s(&g.code, false, 0, 0)
+        movsMR(&g.code, false, mem(EBP, d), 0)
+    } else if src.bits < 64 && (srcSigned || src.bits < 32) {
+        movsMR(&g.code, true, mem(EBP, d), 0)
+    }
+    g.loadValue(dbl ? "f64" : "f32", EBP, d)
+}
+
+/// The float in eax (f32) or edx:eax (f64) to an integer of type `to`, saturating.
+fn floatToInt(g: *Gen, dbl: bool, to: Scalar) {
+    local tmp: i32 = g.tempSlot(8, 8)
+    g.stageValue(dbl ? "f64" : "f32", EBP, tmp)
+    movsRM(&g.code, dbl, 0, mem(EBP, tmp))
+    if !dbl { cvts2s(&g.code, true, 0, 0) }
+    local signed: bool = to.kind == KIND_INT && to.signed
+    local r: i32 = g.tempSlot(8, 8)
+    if signed {
+        floatToI64(g, r)
+    } else {
+        floatToU64(g, r)
+    }
+    if to.bits == 64 {
+        movRM(&g.code, 4, EAX, mem(EBP, r))
+        movRM(&g.code, 4, EDX, mem(EBP, r + 4))
+        return
+    }
+    movRM(&g.code, 4, EAX, mem(EBP, r))
+    movRM(&g.code, 4, EDX, mem(EBP, r + 4))
+    // Clamp the 64-bit result into the target's range (the value is saturated to 64 bits already).
+    local maxV: u64 = 0
+    local minV: i64 = 0
+    if signed {
+        maxV = ((1 as u64) << ((to.bits - 1) as u64)) - 1
+        minV = -((1 as i64) << ((to.bits - 1) as i64))
+        local neg: u32 = g.newLabel()
+        local fits: u32 = g.newLabel()
+        local done: u32 = g.newLabel()
+        movRR(&g.code, 4, ECX, EAX)
+        shiftI(&g.code, 4, SH_SAR, ECX, 31)
+        aluRR(&g.code, 4, ALU_CMP, EDX, ECX)
+        g.branch(CC_E, fits)
+        testRR(&g.code, 4, EDX, EDX)
+        g.branch(CC_S, neg)
+        movRI(&g.code, 4, EAX, maxV as i64)
+        g.jump(done)
+        g.bind(neg)
+        movRI(&g.code, 4, EAX, minV as i64)
+        g.jump(done)
+        g.bind(fits)
+        aluRI(&g.code, 4, ALU_CMP, EAX, maxV as i32)
+        local lowOk: u32 = g.newLabel()
+        g.branch(CC_LE, lowOk)
+        movRI(&g.code, 4, EAX, maxV as i64)
+        g.bind(lowOk)
+        aluRI(&g.code, 4, ALU_CMP, EAX, minV as i32)
+        g.branch(CC_GE, done)
+        movRI(&g.code, 4, EAX, minV as i64)
+        g.bind(done)
+    } else {
+        maxV = to.bits == 32 ? 0xffffffff : ((1 as u64) << (to.bits as u64)) - 1
+        local big: u32 = g.newLabel()
+        local done2: u32 = g.newLabel()
+        testRR(&g.code, 4, EDX, EDX)
+        g.branch(CC_NE, big)
+        aluRI(&g.code, 4, ALU_CMP, EAX, maxV as u32 as i32)
+        g.branch(CC_BE, done2)
+        g.bind(big)
+        movRI(&g.code, 4, EAX, maxV as i64)
+        g.bind(done2)
+    }
+    norm(g, to)
+}
+
+/// xmm0 = a double (the input) to r (8 bytes): the i64 value, truncated, saturated (NaN gives 0).
+fn floatToI64(g: *Gen, r: i32) {
+    local kBig: i32 = g.tempSlot(8, 8)
+    local nan: u32 = g.newLabel()
+    local zero: u32 = g.newLabel()
+    local big: u32 = g.newLabel()
+    local small: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    ucomis(&g.code, true, 0, 0)
+    g.branch(CC_P, zero)
+    movMI(&g.code, 4, mem(EBP, kBig), 0)
+    movMI(&g.code, 4, mem(EBP, kBig + 4), 0x43e00000)           // 2^63
+    movsRM(&g.code, true, 1, mem(EBP, kBig))
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_AE, big)
+    movMI(&g.code, 4, mem(EBP, kBig + 4), -1014685696)           // high word of -2^63 (0xc3e00000)
+    movsRM(&g.code, true, 1, mem(EBP, kBig))
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_B, small)
+    x87Trunc(g, r)
+    g.jump(done)
+    g.bind(big)
+    movMI(&g.code, 4, mem(EBP, r), -1)
+    movMI(&g.code, 4, mem(EBP, r + 4), 0x7fffffff)
+    g.jump(done)
+    g.bind(small)
+    movMI(&g.code, 4, mem(EBP, r), 0)
+    movMI(&g.code, 4, mem(EBP, r + 4), -2147483648)
+    g.jump(done)
+    g.bind(zero)
+    movMI(&g.code, 4, mem(EBP, r), 0)
+    movMI(&g.code, 4, mem(EBP, r + 4), 0)
+    g.bind(done)
+}
+
+/// xmm0 = a double (the input) to r (8 bytes): the u64 value, truncated, saturated (NaN and negative
+/// values give 0, a value of 2^64 or more gives the maximum).
+fn floatToU64(g: *Gen, r: i32) {
+    local k: i32 = g.tempSlot(8, 8)
+    local zero: u32 = g.newLabel()
+    local big: u32 = g.newLabel()
+    local half: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    xorpd(&g.code, 1, 1)
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_B, zero)                    // below 0, or NaN (unordered sets CF)
+    movMI(&g.code, 4, mem(EBP, k), 0)
+    movMI(&g.code, 4, mem(EBP, k + 4), 0x43f00000)              // 2^64
+    movsRM(&g.code, true, 1, mem(EBP, k))
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_AE, big)
+    movMI(&g.code, 4, mem(EBP, k + 4), 0x43e00000)              // 2^63
+    movsRM(&g.code, true, 1, mem(EBP, k))
+    ucomis(&g.code, true, 0, 1)
+    g.branch(CC_B, half)
+    sseOp(&g.code, true, SSE_SUB, 0, 1)                         // x - 2^63 < 2^63
+    x87Trunc(g, r)
+    aluMI(&g.code, 4, ALU_XOR, mem(EBP, r + 4), -2147483648)
+    g.jump(done)
+    g.bind(half)
+    x87Trunc(g, r)
+    g.jump(done)
+    g.bind(big)
+    movMI(&g.code, 4, mem(EBP, r), -1)
+    movMI(&g.code, 4, mem(EBP, r + 4), -1)
+    g.jump(done)
+    g.bind(zero)
+    movMI(&g.code, 4, mem(EBP, r), 0)
+    movMI(&g.code, 4, mem(EBP, r + 4), 0)
+    g.bind(done)
+}
+
+/// The double in xmm0, within the signed 64-bit range, truncated into r by the x87 (control word
+/// rounding set to truncate for the store, then restored).
+fn x87Trunc(g: *Gen, r: i32) {
+    local t: i32 = g.tempSlot(8, 8)
+    local cw: i32 = g.tempSlot(4, 4)
+    local cw2: i32 = g.tempSlot(4, 4)
+    movsMR(&g.code, true, mem(EBP, t), 0)
+    fldM(&g.code, true, mem(EBP, t))
+    fnstcw(&g.code, mem(EBP, cw))
+    movzxRM(&g.code, 4, 2, EAX, mem(EBP, cw))
+    aluRI(&g.code, 4, ALU_OR, EAX, 0xc00)
+    movMR(&g.code, 2, mem(EBP, cw2), EAX)  // the truncating control word (RC = 11)
+    fldcw(&g.code, mem(EBP, cw2))
+    fistpM64(&g.code, mem(EBP, r))
+    fldcw(&g.code, mem(EBP, cw))
+}
+
+// Keep the Gen-free helpers of this file reachable for the other parts (asm.xl, call.xl).
+export fn valueSlot(g: *Gen, ty_: str) -> i32 {
+    return stash(g, ty_)
+}

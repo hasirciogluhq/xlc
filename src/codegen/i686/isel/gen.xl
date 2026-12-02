@@ -1,0 +1,538 @@
+// The state of the i686 instruction selector and the helpers every part of it shares: labels and
+// rel32 fixups, symbols and relocations, frame slots, typed loads and stores, memory copies and the
+// panic path (32-bit x86, pentium4 baseline; see codegen.md "i686 selector").
+//
+// The value model (simple and always correct, not fast):
+//   - every HIR local lives in a frame slot at a negative offset from ebp; stack parameters stay
+//     where the caller put them, at positive offsets (copied to slots in func.xl);
+//   - an expression leaves a scalar of up to 32 bits in eax (normalized: sign- or zero-extended,
+//     a bool is 0 or 1), an i64/u64 in edx:eax, an f32 or f64 as its bits in eax or edx:eax; a value
+//     held in memory (str, slice, array, tuple, struct, class, interface) is its address in eax;
+//   - a binary operation keeps the left value in a frame temporary (never on the machine stack),
+//     so esp is constant inside a function;
+//   - eax, ecx, edx are scratch; ebx, esi, edi, ebp are never written except where the sequence
+//     saves them (syscall, cmpxchg8b, the runtime helpers, `__builtin_asm`); ebp is the frame.
+// Frame: `push ebp; mov ebp, esp; sub esp, F`, F = ((frame + outgoing + 15) & ~15) | 8, so esp is
+// 16-aligned at every call (the entry esp is 16n - 4). The outgoing argument area is the bottom
+// `outgoing` bytes at [esp]; the locals sit above it, below ebp.
+from "std" import String, Vec, format
+from "std/collections/hashmap" import HashMap
+from "std/io" import fprint
+from "../../../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, XlcHirExpr, view
+from "../../obj" import ObjectFile, SEC_TEXT, SEC_CSTRING, SEC_CONST, SEC_DATA, R_ABS32, R_X86_PC32, R_X86_CALL32
+from "../../target" import Target
+from "../../common/syms" import Syms
+from "../../common/layout" import Layouts
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT
+from "../../x86/encode" import EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, Mem, mem, movRM, movMR, movMI, movRI,
+    movRR, movzxRM, movsxRM, lea, callRel, jccRel, jmpRel, pop, push, imm32, aluRR, ALU_XOR
+
+/// A rel32 field waiting for its label: `at` is the field's byte offset in `.text`.
+@repr(c)
+export struct Fixup {
+    at: u32
+    label: u32
+}
+
+/// A relocation in `.text`: `kind` against symbol id `sym`, at byte `addr`.
+@repr(c)
+export struct Rel {
+    addr: u32
+    sym: u32
+    kind: u32
+}
+
+/// The landing pad of function `fnIndex` (label `pad`, 0 when it has none), for the unwind table.
+@repr(c)
+export struct PadRec {
+    fnIndex: u32
+    pad: u32
+}
+
+/// A loop being generated: where `continue` and `break` go.
+@repr(c)
+export struct LoopRec {
+    cont: u32
+    brk: u32
+}
+
+/// An out-of-line panic block.
+export class Cold {
+    label: u32
+    message: String
+
+    fn init(self, label: u32, message: str) {
+        self.label = label
+        self.message = String(message)
+    }
+}
+
+// The runtime routines an object may need (data.xl emits each one used, file-local).
+export const RT_UDIVMOD64: u32 = 0   // xl$udivmod64: a, b (stack args) -> q in edx:eax, r at [esp+16]
+export const RT_STREQ: u32 = 1       // xl$streq: two `str` addresses (stack args) -> eax = 1 when equal
+export const RT_COUNT: u32 = 2
+
+export fn rtName(i: u32) -> str {
+    return i == RT_UDIVMOD64 ? "xl$udivmod64" : "xl$streq"
+}
+
+/// Generates a call-like expression into eax[:edx], or its result's address for a memory type.
+export type CallHook = fn(*Gen, *XlcHirExpr)
+
+export class Gen {
+    m: *XlcHirModule
+    lay: Layouts
+    o: *ObjectFile
+    target: *Target
+    hasOnly: bool
+    only: String
+    text: u32
+    cstr: u32
+    dconst: u32
+    ddata: u32
+    code: Vec<u8>
+    fixups: Vec<Fixup>
+    pads: Vec<PadRec>
+    padLabel: u32
+    labelPos: Vec<u32>
+    labels: u32
+    syms: Syms
+    rels: Vec<Rel>
+    drels: Vec<Rel>
+    drelSec: Vec<u32>
+    lits: HashMap<String, u32>
+    cstrLen: u64
+    fnIdx: HashMap<String, u32>
+    globIdx: HashMap<String, u32>
+    cold: Vec<Cold>
+    rtUsed: Vec<bool>
+    failed: bool
+    windows: bool          // the Windows (COFF, PE) ABI: absolute addresses, stdcall boot entries
+    frameRefs: Vec<u32>    // byte offsets of the disp32 fields holding the frame size (-F)
+
+    // The function being generated.
+    f: *XlcHirFunction
+    slot: Vec<i32>         // ebp offset of each local's slot
+    byRef: Vec<bool>       // the slot holds the address of the value (aggregate parameters)
+    frame: u32             // bytes below ebp in use by locals and temporaries (the high-water mark)
+    tempTop: u32
+    outgoing: u32          // the largest outgoing argument area of this function
+    loops: Vec<LoopRec>
+    epilog: u32
+    prologAt: u32          // the byte offset of the frame size immediate (`sub esp, F`)
+    sretSlot: i32          // ebp offset of the saved result address, 0 = none
+    cabi: bool             // the function is `export(c)` or `declare`: the C convention (conv.xl)
+    callHook: CallHook     // call.xl's generator of call-like expressions (breaks the import cycle)
+
+    fn init(self, m: *XlcHirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) {
+        self.m = m
+        self.lay = Layouts(m, 4)
+        self.o = o
+        self.target = target
+        self.hasOnly = hasOnly
+        self.only = String(only)
+        self.windows = target.os.asStr() == "windows"
+        self.text = o.addSection(SEC_TEXT, 4)
+        self.cstr = o.addSection(SEC_CSTRING, 0)
+        self.dconst = o.addSection(SEC_CONST, 3)
+        self.ddata = o.addSection(SEC_DATA, 3)
+        self.code = Vec<u8>()
+        self.fixups = Vec<Fixup>()
+        self.pads = Vec<PadRec>()
+        self.labelPos = Vec<u32>()
+        self.labels = m.functionCount
+        self.syms = Syms()
+        self.rels = Vec<Rel>()
+        self.drels = Vec<Rel>()
+        self.drelSec = Vec<u32>()
+        self.lits = HashMap<String, u32>()
+        self.cstrLen = 0
+        self.fnIdx = HashMap<String, u32>()
+        self.globIdx = HashMap<String, u32>()
+        self.cold = Vec<Cold>()
+        self.rtUsed = Vec<bool>()
+        for i in 0..RT_COUNT { self.rtUsed.push(false) }
+        self.failed = false
+        self.frameRefs = Vec<u32>()
+        self.f = nil
+        self.slot = Vec<i32>()
+        self.byRef = Vec<bool>()
+        self.frame = 0
+        self.tempTop = 0
+        self.outgoing = 0
+        self.loops = Vec<LoopRec>()
+        self.epilog = 0
+        self.prologAt = 0
+        self.sretSlot = 0
+        self.cabi = false
+        self.callHook = nil
+        for i in 0..m.functionCount as usize {
+            self.fnIdx.put(String(view(m.functions[i].name)), i as u32)
+        }
+        for i in 0..m.globalCount as usize {
+            self.globIdx.put(String(view(m.globals[i].name)), i as u32)
+        }
+    }
+
+    /// Reports a construct the selector cannot lower and marks the run failed.
+    fn fail(self, what: str) {
+        self.failed = true
+        local at: str = self.f == nil ? "" : view(self.f.name)
+        fprint(2, format("error[E0714]: native code generation (i686): {} (in `{}`)\n", what, at).asStr())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Symbols
+
+    fn fnSymbol(self, i: u32) -> str {
+        local f: *XlcHirFunction = &self.m.functions[i as usize]
+        if f.isEntry != 0 {
+            return "xl$entry"
+        }
+        return view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
+    }
+
+    fn globSymbol(self, i: u32) -> str {
+        local g: *XlcHirGlobal = &self.m.globals[i as usize]
+        return view(g.symbol).len > 0 ? view(g.symbol) : view(g.name)
+    }
+
+    fn findFunction(self, name: str) -> i32 {
+        local r = self.fnIdx.get(String(name))
+        return r.isSome() ? *r.unwrap() as i32 : -1
+    }
+
+    fn findGlobal(self, name: str) -> i32 {
+        local r = self.globIdx.get(String(name))
+        return r.isSome() ? *r.unwrap() as i32 : -1
+    }
+
+    fn definedHere(self, module: str) -> bool {
+        return !self.hasOnly || self.only.equals(module)
+    }
+
+    /// A relocation of `kind` against `sym` at byte `addr` of `.text`.
+    fn relocAt(self, addr: u32, sym: u32, kind: u32) {
+        self.rels.push(Rel { addr: addr, sym: sym, kind: kind })
+    }
+
+    /// `call sym` (rel32, R_X86_CALL32).
+    fn callSym(self, sym: u32) {
+        local at: u32 = callRel(&self.code)
+        self.relocAt(at, sym, R_X86_CALL32)
+    }
+
+    /// Calls runtime routine `rt` (data.xl emits it).
+    fn callRt(self, rt: u32) {
+        self.rtUsed.set(rt as usize, true)
+        local id: u32 = self.syms.id(rtName(rt))
+        self.syms.fileLocal.set(id as usize, true)
+        self.callSym(id)
+    }
+
+    /// `d = &sym`. Linux and the generic OS: position independent, so the same code links into a
+    /// static program and a `-shared` library: `call +0; pop d` leaves the address L of the pop in
+    /// d, then `lea d, [d + disp32]` with R_X86_PC32 whose in-place addend is P + 4 - L (P the disp32
+    /// field), so the field is S - L and d = S. Windows: `mov d, imm32` with R_ABS32 (the linker
+    /// adds the base relocation).
+    fn symAddr(self, d: u32, sym: u32) {
+        if self.windows {
+            self.code.push((0xb8 + d) as u8)
+            local at: u32 = self.code.length() as u32
+            imm32(&self.code, 0)
+            self.relocAt(at, sym, R_ABS32)
+            return
+        }
+        callRel(&self.code)
+        local l: u32 = self.code.length() as u32
+        pop(&self.code, d)
+        self.code.push(0x8d)
+        self.code.push((0x80 | (d << 3) | d) as u8)
+        local p: u32 = self.code.length() as u32
+        imm32(&self.code, (p + 4 - l) as u64)
+        self.relocAt(p, sym, R_X86_PC32)
+    }
+
+    /// The symbol of the NUL-terminated literal `text`, created on first use.
+    fn literal(self, text: str) -> u32 {
+        local key = String(text)
+        local found = self.lits.get(key.clone())
+        if found.isSome() {
+            return *found.unwrap()
+        }
+        local name = format("xl$str${}", self.lits.length())
+        local id: u32 = self.syms.id(name.asStr())
+        self.syms.fileLocal.set(id as usize, true)
+        self.syms.define(id, self.cstr, self.cstrLen)
+        for k in 0..text.len { self.o.addByte(self.cstr, text.ptr[k]) }
+        self.o.addByte(self.cstr, 0)
+        self.cstrLen += text.len as u64 + 1
+        self.lits.put(key, id)
+        return id
+    }
+
+    /// A 4-byte absolute pointer to `sym` at byte `at` of data section `sec` (the bytes there are the addend).
+    fn dataPointer(self, sec: u32, at: u64, sym: u32) {
+        self.drels.push(Rel { addr: at as u32, sym: sym, kind: R_ABS32 })
+        self.drelSec.push(sec)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Labels
+
+    fn newLabel(self) -> u32 {
+        local id: u32 = self.labels
+        self.labels += 1
+        return id
+    }
+
+    fn bind(self, label: u32) {
+        while self.labelPos.length() <= label as usize { self.labelPos.push(0) }
+        self.labelPos.set(label as usize, self.code.length() as u32)
+    }
+
+    /// `j{cc} label`.
+    fn branch(self, cc: u32, label: u32) {
+        local at: u32 = jccRel(&self.code, cc)
+        self.fixups.push(Fixup { at: at, label: label })
+    }
+
+    /// `jmp label`.
+    fn jump(self, label: u32) {
+        local at: u32 = jmpRel(&self.code)
+        self.fixups.push(Fixup { at: at, label: label })
+    }
+
+    /// The byte offset of `label` in `.text` (after binding).
+    fn labelAddr(self, label: u32) -> u32 {
+        return *self.labelPos.get(label as usize)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Frame
+
+    /// A frame slot of `size` bytes aligned to `align` (4 or 8); returns its ebp offset (negative).
+    fn tempSlot(self, size: u64, align: u64) -> i32 {
+        local a: u32 = align < 4 ? 4 : align as u32
+        local s: u32 = size == 0 ? 4 : size as u32
+        self.tempTop = (self.tempTop + s + a - 1) & ~(a - 1)
+        if self.tempTop > self.frame { self.frame = self.tempTop }
+        return -(self.tempTop as i32)
+    }
+
+    /// Notes an outgoing argument area of `bytes` bytes (the largest one is kept).
+    fn needOutgoing(self, bytes: u32) {
+        if bytes > self.outgoing { self.outgoing = bytes }
+    }
+
+    /// d = the address of local `id`'s value.
+    fn localAddr(self, d: u32, id: u32) {
+        local off: i32 = *self.slot.get(id as usize)
+        if *self.byRef.get(id as usize) {
+            movRM(&self.code, 4, d, mem(EBP, off))
+        } else {
+            lea(&self.code, 4, d, mem(EBP, off))
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Types
+
+    fn scalar(self, ty: str) -> Scalar {
+        return self.lay.scalar(ty)
+    }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    fn alignOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return align
+    }
+
+    /// True for a type whose value is held in memory (eax is its address).
+    fn isMem(self, ty: str) -> bool {
+        return self.lay.isMem(ty)
+    }
+
+    /// True for a 64-bit scalar (edx:eax).
+    fn isWide(self, ty: str) -> bool {
+        local s: Scalar = self.scalar(ty)
+        return s.kind != KIND_OTHER && s.bits == 64
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Loads and stores of a value of type `ty` (eax[:edx]) at [base + off]
+
+    /// eax[:edx] = the scalar of type `ty` at [base + off]; for a memory type, eax = base + off.
+    /// `base` is not eax or edx.
+    fn loadValue(self, ty: str, base: u32, off: i32) {
+        if self.isMem(ty) {
+            lea(&self.code, 4, EAX, mem(base, off))
+            return
+        }
+        local s: Scalar = self.scalar(ty)
+        if s.kind == KIND_OTHER {
+            if ty != "void" && ty != "never" { self.fail(format("a value of type `{}`", ty).asStr()) }
+            return
+        }
+        if s.bits == 64 {
+            movRM(&self.code, 4, EDX, mem(base, off + 4))
+            movRM(&self.code, 4, EAX, mem(base, off))
+            return
+        }
+        local size: u32 = s.kind == KIND_BOOL ? 1 : s.bits / 8
+        loadSized(&self.code, EAX, base, off, size, s.kind == KIND_INT && s.signed)
+    }
+
+    /// Stores eax[:edx] (a scalar of type `ty`) at [base + off]; for a memory type, copies the value
+    /// at the address in eax. `base` must be ebp or ecx (never eax or edx).
+    fn storeValue(self, ty: str, base: u32, off: i32) {
+        if self.isMem(ty) {
+            lea(&self.code, 4, EDX, mem(base, off))
+            self.copy(EDX, EAX, self.sizeOf(ty))
+            return
+        }
+        local s: Scalar = self.scalar(ty)
+        if s.kind == KIND_OTHER { return }
+        if s.bits == 64 {
+            movMR(&self.code, 4, mem(base, off), EAX)
+            movMR(&self.code, 4, mem(base, off + 4), EDX)
+            return
+        }
+        local size: u32 = s.kind == KIND_BOOL ? 1 : s.bits / 8
+        movMR(&self.code, size, mem(base, off), EAX)
+    }
+
+    /// Stores eax (4 bytes) or edx:eax (8 bytes) for a value of type `ty` (fixed width, used for staging).
+    fn stageValue(self, ty: str, base: u32, off: i32) {
+        if self.isWide(ty) || self.scalar(ty).bits == 64 {
+            movMR(&self.code, 4, mem(base, off), EAX)
+            movMR(&self.code, 4, mem(base, off + 4), EDX)
+        } else {
+            movMR(&self.code, 4, mem(base, off), EAX)
+        }
+    }
+
+    /// Copies `size` bytes from [src] to [dst] (registers, neither ecx). Clobbers ecx; long copies
+    /// use `rep movsb` with esi and edi saved.
+    fn copy(self, dst: u32, src: u32, size: u64) {
+        local n: u32 = size as u32
+        if n >= 32 {
+            push(&self.code, ESI)
+            push(&self.code, EDI)
+            movRR(&self.code, 4, ESI, src)
+            movRR(&self.code, 4, EDI, dst)
+            movRI(&self.code, 4, ECX, n as i64)
+            repMovs(&self.code)
+            pop(&self.code, EDI)
+            pop(&self.code, ESI)
+            return
+        }
+        local at: i32 = 0
+        while n >= 4 {
+            movRM(&self.code, 4, ECX, mem(src, at))
+            movMR(&self.code, 4, mem(dst, at), ECX)
+            at += 4
+            n -= 4
+        }
+        while n > 0 {
+            movRM(&self.code, 1, ECX, mem(src, at))
+            movMR(&self.code, 1, mem(dst, at), ECX)
+            at += 1
+            n -= 1
+        }
+    }
+
+    /// Zeroes `size` bytes at [dst] (dst is edx or ebp-relative address in edx). Clobbers ecx and,
+    /// for a long run, edi and eax (both saved).
+    fn zero(self, dst: u32, size: u64) {
+        local n: u32 = size as u32
+        local at: i32 = 0
+        if n >= 64 {
+            push(&self.code, EAX)
+            push(&self.code, EDI)
+            movRR(&self.code, 4, EDI, dst)
+            movRI(&self.code, 4, ECX, n as i64)
+            aluRR(&self.code, 4, ALU_XOR, EAX, EAX)
+            repStos(&self.code)
+            pop(&self.code, EDI)
+            pop(&self.code, EAX)
+            return
+        }
+        while n >= 4 {
+            movMI(&self.code, 4, mem(dst, at), 0)
+            at += 4
+            n -= 4
+        }
+        while n > 0 {
+            movMI(&self.code, 1, mem(dst, at), 0)
+            at += 1
+            n -= 1
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Checks
+
+    /// `panic(message)` through the registered role, then a trap.
+    fn panicCall(self, message: str) {
+        if view(self.m.panicFunction).len > 0 {
+            local idx: i32 = self.findFunction(view(self.m.panicFunction))
+            if idx >= 0 {
+                self.symAddr(EAX, self.literal(message))
+                self.callSym(self.syms.id(self.fnSymbol(idx as u32)))
+            }
+        }
+        ud2Trap(&self.code)
+    }
+
+    /// A label whose code (emitted after the function) panics with `message`.
+    fn coldPanic(self, message: str) -> u32 {
+        local l: u32 = self.newLabel()
+        self.cold.push(Cold(l, message))
+        return l
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte-level helpers shared by the selector parts
+
+/// d = the value of `bytes` bytes at [base + off], zero- or sign-extended to 32 bits.
+export fn loadSized(c: *Vec<u8>, d: u32, base: u32, off: i32, bytes: u32, signed: bool) {
+    if bytes == 4 {
+        movRM(c, 4, d, mem(base, off))
+    } else if bytes == 1 || bytes == 2 {
+        if signed {
+            movsxRM(c, 4, bytes, d, mem(base, off))
+        } else {
+            movzxRM(c, 4, bytes, d, mem(base, off))
+        }
+    } else {
+        movRM(c, 4, d, mem(base, off))
+    }
+}
+
+/// `rep movsb`.
+export fn repMovs(c: *Vec<u8>) {
+    c.push(0xf3)
+    c.push(0xa4)
+}
+
+/// `rep stosb`.
+export fn repStos(c: *Vec<u8>) {
+    c.push(0xf3)
+    c.push(0xaa)
+}
+
+/// `ud2` (the trap after a panic that has no handler).
+export fn ud2Trap(c: *Vec<u8>) {
+    c.push(0x0f)
+    c.push(0x0b)
+}
