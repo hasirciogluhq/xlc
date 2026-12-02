@@ -1,5 +1,3 @@
-@AGENTS.md
-
 # xlc -- agent rules
 
 This file holds only what an agent must always know: standing rules. A rule MAY describe a state
