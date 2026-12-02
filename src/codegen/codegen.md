@@ -194,12 +194,14 @@ codegen change.
   library's crt1 `_start` is strong and wins.
 - A shared library runs its hooks when it is loaded: ELF through DT_INIT/DT_FINI (`-init
   _xl_initAll -fini _xl_finiAll`; glibc runs them, musl on aarch64 runs only DT_INIT_ARRAY),
-  Mach-O through `-init __xl_initAll` (ld64 has no fini option, so a dylib's `@fini` does not
-  run), Windows through `_DllMainCRTStartup`. test/e2e/run.sh section 3d.
+  Mach-O through `-init __xl_dylibInit` (data.xl: it runs `_xl_initAll`, then registers
+  `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry and
+  ld64 no fini option; dyld runs it at unload, `exit` at process end), Windows through
+  `_DllMainCRTStartup`. test/e2e/run.sh section 3d checks both hooks on the host OS.
 
 ## Linking
 
-- macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_initAll`),
+- macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`),
   static library with `libtool -static`.
 - Linux and the generic OS: `ld.lld -static -o out objs` (or GNU `ld` on a Linux host), shared
   with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`, static

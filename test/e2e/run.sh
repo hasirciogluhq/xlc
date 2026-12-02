@@ -242,8 +242,9 @@ fi
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------
 # `--emit=shared` of shared_init.xl: the loader runs its `@init` hook, so the host shared_init.c exits 7. On
-# macOS and Linux the host OS runs it; Linux arm64 and arm32 also run from any host in a glibc container (the
-# host is built without a C library, the container's loader maps the library); Windows arm64 is checked statically:
+# macOS and Linux the host OS runs it, and its exit runs the `@fini` hook too; Linux arm64 and arm32 also run
+# from any host in a glibc container (the host is built without a C library and leaves through exit_group, so
+# only `@init` is checked there; the container's loader maps the library); Windows arm64 is checked statically:
 # a DLL with an entry that exports `libReady` and holds `svc #0xf` for the constant `syscall` number.
 si_src="$here/shared_init.xl"
 case "$os" in
@@ -254,8 +255,12 @@ case "$os" in
     elif ! "${CC:-cc}" -o "$work/si-host" "$here/shared_init.c" -L"$work" -lsi -Wl,-rpath,"$work" 2>"$work/s.err"; then
       bad "shared/$os" "the C host does not link"; cat "$work/s.err"
     else
-      "$work/si-host"; got=$?
-      if [ "$got" = 7 ]; then ok "shared/$os"; else bad "shared/$os" "exit $got, want 7 (the @init hook did not run)"; fi
+      # The C library's exit runs the library's `@fini` hook (DT_FINI; on macOS the hook registered
+      # with __cxa_atexit at load), which writes "xlc e2e fini".
+      out=$("$work/si-host"); got=$?
+      if [ "$got" != 7 ]; then bad "shared/$os" "exit $got, want 7 (the @init hook did not run)"
+      elif ! grep -qF "xlc e2e fini" <<<"$out"; then bad "shared/$os" "the @fini hook did not run"
+      else ok "shared/$os"; fi
     fi ;;
 esac
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 &&
