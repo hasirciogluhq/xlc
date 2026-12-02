@@ -25,6 +25,14 @@ case "$(uname -s)" in
   *) echo "FAIL [e2e] unsupported OS $(uname -s)"; exit 1 ;;
 esac
 exe=; [ "$os" = windows ] && exe=.exe
+# Windows on Arm: Git Bash may itself run under x64 emulation there and report x86_64, so the
+# machine's own architecture is read from the registry, which emulation does not change.
+win_arm=no
+if [ "$os" = windows ]; then
+  case "$(uname -m)" in aarch64 | arm64) win_arm=yes ;; esac
+  MSYS2_ARG_CONV_EXCL='*' reg query 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' \
+    /v PROCESSOR_ARCHITECTURE 2>/dev/null | grep -q ARM64 && win_arm=yes
+fi
 
 ok()  { echo "ok   [e2e/$1]"; pass=$((pass + 1)); }
 bad() { echo "FAIL [e2e/$1] $2"; fail=$((fail + 1)); }
@@ -260,11 +268,12 @@ fi
 # --- 3c. Windows arm64 from any host --------------------------------------------------------------------
 # `lld-link` links the programs without the CRT (`mainCRTStartup`, kernel32 `ExitProcess` through an import
 # library made by `llvm-dlltool`). The image must be an ARM64 PE that imports ExitProcess. Running it needs
-# Windows on Arm: on Windows the programs run with their exit codes; elsewhere that part is skipped.
+# Windows on Arm (the windows-11-arm runner of CI): there the programs run with their exit codes; elsewhere
+# that part is skipped.
 if ! command -v lld-link >/dev/null 2>&1 || ! command -v llvm-dlltool >/dev/null 2>&1; then
   echo "skip [e2e/windows-arm64] no lld-link or llvm-dlltool"
 else
-  for row in "exit|42" "packs|0" "many_args|0"; do
+  for row in "exit|42" "packs|0" "many_args|0" "try_leave|0" "try_panic|0" "entry_args|0" "win_api|0"; do
     IFS='|' read -r name code <<<"$row"
     bin="$work/win-$name.exe"
     if ! "$xlc" "$here/$name.xl" --target aarch64-pc-windows-msvc -o "$bin" 2>"$work/w.err"; then
@@ -282,7 +291,7 @@ else
         bad "aarch64-windows/$name" "no readable unwind data"; grep -i "warning\|error" "$work/w.uw" | head -3; continue
       fi
     fi
-    if [ "$os" = windows ] && [ "$(uname -m)" = aarch64 -o "$(uname -m)" = arm64 ]; then
+    if [ "$win_arm" = yes ]; then
       "$bin"; got=$?
       if [ "$got" = "$code" ]; then ok "aarch64-windows/$name"; else bad "aarch64-windows/$name" "exit $got, want $code"; fi
     else

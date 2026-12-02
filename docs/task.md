@@ -24,7 +24,9 @@ functions) and the rules are in docs/plan.md.
     linker on Windows (src/driver/link.xl findTool split PATH at `:` and added no `.exe`); the
     Linux runners had no qemu for the other CPUs' containers (ci.yml, release.yml); GNU nm reads
     no Mach-O (run.sh checks with nm on macOS only). run.sh skips a container platform that
-    Docker cannot run.
+    Docker cannot run. The run of cda8526 passed on all five runners.
+  - A windows-11-arm job tests the x86-64 xlc of windows-2025 on Windows on Arm (ci.yml); the
+    arm64 PE programs run there for the first time. Not yet seen on CI.
 - **Stale text.**
   - Comments that name deleted files: include/ (src/lang/preprocess/preprocess.xl,
     src/lang/macro/expand.xl, src/cli/console.xl, src/util/diagnostics.xl,

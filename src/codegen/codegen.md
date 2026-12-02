@@ -119,7 +119,8 @@ codegen change.
 - Windows arm64: the numbers change between Windows builds and are not documented; the caller
   owns them (a user decision, 2026-11-17). ntdll's stubs are `svc #number; ret`, so the number must be a
   constant (the lowering folds it, lower/fold.xl) from 0 to 65535; it is also put in x8. Up to
-  eight arguments in x0-x7; x0 is the NTSTATUS, unchanged. Not run here (no Windows on Arm host).
+  eight arguments in x0-x7; x0 is the NTSTATUS, unchanged. No e2e program runs it (the DLL that
+  holds `svc #0xf` is only linked).
 
 ## Objects
 
@@ -289,8 +290,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
-  that exports its functions and has an entry. Not run: no Windows on Arm host. test/e2e/run.sh 3c
-  runs them when it is on Windows arm64.
+  that exports its functions and has an entry. CI runs test/e2e/run.sh on windows-11-arm, where 3c
+  runs exit, packs, many_args, try_leave, try_panic, entry_args and win_api natively; the DLL is
+  only linked and checked.
 
 ## x86-64 and i686
 
