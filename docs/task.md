@@ -141,6 +141,11 @@ Any time, in commits of their own.
   - A generic impl (`impl<T> Iter<T> for Cell<T>`) is copied and lowered for each instance of
     its target, in whatever module the target is declared (impls.xl lowerGenericImpls); the
     itable of `Cell<i32>` was never defined (a link error): generic_impls.test.xl.
+  - A method of a generic impl called on the concrete type (`cell.next()`) was E0709: the
+    search skipped generic impls. It finds the copy for the instance and makes it when the call
+    comes first (methods.xl searchImpls, impl_copies.xl implCopy). An inherent method of the
+    same name wins (call.xl lowerCall): generic_impl_calls.test.xl,
+    generic_impl_shapes.test.xl, diag/impl_no_fit.xl (E0709), diag/impl_ambiguous.xl (E0403).
 
 - Self-host and the second gate (see "State"). The fixes with an e2e program that fails
   without them (the others are in "Next"):
@@ -255,9 +260,6 @@ Any time, in commits of their own.
 From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
 checks" now hold. Check each in the source before starting.
 
-- A method of a generic impl called on the concrete type (`cell.next()` with
-  `impl<T> Iter<T> for Cell<T>`) is E0709: `searchImpls` (src/lower/methods.xl) skips generic
-  impls. A call through the interface works. rc.12 accepts the direct call.
 - The interface method signature check (E0713): src/lower/impls.xl.
 - `switch` on a float, a string or a pointer is E0500 "not lowered yet". The reference allows
   only integers, bools and enums, so it needs a real diagnostic, not a lowering.

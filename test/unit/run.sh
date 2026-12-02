@@ -33,6 +33,8 @@ diagnostics=(
   "str_write|E0716"
   "iface_stack|E0760"
   "impl_param|E0732"
+  "impl_no_fit|E0709"
+  "impl_ambiguous|E0403"
 )
 for row in "${diagnostics[@]}"; do
   IFS='|' read -r name code <<<"$row"
