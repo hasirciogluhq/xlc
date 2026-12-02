@@ -265,26 +265,26 @@ src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers ba
 
 ```
 src/codegen/arm32/isel/asm.xl:15:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
-src/codegen/arm32/isel/index.xl:9:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
 src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
 src/codegen/arm64/isel/asm.xl:13:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
-src/codegen/arm64/isel/call.xl:24:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
+src/codegen/arm64/isel/call.xl:23:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset)
-src/codegen/arm64/isel/expr.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
-src/codegen/arm64/isel/index.xl:14:// @spec https://developer.arm.com/documentation/ddi0487/latest
+src/codegen/arm64/isel/expr.xl:22:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
+src/codegen/arm64/isel/index.xl:18:// @spec https://developer.arm.com/documentation/ddi0487/latest
 src/codegen/arm64/isel/regs.xl:23:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/regs.xl:24:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/winunwind.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
-src/codegen/i686/isel/index.xl:11:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/x86/asm/index.xl:25:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 src/codegen/x86/asm/index.xl:26:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
-src/codegen/x86_64/isel/index.xl:10:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/index.xl:13:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
 ```
 
-### @todo (8)
+### @todo (7)
 
 ```
 src/codegen/arm64/isel/winunwind.xl:19:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
@@ -294,8 +294,7 @@ src/lang/lexer/numbers.xl:139:/// @todo replace this with a stdlib `parseFloat(s
 src/lang/lexer/numbers.xl:140:/// @todo promise (rounding, subnormals, `inf`/`nan` are not reached here) and returns
 src/lang/lexer/numbers.xl:141:/// @todo `Option<f64>`. The lexer needs it only for the digits it already validated, so the
 src/lang/lexer/numbers.xl:142:/// @todo simple form below is exact for the literals the language accepts today.
-src/mir/model.xl:17:// @todo MIR does not yet carry what only code generation needs (the `asm` template and clobbers,
 ```
 
-Total: 139 tag lines.
+Total: 138 tag lines.
 <!-- END COLLECTED TAGS -->
