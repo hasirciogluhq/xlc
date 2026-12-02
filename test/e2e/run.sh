@@ -76,6 +76,8 @@ programs=(
   "layout_queries|0||1|"
   "generic_methods|0||1|"
   "overloads|0||1|"
+  "type_aliases|0||1|"
+  "imported_enums|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
