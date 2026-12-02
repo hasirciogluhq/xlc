@@ -181,24 +181,6 @@ if [ "$os" = macos ] && [ "$(uname -m)" = arm64 ]; then
   done
 fi
 
-# --- 2a. diagnostics ------------------------------------------------------------------------------------
-# A program the compiler must reject: it exits 1, names the code, and does not crash. These belong in
-# `xl test` once that can run a given xlc; run.sh is the one runner that uses the xlc under test.
-# file in diag/ | the error code
-diagnostics=(
-  "memory_order|E0401"
-  "syntax_error|E0002"
-  "static_drop|E0766"
-  "bad_override|E0712"
-)
-for row in "${diagnostics[@]}"; do
-  IFS='|' read -r name code <<<"$row"
-  "$xlc" "$here/diag/$name.xl" -o "$work/diag-$name$exe" >"$work/diag.err" 2>&1; got=$?
-  if [ "$got" != 1 ]; then bad "diag/$name" "exit $got, want 1"; cat "$work/diag.err"
-  elif ! grep -qF "error[$code]" "$work/diag.err"; then bad "diag/$name" "no $code"; cat "$work/diag.err"
-  else ok "diag/$name"; fi
-done
-
 # --- 2b. the C convention -------------------------------------------------------------------------------
 # c_abi.xl and its C peer c_abi.c pass structs by value both ways; the peer is built by the host C
 # compiler (clang-cl on Windows, `$CC` or `cc` elsewhere) without libc and linked into the program.

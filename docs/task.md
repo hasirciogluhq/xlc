@@ -52,7 +52,6 @@ known: the ones found with probe programs on 2026-12-02 are fixed (see "Done").
 The diagnostic table (src/util/diagnostics.xl) describes these codes, but no check raises
 them, so the program is accepted. The table was carried over from the C++ compiler; its checks
 were not. Seen with a program on 2026-12-02:
-- E0753: two `@entry` functions build; the last one is the entry.
 - E0723: `C { v: 2 }` builds for a class with an `init`.
 - E0701: `arr[5]` on a `[i32; 2]` builds and panics at run time.
 - E0761: `defer { half(1)? }` builds.
@@ -61,9 +60,10 @@ were not. Seen with a program on 2026-12-02:
   builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
   that is a field is copied the same way (src/lower/own.xl moveOut).
 
-Never raised, not tried one by one: E0504, E0716, E0717, E0722, E0727, E0729, E0731, E0732,
-E0752, E0756, E0758, E0759, E0760, E0778, E0779, E0781, W0201, W0202, W0203, W0402, W0770,
-W0771.
+Never raised, not tried one by one: E0504, E0722, E0727, E0731, E0732, E0756, E0758, E0759,
+E0778, E0779, E0781, W0201, W0202, W0203, W0402, W0770, W0771. E0716 covers a `const`, a `str`
+and a read-only slice; a field of a `str` (`s.len = n`) goes through the same check. E0760
+covers `return` only, as the reference says.
 
 E0740 to E0746 (manifest, lock, packages, native files) are the `xl` tool's checks, not
 xlc's (CLAUDE.md, "Scope"); their table entries can go when nothing in xlc names them.
@@ -89,6 +89,19 @@ Any time, in commits of their own.
 
 ## Done
 
+- Diagnostics the reference describes, each with a program in test/unit/diag that must be
+  refused (a row of `diagnostics` in test/unit/run.sh, run with `--check`; the rows moved there
+  from test/e2e):
+  - E0753, a second `@entry` (session/program.xl checkOneEntry): two_entries.xl.
+  - E0752, an `@entry` with other parameters than `()` or `(i32, **u8)`, generic or a method;
+    E0729, an `@init` or `@fini` with parameters, a return type, generic, a method or no
+    function (lower/hooks.xl): entry_params.xl, entry_generic.xl, init_params.xl,
+    fini_result.xl, init_method.xl.
+  - E0716, an assignment to a `const` or a part of one, through a `str`, or through a read-only
+    slice (diagnose.xl checkWritable): const_assign.xl, str_write.xl, slice_readonly.xl.
+  - E0760, a `return` that converts an object of the frame to an interface, also inside a
+    ternary, tuple or struct literal (diagnose.xl checkEscape): iface_stack.xl.
+  - E0717, a string literal longer than its byte array (was E0708): byte_array_long.xl.
 - Unit tests: test/unit/*.test.xl on std/testing, run by test/unit/run.sh with a given xlc, in
   CI and before a release. Fixes for the xl-std suites (each with a unit test that fails
   without it):
@@ -99,7 +112,7 @@ Any time, in commits of their own.
   - A generic name as a value takes the instance of its written type arguments or of the wanted
     `fn` type (generics.xl genericValue): generic_fn_values.test.xl.
   - A string literal where `[u8; N]` or `[i8; N]` is wanted is its bytes, then zeros; longer
-    than N is E0708 (diagnose.xl byteArrayLiteral): byte_arrays.test.xl.
+    than N is E0717 (diagnose.xl byteArrayLiteral): byte_arrays.test.xl.
   - An untyped `const` of a string, float or bool literal has the literal's type (typing.xl
     nameType): untyped_const.test.xl.
   - A `?:` branch with no type of its own (`Result.Ok(x)`) takes the context type, and so does
@@ -194,7 +207,7 @@ Any time, in commits of their own.
 ## Next
 
 1. "Missing checks", the tried ones first; each check with a program that must be refused
-   (test/e2e/diag/, a row of `diagnostics` in run.sh).
+   (test/unit/diag/, a row of `diagnostics` in test/unit/run.sh).
 2. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
@@ -214,9 +227,8 @@ Any time, in commits of their own.
      `Cell<i32>`; generic impls are not ported (src/lower/impls.xl)
    - controlflow: "compound target evaluated once" gets 2 evaluations
    - text: "format specifiers" (the shortest large float)
-   In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12:
-   - diag_twoentry, diag_badsig, diag_init_args, diag_slice_readonly, diag_iface_stack: the build
-     succeeds without E0753, E0752, E0729, E0716, E0760 (missing checks)
+   In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12 (the five
+   diagnostic rows pass now, see "Done"):
    - shared_hook load (macOS): the `@init` of a dylib does not run when it is loaded
    - archive (macOS only): "extract count"
 6. The gaps below, then the codegen gaps.

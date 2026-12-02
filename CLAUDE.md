@@ -40,9 +40,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 ## Tests
 
 - Tests MUST be written in xlang. Shell scripts MAY drive them.
-- A unit test checks a result that is the same on every OS and CPU. It lives in test/unit as a
-  `*.test.xl` program on std/testing and runs with `test/unit/run.sh <xlc>` (`xl test` with that
-  xlc). Unit tests SHOULD be the bulk.
+- A unit test checks a result that is the same on every OS and CPU. It lives in test/unit: a
+  `*.test.xl` program on std/testing, or a program in test/unit/diag the compiler must refuse.
+  `test/unit/run.sh <xlc>` runs both. Unit tests SHOULD be the bulk.
 - An e2e test checks what depends on the OS, the CPU or a real toolchain. The e2e set SHOULD stay
   small.
 - Every compiler bug fix MUST add a test that fails without it. A bug seen on one OS only MUST

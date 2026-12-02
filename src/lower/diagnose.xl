@@ -7,16 +7,125 @@
 // the xlang pass does not have yet (an operator function, an interface value, an inherited field)
 // returns true and reports nothing: those forms are not checked here.
 from "std" import String, Vec, format
-from "../lang/ast/ast" import XExpr, XSpan, XE_NAME, XE_STRING_LITERAL
+from "../lang/ast/ast" import XExpr, XSpan, XE_NAME, XE_STRING_LITERAL, XE_INDEX, XE_FIELD,
+    XE_TERNARY, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_UNARY, XU_ADDROF, XU_DEREF
 from "../sema/types" import Types, T_VOID, T_NEVER, T_BOOL, T_INT, T_FLOAT, T_POINTER, T_FN_PTR,
     T_ARRAY, T_ENUM, T_STRUCT, T_CLASS, T_INTERFACE, T_STR, T_SLICE, T_TUPLE
 from "../sema/conversion" import implicitConversion, C_OK, C_WARN, C_SIGNEDNESS, C_NEEDS_CAST
-from "./state" import Lowerer
+from "../sema/resolve" import resolve
+from "./state" import Lowerer, SE_GLOBAL
 from "./interface" import toInterface
-from "./typing" import exprType, typeNameOf, fieldPos, aggregateDecl, aggregateOwner, arrayLength
+from "./typing" import exprType, typeNameOf, fieldPos, aggregateDecl, aggregateOwner, arrayLength,
+    fieldTypeOf
 from "../sema/layout_calc" import attrHasIdent
 from "../util/source" import Span
 from "../util/diagnostics" import Diagnostic, Label, SEV_ERROR
+
+/// E0716 when the assignment target `idx` is read-only storage: a `const` (module or block level),
+/// an element or field of one, a byte or field of a `str`, or an element of a read-only slice
+/// `[]T` (the writable view is `[]mut T`). A write through a pointer is not judged. Returns false
+/// after the report.
+export fn checkWritable(l: *Lowerer, idx: i32) -> bool {
+    local e = l.s.exprAt(idx)
+    local at = (*e).span
+    if (*e).kind == XE_NAME {
+        local entry = l.lookupName(l.s.exprTextAt(idx))
+        if entry != nil && (*entry).kind == SE_GLOBAL && (*entry).readonly {
+            l.err("E0716", at, format("cannot assign to the const `{}`", l.s.exprTextAt(idx)).asStr(),
+                "a `const` is read-only; declare it with `global` to change it")
+            return false
+        }
+        return true
+    }
+    if (*e).kind != XE_INDEX && (*e).kind != XE_FIELD { return true }
+    local bt = exprType(l, (*e).lhs)
+    if bt < 0 { return true }
+    local k = l.s.types.get(bt).kind
+    if k == T_POINTER { return true }
+    if k == T_STR {
+        l.err("E0716", at, "cannot write through a `str`", "a `str` is a read-only view; copy it into a `[u8; N]` or a String")
+        return false
+    }
+    if k == T_SLICE {
+        if l.s.types.get(bt).isMutable != 0 { return true }
+        l.err("E0716", at, "cannot write through a read-only slice", "take the parameter as `[]mut T`")
+        return false
+    }
+    // An element of an array value or a field of a struct value: writable when its owner is.
+    return checkWritable(l, (*e).lhs)
+}
+
+/// E0760 when the returned expression `idx`, converted to the function's result type `want`, makes
+/// an interface value over an object of this frame: a local, a parameter, a temporary or a part of
+/// one (a struct or class value, or the address of such a place). The fat pointer would dangle. A
+/// `new` pointer, a global and a value that already is an interface are not judged. A ternary,
+/// tuple or struct literal is checked part by part (language reference, interfaces). Returns
+/// false after the report.
+export fn checkEscape(l: *Lowerer, idx: i32, want: i32) -> bool {
+    if idx < 0 || want < 0 { return true }
+    want = resolve(l.s, want)
+    if want < 0 { return true }
+    local e = l.s.exprAt(idx)
+    local wt = l.s.types.get(want)
+    if (*e).kind == XE_TERNARY {
+        local elseIdx = l.s.refAt("expr", (*e).argsFirst as i32)
+        local a = checkEscape(l, (*e).rhs, want)
+        local b = checkEscape(l, elseIdx, want)
+        return a && b
+    }
+    if (*e).kind == XE_TUPLE_LITERAL && wt.kind == T_TUPLE {
+        local ok = true
+        for i in 0..(*e).argsCount as usize {
+            if i >= wt.argsCount as usize { break }
+            local part = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
+            if !checkEscape(l, part, (wt.argsFirst + i as u32) as i32) { ok = false }
+        }
+        return ok
+    }
+    if (*e).kind == XE_STRUCT_LITERAL && (wt.kind == T_STRUCT || wt.kind == T_CLASS) {
+        local ok = true
+        for i in 0..(*e).fieldsCount as usize {
+            local f = l.s.flat.initAt(((*e).fieldsFirst + i as u32) as i32)
+            local ft = fieldTypeOf(l, want, l.s.flat.strOf((*f).name))
+            if ft >= 0 && !checkEscape(l, (*f).value, ft) { ok = false }
+        }
+        return ok
+    }
+    if wt.kind != T_INTERFACE { return true }
+    local src = resolve(l.s, exprType(l, idx))
+    if src < 0 { return true }
+    local sk = l.s.types.get(src).kind
+    local frame = false
+    if sk == T_STRUCT || sk == T_CLASS {
+        // The conversion takes the object's address: a value is on this frame unless it is a
+        // global (or part of one).
+        frame = !outsideFrame(l, idx)
+    } else if sk == T_POINTER && (*e).kind == XE_UNARY && (*e).unaryOp == XU_ADDROF {
+        frame = !outsideFrame(l, (*e).lhs)
+    }
+    if !frame { return true }
+    l.err("E0760", (*e).span,
+        format("returning `{}` as `{}` points into this function's frame", tname(l, src).asStr(), tname(l, want).asStr()).asStr(),
+        "allocate the object with `new` and return that pointer; the caller frees it with `delete`")
+    return false
+}
+
+/// True when the place `idx` is not storage of this frame: a global, memory reached through a
+/// pointer, or an element or field of either.
+fn outsideFrame(l: *Lowerer, idx: i32) -> bool {
+    local e = l.s.exprAt(idx)
+    if (*e).kind == XE_NAME {
+        local entry = l.lookupName(l.s.exprTextAt(idx))
+        return entry != nil && (*entry).kind == SE_GLOBAL
+    }
+    if (*e).kind == XE_INDEX || (*e).kind == XE_FIELD {
+        local bt = exprType(l, (*e).lhs)
+        if bt >= 0 && l.s.types.get(bt).kind == T_POINTER { return true }
+        return outsideFrame(l, (*e).lhs)
+    }
+    // A dereference reaches memory through a pointer, not this frame.
+    return (*e).kind == XE_UNARY && (*e).unaryOp == XU_DEREF
+}
 
 /// A diagnostic with two marked places, the C++ two-site form: `code` with `message`, the first
 /// place labelled `firstLabel` and the second `secondLabel`, and the fix `fix`. Labels go into the
@@ -100,14 +209,14 @@ fn degradesSlice(t: *Types, src: i32, to: i32) -> bool {
 }
 
 /// The string literal `idx` where the byte array `want` (`[u8; N]` or `[i8; N]`) is wanted: its
-/// bytes, then zeros up to N. A string longer than N is E0708.
+/// bytes, then zeros up to N. A string longer than N is E0717.
 export fn byteArrayLiteral(l: *Lowerer, idx: i32, want: i32) -> i32 {
     local text = l.s.exprTextAt(idx)
     local n = arrayLength(l, want)
     local at = (*l.s.exprAt(idx)).span
     if n < 0 || text.len as i64 > n {
         local msg = format("a string of {} bytes does not fit `{}`", text.len, tname(l, want).asStr())
-        l.err("E0708", at, msg.asStr(), "make the array longer or the string shorter")
+        l.err("E0717", at, msg.asStr(), "make the array longer or the string shorter")
         return -1
     }
     local elemName = typeNameOf(l, l.s.types.get(want).elem)
