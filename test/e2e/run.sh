@@ -151,6 +151,7 @@ programs=(
   "user_operators2|0||1|"
   "try_drops|0||1|"
   "literal_bitnot|0||1|"
+  "config_values|0||1|-D port=4433 -D tag=xl -D fast"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
