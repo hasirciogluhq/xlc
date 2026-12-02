@@ -26,8 +26,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   its own, or use the network. These belong to the `xl` tool.
 - The compiler MUST NOT know any library type of the programs it translates. A library plugs in
   only through language forms.
-- The language, the stdlib and the CLI live in https://github.com/hasirciogluhq/xlang. A stdlib
-  break caused by a compiler change is fixed there, not here.
+- The language and the CLI live in https://github.com/hasirciogluhq/xlang. The stdlib lives in
+  https://github.com/hasirciogluhq/xl-std. A stdlib break caused by a compiler change is fixed
+  there, not here.
 
 ## Code
 
@@ -68,8 +69,8 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 
 ## Issues and Git
 
-- This repository tracks only clear compiler bugs and compiler features. Everything else belongs
-  in the xlang repository.
+- This repository tracks only clear compiler bugs and compiler features. Stdlib issues belong
+  in the xl-std repository, everything else in the xlang repository.
 - Commit and push only when asked.
 - Commits and pull requests MUST NOT carry Co-Authored-By trailers or any AI attribution.
 - Published history MUST NOT be rewritten or force-pushed without an explicit request.

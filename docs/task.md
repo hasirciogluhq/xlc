@@ -40,7 +40,7 @@ State: steps 1 to 5 are done. All four selectors (arm64, x86-64, i686, arm32) re
 bodies from MIR and their HIR walks are deleted; only the data.xl files read HIR, for the
 constant initializers of globals. e2e and test/selfhost/run.sh pass. arm32 now has `try` and
 landing pads (codegen.md "try" under the arm32 selector); the stdlib unwinder needs an arm32
-branch in the xlang repository. Open: MIR optimizations.
+branch in the xl-std repository ("Next" 5). Open: MIR optimizations.
 
 ## Open bugs
 
@@ -179,7 +179,8 @@ Any time, in commits of their own.
 3. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
    `/Brepro` first.
 4. Run the `xl` tool built by xlc through its own tests (xlang repository).
-5. Stdlib unwinder (xlang repository, std/runtime/unwind.xl): it has no arm32 branch, so with
+5. Stdlib unwinder (https://github.com/hasirciogluhq/xl-std, src/runtime/unwind.xl, imported as
+   std/runtime/unwind.xl): it has no arm32 branch, so with
    the stdlib a panic on arm32 is not caught by `try` (the compiler side is done). Add the arm32
    branch of test/e2e/try_panic.xl there: `landHandler`, `jumpPad`, the fp read (`r11`) and
    `udf #1`, with 4-byte words. The i686 branch is missing there too.

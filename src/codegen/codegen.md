@@ -210,7 +210,7 @@ codegen change.
   [fp] = the caller's fp, [fp + 4] = the return address. A function with a pad gets one after its
   cold blocks: `movw/movt ip, #frame; sub sp, r11, ip`, the pad's blocks, unwind(2), `udf`. The
   unwind table holds a (function, pad) pair per function (pad 0 for none). The stdlib unwinder
-  has no arm32 branch yet (an xlang repository change; not here): test/e2e/try_panic.xl carries
+  has no arm32 branch yet (an xl-std repository change; not here): test/e2e/try_panic.xl carries
   its own, and runs on arm32 in Docker.
 - **Gaps (E0714 or wrong):** T32 (Thumb-2) encoding: only A32 is emitted; GOT accesses for
   symbols of other shared objects; a register allocator.
@@ -351,7 +351,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   pad addresses the frame through rbp only. The i686 selector writes that snapshot in 4-byte
   words, calls unwind(1) on entry, and gives every function a pad: `lea esp, [ebp - F]`, the
   defers, unwind(2), ud2. The pad table holds one (function, pad) pair per function. The
-  stdlib has no i686 branch yet (an xlang repository change; not here): test/e2e/try_panic.xl
+  stdlib has no i686 branch yet (an xl-std repository change; not here): test/e2e/try_panic.xl
   carries its own i686 unwinder.
 - **Relocations** (obj/index.xl): R_X86_PC32 (4-byte pc-relative field, value S + A - (P + 4),
   A the 4 bytes in place), R_X86_CALL32 (call/jmp rel32 to a function), R_X86_GOTPC32 (x86-64
