@@ -29,6 +29,19 @@ exe=; [ "$os" = windows ] && exe=.exe
 ok()  { echo "ok   [e2e/$1]"; pass=$((pass + 1)); }
 bad() { echo "FAIL [e2e/$1] $2"; fail=$((fail + 1)); }
 
+# True when Docker can run a container of `platform` (linux/arm64, linux/amd64, ...) here: natively or
+# through an emulator (binfmt qemu). The rows of a platform it cannot run are skipped, not failed: a
+# GitHub runner has no emulator unless the workflow installs one, and Windows runs no Linux containers.
+docker_yes=" "; docker_no=" "
+dockerRuns() {
+  case "$docker_yes" in *" $1 "*) return 0 ;; esac
+  case "$docker_no" in *" $1 "*) return 1 ;; esac
+  if docker run --rm --platform "$1" busybox true >/dev/null 2>&1; then
+    docker_yes="$docker_yes$1 "; return 0
+  fi
+  docker_no="$docker_no$1 "; echo "skip [e2e/docker] cannot run $1 containers here"; return 1
+}
+
 # --- 1. the binary --------------------------------------------------------------------------------------
 declared=$(sed -n 's/^export const XLC_VERSION: str = "\(.*\)"$/\1/p' "$here/../../src/session/session.xl")
 reported=$("$xlc" --version 2>&1)
@@ -166,6 +179,7 @@ if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && comm
       "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|" \
       "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|"; do
     IFS='|' read -r target triple platform cflags <<<"$row"
+    dockerRuns "$platform" || continue
     mkdir -p "$work/cabi-$target"
     # shellcheck disable=SC2086
     if ! clang --target="$triple" $cflags -ffreestanding -fno-stack-protector -O2 -c "$here/c_abi.c" \
@@ -206,10 +220,11 @@ for target in aarch64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown arm
     x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown x86_64-pc-windows-msvc \
     i686-unknown-linux-gnu i686-unknown i686-pc-windows-msvc; do
   if "$xlc" "$here/object.xl" --emit=obj --target "$target" -o "$work/t-$target.o" 2>"$work/t.err" && [ -s "$work/t-$target.o" ]; then
-    # A malformed object fails here: llvm-readobj (any format) must read its symbols without an error.
+    # A malformed object fails here: llvm-readobj (any format) must read its symbols without an error,
+    # and on macOS the system nm a Mach-O one (the GNU nm of Linux and Windows reads no Mach-O).
     if command -v llvm-readobj >/dev/null 2>&1 && ! llvm-readobj --symbols "$work/t-$target.o" >"$work/t.err" 2>&1; then
       bad "object-$target" "malformed object"; tail -3 "$work/t.err"
-    elif command -v nm >/dev/null 2>&1 && [[ "$target" == *-apple-darwin ]] && ! nm "$work/t-$target.o" >"$work/t.err" 2>&1; then
+    elif [ "$os" = macos ] && [[ "$target" == *-apple-darwin ]] && ! nm "$work/t-$target.o" >"$work/t.err" 2>&1; then
       bad "object-$target" "nm rejects it"; tail -3 "$work/t.err"
     else
       ok "object-$target"
@@ -337,6 +352,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
       "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|/lib64/ld-linux-x86-64.so.2|" \
       "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|/lib/ld-linux.so.2|"; do
     IFS='|' read -r target triple platform loader cflags <<<"$row"
+    dockerRuns "$platform" || continue
     so="$work/so-$target"
     mkdir -p "$so"
     if ! "$xlc" "$si_src" --emit=shared --target "$target" -o "$so/libsi.so" 2>"$work/s.err"; then
@@ -433,6 +449,7 @@ else
       x86_64-unknown-linux-gnu x86_64-unknown i686-unknown-linux-gnu i686-unknown; do
     platform=linux/arm64
     case "$target" in armv7*) platform=linux/arm/v7 ;; x86_64*) platform=linux/amd64 ;; i686*) platform=linux/386 ;; esac
+    dockerRuns "$platform" || continue
     for row in "${linux_programs[@]}"; do
       IFS='|' read -r name code want <<<"$row"
       # arm32 has no `try` (src/codegen/codegen.md): the try programs are not built for it.

@@ -5,7 +5,7 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-02
 
-- e2e on macOS arm64: 197 passed, 0 failed, none skipped (Docker, Rosetta and the cross
+- e2e on macOS arm64: 199 passed, 0 failed, none skipped (Docker, Rosetta and the cross
   targets included). The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
 - First gate, `hello.xl` with `--import std`: 15 errors. 13 are E0709 on `for x in` over a
   `Vec` (group D), 2 are E0500 on closures (group F).
@@ -20,6 +20,11 @@ functions) and the rules are in docs/plan.md.
     windows-2025 rejects it. There the parser stops at the first syntax error.
   - The x86-64 runners (macos-15-intel, ubuntu-24.04, windows-2025) have a backend for their
     host now (src/codegen/codegen.md, "x86-64 and i686").
+  - The run of 5c98902 passed on macos-15 and macos-15-intel. Fixed after it: xlc found no
+    linker on Windows (src/driver/link.xl findTool split PATH at `:` and added no `.exe`); the
+    Linux runners had no qemu for the other CPUs' containers (ci.yml, release.yml); GNU nm reads
+    no Mach-O (run.sh checks with nm on macOS only). run.sh skips a container platform that
+    Docker cannot run.
 - **Stale text.**
   - Comments that name deleted files: include/ (src/lang/preprocess/preprocess.xl,
     src/lang/macro/expand.xl, src/cli/console.xl, src/util/diagnostics.xl,
