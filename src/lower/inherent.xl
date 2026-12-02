@@ -2,86 +2,145 @@
 // module-level function `T.name` whose first parameter is the explicit `self`, so `value.name(args)`
 // on a struct is the call `T.name(&value, args)` of an ordinary function (parser `parseImpl`).
 //
-// Only a name with one declaration is lowered here; an overloaded or generic method is left to
-// the caller (-2).
+// `impl<T> Name<T> { fn name(self: *Name<T>, ...) }` is the generic function `Name.name<T>`: a call
+// on an instance (`Name<i32>`) binds `T` from the receiver and calls the instance
+// (generics.xl `inherentInstance`). `self` written alone takes the receiver by value.
+//
+// An overloaded method is left to the caller (-2).
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XE_NAME, XE_FIELD, XE_INDEX, XE_UNARY, XU_DEREF
 from "../sema/types" import T_STRUCT, T_CLASS, T_POINTER
 from "../sema/module_scope" import entityByQName
+from "../sema/sema" import Sema, EntityRef
 from "../util/source" import Span
-from "./state" import Lowerer, SE_FUNCTION
-from "./typing" import exprType, exprTypeName, typeNameOf, functionDecls, entryOwner, declParamsIn, declRetIn
+from "./state" import Lowerer, ScopeEntry, SE_FUNCTION
+from "./typing" import exprTypeName, typeNameOf, functionDecls, entryOwner, declParamsIn, declRetIn,
+    isPlace
 from "./function" import lowerExpr, hiddenLocal
 from "./call" import lowerArgs
+from "./generics" import inherentInstance
+from "./own" import moveOut, materializeTemp
 
-/// True for an expression that names storage whose address can be taken.
-fn isPlace(l: *Lowerer, idx: i32) -> bool {
-    local e = l.s.exprAt(idx)
-    if (*e).kind == XE_NAME { return true }
-    if (*e).kind == XE_FIELD || (*e).kind == XE_INDEX { return isPlace(l, (*e).lhs) }
-    return (*e).kind == XE_UNARY && (*e).unaryOp == XU_DEREF
-}
-
-/// The function `T.name` a call on a struct value names, -1 when the struct has none. `recvTy`
-/// is the receiver's type (a struct or a pointer to one).
-export fn inherentEntry(l: *Lowerer, recvTy: i32, name: str) -> i32 {
+/// The struct or class a receiver of type `recvTy` is (through one pointer), -1 for any other type.
+fn receiverBase(l: *Lowerer, recvTy: i32) -> i32 {
     if recvTy < 0 { return -1 }
     local base = recvTy
     if l.s.types.get(base).kind == T_POINTER { base = l.s.types.get(base).elem }
     if base < 0 { return -1 }
     local kind = l.s.types.get(base).kind
     if kind != T_STRUCT && kind != T_CLASS { return -1 }
-    local qname = format("{}.{}", l.s.types.pathOf(l.s.types.get(base)).asStr(), name)
-    local ref = entityByQName(l.s, qname.asStr())
-    return ref.sym < 0 ? -1 : 0
+    return base
 }
 
-/// The result type of `recv.name(...)` on a struct, -1 when it is not a struct function.
-export fn inherentRetType(l: *Lowerer, recvTy: i32, name: str) -> i32 {
-    if inherentEntry(l, recvTy, name) < 0 { return -1 }
-    local base = recvTy
-    if l.s.types.get(base).kind == T_POINTER { base = l.s.types.get(base).elem }
-    local qname = format("{}.{}", l.s.types.pathOf(l.s.types.get(base)).asStr(), name)
+/// The qualified name of the function `T.name` for the struct `base`: an instance `Name<i32>` is
+/// named by its generic, whose impl made the function (`Name.name`).
+fn inherentQName(l: *Lowerer, base: i32, name: str) -> String {
+    local path = l.s.types.pathOf(l.s.types.get(base))
+    local cut = path.asStr()
+    for i in 0..cut.len as usize {
+        if cut[i] == b'<' {
+            cut = cut[0..i]
+            break
+        }
+    }
+    return format("{}.{}", cut, name)
+}
+
+/// The scope entry of the function `T.name` a call on a struct value names, nil when the struct
+/// has none or the name has several declarations.
+fn inherentFunction(l: *Lowerer, recvTy: i32, name: str) -> *ScopeEntry {
+    local base = receiverBase(l, recvTy)
+    if base < 0 { return nil }
+    local qname = inherentQName(l, base, name)
     local ref = entityByQName(l.s, qname.asStr())
+    if ref.sym < 0 { return nil }
     local at = Span { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
     local entry = l.entryOf(ref, qname.asStr(), at)
-    if (*entry).kind != SE_FUNCTION { return -1 }
-    local decls = functionDecls(l, entry)
-    if decls.length() != 1 { return -1 }
-    return declRetIn(l, entryOwner(l, entry), *decls.get(0))
+    if (*entry).kind != SE_FUNCTION { return nil }
+    if functionDecls(l, entry).length() != 1 { return nil }
+    return entry
 }
 
-/// `recv.name(args)` on a struct: the call of `T.name` with the receiver's address first. -2 when
-/// the struct has no such function or it needs the overload or generic machinery.
+/// The function `T.name` a call on a struct value names, -1 when the struct has none.
+export fn inherentEntry(l: *Lowerer, recvTy: i32, name: str) -> i32 {
+    return inherentFunction(l, recvTy, name) == nil ? -1 : 0
+}
+
+/// The callee of `recv.name(...)`: the declaration's owner and SDecl index (-1 when there is
+/// none); for a generic impl the instance's (`generic`, named `inst` in `owner`).
+struct InherentTarget {
+    owner: *Sema
+    decl: i32
+    generic: bool
+    inst: EntityRef
+}
+
+/// Resolves the callee of call `e` on a receiver of type `recvTy`.
+fn inherentTarget(l: *Lowerer, e: *XExpr, recvTy: i32, entry: *ScopeEntry) -> InherentTarget {
+    local owner = entryOwner(l, entry)
+    local decls = functionDecls(l, entry)
+    local d = *decls.get(0)
+    local none: EntityRef
+    none.owner = nil
+    none.sym = -1
+    if (*owner.declAt(d as usize)).genericCount == 0 {
+        return InherentTarget { owner: owner, decl: d, generic: false, inst: none }
+    }
+    local inst = inherentInstance(l, e, entry, recvTy)
+    if inst.sym < 0 { return InherentTarget { owner: owner, decl: -1, generic: true, inst: none } }
+    local io = inst.owner != nil ? inst.owner : l.s
+    return InherentTarget { owner: io, decl: io.declOfItem(io.itemOf(inst.sym)), generic: true, inst: inst }
+}
+
+/// The symbol a call of `t` names: the function's qualified name, or its instance's.
+fn targetKey(t: *InherentTarget, entry: *ScopeEntry) -> String {
+    if !(*t).generic { return (*entry).qname.clone() }
+    return (*t).owner.qualify((*t).owner.text((*t).inst.name))
+}
+
+/// The result type of `recv.name(...)` (call `e`) on a struct, -1 when it is not a struct function.
+export fn inherentRetType(l: *Lowerer, e: *XExpr, recvTy: i32, name: str) -> i32 {
+    local entry = inherentFunction(l, recvTy, name)
+    if entry == nil { return -1 }
+    local t = inherentTarget(l, e, recvTy, entry)
+    if t.decl < 0 { return -1 }
+    return declRetIn(l, t.owner, t.decl)
+}
+
+/// `recv.name(args)` on a struct: the call of `T.name` (or its instance) with the receiver first,
+/// by address when `self` is a pointer and by value otherwise. -2 when the struct has no such
+/// function.
 export fn lowerInherentCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, recvTy: i32) -> i32 {
     local name = l.s.exprTextAt((*e).lhs)
-    if inherentEntry(l, recvTy, name) < 0 { return -2 }
-    local base = recvTy
-    local viaPointer = l.s.types.get(base).kind == T_POINTER
-    if viaPointer { base = l.s.types.get(base).elem }
-    local qname = format("{}.{}", l.s.types.pathOf(l.s.types.get(base)).asStr(), name)
-    local ref = entityByQName(l.s, qname.asStr())
-    local at = Span { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
-    local entry = l.entryOf(ref, qname.asStr(), at)
-    if (*entry).kind != SE_FUNCTION { return -2 }
-    local decls = functionDecls(l, entry)
-    if decls.length() != 1 { return -2 }
-    local owner = entryOwner(l, entry)
-    if (*owner.declAt(*decls.get(0) as usize)).genericCount > 0 { return -2 }
-    local params = declParamsIn(l, owner, *decls.get(0))
+    local entry = inherentFunction(l, recvTy, name)
+    if entry == nil { return -2 }
+    local t = inherentTarget(l, e, recvTy, entry)
+    if t.decl < 0 {
+        l.err("E0404", (*e).span, format("no `{}` fits this call", name).asStr(), "check the arguments")
+        return -1
+    }
+    local params = declParamsIn(l, t.owner, t.decl)
     if params.length() == 0 { return -2 }
-
-    local selfArg = lowerExpr(l, recvIdx)
-    if selfArg < 0 { return -1 }
-    if !viaPointer {
-        local baseName = typeNameOf(l, base)
-        if !isPlace(l, recvIdx) {
+    local base = receiverBase(l, recvTy)
+    local viaPointer = l.s.types.get(recvTy).kind == T_POINTER
+    local selfTy = *params.get(0)
+    local selfArg = -1
+    if l.s.types.get(selfTy).kind == T_POINTER {
+        selfArg = lowerExpr(l, recvIdx)
+        if selfArg < 0 { return -1 }
+        if !viaPointer {
+            local baseName = typeNameOf(l, base)
             // A temporary receiver is kept in a hidden local for the call.
-            local tmp = hiddenLocal(l, "recv", baseName)
-            l.emitted.push(l.b.localStmt(tmp, "", baseName, selfArg))
-            selfArg = l.b.localRef(tmp, baseName)
+            if !isPlace(l, recvIdx) { selfArg = materializeTemp(l, selfArg, base) }
+            selfArg = l.b.addrOf(selfArg, typeNameOf(l, l.s.types.makePointer(base)))
         }
-        selfArg = l.b.addrOf(selfArg, typeNameOf(l, l.s.types.makePointer(base)))
+    } else {
+        // `self` by value: the receiver (or what a pointer receiver points to) moves in.
+        local v = lowerExpr(l, recvIdx)
+        if v < 0 { return -1 }
+        if viaPointer { v = l.b.deref(v, typeNameOf(l, base)) }
+        selfArg = moveOut(l, v, selfTy, false)
+        if selfArg < 0 { return -1 }
     }
     // The first parameter is `self`; the arguments of the call convert to the rest.
     local rest = Vec<i32>()
@@ -92,5 +151,6 @@ export fn lowerInherentCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, recv
     if !lowerArgs(l, e, &rest, &tail, name) { return -1 }
     for i in 0..tail.length() { args.push(*tail.get(i)) }
     local range = l.b.args(args)
-    return l.b.call((*entry).qname.asStr(), range.0, range.1, exprTypeName(l, idx))
+    local key = targetKey(&t, entry)
+    return l.b.call(key.asStr(), range.0, range.1, exprTypeName(l, idx))
 }

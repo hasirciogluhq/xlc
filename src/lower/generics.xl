@@ -9,8 +9,9 @@
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_STRING_LITERAL, XD_CLASS
 from "../sema/sema" import Sema, EntityRef
+from "../sema/module_scope" import entityByQName
 from "../sema/subst" import TypeEnv
-from "../sema/types" import T_NAMED, T_POINTER, T_SLICE, T_ARRAY, T_TUPLE, T_CLASS
+from "../sema/types" import T_NAMED, T_POINTER, T_SLICE, T_ARRAY, T_TUPLE, T_CLASS, T_FN_PTR
 from "../sema/resolve" import resolve
 from "../sema/instances" import instantiate, instantiateMethod
 from "../sema/item" import SDecl
@@ -30,19 +31,42 @@ fn isParam(names: *Vec<String>, name: str) -> bool {
 /// instance. `base` receives the generic's local name.
 fn instanceArgsOf(l: *Lowerer, actual: i32, base: *String) -> Vec<i32> {
     local out = Vec<i32>()
-    local sym = l.s.find(l.s.types.text(actual).asStr())
-    if sym < 0 { return out }
-    local inst = l.s.itemInstanceOf(l.s.itemOf(sym))
+    // An instance of another module is named `key::Name<..>` and lives in that module, whose
+    // arena holds its arguments (adopted here).
+    local ref = entityByQName(l.s, l.s.types.text(actual).asStr())
+    if ref.sym < 0 { return out }
+    local o = ref.owner != nil ? ref.owner : l.s
+    local inst = o.itemInstanceOf(o.itemOf(ref.sym))
     if inst < 0 { return out }
-    local info = l.s.instanceInfos.get(inst as usize)
-    local text = l.s.text(*l.s.instanceNames.get(inst as usize))
+    local info = o.instanceInfos.get(inst as usize)
+    local text = o.text(*o.instanceNames.get(inst as usize))
     local cut = 0 as usize
     while cut < text.len as usize && text[cut] != b'<' { cut++ }
     (*base) = String(text[0..cut])
     for i in 0..(*info).argsCount as usize {
-        out.push(*l.s.instanceArgs.get((*info).argsFirst as usize + i))
+        local t = *o.instanceArgs.get((*info).argsFirst as usize + i)
+        out.push(o == l.s ? t : l.s.types.adopt(o.types, t))
     }
     return out
+}
+
+/// True when type `t` names one of the parameters `names` anywhere inside.
+fn mentions(l: *Lowerer, t: i32, names: *Vec<String>) -> bool {
+    if t < 0 { return false }
+    local r = l.s.types.get(t)
+    if r.kind == T_NAMED && r.pathCount == 1 && r.argsCount == 0 &&
+       isParam(names, l.s.text(*l.s.types.strs.get(r.pathFirst))) {
+        return true
+    }
+    if r.elem >= 0 && mentions(l, r.elem, names) { return true }
+    if r.ret >= 0 && mentions(l, r.ret, names) { return true }
+    for i in 0..r.argsCount as usize {
+        if mentions(l, (r.argsFirst + i as u32) as i32, names) { return true }
+    }
+    for i in 0..r.paramsCount as usize {
+        if mentions(l, (r.paramsFirst + i as u32) as i32, names) { return true }
+    }
+    return false
 }
 
 /// Binds the parameters in `names` by matching the parameter type `pat` against `actual`.
@@ -79,6 +103,18 @@ fn unify(l: *Lowerer, pat: i32, actual: i32, names: *Vec<String>, env: *TypeEnv)
         }
         return true
     }
+    if p.kind == T_FN_PTR {
+        // `fn(*T, *T) -> i32` against a function's type: parameters and result in turn.
+        if a.kind != T_FN_PTR || a.paramsCount != p.paramsCount { return false }
+        for i in 0..p.paramsCount as usize {
+            if !unify(l, (p.paramsFirst + i as u32) as i32, (a.paramsFirst + i as u32) as i32, names, env) { return false }
+        }
+        if p.ret < 0 || a.ret < 0 { return p.ret < 0 && a.ret < 0 }
+        return unify(l, p.ret, a.ret, names, env)
+    }
+    // A pattern that still names a parameter cannot be resolved here (it would report the
+    // parameter as an unknown type); only the forms above take it apart.
+    if mentions(l, pat, names) { return false }
     local concrete = resolve(l.s, pat)
     if concrete < 0 { return false }
     if l.s.types.same(concrete, actual) { return true }
@@ -155,6 +191,86 @@ export fn genericInstance(l: *Lowerer, e: *XExpr, entry: *ScopeEntry) -> EntityR
     gref.name = *owner.symNames.get(sym as usize)
     gref.foundAs = gref.name
     // The instance is made in the declaring module, whose arena the arguments must be in.
+    local ownerArgs = Vec<i32>()
+    for i in 0..targs.length() {
+        ownerArgs.push(owner == l.s ? *targs.get(i) : owner.types.adopt(l.s.types, *targs.get(i)))
+    }
+    return instantiate(owner, gref, ownerArgs, (*e).span)
+}
+
+/// The instance of the generic function `entry` that the method call `e` on a receiver of type
+/// `recvTy` names: a method of `impl<T> Name<T> { }`, parsed into the generic function
+/// `Name.method<T>` whose first parameter is the receiver (`self: *Name<T>`, or `Name<T>` by value).
+/// The receiver binds the type parameters through that first parameter, the call's arguments
+/// through the rest. An EntityRef with `sym < 0` when none fits (E0724 when a parameter stays
+/// unbound).
+export fn inherentInstance(l: *Lowerer, e: *XExpr, entry: *ScopeEntry, recvTy: i32) -> EntityRef {
+    local none: EntityRef
+    none.owner = nil
+    none.sym = -1
+    local owner = (*entry).owner != nil ? (*entry).owner : l.s
+    // The entry of a function found by its qualified name (`key::Name.get`) carries that name;
+    // the owner knows it by the part after the last `::`.
+    local full = (*entry).name.asStr()
+    local start = 0 as usize
+    for i in 0..full.len as usize {
+        if full[i] == b':' && i + 1 < full.len as usize && full[i + 1] == b':' { start = i + 2 }
+    }
+    local sym = owner.find(full[start..full.len as usize])
+    if sym < 0 { return none }
+    local item = owner.itemOf(sym)
+    local names = Vec<String>()
+    local gp = owner.genericParamsOf(item)
+    for i in 0..gp.1 as usize {
+        names.push(String(owner.text(*owner.types.strs.get(gp.0 + i as u32))))
+    }
+    if names.length() == 0 { return none }
+    local d = owner.declOf(item)
+    if (*d).paramsCount != (*e).argsCount + 1 { return none }
+    local pats = Vec<i32>()
+    for i in 0..(*d).paramsCount as usize {
+        local p = owner.paramAt((*d).paramsFirst as usize + i)
+        pats.push(owner == l.s ? (*p).ty : l.s.types.adopt(owner.types, (*p).ty))
+    }
+    local env = new TypeEnv()
+    // The receiver against `self`: a pointer parameter takes the receiver's address, a value
+    // parameter the value a pointer receiver points to.
+    local selfPat = *pats.get(0)
+    local recv = recvTy
+    local selfIsPtr = l.s.types.get(selfPat).kind == T_POINTER
+    local recvIsPtr = l.s.types.get(recv).kind == T_POINTER
+    if selfIsPtr && !recvIsPtr { selfPat = l.s.types.get(selfPat).elem }
+    if !selfIsPtr && recvIsPtr { recv = l.s.types.get(recv).elem }
+    if !unify(l, selfPat, recv, &names, env) { return none }
+    local callee = l.s.exprAt((*e).lhs)
+    local written = (*callee).genericArgsCount as usize
+    if written > names.length() { return none }
+    for i in 1..pats.length() {
+        local actual = preType(l, l.s.refAt("expr", ((*e).argsFirst + (i - 1) as u32) as i32))
+        // A method's own type parameters may be written (`.map<U>(..)`); they follow the impl's.
+        if actual < 0 { return none }
+        unify(l, *pats.get(i), actual, &names, env)
+    }
+    local own = names.length() - written
+    for i in 0..written {
+        local t = l.s.flat.ref(l.s.flat.r.typeRefs, (*callee).genericArgsFirst + i as u32)
+        env.put((*names.get(own + i)).asStr(), resolve(l.s, l.s.types.internAst(t)))
+    }
+    local targs = Vec<i32>()
+    for i in 0..names.length() {
+        local bound = env.get((*names.get(i)).asStr())
+        if bound < 0 {
+            l.err("E0724", (*e).span, format("cannot infer `{}`", (*names.get(i)).asStr()).asStr(),
+                "write the type arguments: `.name<...>(...)`")
+            return none
+        }
+        targs.push(bound)
+    }
+    local gref: EntityRef
+    gref.owner = owner
+    gref.sym = sym
+    gref.name = *owner.symNames.get(sym as usize)
+    gref.foundAs = gref.name
     local ownerArgs = Vec<i32>()
     for i in 0..targs.length() {
         ownerArgs.push(owner == l.s ? *targs.get(i) : owner.types.adopt(l.s.types, *targs.get(i)))

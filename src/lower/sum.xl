@@ -5,10 +5,11 @@
 // sema/instances.xl). Here a variant is built: `E.B` is `E { tag = 1 }`, `E.A(x)` is
 // `E { tag = 0, data = E$Data { A = E$A { _0 = x } } }`.
 //
-// Lowered: payload enums that are not generic. A generic payload enum (`Option<T>`) needs the
-// instance choice (`sumFor` in the C++ pass) and is not ported yet.
+// A generic payload enum (`Option<T>`) is the instance the expected type names (`l.sumWant`). A
+// variant's values are moved into it; a `switch` moves the payload out of an owned subject
+// (`lowerSumSwitch`).
 from "std" import String, Vec, format
-from "../hir/abi" import XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT
+from "../hir/abi" import XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_LOCAL_REF, E_FIELD, E_INDEX, E_DEREF
 from "../lang/ast/ast" import XExpr, XStmt, XE_CALL, XE_FIELD, XE_NAME
 from "./stmt" import switchChain
 from "../sema/sema" import Sema, SY_STRUCT
@@ -17,7 +18,9 @@ from "../sema/resolve" import resolve
 from "./state" import Lowerer, SE_TYPE
 from "./typing" import typeNameOf, adoptFrom, entryOwner
 from "./methods" import classLoc
-from "./function" import lowerExprAs, lowerExprWant, lowerBlockInto, hiddenLocal, addLocal, bindLocal
+from "./function" import lowerExprAs, lowerExprWant, lowerBlockInto, hiddenLocal, addLocal, bindLocal,
+    emitDefers, endsInJump
+from "./own" import needsDrop, flagOf, registerDrop, moveOut
 
 /// A payload enum: the module that owns it and its declaration.
 export struct Sum {
@@ -213,7 +216,8 @@ export fn lowerSumCall(l: *Lowerer, sum: Sum, call: *XExpr, member: str) -> i32 
     for i in 0..(*call).argsCount as usize {
         local arg = l.s.refAt("expr", ((*call).argsFirst + i as u32) as i32)
         local want = payloadType(l, sum, v, i as u32)
-        local value = lowerExprAs(l, arg, want)
+        // The payload is consumed: a droppable local is moved into the variant.
+        local value = moveOut(l, lowerExprAs(l, arg, want), want, false)
         if value < 0 { ok = false }
         values.push(value)
     }
@@ -238,17 +242,40 @@ export fn payloadRead(l: *Lowerer, sum: Sum, subject: u32, selfName: str, varian
         typeNameOf(l, payloadType(l, sum, v, index)), false, index)
 }
 
-/// `switch` on a payload enum (C++ sum/switch.cpp, without drops): a case names variants,
-/// `case E.A(x, y) { }` binds the payload, `case E.A, E.B { }` matches without binding. Without a
-/// `default` every variant must be covered (E0750).
+/// `switch` on a payload enum (C++ sum/switch.cpp): a case names variants, `case E.A(x, y) { }`
+/// binds the payload, `case E.A, E.B { }` matches without binding. Without a `default` every
+/// variant must be covered (E0750).
+///
+/// Who owns the payload: an owned value (a local with a drop flag, or a temporary, which the
+/// switch holds under a flag of its own) gives it to an arm that binds a droppable value. That
+/// arm clears the owner's flag on entry, and every payload value of the variant lands in a local
+/// with its own flag, `_` included (a by-value match). A place (field, element, pointee) only
+/// lends its payload: the bindings are bitwise views with no flag.
 export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 {
     local selfName = typeNameOf(l, selfTy)
     local ename = baseOf(sum)
     l.scopes.push()
     local value = lowerExprWant(l, (*st).expr, -1)
+    if value < 0 {
+        l.scopes.pop()
+        return -1
+    }
     local subject = hiddenLocal(l, "sw", selfName)
     local inner = Vec<i32>()
+    // The subject is a bitwise view of the value; an owner keeps its flag.
     inner.push(l.b.localStmt(subject, format("$sw{}", l.hiddenCount - 1).asStr(), selfName, value))
+    local vk = (*l.b.exprAt(value)).kind
+    local ownerFlag = -1
+    local temporary = false
+    if vk == E_LOCAL_REF {
+        ownerFlag = flagOf(l, (*l.b.exprAt(value)).localId)
+    } else if vk != E_FIELD && vk != E_INDEX && vk != E_DEREF && needsDrop(l, selfTy) {
+        // A temporary is the switch's: dropped when the switch ends or is left by a jump.
+        temporary = true
+        l.defers.push(Vec<i32>())
+        registerDrop(l, subject, selfTy, true, &inner)
+        ownerFlag = flagOf(l, subject)
+    }
     local conds = Vec<i32>()
     local bodies = Vec<Vec<i32>>()
     local defaultBody = Vec<i32>()
@@ -264,7 +291,9 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
             defaultBody = lowerBlockInto(l, (*c).body)
             continue
         }
+        // The arm's scope and defer frame: the bindings' drops run when the arm ends.
         l.scopes.push()
+        l.defers.push(Vec<i32>())
         local cond = -1
         local binds = Vec<i32>()
         for j in 0..(*c).valuesCount as usize {
@@ -325,22 +354,39 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
                     "write `case E.A(x, y) { }`; use `_` to ignore a value")
                 continue
             }
+            // An arm that binds a droppable value takes the whole payload from its owner.
+            local takes = false
+            for a in 0..(*v).payloadCount as usize {
+                local name = l.s.exprTextAt(l.s.refAt("expr", ((*value).argsFirst + a as u32) as i32))
+                if ownerFlag >= 0 && name != "_" && needsDrop(l, payloadType(l, sum, v, a as u32)) {
+                    takes = true
+                }
+            }
+            if takes {
+                binds.push(l.b.assign(l.b.localRef(ownerFlag as u32, "bool"), l.b.boolConst(false, "bool")))
+            }
             for a in 0..(*v).payloadCount as usize {
                 local nameIdx = l.s.refAt("expr", ((*value).argsFirst + a as u32) as i32)
                 local name = l.s.exprTextAt(nameIdx)
-                if name == "_" { continue }
                 local pty = payloadType(l, sum, v, a as u32)
-                local id = addLocal(l, name, typeNameOf(l, pty))
-                binds.push(l.b.localStmt(id, name, typeNameOf(l, pty),
+                local owned = takes && needsDrop(l, pty)
+                // `_` binds nothing, unless the arm took a droppable value it must still drop.
+                if name == "_" && !owned { continue }
+                local id = name == "_" ? hiddenLocal(l, "payload", typeNameOf(l, pty))
+                    : addLocal(l, name, typeNameOf(l, pty))
+                binds.push(l.b.localStmt(id, name == "_" ? "" : name, typeNameOf(l, pty),
                     payloadRead(l, sum, subject, selfName, variant, a as u32)))
-                bindLocal(l, name, id, pty)
+                if name != "_" { bindLocal(l, name, id, pty) }
+                if owned { registerDrop(l, id, pty, true, &binds) }
             }
         }
         local body = lowerBlockInto(l, (*c).body)
-        l.scopes.pop()
-        if cond < 0 { continue }
         local all = binds
         for k in 0..body.length() { all.push(*body.get(k)) }
+        if !endsInJump(l, &all) { emitDefers(l, l.defers.length() - 1, &all) }
+        l.defers.pop()
+        l.scopes.pop()
+        if cond < 0 { continue }
         conds.push(cond)
         bodies.push(all)
     }
@@ -371,5 +417,9 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
     }
     chain = switchChain(l, &conds, &bodies, &defaultBody)
     for i in 0..chain.length() { inner.push(*chain.get(i)) }
+    if temporary {
+        emitDefers(l, l.defers.length() - 1, &inner)
+        l.defers.pop()
+    }
     return l.b.blockStmt(inner)
 }

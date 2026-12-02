@@ -7,8 +7,9 @@
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XType, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL,
     XE_STRING_LITERAL, XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE,
-    XE_FIELD, XE_CAST, XE_ARRAY_LIST, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW, XE_TERNARY, XE_TRY,
-    XE_MACRO_CALL, XD_ENUM,
+    XE_FIELD, XE_CAST, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW,
+    XE_TERNARY, XE_TRY,
+    XE_MACRO_CALL, XE_CLOSURE, XD_ENUM,
     XU_NOT, XU_DEREF, XU_ADDROF, XB_EQ, XB_NE, XB_LT, XB_LE, XB_GT, XB_GE, XB_AND, XB_OR,
     XB_SHL, XB_SHR
 from "../sema/types" import Types, T_VOID, T_BOOL, T_INT, T_FLOAT, T_POINTER, T_FN_PTR, T_ARRAY,
@@ -18,7 +19,7 @@ from "../sema/sema" import Sema
 from "../sema/conversion" import commonBinaryType, C_OK
 from "../sema/module_scope" import lookupEntity
 from "../sema/item" import SDecl
-from "../sema/const_eval" import evalConst
+from "../sema/const_eval" import evalConst, arrayLengthOf
 from "../sema/const_value" import CV_INT, CV_FLOAT, CV_BOOL, CV_STRING
 from "./state" import Lowerer, ScopeEntry, SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT, SE_TYPE
 from "./overload" import ARG_EXPR, ARG_INT, ARG_FLOAT, ARG_STR, ARG_NIL, PICK_NONE, pickOverload,
@@ -29,6 +30,9 @@ from "./builtins" import isBuiltinName, builtinType
 from "./propagate" import tryType
 from "./interface" import interfaceOf, interfaceCallType
 from "./inherent" import inherentRetType
+from "./call" import isLayoutQuery, isSyscallForm, namespaceCall
+from "./closure" import closureType, closureCallee
+from "./operators" import operatorOf, hasOperators
 from "./pack" import expandSpread, isPackLen, packTarget
 from "../sema/packs" import isPackDecl
 
@@ -90,12 +94,16 @@ export fn exprType(l: *Lowerer, idx: i32) -> i32 {
     if k == XE_STRING_LITERAL { return l.s.types.makeStr() }
     if k == XE_BYTE_LITERAL { return l.s.types.makeInt(8, false) }
     if k == XE_NAME { return nameType(l, idx) }
-    if k == XE_UNARY { return unaryType(l, e) }
-    if k == XE_BINARY { return binaryType(l, e) }
+    if k == XE_UNARY { return unaryType(l, idx, e) }
+    if k == XE_BINARY { return binaryType(l, idx, e) }
     if k == XE_CALL {
         // `f(a, ..pack)` is typed as the call with the pack's elements written out; the copy is
         // read by value because the synthesized arena may move.
-        local call: XExpr = *l.s.exprAt(expandSpread(l, idx))
+        local at = expandSpread(l, idx)
+        // `ns.f(x)` through a namespace import is typed as the call of `f` it stands for.
+        local viaNamespace = namespaceCall(l, at)
+        if viaNamespace >= 0 { at = viaNamespace }
+        local call: XExpr = *l.s.exprAt(at)
         return callType(l, &call)
     }
     if k == XE_FIELD && isPackLen(l, idx) { return l.s.types.makeInt(32, true) }
@@ -112,6 +120,8 @@ export fn exprType(l: *Lowerer, idx: i32) -> i32 {
         local bt = l.s.types.get(base)
         if bt.kind == T_STR { return l.s.types.makeInt(8, false) }
         if bt.kind == T_SLICE || bt.kind == T_POINTER || bt.kind == T_ARRAY { return bt.elem }
+        // `a[i]` on a struct or class is the call of its `operator[]` (operators.xl).
+        if hasOperators(l, resolve(l.s, base)) { return operatorType(l, idx) }
         return -1
     }
     if k == XE_FIELD { return fieldType(l, idx) }
@@ -122,6 +132,7 @@ export fn exprType(l: *Lowerer, idx: i32) -> i32 {
         return inner < 0 ? -1 : l.s.types.makePointer(inner)
     }
     if k == XE_TRY { return tryType(l, e) }
+    if k == XE_CLOSURE { return closureType(l, idx) }
     if k == XE_TERNARY {
         // A literal branch has the type of the other one.
         local elseIdx = l.s.refAt("expr", (*e).argsFirst as i32)
@@ -134,8 +145,14 @@ export fn exprType(l: *Lowerer, idx: i32) -> i32 {
     }
     if k == XE_ARRAY_LIST {
         if (*e).argsCount == 0 { return -1 }
-        local elem = exprType(l, l.s.refAt("expr", (*e).argsFirst as i32))
+        local elem = exprType(l, listElement(l, e))
         return elem < 0 ? -1 : l.s.types.makeArrayN(elem, (*e).argsCount)
+    }
+    if k == XE_ARRAY_REPEAT {
+        // `[v; n]`: `n` copies of `v`; the count is a constant expression.
+        local elem = exprType(l, (*e).lhs)
+        local n = arrayLengthOf(l.s as *void, (*e).rhs)
+        return elem < 0 || n < 0 ? -1 : l.s.types.makeArrayN(elem, n as u32)
     }
     if k == XE_TUPLE_LITERAL {
         local parts = Vec<i32>()
@@ -147,6 +164,17 @@ export fn exprType(l: *Lowerer, idx: i32) -> i32 {
         return l.s.types.makeTuple(parts)
     }
     return -1
+}
+
+/// The element of the array list `e` whose type the list's elements take: the first one that is
+/// not a literal (`[MAGIC, n, 3, 0]` with `n: u32` is a `[u32; 4]`, the literals take `u32`), else
+/// the first.
+export fn listElement(l: *Lowerer, e: *XExpr) -> i32 {
+    for i in 0..(*e).argsCount as usize {
+        local item = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
+        if !isLiteralExpr(l, item) { return item }
+    }
+    return l.s.refAt("expr", (*e).argsFirst as i32)
 }
 
 /// The type of the text `exprTypeName` names: "" when the type is unknown.
@@ -196,22 +224,42 @@ export fn effectiveType(l: *Lowerer, idx: i32, want: i32) -> i32 {
 export fn pointerLiteral(l: *Lowerer, idx: i32, want: i32) -> bool {
     if want < 0 || idx < 0 || l.s.types.get(want).kind != T_POINTER { return false }
     local e = l.s.exprAt(idx)
-    if (*e).kind == XE_NAME { return l.s.exprTextAt(idx) == "nil" && l.lookupName("nil") == nil }
-    if (*e).kind == XE_STRING_LITERAL {
-        local elem = l.s.types.get(want).elem
-        return elem >= 0 && l.s.types.get(elem).kind == T_INT && l.s.types.get(elem).bits == 8
+    local elem = l.s.types.get(want).elem
+    local bytes = elem >= 0 && l.s.types.get(elem).kind == T_INT && l.s.types.get(elem).bits == 8
+    if (*e).kind == XE_NAME {
+        local name = l.s.exprTextAt(idx)
+        local entry = l.lookupName(name)
+        if entry == nil { return name == "nil" }
+        // A `define` with a string value is a string literal by another name.
+        if (*entry).kind != SE_CONSTANT || !bytes { return false }
+        local v = evalConst(l.s, idx)
+        return v >= 0 && (*l.s.consts.get(v as usize)).kind == CV_STRING
     }
+    if (*e).kind == XE_STRING_LITERAL { return bytes }
     if (*e).kind == XE_TERNARY {
         return pointerLiteral(l, (*e).rhs, want) && pointerLiteral(l, l.s.refAt("expr", (*e).argsFirst as i32), want)
     }
     return false
 }
 
-/// True when `idx` is an array list `[a, b, c]` and `want` an array type of that many elements:
-/// the list is written for that type, so its elements take the element type.
+/// True when `idx` is an array list `[a, b, c]` or `[v; n]` and `want` an array type of that many
+/// elements: the list is written for that type, so its elements take the element type.
 export fn listFits(l: *Lowerer, idx: i32, want: i32) -> bool {
-    if want < 0 || (*l.s.exprAt(idx)).kind != XE_ARRAY_LIST { return false }
+    if want < 0 { return false }
+    // A tuple literal written for a tuple type of its arity: each value takes its element type
+    // (`return (false, 0)` from a `-> (bool, usize)` function).
+    if (*l.s.exprAt(idx)).kind == XE_TUPLE_LITERAL {
+        local w = l.s.types.get(want)
+        return w.kind == T_TUPLE && w.argsCount == (*l.s.exprAt(idx)).argsCount
+    }
+    local k = (*l.s.exprAt(idx)).kind
+    if k != XE_ARRAY_LIST && k != XE_ARRAY_REPEAT { return false }
     if l.s.types.get(want).kind != T_ARRAY { return false }
+    // `[v; n]` fits an array of `n` elements.
+    if k == XE_ARRAY_REPEAT {
+        local n = arrayLengthOf(l.s as *void, (*l.s.exprAt(idx)).rhs)
+        return n >= 0 && arrayLength(l, want) == n
+    }
     return arrayLength(l, want) == (*l.s.exprAt(idx)).argsCount as i64
 }
 
@@ -272,11 +320,22 @@ fn constType(l: *Lowerer, v: i32) -> i32 {
     return l.s.types.makeStr()
 }
 
+/// The type of the user operator expression `idx`: the result type of the call it stands for,
+/// -1 when no operator fits.
+fn operatorType(l: *Lowerer, idx: i32) -> i32 {
+    local call = operatorOf(l, idx)
+    return call >= 0 ? exprType(l, call) : -1
+}
+
 /// The type of a unary operation: `!` is bool, `*p` the pointee, `&x` a pointer to `x`, the
 /// others keep the operand's type.
-fn unaryType(l: *Lowerer, e: *XExpr) -> i32 {
-    if (*e).unaryOp == XU_NOT { return l.s.types.makeBool() }
+fn unaryType(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local inner = exprType(l, (*e).lhs)
+    // `-a` on a struct or class is the call of its operator (operators.xl).
+    if (*e).unaryOp != XU_ADDROF && hasOperators(l, resolve(l.s, inner)) {
+        return operatorType(l, idx)
+    }
+    if (*e).unaryOp == XU_NOT { return l.s.types.makeBool() }
     if inner < 0 { return -1 }
     if (*e).unaryOp == XU_DEREF {
         local rec = l.s.types.get(inner)
@@ -289,7 +348,7 @@ fn unaryType(l: *Lowerer, e: *XExpr) -> i32 {
 /// The result of a binary operation. Comparisons and `&&`/`||` are bool; a shift keeps the left
 /// operand's type; arithmetic takes the common type of the two numeric operands. A literal
 /// operand takes the type of the other one, as in the C++ pass.
-fn binaryType(l: *Lowerer, e: *XExpr) -> i32 {
+fn binaryType(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local op = (*e).binaryOp
     if (op >= XB_EQ && op <= XB_GE) || op == XB_AND || op == XB_OR {
         return l.s.types.makeBool()
@@ -304,7 +363,13 @@ fn binaryType(l: *Lowerer, e: *XExpr) -> i32 {
         b = isLiteralExpr(l, (*e).rhs) ? a : exprType(l, (*e).rhs)
     }
     if a < 0 || b < 0 { return -1 }
-    if op == XB_SHL || op == XB_SHR { return exprType(l, (*e).lhs) }
+    // `a + b` with a struct or class operand is the call of its operator (operators.xl).
+    if hasOperators(l, resolve(l.s, a)) || hasOperators(l, resolve(l.s, b)) {
+        return operatorType(l, idx)
+    }
+    // A shift has the type of its left operand; a literal there took the right operand's type, as
+    // the lowering gives it (`1 << R11` with `R11: u32` is a `u32`).
+    if op == XB_SHL || op == XB_SHR { return a }
     if !isNumeric(l, a) || !isNumeric(l, b) {
         return l.s.types.same(a, b) ? a : -1
     }
@@ -424,17 +489,23 @@ fn callType(l: *Lowerer, e: *XExpr) -> i32 {
     local lhs = l.s.exprAt((*e).lhs)
     if (*lhs).kind == XE_NAME {
         local callee = l.s.exprTextAt((*e).lhs)
-        if callee == "sizeOf" || callee == "alignOf" || callee == "offsetOf" {
+        if isLayoutQuery(l, callee) {
             return l.s.types.makeInt(0, false) // usize: the C++ pass folds them to a usize constant
         }
-        if callee == "syscall" { return l.s.types.makeInt(64, true) }
+        if isSyscallForm(l, callee) { return l.s.types.makeInt(64, true) }
         if isBuiltinName(callee) { return builtinType(l, e, callee) }
         local entry = l.lookupName(callee)
         if entry != nil && (*entry).kind == SE_TYPE { return constructType(l, e, entry) }
         if entry != nil && (*entry).kind != SE_FUNCTION {
-            // A call through a function value (`f(x)` with `f: fn(A) -> R`, or `F` bound to it).
+            // A call through a function value (`f(x)` with `f: fn(A) -> R`, or `F` bound to it),
+            // or of a closure value (its `__closureN$call`).
             local ft = resolve(l.s, exprType(l, (*e).lhs))
             if ft >= 0 && l.s.types.get(ft).kind == T_FN_PTR { return l.s.types.get(ft).ret }
+            local cc = closureCallee(l, ft)
+            if cc.sym >= 0 {
+                local co = cc.owner != nil ? cc.owner : l.s
+                return declRetIn(l, co, co.declOfItem(co.itemOf(cc.sym)))
+            }
             return -1
         }
         if entry == nil { return -1 }
@@ -460,7 +531,15 @@ fn callType(l: *Lowerer, e: *XExpr) -> i32 {
             return interfaceCallType(l, interfaceOf(l, recvTy), l.s.exprTextAt((*e).lhs))
         }
         local m = findMethod(l.s, resolveBase(l, recvTy), l.s.exprTextAt((*e).lhs))
-        if !(*m).found { return inherentRetType(l, recvTy, l.s.exprTextAt((*e).lhs)) }
+        if !(*m).found {
+            local inherent = inherentRetType(l, e, recvTy, l.s.exprTextAt((*e).lhs))
+            if inherent >= 0 { return inherent }
+            // A call through a function-pointer field (`self.hook(x)`) returns what the field's
+            // `fn(...)` type returns.
+            local ft = resolve(l.s, exprType(l, (*e).lhs))
+            if ft >= 0 && l.s.types.get(ft).kind == T_FN_PTR { return l.s.types.get(ft).ret }
+            return -1
+        }
         local decls = methodsNamed((*m).owner, (*m).cdecl, l.s.exprTextAt((*e).lhs))
         local mo = (*m).owner
         if decls.length() == 1 && (*mo.declAt(*decls.get(0) as usize)).genericCount > 0 {
@@ -515,12 +594,21 @@ fn plainEnumNamed(l: *Lowerer, idx: i32) -> i32 {
     return resolve(l.s, l.s.types.makeNamed(segs))
 }
 
-/// True for an expression that names a place: a variable, a dereference, or a field or element of
-/// one. A slice of a place is writable when its element type allows it.
-fn isPlace(l: *Lowerer, idx: i32) -> bool {
+/// True for an expression that names a place, storage whose address can be taken: a variable, a
+/// dereference, a field or element of a place, and a field or element reached through a pointer
+/// or a slice (`v.get(i).f`, `s[i]`), which is in memory whatever the base expression is. A value
+/// such as a call result is not one: a receiver or `&` of it goes through a hidden local.
+export fn isPlace(l: *Lowerer, idx: i32) -> bool {
     local e = l.s.exprAt(idx)
     if (*e).kind == XE_NAME || (*e).kind == XE_UNARY && (*e).unaryOp == XU_DEREF { return true }
-    if (*e).kind == XE_FIELD || (*e).kind == XE_INDEX { return isPlace(l, (*e).lhs) }
+    if (*e).kind == XE_FIELD || (*e).kind == XE_INDEX {
+        local bt = resolve(l.s, exprType(l, (*e).lhs))
+        if bt >= 0 {
+            local k = l.s.types.get(bt).kind
+            if k == T_POINTER || (*e).kind == XE_INDEX && k == T_SLICE { return true }
+        }
+        return isPlace(l, (*e).lhs)
+    }
     return false
 }
 
@@ -619,7 +707,8 @@ export fn fieldTypeOf(l: *Lowerer, ty: i32, name: str) -> i32 {
 /// is not a constant or no source expression spells it (a literal's type), or it is negative.
 export fn arrayLength(l: *Lowerer, t: i32) -> i64 {
     local len = l.s.types.get(t).length
-    if len < 0 { return -1 }
+    // A length no expression spells (a literal's type, or one adopted from another module).
+    if len < 0 { return l.s.types.get(t).kind == T_ARRAY ? l.s.types.get(t).bits as i64 : -1 }
     local v = evalConst(l.s, len)
     if v < 0 { return -1 }
     local cv = l.s.consts.get(v as usize)

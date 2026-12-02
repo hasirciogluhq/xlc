@@ -1,0 +1,273 @@
+// User-defined operators of the lowering pass. An operator is a function named
+// `operator<symbol>`: the parser makes it out of `fn ==(...)`, `fn +(...)`, `fn [](...)`, at
+// module level, in a class body or in an `impl T { }` block, so it overloads, is generic and is
+// lowered like any function. An expression with a struct or class operand calls it:
+//
+//   a + b ... a >> b   operator+(a, b)       `&a` when the operator takes its first operand only
+//                                            by pointer
+//   a == b, a < b      operator==(&a, &b)    a comparison borrows both operands; `!=` is
+//                                            `!(a == b)`, `>` `<=` `>=` follow from `<`
+//   -a  !a  ~a         operator-(a)
+//   *a                 *operator*(a)         the operator returns a pointer; `*a` is its place
+//   a[i]               operator[](a, i)
+//
+// A struct or class with a method of that name is called as `a.operator+(b)` (`self` is `a`).
+// Otherwise the function is looked up in the module that declares the operand's type (an
+// operator next to its type needs no import), then in the scope of the expression.
+//
+// The expression is rewritten into a synthesized call, so it is typed, overloaded, instantiated
+// and lowered like a written one: the callee of a function operator is a name only this pass
+// binds, the function's qualified name, kept as an extra scope entry.
+//
+// Not lowered here yet: `a[i] = v` (`operator[]=`), `a += b` (`operator+=`), `a++`
+// (`operator++`) and `a(x)` (`operator()`).
+from "std" import Vec, format
+from "../lang/ast/ast" import XExpr, XE_NAME, XE_CALL, XE_FIELD, XE_UNARY, XE_BINARY, XE_INDEX,
+    XU_NOT, XU_DEREF, XU_ADDROF, XB_EQ, XB_NE, XB_LE, XB_GT, XB_GE, XB_AND, XB_OR
+from "../sema/types" import T_STRUCT, T_CLASS, T_POINTER
+from "../sema/resolve" import resolve
+from "../sema/module_scope" import lookupEntity
+from "../util/source" import Span
+from "./state" import Lowerer, ScopeEntry, SE_FUNCTION
+from "./typing" import exprType, functionDecls, entryOwner, declParamsIn
+from "./queries" import binaryOpName, unaryOpName
+from "./methods" import classLoc, findMethod
+from "./sum" import sumOfType
+from "./closure" import closureCallee
+
+/// No operator applies: the operands are not structs or classes, the builtin form is lowered.
+export const OP_BUILTIN: i32 = -1
+/// A struct or class operand without an operator that fits (E0709 when lowered).
+export const OP_MISSING: i32 = -2
+
+/// The synthesized call that the operator expression `idx` (a binary, unary or index
+/// expression) stands for, OP_BUILTIN or OP_MISSING.
+export fn operatorOf(l: *Lowerer, idx: i32) -> i32 {
+    local e: XExpr = *l.s.exprAt(idx)
+    if e.kind == XE_BINARY { return binaryOperatorOf(l, idx, e.binaryOp, e.lhs, e.rhs) }
+    if e.kind == XE_UNARY {
+        if e.unaryOp == XU_ADDROF { return OP_BUILTIN }
+        local t = operandType(l, e.lhs)
+        if !hasOperators(l, t) { return OP_BUILTIN }
+        local name = format("operator{}", unaryOpName(e.unaryOp))
+        local call = operatorCall(l, idx, name.asStr(), e.lhs, t, -1, t)
+        if call < 0 { return OP_MISSING }
+        // `*a` is the place the returned pointer addresses.
+        return e.unaryOp == XU_DEREF ? unaryOf(l, idx, XU_DEREF, call) : call
+    }
+    if e.kind == XE_INDEX {
+        local t = operandType(l, e.lhs)
+        if !hasOperators(l, t) { return OP_BUILTIN }
+        local call = operatorCall(l, idx, "operator[]", e.lhs, t, e.rhs, t)
+        return call < 0 ? OP_MISSING : call
+    }
+    return OP_BUILTIN
+}
+
+/// True when `t` is a struct or class value that operators are looked up for (a payload enum and
+/// a closure's struct are not).
+export fn hasOperators(l: *Lowerer, t: i32) -> bool {
+    if t < 0 { return false }
+    local k = l.s.types.get(t).kind
+    if k != T_STRUCT && k != T_CLASS { return false }
+    if sumOfType(l, t).decl != nil { return false }
+    return closureCallee(l, t).sym < 0
+}
+
+/// `lhs op rhs` (the expressions `lhs` and `rhs`; `like` gives the span): the synthesized call,
+/// OP_BUILTIN or OP_MISSING. A compound assignment `a += b` asks for `a + b`.
+export fn binaryOperatorOf(l: *Lowerer, like: i32, op: i32, lhs: i32, rhs: i32) -> i32 {
+    if op == XB_AND || op == XB_OR { return OP_BUILTIN }
+    local lt = operandType(l, lhs)
+    local rt = operandType(l, rhs)
+    if !hasOperators(l, lt) && !hasOperators(l, rt) { return OP_BUILTIN }
+    local name = format("operator{}", binaryOpName(op))
+    local call = -1
+    // The operator is looked up for the struct or class operand, the left one first.
+    local t = hasOperators(l, lt) ? lt : rt
+    if op < XB_EQ || op > XB_GE {
+        call = operatorCall(l, like, name.asStr(), lhs, lt, rhs, t)
+        return call < 0 ? OP_MISSING : call
+    }
+    // A comparison the type does not write follows from `==` and `<`.
+    if has(l, t, name.asStr()) {
+        call = compareCall(l, like, name.asStr(), lhs, rhs, t)
+    } else if op == XB_NE && has(l, t, "operator==") {
+        call = notOf(l, like, compareCall(l, like, "operator==", lhs, rhs, t))
+    } else if has(l, t, "operator<") {
+        if op == XB_GT { call = compareCall(l, like, "operator<", rhs, lhs, t) }
+        if op == XB_LE { call = notOf(l, like, compareCall(l, like, "operator<", rhs, lhs, t)) }
+        if op == XB_GE { call = notOf(l, like, compareCall(l, like, "operator<", lhs, rhs, t)) }
+    }
+    return call < 0 ? OP_MISSING : call
+}
+
+/// `a op b` for a comparison: `a.op(&b)` for a method, else `op(&a, &b)`.
+fn compareCall(l: *Lowerer, like: i32, name: str, a: i32, b: i32, t: i32) -> i32 {
+    local args = Vec<i32>()
+    if (*findMethod(l.s, t, name)).found {
+        args.push(unaryOf(l, like, XU_ADDROF, b))
+        return methodCall(l, like, a, name, &args)
+    }
+    local entry = operatorFunction(l, name, t, 2)
+    if entry == nil { return -1 }
+    args.push(unaryOf(l, like, XU_ADDROF, a))
+    args.push(unaryOf(l, like, XU_ADDROF, b))
+    return functionCall(l, like, entry, &args)
+}
+
+/// `operand op [second]`, `operand` of type `ot`: `operand.op(second)` when `ot` is a struct or
+/// class with that method, else `op(operand, second)` found for the struct or class `t`; -1 when
+/// none fits. `second` is -1 for a unary operator.
+fn operatorCall(l: *Lowerer, like: i32, name: str, operand: i32, ot: i32, second: i32, t: i32) -> i32 {
+    local args = Vec<i32>()
+    local aggregate = hasOperators(l, ot)
+    if aggregate && (*findMethod(l.s, ot, name)).found {
+        if second >= 0 { args.push(second) }
+        return methodCall(l, like, operand, name, &args)
+    }
+    local arity: u32 = second >= 0 ? 2 : 1
+    local entry = operatorFunction(l, name, t, arity)
+    if entry == nil { return -1 }
+    local byAddress = aggregate && byPointer(l, entry, arity)
+    args.push(byAddress ? unaryOf(l, like, XU_ADDROF, operand) : operand)
+    if second >= 0 { args.push(second) }
+    return functionCall(l, like, entry, &args)
+}
+
+/// True when struct or class `t` has the operator `name` taking two operands.
+fn has(l: *Lowerer, t: i32, name: str) -> bool {
+    return (*findMethod(l.s, t, name)).found || operatorFunction(l, name, t, 2) != nil
+}
+
+/// True when the declarations of `entry` that take `arity` operands take the first one only by
+/// pointer (`fn [](g: *Grid, i: usize)`): the operand is passed by address.
+fn byPointer(l: *Lowerer, entry: *ScopeEntry, arity: u32) -> bool {
+    local owner = entryOwner(l, entry)
+    local decls = functionDecls(l, entry)
+    local value = false
+    local pointer = false
+    for i in 0..decls.length() {
+        local d = owner.declAt(*decls.get(i) as usize)
+        if (*d).paramsCount != arity { continue }
+        // The written type: a generic declaration's parameter is not resolved without its args.
+        local p = owner.paramAt((*d).paramsFirst as usize)
+        if (*p).ty >= 0 && owner.types.get((*p).ty).kind == T_POINTER {
+            pointer = true
+        } else {
+            value = true
+        }
+    }
+    return pointer && !value
+}
+
+/// The operator function `name` taking `arity` operands for struct or class `t`: the one of the
+/// module that declares `t`, else the one in scope, nil when neither has a declaration with a
+/// parameter of type `t` (or `*t`).
+fn operatorFunction(l: *Lowerer, name: str, t: i32, arity: u32) -> *ScopeEntry {
+    local at = classLoc(l.s, t)
+    if at.decl >= 0 {
+        local ref = lookupEntity(at.owner, name)
+        if ref.sym >= 0 {
+            if ref.owner == nil { ref.owner = at.owner }
+            local nowhere = Span { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
+            local entry = l.entryOf(ref, name, nowhere)
+            if fits(l, entry, t, arity) { return entry }
+        }
+    }
+    local here = l.lookupName(name)
+    if here != nil && fits(l, here, t, arity) { return here }
+    return nil
+}
+
+/// True when a declaration of function `entry` takes `arity` parameters, one of them `t` or `*t`
+/// (any parameters for a generic declaration).
+fn fits(l: *Lowerer, entry: *ScopeEntry, t: i32, arity: u32) -> bool {
+    if (*entry).kind != SE_FUNCTION { return false }
+    local owner = entryOwner(l, entry)
+    local decls = functionDecls(l, entry)
+    local ptr = l.s.types.makePointer(t)
+    for i in 0..decls.length() {
+        local d = *decls.get(i)
+        local decl = owner.declAt(d as usize)
+        if (*decl).paramsCount != arity { continue }
+        if (*decl).genericCount > 0 { return true }
+        local params = declParamsIn(l, owner, d)
+        for j in 0..params.length() {
+            local p = resolve(l.s, *params.get(j))
+            if l.s.types.same(p, t) || l.s.types.same(p, ptr) { return true }
+        }
+    }
+    return false
+}
+
+/// The type of an operand as written.
+fn operandType(l: *Lowerer, idx: i32) -> i32 {
+    return resolve(l.s, exprType(l, idx))
+}
+
+/// The call of function `entry` with the argument expressions `args`.
+fn functionCall(l: *Lowerer, like: i32, entry: *ScopeEntry, args: *Vec<i32>) -> i32 {
+    local key = (*entry).qname.clone()
+    if l.lookupName(key.asStr()) == nil { l.extraEntry(key.asStr(), entry) }
+    return callNode(l, like, node(l, like, XE_NAME, key.asStr(), -1), args)
+}
+
+/// The call `recv.name(args)`.
+fn methodCall(l: *Lowerer, like: i32, recv: i32, name: str, args: *Vec<i32>) -> i32 {
+    return callNode(l, like, node(l, like, XE_FIELD, name, recv), args)
+}
+
+fn callNode(l: *Lowerer, like: i32, callee: i32, args: *Vec<i32>) -> i32 {
+    local n: XExpr = blank(l, like)
+    n.kind = XE_CALL
+    n.lhs = callee
+    n.hasCallArgs = 1
+    n.argsFirst = l.s.synthExprRefs(args)
+    n.argsCount = (*args).length() as u32
+    return l.s.synthExpr(n)
+}
+
+fn notOf(l: *Lowerer, like: i32, inner: i32) -> i32 {
+    return inner < 0 ? -1 : unaryOf(l, like, XU_NOT, inner)
+}
+
+fn unaryOf(l: *Lowerer, like: i32, op: i32, operand: i32) -> i32 {
+    local n: XExpr = blank(l, like)
+    n.kind = XE_UNARY
+    n.unaryOp = op
+    n.lhs = operand
+    return l.s.synthExpr(n)
+}
+
+fn node(l: *Lowerer, like: i32, kind: i32, text: str, lhs: i32) -> i32 {
+    local n: XExpr = blank(l, like)
+    n.kind = kind
+    n.text = l.s.str(text)
+    n.lhs = lhs
+    return l.s.synthExpr(n)
+}
+
+/// A record with the span of `like` and every other field empty.
+fn blank(l: *Lowerer, like: i32) -> XExpr {
+    local n: XExpr = *l.s.exprAt(like)
+    n.intValue = 0
+    n.floatValue = 0.0
+    n.boolValue = 0
+    n.unaryOp = 0
+    n.binaryOp = 0
+    n.lhs = -1
+    n.rhs = -1
+    n.argsFirst = 0
+    n.argsCount = 0
+    n.fieldsFirst = 0
+    n.fieldsCount = 0
+    n.typeIdx = -1
+    n.hasCallArgs = 0
+    n.genericArgsFirst = 0
+    n.genericArgsCount = 0
+    n.macroArgsFirst = 0
+    n.macroArgsCount = 0
+    n.closure = -1
+    return n
+}

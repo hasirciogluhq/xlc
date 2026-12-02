@@ -1,0 +1,623 @@
+// Closures of the lowering pass: `|a: i32, b| -> i32 { return a + b }`, `|x| x * 2`,
+// `move |x| x + n` (README "Closures").
+//
+// A closure becomes a function of the module:
+//
+// - A closure that uses no variable of the enclosing function is the function `__closureN`
+//   taking the closure's parameters; its value is a `fn(A, B) -> R` pointer.
+// - A closure that uses variables of the enclosing function also gets the struct `__closureN`,
+//   one field per captured variable, and its function `__closureN$call` takes a pointer to that
+//   struct first (`__envN`). The value is the struct, built where the closure is written. A call
+//   `f(x)` of such a value calls `__closureN$call(&f, x)` (call.xl), and a generic parameter
+//   `F` bound to the struct calls it the same way.
+//
+// A captured variable is borrowed: the field holds its address, so the closure sees later writes
+// and its assignments change the variable. `move` copies the value into the field instead. In the
+// closure's function a captured name is bound to a local that holds the variable's address
+// (`name$cap`, a `viaPointer` scope entry), so every use reads through it.
+//
+// Parameter and return types are written, or come from the `fn(...)` type the closure is used
+// for, or (the return type only) from the first `return` of the body. The function is lowered at
+// once, in the middle of the enclosing body, so the next expression knows its type; the
+// enclosing function's state is set aside for it (`Frame`). A closure is made once per function
+// that contains it, at its first typing or lowering, and remembered under `function#expr`.
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XSpan, XExpr, XStmt, XClosure, XParam, XE_NAME, XE_FIELD, XE_CLOSURE,
+    XS_LOCAL, XS_CONST, XS_FOR_RANGE, XS_FOR_EACH, XS_FOR_PACK, XS_TRY, XS_EXPR,
+    XD_FN, XD_STRUCT
+from "../sema/sema" import Sema, EntityRef
+from "../sema/item" import SDecl, SParam, SField
+from "../sema/types" import T_FN_PTR, T_VOID, T_POINTER, T_STRUCT
+from "../sema/resolve" import resolve
+from "../sema/instances" import internInstance
+from "../sema/module_scope" import entityByQName
+from "../hir/abi" import S_RETURN, S_BREAK, S_CONTINUE
+from "./state" import Lowerer, ScopeEntry, ScopeStack, XlcHirLocalRec, Closure, SE_LOCAL
+from "./function" import beginFunction, endFunction, addLocal, lowerBlockInto, lowerExprAs, hiddenLocal,
+    emitDefers
+from "./typing" import typeNameOf, effectiveType
+from "./own" import needsDrop, registerDrop, moveOut
+from "./flow" import checkReachesEnd
+
+/// The type of the closure expression `idx`, made on first use; -1 when it cannot be made
+/// without a context type (an untyped parameter: the lowering reports that with its context).
+export fn closureType(l: *Lowerer, idx: i32) -> i32 {
+    local c = closureOf(l, idx, -1, false)
+    return c == nil ? -1 : c.ty
+}
+
+/// The value of the closure expression `idx` where `want` is expected: the function's address,
+/// or the struct of the captured variables.
+export fn lowerClosure(l: *Lowerer, idx: i32, want: i32) -> i32 {
+    local c = closureOf(l, idx, want, true)
+    if c == nil { return -1 }
+    local tyName = typeNameOf(l, c.ty)
+    if c.captures.length() == 0 { return l.b.funcRef(c.fnKey.asStr(), tyName) }
+    local values = Vec<i32>()
+    for i in 0..c.captures.length() {
+        local name = (*c.captures.get(i)).asStr()
+        local entry = l.lookupName(name)
+        local t = (*entry).ty
+        local ptr = l.s.types.makePointer(t)
+        local ptrName = typeNameOf(l, ptr)
+        // The variable's address: a capture of an enclosing closure already holds it.
+        local address = (*entry).viaPointer ? l.b.localRef((*entry).localId, ptrName)
+            : l.b.addrOf(l.b.localRef((*entry).localId, typeNameOf(l, t)), ptrName)
+        values.push(c.isMove ? l.b.deref(address, typeNameOf(l, t)) : address)
+    }
+    local first = l.b.fieldInits.length() as u32
+    local lit = l.b.structLit(values, tyName)
+    for i in 0..c.captures.length() {
+        l.b.fieldName(first + i as u32, (*c.captures.get(i)).asStr(), i as u32)
+    }
+    return lit
+}
+
+/// The function a closure value of type `t` calls (`__closureN$call`), or an EntityRef with
+/// `sym < 0` when `t` is not a closure struct. The struct may come from another module (a
+/// generic instance called with a closure of its caller).
+export fn closureCallee(l: *Lowerer, t: i32) -> EntityRef {
+    local none: EntityRef
+    none.owner = nil
+    none.sym = -1
+    if t < 0 || l.s.types.get(t).kind != T_STRUCT { return none }
+    local q = l.s.types.text(t)
+    local name = q.asStr()
+    local start: usize = 0
+    for i in 0..name.len as usize {
+        if name[i] == b':' && i + 1 < name.len as usize && name[i + 1] == b':' { start = i + 2 }
+    }
+    local local_ = name[start..name.len as usize]
+    if local_.len < 9 || local_[0..9] != "__closure" { return none }
+    local key = format("{}$call", name)
+    local r = entityByQName(l.s, key.asStr())
+    // A closure of the root module is spelled without a module key everywhere.
+    if r.sym < 0 && start == 0 && l.s.peers != nil {
+        local root = l.s.peers.byKey("")
+        if root != nil && root != l.s {
+            local sym = root.find(key.asStr())
+            if sym >= 0 {
+                r.owner = root
+                r.sym = sym
+                r.name = *root.symNames.get(sym as usize)
+                r.foundAs = r.name
+            }
+        }
+    }
+    return r
+}
+
+/// The closure of expression `idx` in the current function: the one made before, or a new one.
+/// `report` is false for a typing query, which makes nothing that needs a context type.
+fn closureOf(l: *Lowerer, idx: i32, want: i32, report: bool) -> *Closure {
+    local key = format("{}#{}", l.fnName.asStr(), idx)
+    for i in 0..l.closureKeys.length() {
+        if (*l.closureKeys.get(i)).asStr() == key.asStr() { return *l.closures.get(i) }
+    }
+    local made = makeClosure(l, idx, want, report)
+    if made == nil { return nil }
+    l.closureKeys.push(key)
+    l.closures.push(made)
+    return made
+}
+
+/// The function state of the enclosing function, set aside while a closure is lowered.
+class Frame {
+    fnRetTy: i32
+    fnDecl: *SDecl
+    sumWant: i32
+    fnName: String
+    fnSymbol: String
+    fnRet: String
+    fnLocals: Vec<*XlcHirLocalRec>
+    fnParamCount: u32
+    fnBody: Vec<i32>
+    fnUnwind: Vec<i32>
+    dropFlags: Vec<i32>
+    prelude: Vec<i32>
+    currentClass: String
+    selfLocal: u32
+    hasSelf: bool
+    loops: Vec<String>
+    emitted: Vec<i32>
+    loopMarks: Vec<i32>
+    defers: Vec<Vec<i32>>
+    fnFlags: Vec<u32>
+    unsafeDepth: i32
+    packName: String
+    packLocals: Vec<u32>
+    packTypes: Vec<i32>
+    spreadFrom: Vec<i32>
+    spreadTo: Vec<i32>
+    scopes: *ScopeStack
+    inferRet: bool
+
+    fn init(self) {
+        self.fnName = String("")
+        self.fnSymbol = String("")
+        self.fnRet = String("")
+        self.fnLocals = Vec<*XlcHirLocalRec>()
+        self.fnBody = Vec<i32>()
+        self.fnUnwind = Vec<i32>()
+        self.dropFlags = Vec<i32>()
+        self.prelude = Vec<i32>()
+        self.currentClass = String("")
+        self.loops = Vec<String>()
+        self.emitted = Vec<i32>()
+        self.loopMarks = Vec<i32>()
+        self.defers = Vec<Vec<i32>>()
+        self.fnFlags = Vec<u32>()
+        self.packName = String("")
+        self.packLocals = Vec<u32>()
+        self.packTypes = Vec<i32>()
+        self.spreadFrom = Vec<i32>()
+        self.spreadTo = Vec<i32>()
+    }
+}
+
+fn saveFrame(l: *Lowerer, f: *Frame) {
+    f.fnRetTy = l.fnRetTy
+    f.fnDecl = l.fnDecl
+    f.sumWant = l.sumWant
+    f.fnName = l.fnName.clone()
+    f.fnSymbol = l.fnSymbol.clone()
+    f.fnRet = l.fnRet.clone()
+    f.fnLocals = l.fnLocals.clone()
+    f.fnParamCount = l.fnParamCount
+    f.fnBody = l.fnBody.clone()
+    f.fnUnwind = l.fnUnwind.clone()
+    f.dropFlags = l.dropFlags.clone()
+    f.prelude = l.prelude.clone()
+    f.currentClass = l.currentClass.clone()
+    f.selfLocal = l.selfLocal
+    f.hasSelf = l.hasSelf
+    f.loops = l.loops.clone()
+    f.emitted = l.emitted.clone()
+    f.loopMarks = l.loopMarks.clone()
+    f.defers = l.defers.clone()
+    f.fnFlags = l.fnFlags.clone()
+    f.unsafeDepth = l.unsafeDepth
+    f.packName = l.packName.clone()
+    f.packLocals = l.packLocals.clone()
+    f.packTypes = l.packTypes.clone()
+    f.spreadFrom = l.spreadFrom.clone()
+    f.spreadTo = l.spreadTo.clone()
+    f.scopes = l.scopes
+    f.inferRet = l.inferRet
+}
+
+fn restoreFrame(l: *Lowerer, f: *Frame) {
+    l.fnRetTy = f.fnRetTy
+    l.fnDecl = f.fnDecl
+    l.sumWant = f.sumWant
+    l.fnName = f.fnName.clone()
+    l.fnSymbol = f.fnSymbol.clone()
+    l.fnRet = f.fnRet.clone()
+    l.fnLocals = f.fnLocals.clone()
+    l.fnParamCount = f.fnParamCount
+    l.fnBody = f.fnBody.clone()
+    l.fnUnwind = f.fnUnwind.clone()
+    l.dropFlags = f.dropFlags.clone()
+    l.prelude = f.prelude.clone()
+    l.currentClass = f.currentClass.clone()
+    l.selfLocal = f.selfLocal
+    l.hasSelf = f.hasSelf
+    l.loops = f.loops.clone()
+    l.emitted = f.emitted.clone()
+    l.loopMarks = f.loopMarks.clone()
+    l.defers = f.defers.clone()
+    l.fnFlags = f.fnFlags.clone()
+    l.unsafeDepth = f.unsafeDepth
+    l.packName = f.packName.clone()
+    l.packLocals = f.packLocals.clone()
+    l.packTypes = f.packTypes.clone()
+    l.spreadFrom = f.spreadFrom.clone()
+    l.spreadTo = f.spreadTo.clone()
+    l.scopes = f.scopes
+    l.inferRet = f.inferRet
+}
+
+/// Makes the closure of expression `idx`: its types, its captures, its struct and its function.
+fn makeClosure(l: *Lowerer, idx: i32, want: i32, report: bool) -> *Closure {
+    local e: XExpr = *l.s.exprAt(idx)
+    local c: XClosure = *l.s.flat.closureAt(e.closure)
+    local fnCtx = want >= 0 && l.s.types.get(want).kind == T_FN_PTR
+    local w = fnCtx ? l.s.types.get(want) : l.s.types.get(l.s.types.makeVoid())
+    if fnCtx && w.paramsCount != c.paramsCount {
+        if report {
+            l.err("E0771", e.span,
+                format("the closure takes {} parameter(s), but `{}` takes {}", c.paramsCount,
+                    l.s.types.text(want).asStr(), w.paramsCount).asStr(),
+                "write as many parameters as the function type has")
+        }
+        return nil
+    }
+
+    // The parameter and return types.
+    local names = Vec<String>()
+    local types = Vec<i32>()
+    for i in 0..c.paramsCount as usize {
+        local p: XParam = *l.s.flat.paramAt((c.paramsFirst + i as u32) as i32)
+        names.push(String(l.s.flat.strOf(p.name)))
+        if p.hasType != 0 {
+            types.push(resolve(l.s, l.s.types.internAst(p.typeIdx)))
+        } else if fnCtx {
+            types.push((w.paramsFirst + i as u32) as i32)
+        } else {
+            if report {
+                local pn = l.s.flat.strOf(p.name)
+                l.err("E0770", p.span, format("the type of closure parameter `{}` is not known", pn).asStr(),
+                    format("write `|{}: T|`, or use the closure where a `fn(...)` type is expected", pn).asStr())
+            }
+            return nil
+        }
+    }
+    local infer = c.hasRet == 0 && !fnCtx
+    local ret = l.s.types.makeVoid()
+    if c.hasRet != 0 {
+        ret = resolve(l.s, l.s.types.internAst(c.ret))
+    } else if fnCtx && w.ret >= 0 {
+        ret = w.ret
+    }
+
+    // The variables of the enclosing function the body uses.
+    local captures = capturesOf(l, &c)
+    if captures.length() > 0 && fnCtx {
+        l.err("E0773", e.span,
+            format("the closure uses `{}`, but a `fn(...)` pointer has no place to keep it",
+                (*captures.get(0)).asStr()).asStr(),
+            "take the closure as a generic parameter (`fn apply<F>(f: F)`) or pass the variable as an argument")
+        return nil
+    }
+    local capTypes = Vec<i32>()
+    for i in 0..captures.length() {
+        local t = (*l.lookupName((*captures.get(i)).asStr())).ty
+        if c.isMove != 0 && needsDrop(l, t) {
+            l.err("E0774", e.span,
+                format("`move` cannot copy `{}`: `{}` needs drop", (*captures.get(i)).asStr(),
+                    l.s.types.text(t).asStr()).asStr(),
+                "a struct of captures is plain data; borrow it (drop `move`) instead")
+            return nil
+        }
+        capTypes.push(t)
+    }
+
+    local n = l.closureCount
+    l.closureCount = l.closureCount + 1
+    local base = format("__closure{}", n)
+    local envTy = -1
+    if captures.length() > 0 { envTy = envStruct(l, base.asStr(), &captures, &capTypes, c.isMove != 0, e.span) }
+
+    // The function, lowered here with the enclosing function set aside.
+    local fnLocal = captures.length() > 0 ? format("{}$call", base.asStr()) : base.clone()
+    local qname = l.s.qualify(fnLocal.asStr())
+    local frame = new Frame()
+    saveFrame(l, frame)
+    ret = runClosure(l, &c, e.span, qname.asStr(), fnLocal.asStr(), &names, &types, ret, infer, envTy,
+        &captures, &capTypes, c.isMove != 0)
+    restoreFrame(l, frame)
+    delete frame
+
+    local made = new Closure()
+    made.fnKey = qname.clone()
+    made.captures = captures.clone()
+    made.isMove = c.isMove != 0
+    if captures.length() == 0 {
+        made.ty = l.s.types.makeFnPtr(types.clone(), ret)
+        return made
+    }
+    made.ty = envTy
+    declareCall(l, fnLocal.asStr(), l.s.types.makePointer(envTy), &names, &types, ret, e.span)
+    return made
+}
+
+/// The struct `name` of the captured variables: a pointer field per variable, or its value with
+/// `move`. It is an instance item of this module, so it is laid out and lowered with them.
+fn envStruct(l: *Lowerer, name: str, captures: *Vec<String>, types: *Vec<i32>, byValue: bool,
+             span: XSpan) -> i32 {
+    local first = l.s.fields.length() as u32
+    for i in 0..captures.length() {
+        local f: SField
+        f.name = l.s.str((*captures.get(i)).asStr())
+        f.ty = byValue ? *types.get(i) : l.s.types.makePointer(*types.get(i))
+        f.attrsFirst = 0
+        f.attrsCount = 0
+        f.span = span
+        l.s.fields.push(f)
+    }
+    local d: SDecl
+    d.kind = XD_STRUCT
+    d.name = l.s.str(name)
+    d.nameSpan = span
+    d.span = span
+    d.fieldsFirst = first
+    d.fieldsCount = captures.length() as u32
+    d.ret = -1
+    d.body = -1
+    d.ty = -1
+    d.init = -1
+    d.implTarget = -1
+    d.underlying = -1
+    d.call = -1
+    l.s.decls.push(d)
+    local item = l.s.internItemOf((l.s.decls.length() - 1) as i32)
+    internInstance(l.s, item, name, "closure", Vec<i32>(), span)
+    local path = Vec<String>()
+    path.push(String(name))
+    return resolve(l.s, l.s.types.makeNamed(path))
+}
+
+/// Declares the function `name` (`__closureN$call`) of a capturing closure, so a call of the
+/// closure's value finds its parameters and result like any function's. Its body is lowered
+/// already: the declaration is an instance item, which the item passes skip, and it is not
+/// pending.
+fn declareCall(l: *Lowerer, name: str, envPtr: i32, names: *Vec<String>, types: *Vec<i32>, ret: i32,
+               span: XSpan) {
+    local first = l.s.params.length() as u32
+    local env: SParam
+    env.name = l.s.str("__env")
+    env.ty = envPtr
+    env.hasType = 1
+    env.span = span
+    l.s.params.push(env)
+    for i in 0..names.length() {
+        local p: SParam
+        p.name = l.s.str((*names.get(i)).asStr())
+        p.ty = *types.get(i)
+        p.hasType = 1
+        p.span = span
+        l.s.params.push(p)
+    }
+    local d: SDecl
+    d.kind = XD_FN
+    d.name = l.s.str(name)
+    d.nameSpan = span
+    d.span = span
+    d.paramsFirst = first
+    d.paramsCount = names.length() as u32 + 1
+    d.hasRet = l.s.types.get(ret).kind == T_VOID ? 0 : 1
+    d.ret = ret
+    d.body = -1
+    d.ty = -1
+    d.init = -1
+    d.implTarget = -1
+    d.underlying = -1
+    d.call = -1
+    l.s.decls.push(d)
+    local item = l.s.internItemOf((l.s.decls.length() - 1) as i32)
+    internInstance(l.s, item, name, "closure", Vec<i32>(), span)
+    l.s.pendingInstances.pop() // lowered already (runClosure)
+}
+
+/// Lowers the closure's function `qname` and returns its return type (inferred from the first
+/// `return` when `infer`). The enclosing function's state is set aside by the caller.
+fn runClosure(l: *Lowerer, c: *XClosure, span: XSpan, qname: str, localName: str, names: *Vec<String>,
+              types: *Vec<i32>, ret: i32, infer: bool, envTy: i32, captures: *Vec<String>,
+              capTypes: *Vec<i32>, byValue: bool) -> i32 {
+    // The closure sees the module's names, its parameters and its captures; not the enclosing
+    // function's locals.
+    l.scopes = l.scopes.moduleOnly()
+    beginFunction(l, qname, localName, "", infer ? "void" : typeNameOf(l, ret))
+    local held: SDecl
+    held.name = l.s.str(localName)
+    held.nameSpan = span
+    held.span = span
+    held.hasRet = infer || l.s.types.get(ret).kind == T_VOID ? 0 : 1
+    held.ret = ret
+    held.body = (*c).body
+    l.fnDecl = &held
+    l.fnRetTy = infer ? -1 : ret
+    l.inferRet = infer
+    l.sumWant = -1
+    l.dropFlags = Vec<i32>()
+    l.unsafeDepth = 0
+    l.packName = String("")
+    l.packLocals = Vec<u32>()
+    l.packTypes = Vec<i32>()
+    l.spreadFrom = Vec<i32>()
+    l.spreadTo = Vec<i32>()
+    l.defers.push(Vec<i32>())
+    local prologue = Vec<i32>()
+
+    // `__envN`, then the parameters (the first locals are the parameters); then each captured
+    // name reads through a pointer taken from the struct (the field itself with `move`).
+    local envName = envTy >= 0 ? typeNameOf(l, l.s.types.makePointer(envTy)) : ""
+    local env: u32 = 0
+    if envTy >= 0 {
+        env = addLocal(l, "__env", envName)
+        l.fnParamCount = l.fnParamCount + 1
+    }
+    for i in 0..names.length() {
+        local t = *types.get(i)
+        local id = addLocal(l, (*names.get(i)).asStr(), typeNameOf(l, t))
+        l.fnParamCount = l.fnParamCount + 1
+        local entry = new ScopeEntry()
+        (*entry).kind = SE_LOCAL
+        (*entry).name = String((*names.get(i)).asStr())
+        (*entry).ty = t
+        (*entry).localId = id
+        l.scopes.declare(entry)
+    }
+    // The drop flags of the parameters come after the last parameter.
+    for i in 0..names.length() {
+        registerDrop(l, (envTy >= 0 ? i + 1 : i) as u32, *types.get(i), true, &prologue)
+    }
+    if envTy >= 0 {
+        for i in 0..captures.length() {
+            local name = (*captures.get(i)).asStr()
+            local t = *capTypes.get(i)
+            local ptrName = typeNameOf(l, l.s.types.makePointer(t))
+            local fieldTy = byValue ? typeNameOf(l, t) : ptrName
+            local at = l.b.field(l.b.localRef(env, envName), name, fieldTy, true, i as u32)
+            if byValue { at = l.b.addrOf(at, ptrName) }
+            local id = addLocal(l, format("{}$cap", name).asStr(), ptrName)
+            prologue.push(l.b.localStmt(id, "", ptrName, at))
+            local entry = new ScopeEntry()
+            (*entry).kind = SE_LOCAL
+            (*entry).name = String(name)
+            (*entry).ty = t
+            (*entry).localId = id
+            (*entry).viaPointer = true
+            l.scopes.declare(entry)
+        }
+    }
+
+    // The body: `|x| x * 2` returns its value unless the closure returns nothing.
+    local body = Vec<i32>()
+    local valueBody = (*c).exprBody != 0 && (infer || l.s.types.get(ret).kind != T_VOID)
+    if valueBody {
+        local blk = l.s.blockAt((*c).body)
+        local st: XStmt = *l.s.stmtAt(l.s.stmtIndexOf((*blk).stmtsFirst))
+        if infer {
+            l.fnRetTy = effectiveType(l, st.expr, -1)
+            if l.fnRetTy < 0 { l.fnRetTy = l.s.types.makeVoid() }
+            l.inferRet = false
+        }
+        local value = moveOut(l, lowerExprAs(l, st.expr, l.fnRetTy), l.fnRetTy, false)
+        for i in 0..l.emitted.length() { body.push(*l.emitted.get(i)) }
+        l.emitted = Vec<i32>()
+        if (*l.defers.get(0)).length() > 0 && value >= 0 {
+            local tyName = typeNameOf(l, l.fnRetTy)
+            local keep = hiddenLocal(l, "ret", tyName)
+            body.push(l.b.localStmt(keep, "", tyName, value))
+            value = l.b.localRef(keep, tyName)
+        }
+        emitDefers(l, 0, &body)
+        body.push(l.b.returnStmt(value))
+    } else {
+        body = lowerBlockInto(l, (*c).body)
+        if l.fnRetTy < 0 { l.fnRetTy = l.s.types.makeVoid() }
+        l.inferRet = false
+        checkReachesEnd(l, &held, &body)
+        if !endsInJump(l, &body) { emitDefers(l, l.defers.length() - 1, &body) }
+    }
+    l.fnRet = String(typeNameOf(l, l.fnRetTy))
+    for i in 0..l.fnFlags.length() {
+        l.fnBody.push(l.b.localStmt(*l.fnFlags.get(i), "", "bool", l.b.boolConst(false, "bool")))
+    }
+    for i in 0..prologue.length() { l.fnBody.push(*prologue.get(i)) }
+    for i in 0..body.length() { l.fnBody.push(*body.get(i)) }
+    l.defers.pop()
+    local result = l.fnRetTy
+    endFunction(l, -1)
+    l.fnDecl = nil
+    return result
+}
+
+/// True when the last statement of `list` leaves the block.
+fn endsInJump(l: *Lowerer, list: *Vec<i32>) -> bool {
+    if (*list).length() == 0 { return false }
+    local k = (*l.b.stmtAt(*(*list).get((*list).length() - 1))).kind
+    return k == S_RETURN || k == S_BREAK || k == S_CONTINUE
+}
+
+// ---------------------------------------------------------------------------------------------
+// Captures: the names the body uses that are locals of the enclosing function. A name the
+// closure declares itself (a parameter, a `local`, a loop variable, a `catch` binding, a
+// parameter of a closure inside it) shadows the outer variable anywhere in the body.
+
+/// The captured variables of closure `c`, in the order of their first use.
+fn capturesOf(l: *Lowerer, c: *XClosure) -> Vec<String> {
+    local declared = Vec<String>()
+    local used = Vec<String>()
+    for i in 0..(*c).paramsCount as usize {
+        declared.push(String(l.s.flat.strOf((*l.s.flat.paramAt(((*c).paramsFirst + i as u32) as i32)).name)))
+    }
+    scanBlock(l, (*c).body, &declared, &used)
+    local out = Vec<String>()
+    for i in 0..used.length() {
+        local name = (*used.get(i)).asStr()
+        if contains(&declared, name) || contains(&out, name) { continue }
+        local entry = l.lookupName(name)
+        if entry != nil && (*entry).kind == SE_LOCAL { out.push(String(name)) }
+    }
+    return out
+}
+
+fn contains(list: *Vec<String>, name: str) -> bool {
+    for i in 0..list.length() {
+        if (*list.get(i)).asStr() == name { return true }
+    }
+    return false
+}
+
+fn scanBlock(l: *Lowerer, blockIdx: i32, declared: *Vec<String>, used: *Vec<String>) {
+    if blockIdx < 0 { return }
+    local b = l.s.blockAt(blockIdx)
+    local first = (*b).stmtsFirst
+    local count = (*b).stmtsCount
+    for i in 0..count as usize {
+        scanStmt(l, l.s.stmtIndexOf(first + i as u32), declared, used)
+    }
+}
+
+fn scanStmt(l: *Lowerer, idx: i32, declared: *Vec<String>, used: *Vec<String>) {
+    if idx < 0 { return }
+    local st: XStmt = *l.s.stmtAt(idx)
+    local k = st.kind
+    if k == XS_LOCAL || k == XS_CONST || k == XS_FOR_RANGE || k == XS_FOR_EACH || k == XS_FOR_PACK || k == XS_TRY {
+        local own = l.s.flat.strOf(st.name)
+        if own.len > 0 { declared.push(String(own)) }
+        for i in 0..st.namesCount as usize {
+            declared.push(String(l.s.flat.strOf(l.s.flat.pathSeg(st.namesFirst + i as u32))))
+        }
+    }
+    scanExpr(l, st.target, declared, used)
+    scanExpr(l, st.expr, declared, used)
+    scanExpr(l, st.expr2, declared, used)
+    scanStmt(l, st.init, declared, used)
+    scanStmt(l, st.step, declared, used)
+    scanBlock(l, st.body, declared, used)
+    scanBlock(l, st.elseBody, declared, used)
+    for i in 0..st.casesCount as usize {
+        local cs = *l.s.flat.caseAt((st.casesFirst + i as u32) as i32)
+        for j in 0..cs.valuesCount as usize {
+            scanExpr(l, l.s.refAt("expr", (cs.valuesFirst + j as u32) as i32), declared, used)
+        }
+        scanBlock(l, cs.body, declared, used)
+    }
+}
+
+fn scanExpr(l: *Lowerer, idx: i32, declared: *Vec<String>, used: *Vec<String>) {
+    if idx < 0 { return }
+    local e: XExpr = *l.s.exprAt(idx)
+    if e.kind == XE_NAME {
+        used.push(String(l.s.exprTextAt(idx)))
+        return
+    }
+    scanExpr(l, e.lhs, declared, used)
+    scanExpr(l, e.rhs, declared, used)
+    for i in 0..e.argsCount as usize {
+        scanExpr(l, l.s.refAt("expr", (e.argsFirst + i as u32) as i32), declared, used)
+    }
+    for i in 0..e.fieldsCount as usize {
+        scanExpr(l, (*l.s.flat.initAt((e.fieldsFirst + i as u32) as i32)).value, declared, used)
+    }
+    if e.kind == XE_CLOSURE && e.closure >= 0 {
+        local inner: XClosure = *l.s.flat.closureAt(e.closure)
+        for i in 0..inner.paramsCount as usize {
+            declared.push(String(l.s.flat.strOf((*l.s.flat.paramAt((inner.paramsFirst + i as u32) as i32)).name)))
+        }
+        scanBlock(l, inner.body, declared, used)
+    }
+}

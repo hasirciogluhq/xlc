@@ -5,15 +5,19 @@
 // Lowered here: a function with one declaration, an overloaded function (the chosen overload is
 // the key `name$T...`), a method of a class or struct found through its bases (direct calls, the
 // receiver passed by address unless it is a pointer), calls through a local or global function
-// value, a call through a function-pointer field, and `syscall`.
+// value, a call through a function-pointer field, a call through a namespace import
+// (`files.isDir(&p)`, rewritten as the call of the function's qualified name), constructors
+// (`T(args)` and the `init` that `new T(args)` runs), and `syscall` when no function of the
+// program takes that name. Generic instances, packs, sum variants, interface calls and the
+// `__builtin_` forms are lowered by the modules this one calls.
 //
-// Not lowered yet, and reported with E0709 or left as the value call: generic functions and
-// methods (their instances), virtual methods (vtable slots), interface methods, constructors,
-// sum-variant calls, `operator()` on a class value, packs, and the `__builtin_` forms.
+// Not lowered yet: virtual methods (vtable slots, E0709) and `operator()` on a class value.
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XE_NAME, XE_FIELD, XE_INDEX, XE_UNARY, XU_DEREF
-from "../sema/types" import T_POINTER
-from "./state" import Lowerer, ScopeEntry, SE_FUNCTION, SE_LOCAL, SE_GLOBAL, SE_TYPE
+from "../sema/types" import T_POINTER, T_FN_PTR
+from "../sema/resolve" import resolve
+from "./closure" import closureCallee
+from "./state" import Lowerer, ScopeEntry, SE_FUNCTION, SE_LOCAL, SE_GLOBAL, SE_TYPE, SE_NAMESPACE
 from "./function" import lowerExpr, lowerExprAs, hiddenLocal
 from "./sum" import sumNamed, lowerSumCall
 from "./generics" import genericInstance, constructType, genericMethodInstance
@@ -21,7 +25,7 @@ from "./overload" import declRetType
 from "../sema/item" import SDecl
 from "./queries" import lowerLayoutQuery
 from "./typing" import exprType, exprTypeName, typeNameOf, resolveBase, argSpecs, chooseDecl,
-    functionDecls, entryOwner, adoptFrom, declParamsIn, declRetIn
+    functionDecls, entryOwner, adoptFrom, declParamsIn, declRetIn, isPlace
 from "./methods" import findMethod, methodsNamed, MethodRef, classLoc
 from "./overload" import PICK_NONE, PICK_AMBIGUOUS, declParamTypes, mangledParams
 from "./helpers" import overloadKey
@@ -44,12 +48,12 @@ export fn lowerCall(l: *Lowerer, written: i32) -> i32 {
     local callee = l.s.exprAt(calleeIdx)
     if (*callee).kind == XE_NAME {
         local name = l.s.exprTextAt(calleeIdx)
-        // The layout queries fold to constants here: the HIR has no sizeof form.
-        if name == "sizeOf" || name == "alignOf" || name == "offsetOf" {
-            return lowerLayoutQuery(l, idx, e, name)
-        }
-        // `syscall(nr, args...)` is the HIR syscall form, not a call.
-        if name == "syscall" { return lowerSyscall(l, idx, e) }
+        // The layout queries fold to constants here: the HIR has no sizeof form. A function of
+        // the program with the same name hides the query.
+        if isLayoutQuery(l, name) { return lowerLayoutQuery(l, idx, e, name) }
+        // `syscall(nr, args...)` is the HIR syscall form, not a call, unless a function of the
+        // program has the name.
+        if isSyscallForm(l, name) { return lowerSyscall(l, idx, e) }
         if isBuiltinName(name) { return lowerBuiltin(l, idx, e, name) }
         local entry = l.lookupName(name)
         if entry != nil && (*entry).kind == SE_FUNCTION {
@@ -76,6 +80,8 @@ export fn lowerCall(l: *Lowerer, written: i32) -> i32 {
         if entry == nil { return lowerNamedCall(l, idx, e, name) }
     }
     if (*callee).kind == XE_FIELD {
+        local viaNamespace = namespaceCall(l, idx)
+        if viaNamespace >= 0 { return lowerCall(l, viaNamespace) }
         if (*l.s.exprAt((*callee).lhs)).kind == XE_NAME {
             local sum = sumNamed(l, l.s.exprTextAt((*callee).lhs))
             if sum.decl != nil as *SDecl {
@@ -109,6 +115,53 @@ export fn lowerCall(l: *Lowerer, written: i32) -> i32 {
         }
     }
     return lowerValueCall(l, idx, e)
+}
+
+/// True when a call of `name` is the layout query `sizeOf`, `alignOf` or `offsetOf`: the name is
+/// one of them and no function of the program takes it.
+export fn isLayoutQuery(l: *Lowerer, name: str) -> bool {
+    if name != "sizeOf" && name != "alignOf" && name != "offsetOf" { return false }
+    local entry = l.lookupName(name)
+    return entry == nil || (*entry).kind != SE_FUNCTION
+}
+
+/// The call `idx` (`ns.f(args)`) rewritten as a call of the function's own name, when its callee
+/// is a member of a namespace import (`from "std" import files` ... `files.isDir(&p)`) that names
+/// a function or a type; -1 for any other call. The function's entry is bound under its
+/// qualified name, and the rewrite is made once per call (`l.nsCalls`).
+export fn namespaceCall(l: *Lowerer, idx: i32) -> i32 {
+    for i in 0..l.nsCalls.length() / 2 {
+        if *l.nsCalls.get(2 * i) == idx { return *l.nsCalls.get(2 * i + 1) }
+    }
+    local calleeIdx = (*l.s.exprAt(idx)).lhs
+    if calleeIdx < 0 || (*l.s.exprAt(calleeIdx)).kind != XE_FIELD { return -1 }
+    if (*l.s.exprAt((*l.s.exprAt(calleeIdx)).lhs)).kind != XE_NAME { return -1 }
+    local base = l.lookupName(l.s.exprTextAt((*l.s.exprAt(calleeIdx)).lhs))
+    if base == nil || (*base).kind != SE_NAMESPACE { return -1 }
+    local entry = l.chainEntry(calleeIdx)
+    if entry == nil || ((*entry).kind != SE_FUNCTION && (*entry).kind != SE_TYPE) { return -1 }
+    local key = (*entry).qname.clone()
+    if key.length() == 0 { return -1 }
+    if l.lookupName(key.asStr()) == nil { l.extraEntry(key.asStr(), entry) }
+    local name: XExpr = *l.s.exprAt(calleeIdx)
+    name.kind = XE_NAME
+    name.text = l.s.str(key.asStr())
+    name.lhs = -1
+    local callee = l.s.synthExpr(name)
+    local call: XExpr = *l.s.exprAt(idx)
+    call.lhs = callee
+    local rewritten = l.s.synthExpr(call)
+    l.nsCalls.push(idx)
+    l.nsCalls.push(rewritten)
+    return rewritten
+}
+
+/// True when a call of `name` is the `syscall(nr, args...)` form: the name is `syscall` and no
+/// function of the program takes it (an instruction encoder's `syscall(&code)` is a call).
+export fn isSyscallForm(l: *Lowerer, name: str) -> bool {
+    if name != "syscall" { return false }
+    local entry = l.lookupName(name)
+    return entry == nil || (*entry).kind != SE_FUNCTION
 }
 
 /// Reports a call whose overloads do not decide: E0404 when none fits, E0403 when several fit
@@ -232,18 +285,9 @@ fn lowerMethodCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, m: *MethodRef
     } else {
         local base = lowerExpr(l, recvIdx)
         if base < 0 { return -1 }
-        if !isPlace(l, recvIdx) {
-            // A temporary receiver (`String(x).slice(..)`) is kept in a hidden local for the
-            // call, so its address can be taken; a droppable one is dropped with the block.
-            local recvName = typeNameOf(l, recvTy)
-            if needsDrop(l, recvTy) {
-                base = materializeTemp(l, base, recvTy)
-            } else {
-                local tmp = hiddenLocal(l, "recv", recvName)
-                l.emitted.push(l.b.localStmt(tmp, "", recvName, base))
-                base = l.b.localRef(tmp, recvName)
-            }
-        }
+        // A temporary receiver (`String(x).slice(..)`) is kept in a hidden local for the call,
+        // so its address can be taken; a droppable one is dropped with the block.
+        if !isPlace(l, recvIdx) { base = materializeTemp(l, base, recvTy) }
         selfArg = l.b.addrOf(base, typeNameOf(l, l.s.types.makePointer(recvTy)))
     }
     if selfArg < 0 { return -1 }
@@ -267,35 +311,46 @@ fn lowerMethodCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, m: *MethodRef
 /// module), calling its `init` (chosen by the arguments when it is overloaded). A class without
 /// `init` takes no arguments (E0710).
 fn lowerConstruct(l: *Lowerer, e: *XExpr, cls: i32) -> i32 {
-    local at = classLoc(l.s, cls)
-    local tyName = typeNameOf(l, cls)
-    local name = l.s.types.text(cls).asStr()
-    local decls = methodsNamed(at.owner, at.decl, "init")
     local args = Vec<i32>()
     local key = String("")
+    if !initCall(l, e, cls, &key, &args) { return -1 }
+    return l.b.construct(key.asStr(), args, typeNameOf(l, cls))
+}
+
+/// The `init` call of class `cls` for the arguments of `e` (`T(args)`, `new T(args)`): the key of
+/// the `init` the arguments pick goes to `key` ("" when the class has none, which then takes no
+/// arguments, E0710) and the arguments, converted to its parameter types, to `args`. False after
+/// a diagnostic.
+export fn initCall(l: *Lowerer, e: *XExpr, cls: i32, key: *String, args: *Vec<i32>) -> bool {
+    local at = classLoc(l.s, cls)
+    local name = l.s.types.text(cls).asStr()
+    local decls = methodsNamed(at.owner, at.decl, "init")
     if decls.length() == 0 {
         if (*e).argsCount != 0 {
             l.err("E0710", (*e).span,
                 format("`{}` has no `init`; it takes no arguments", name).asStr(),
                 "write an `init` method to take arguments")
-            return -1
+            return false
         }
-    } else {
-        local pick = 0
-        if decls.length() > 1 {
-            pick = chooseDecl(l, at.owner, &decls, argSpecs(l, e))
-            if pick < 0 { return reportNoPick(l, e, name, pick) }
-        }
-        local params = declParamsIn(l, at.owner, *decls.get(pick as usize))
-        if !lowerArgs(l, e, &params, &args, name) { return -1 }
-        local qualified = format("{}.init", name)
-        key = qualified.clone()
-        if decls.length() > 1 {
-            local mangled = mangledParams(l.s, &params)
-            key = overloadKey(qualified.asStr(), &mangled)
+        return true
+    }
+    local pick = 0
+    if decls.length() > 1 {
+        pick = chooseDecl(l, at.owner, &decls, argSpecs(l, e))
+        if pick < 0 {
+            reportNoPick(l, e, name, pick)
+            return false
         }
     }
-    return l.b.construct(key.asStr(), args, tyName)
+    local params = declParamsIn(l, at.owner, *decls.get(pick as usize))
+    if !lowerArgs(l, e, &params, args, name) { return false }
+    local qualified = format("{}.init", name)
+    (*key) = qualified.clone()
+    if decls.length() > 1 {
+        local mangled = mangledParams(l.s, &params)
+        (*key) = overloadKey(qualified.asStr(), &mangled)
+    }
+    return true
 }
 
 /// A call to a name that no scope binds: kept as a call to the name, as the lowering always did
@@ -312,18 +367,54 @@ fn lowerNamedCall(l: *Lowerer, idx: i32, e: *XExpr, name: str) -> i32 {
 }
 
 /// A call through a function value: a local or global of a function type, or a function-pointer
-/// field. The arguments are lowered as written; the callee is the operand.
+/// field; the arguments convert to the parameter types of the `fn(...)` type. A closure value
+/// calls its function `__closureN$call` with the value's address first (closure.xl).
 fn lowerValueCall(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
+    local ct = resolve(l.s, exprType(l, (*e).lhs))
+    local cc = closureCallee(l, ct)
+    if cc.sym >= 0 { return lowerClosureCall(l, idx, e, ct, cc) }
     local args = Vec<i32>()
-    for i in 0..(*e).argsCount as usize {
-        local v = lowerExpr(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32))
-        if v < 0 { return -1 }
-        args.push(v)
+    if ct >= 0 && l.s.types.get(ct).kind == T_FN_PTR {
+        local ft = l.s.types.get(ct)
+        local params = Vec<i32>()
+        for i in 0..ft.paramsCount as usize { params.push((ft.paramsFirst + i as u32) as i32) }
+        if !lowerArgs(l, e, &params, &args, l.s.exprTextAt((*e).lhs)) { return -1 }
+    } else {
+        for i in 0..(*e).argsCount as usize {
+            local v = lowerExpr(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32))
+            if v < 0 { return -1 }
+            args.push(v)
+        }
     }
     local range = l.b.args(args)
     local fnValue = lowerExpr(l, (*e).lhs)
     if fnValue < 0 { return -1 }
     return l.b.callIndirect(fnValue, range.0, range.1, exprTypeName(l, idx))
+}
+
+/// `f(args)` where `f` is a closure value of struct type `ct`: `__closureN$call(&f, args)`, the
+/// arguments converted to the closure's parameter types.
+fn lowerClosureCall(l: *Lowerer, idx: i32, e: *XExpr, ct: i32, cc: EntityRef) -> i32 {
+    local co = cc.owner != nil ? cc.owner : l.s
+    local d = co.declOfItem(co.itemOf(cc.sym))
+    local all = declParamsIn(l, co, d)
+    local params = Vec<i32>()
+    for i in 1..all.length() { params.push(*all.get(i)) }
+    local base = lowerExpr(l, (*e).lhs)
+    if base < 0 { return -1 }
+    if !isPlace(l, (*e).lhs) {
+        local tmp = hiddenLocal(l, "fn", typeNameOf(l, ct))
+        l.emitted.push(l.b.localStmt(tmp, "", typeNameOf(l, ct), base))
+        base = l.b.localRef(tmp, typeNameOf(l, ct))
+    }
+    local args = Vec<i32>()
+    args.push(l.b.addrOf(base, typeNameOf(l, l.s.types.makePointer(ct))))
+    local rest = Vec<i32>()
+    if !lowerArgs(l, e, &params, &rest, l.s.exprTextAt((*e).lhs)) { return -1 }
+    for i in 0..rest.length() { args.push(*rest.get(i)) }
+    local range = l.b.args(args)
+    local key = co.qualify(co.text(cc.name))
+    return l.b.call(key.asStr(), range.0, range.1, typeNameOf(l, declRetIn(l, co, d)))
 }
 
 /// `syscall(nr, args...)`: the arguments as written, the HIR syscall form.
@@ -339,12 +430,4 @@ fn lowerSyscall(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     }
     local sysRange = l.b.args(sysArgs)
     return l.b.syscallExpr(sysRange.0, sysRange.1, exprTypeName(l, idx))
-}
-
-/// True for an expression that names storage, so its address can be taken: a name, a field, an
-/// index or a dereference.
-fn isPlace(l: *Lowerer, idx: i32) -> bool {
-    local e = l.s.exprAt(idx)
-    if (*e).kind == XE_NAME || (*e).kind == XE_FIELD || (*e).kind == XE_INDEX { return true }
-    return (*e).kind == XE_UNARY && (*e).unaryOp == XU_DEREF
 }

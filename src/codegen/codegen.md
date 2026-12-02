@@ -291,8 +291,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
   that exports its functions and has an entry. CI runs test/e2e/run.sh on windows-11-arm, where 3c
-  runs exit, packs, many_args, try_leave, try_panic, entry_args and win_api natively; the DLL is
-  only linked and checked.
+  runs exit, packs, many_args, try_leave, try_panic, entry_args, win_api and c_abi natively (the
+  first seven passed on the first run there, 2026-12-02); the DLL is only linked and checked.
 
 ## x86-64 and i686
 

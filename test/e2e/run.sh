@@ -37,6 +37,23 @@ fi
 ok()  { echo "ok   [e2e/$1]"; pass=$((pass + 1)); }
 bad() { echo "FAIL [e2e/$1] $2"; fail=$((fail + 1)); }
 
+# On Windows: builds c_abi.xl for the PE target $1 with a clang-cl peer and runs it (exit 0, or the
+# number of the call that came back wrong).
+winCabi() {
+  local target=$1 dir="$work/cabi-$1"
+  mkdir -p "$dir"
+  if ! (cd "$dir" && clang-cl --target="$target" -nologo -O2 -GS- -Zl -c -Fopeer.obj -- "$here/c_abi.c") \
+       >"$work/c_abi.err" 2>&1; then
+    bad "c_abi/$target" "C peer"; cat "$work/c_abi.err"
+  elif ! "$xlc" "$here/c_abi.xl" "$dir/peer.obj" --allow W0301 --target "$target" -o "$dir/c_abi.exe" \
+       2>"$work/c_abi.err"; then
+    bad "c_abi/$target" "build"; cat "$work/c_abi.err"
+  else
+    "$dir/c_abi.exe"; got=$?
+    if [ "$got" = 0 ]; then ok "c_abi/$target"; else bad "c_abi/$target" "call $got came back wrong"; fi
+  fi
+}
+
 # True when Docker can run a container of `platform` (linux/arm64, linux/amd64, ...) here: natively or
 # through an emulator (binfmt qemu). The rows of a platform it cannot run are skipped, not failed: a
 # GitHub runner has no emulator unless the workflow installs one, and Windows runs no Linux containers.
@@ -111,6 +128,22 @@ programs=(
   "try_leave|0||1|"
   "try_panic|0||1|"
   "entry_args|0||1|"
+  "new_init|0||1|"
+  "user_operators|0||1|"
+  "cond_prelude|0||1|"
+  "imported_impls|0||1|"
+  "nested_literals|0||1|"
+  "array_lengths|0||1|"
+  "pointer_receivers|0||1|"
+  "array_literals|0||1|"
+  "switch_moves|0||1|"
+  "fn_fields|0||1|"
+  "syscall_shadow|0||1|"
+  "select_moves|0||1|"
+  "namespace_calls|0||1|"
+  "closures|0||1|"
+  "iter_protocol|0||1|"
+  "impl_generic|0||1|"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -164,8 +197,13 @@ if ! command -v "$cc_cmd" >/dev/null 2>&1; then
   echo "skip [e2e/c_abi] no C compiler ($cc_cmd)"
 else
   if [ "$os" = windows ]; then
+    # The peer is built for the CPU xlc builds for by default (its own), which on Windows on Arm,
+    # with the x86-64 xlc under emulation, is not clang-cl's default.
+    host_arch=$("$xlc" "$here/object.xl" --emit=obj -o "$work/host.o" 2>/dev/null &&
+      llvm-readobj --file-headers "$work/host.o" 2>/dev/null | awk '/^Arch:/ { print $2 }')
     peer=c_abi_peer.obj
-    (cd "$work" && clang-cl -nologo -O2 -GS- -Zl -c -Fo"$peer" -- "$here/c_abi.c") >"$work/c_abi.err" 2>&1
+    (cd "$work" && clang-cl ${host_arch:+--target=$host_arch-pc-windows-msvc} -nologo -O2 -GS- -Zl -c -Fo"$peer" \
+      -- "$here/c_abi.c") >"$work/c_abi.err" 2>&1
   else
     peer=c_abi_peer.o
     "$cc_cmd" -O2 -fPIC -fno-stack-protector -c "$here/c_abi.c" -o "$work/$peer" >"$work/c_abi.err" 2>&1
@@ -298,6 +336,7 @@ else
       ok "aarch64-windows/$name (linked; run skipped: needs Windows on Arm)"
     fi
   done
+  if [ "$win_arm" = yes ] && command -v clang-cl >/dev/null 2>&1; then winCabi aarch64-pc-windows-msvc; fi
 fi
 
 # --- 3c-x86. Windows x64 and i686 ----------------------------------------------------------------------
@@ -327,6 +366,8 @@ else
       fi
     done
   done
+  # The host's own C convention is section 2b; i686 runs through WOW64.
+  if [ "$os" = windows ] && command -v clang-cl >/dev/null 2>&1; then winCabi i686-pc-windows-msvc; fi
 fi
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------

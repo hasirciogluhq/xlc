@@ -14,20 +14,26 @@
 //         ...body...
 //     } step { $i = $i + 1 } }
 //
-// Not ported yet: the iterator protocol over a struct or class (`next` / `iter`, E0775..E0777),
-// which needs method lookup on generic instances (see docs-notes/lowering-todo.md).
+// A struct or class value (or a pointer to one) is walked by the iterator protocol (C++
+// stmt/iterate.cpp `lowerIterate`), see `lowerIterate` below.
 from "std" import String, Vec, format
-from "../lang/ast/ast" import XStmt
-from "../sema/types" import T_ARRAY, T_STR, T_SLICE
+from "../lang/ast/ast" import XStmt, XExpr, XE_NAME, XE_FIELD, XE_CALL, XE_UNARY, XU_DEREF, XE_INDEX
+from "../sema/types" import T_ARRAY, T_STR, T_SLICE, T_STRUCT, T_CLASS, T_POINTER
 from "./state" import Lowerer
-from "./typing" import exprType, typeNameOf, arrayLength
-from "./function" import lowerExpr, hiddenLocal, addLocal, bindLocal, loopBody
+from "./typing" import exprType, typeNameOf, arrayLength, isPlace
+from "./function" import lowerExpr, hiddenLocal, addLocal, bindLocal, loopBody, emitDefers
+from "./methods" import findMethod
+from "./inherent" import inherentEntry
+from "./sum" import Sum, sumOfType, tagIs, payloadRead, payloadType
+from "../sema/item" import SDecl
+from "./own" import needsDrop, moveOut, registerDrop, materializeTemp
 
 /// `for x in e`: the statement `idx` (a `XS_FOR_EACH`). Returns the HIR statement, -1 after a
 /// diagnostic.
 export fn lowerForEach(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
     local iterTy = exprType(l, (*st).expr)
     if iterTy < 0 { return -1 }
+    if aggregateOf(l, iterTy) >= 0 { return lowerIterate(l, idx, st, iterTy) }
     local rec = l.s.types.get(iterTy)
     local isArray = rec.kind == T_ARRAY
     local isView = rec.kind == T_STR || rec.kind == T_SLICE
@@ -57,7 +63,11 @@ export fn lowerForEach(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
     if isArray {
         srcName = typeNameOf(l, l.s.types.makePointer(iterTy))
         src = hiddenLocal(l, "arrp", srcName)
-        inner.push(l.b.localStmt(src, "", srcName, l.b.addrOf(source, srcName)))
+        // An array value with no place of its own (`for v in [a, b]`) lives in a hidden local
+        // for the loop: `$arrp` pointed at a scratch slot of the backend, which the next
+        // statement reused.
+        local arr = isPlace(l, (*st).expr) ? source : materializeTemp(l, source, iterTy)
+        inner.push(l.b.localStmt(src, "", srcName, l.b.addrOf(arr, srcName)))
     } else {
         src = hiddenLocal(l, "seq", srcName)
         inner.push(l.b.localStmt(src, "", srcName, source))
@@ -100,4 +110,251 @@ export fn lowerForEach(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
     l.defers.pop()
     l.scopes.pop()
     return l.b.blockStmt(inner)
+}
+
+// ------------------------------------------------------------------------------------------------
+// The iterator protocol (C++ stmt/iterate.cpp). A struct or class value is walked by its methods,
+// found like any method call (a class method, `impl T { }` or `impl<T> T<T> { }`); the compiler
+// knows no library type:
+//
+//   - `next(self: *I) -> Option<T>` alone: the value is its own iterator; a second `for` over the
+//     same variable goes on where the first one stopped.
+//   - `iter(self: *C) -> I` and `next` on `I`: every loop takes a new iterator and starts from the
+//     beginning. `iter` wins when the value has both.
+//
+// `next` returns an enum with two variants, one with one value (the item) and one without data,
+// which ends the loop. `x` is the item itself; `i` counts the items from 0.
+//
+//   { local $src = &value                      // the place, or a temporary kept alive
+//     local $iter = (*$src).iter()             // only with `iter`
+//     local $n = 0                             // only with `i`
+//     while true {
+//         local $next = $iter.next()
+//         if $next.tag == <end> { break }
+//         local x = $next.<item>
+//         local i = $n
+//         ...body...
+//     } step { $n = $n + 1 } }
+
+/// The struct or class `t` is, or points to; -1 for any other type.
+fn aggregateOf(l: *Lowerer, t: i32) -> i32 {
+    local base = t
+    if l.s.types.get(base).kind == T_POINTER { base = l.s.types.get(base).elem }
+    if base < 0 { return -1 }
+    local k = l.s.types.get(base).kind
+    return k == T_STRUCT || k == T_CLASS ? base : -1
+}
+
+/// True when a call `value.name()` on the aggregate `t` names a method.
+fn hasMethod(l: *Lowerer, t: i32, name: str) -> bool {
+    return (*findMethod(l.s, t, name)).found || inherentEntry(l, t, name) >= 0
+}
+
+/// A synthesized expression of `kind` at the span of `like`: a name, a field access (`text` of
+/// `lhs`), a dereference of `lhs` or a call of `lhs` without arguments.
+fn synth(l: *Lowerer, like: i32, kind: i32, text: str, lhs: i32) -> i32 {
+    local n: XExpr = *l.s.exprAt(like)
+    n.kind = kind
+    n.text = l.s.str(text)
+    n.lhs = lhs
+    n.rhs = -1
+    n.unaryOp = kind == XE_UNARY ? XU_DEREF : 0
+    n.argsFirst = 0
+    n.argsCount = 0
+    n.fieldsCount = 0
+    n.genericArgsCount = 0
+    n.hasCallArgs = kind == XE_CALL ? 1 : 0
+    n.macroArgsCount = 0
+    n.closure = -1
+    n.typeIdx = -1
+    return l.s.synthExpr(n)
+}
+
+/// The call `recv.name()` as a synthesized expression.
+fn synthCall(l: *Lowerer, like: i32, recv: i32, name: str) -> i32 {
+    return synth(l, like, XE_CALL, "", synth(l, like, XE_FIELD, name, recv))
+}
+
+/// Lowers `idx` with the statements it emits (hidden temporaries) appended to `out` first.
+fn lowerInto(l: *Lowerer, idx: i32, out: *Vec<i32>) -> i32 {
+    local saved = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local v = lowerExpr(l, idx)
+    for i in 0..l.emitted.length() { (*out).push(*l.emitted.get(i)) }
+    l.emitted = saved
+    return v
+}
+
+/// A hidden local named in the current scope, so synthesized expressions can name it; its name
+/// (`$prefixN`, as `hiddenLocal` spells it) goes to `name`.
+fn namedHidden(l: *Lowerer, prefix: str, t: i32, name: *String) -> u32 {
+    (*name) = format("${}{}", prefix, l.hiddenCount)
+    local id = hiddenLocal(l, prefix, typeNameOf(l, t))
+    bindLocal(l, (*name).asStr(), id, t)
+    return id
+}
+
+/// `for x in value` over a struct or class (or a pointer to one): see the comment above.
+fn lowerIterate(l: *Lowerer, idx: i32, st: *XStmt, iterTy: i32) -> i32 {
+    local at = (*st).expr
+    local span = (*l.s.exprAt(at)).span
+    local owner = aggregateOf(l, iterTy)
+    local through = l.s.types.get(iterTy).kind == T_POINTER
+    local shown = typeNameOf(l, owner)
+    local hasIter = hasMethod(l, owner, "iter")
+    local hasNext = hasMethod(l, owner, "next")
+    if !hasIter && !hasNext {
+        l.err("E0775", span, format("`{}` cannot be iterated: it has neither `next` nor `iter`", shown).asStr(),
+            format("give it `fn next(self: *{0}) -> Option<T>`, or `fn iter(self: *{0}) -> I` where `I` has `next`",
+                shown).asStr())
+        return -1
+    }
+    l.scopes.push()
+    l.defers.push(Vec<i32>())
+    local inner = Vec<i32>()
+    // Where the iterable lives: a pointer to its place, or to a temporary kept to the loop's end.
+    local ownerPtr = l.s.types.makePointer(owner)
+    local address = -1
+    if through {
+        address = lowerInto(l, at, &inner)
+    } else {
+        local v = lowerInto(l, at, &inner)
+        if v >= 0 && !isPlace(l, at) {
+            if needsDrop(l, owner) {
+                v = materializeTemp(l, v, owner)
+            } else {
+                local tmp = hiddenLocal(l, "iterable", shown)
+                inner.push(l.b.localStmt(tmp, "", shown, v))
+                v = l.b.localRef(tmp, shown)
+            }
+        }
+        if v >= 0 { address = l.b.addrOf(v, typeNameOf(l, ownerPtr)) }
+    }
+    if address < 0 {
+        l.defers.pop()
+        l.scopes.pop()
+        return -1
+    }
+    local srcName = String("")
+    local src = namedHidden(l, "src", ownerPtr, &srcName)
+    inner.push(l.b.localStmt(src, "", typeNameOf(l, ownerPtr), address))
+    // The receiver of `next`: the value itself, or the iterator `iter` returned.
+    local receiver = synth(l, at, XE_UNARY, "", synth(l, at, XE_NAME, srcName.asStr(), -1))
+    local iterator = owner
+    if hasIter {
+        local call = synthCall(l, at, receiver, "iter")
+        local made = exprType(l, call)
+        if made < 0 {
+            l.defers.pop()
+            l.scopes.pop()
+            return -1
+        }
+        local byPointer = l.s.types.get(made).kind == T_POINTER
+        iterator = aggregateOf(l, made)
+        if iterator < 0 || !hasMethod(l, iterator, "next") {
+            l.err("E0776", span,
+                format("`iter` of `{}` returns `{}`, which has no `next`", shown, typeNameOf(l, made)).asStr(),
+                "`iter` returns a struct or class with `fn next(self: *I) -> Option<T>`")
+            l.defers.pop()
+            l.scopes.pop()
+            return -1
+        }
+        local value = lowerInto(l, call, &inner)
+        if value < 0 {
+            l.defers.pop()
+            l.scopes.pop()
+            return -1
+        }
+        local itName = String("")
+        local it = namedHidden(l, "iter", made, &itName)
+        inner.push(l.b.localStmt(it, "", typeNameOf(l, made), moveOut(l, value, made, false)))
+        receiver = synth(l, at, XE_NAME, itName.asStr(), -1)
+        if byPointer { receiver = synth(l, at, XE_UNARY, "", receiver) }
+    }
+    local sizeTy = l.s.types.makeInt(0, false)
+    local counter: u32 = 0
+    local counted = (*st).namesCount > 0
+    if counted {
+        counter = hiddenLocal(l, "n", "usize")
+        inner.push(l.b.localStmt(counter, "", "usize", l.b.intConst(0, "usize")))
+    }
+
+    // The loop body: the next item, the end test, the names, the user's block.
+    l.scopes.push()
+    l.defers.push(Vec<i32>())
+    local body = Vec<i32>()
+    local nextCall = synthCall(l, at, receiver, "next")
+    local nextTy = exprType(l, nextCall)
+    local sum = nextTy >= 0 ? sumOfType(l, nextTy) : Sum { owner: l.s, decl: nil as *SDecl }
+    local itemVariant = -1
+    local endVariant = -1
+    if sum.decl != nil as *SDecl && (*sum.decl).variantsCount == 2 {
+        for i in 0..2 {
+            local v = sum.owner.variants.get(((*sum.decl).variantsFirst + i as u32) as usize)
+            if (*v).payloadCount == 1 { itemVariant = i as i32 }
+            if (*v).payloadCount == 0 { endVariant = i as i32 }
+        }
+    }
+    if nextTy >= 0 && (itemVariant < 0 || endVariant < 0) {
+        l.err("E0777", span,
+            format("`next` of `{}` returns `{}`, which cannot end a loop", typeNameOf(l, iterator),
+                typeNameOf(l, nextTy)).asStr(),
+            "`next` returns an enum with two variants: one carrying the item and one without data (`Some(T)` / `None`)")
+    }
+    local nextValue = nextTy >= 0 && itemVariant >= 0 && endVariant >= 0 ? lowerInto(l, nextCall, &body) : -1
+    if nextValue < 0 {
+        l.defers.pop()
+        l.scopes.pop()
+        l.defers.pop()
+        l.scopes.pop()
+        return -1
+    }
+    local nextName = typeNameOf(l, nextTy)
+    local held = hiddenLocal(l, "next", nextName)
+    body.push(l.b.localStmt(held, "", nextName, moveOut(l, nextValue, nextTy, false)))
+    local stop = Vec<i32>()
+    stop.push(l.b.breakStmt(0))
+    body.push(l.b.ifStmt(tagIs(l, sum, held, nextName, endVariant), stop, Vec<i32>()))
+    local itemTy = adoptItem(l, sum, itemVariant)
+    local itemName = typeNameOf(l, itemTy)
+    local item = moveOut(l, payloadRead(l, sum, held, nextName, itemVariant, 0), itemTy, true)
+    local name = l.s.stmtTextAt(idx)
+    local elem = addLocal(l, name, itemName)
+    registerDrop(l, elem, itemTy, true, &body)
+    body.push(l.b.localStmt(elem, name, itemName, item))
+    bindLocal(l, name, elem, itemTy)
+    if counted {
+        local indexName = l.s.flat.strOf(l.s.flat.pathSeg((*st).namesFirst))
+        local shownIndex = addLocal(l, indexName, "usize")
+        body.push(l.b.localStmt(shownIndex, indexName, "usize", l.b.localRef(counter, "usize")))
+        bindLocal(l, indexName, shownIndex, sizeTy)
+    }
+    local saved = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local user = loopBody(l, l.s.flat.strOf((*st).label), (*st).body)
+    l.emitted = saved
+    for i in 0..user.length() { body.push(*user.get(i)) }
+    // The item's drop runs at the end of each pass.
+    emitDefers(l, l.defers.length() - 1, &body)
+    l.defers.pop()
+    l.scopes.pop()
+
+    local loop = l.b.whileStmt(l.b.boolConst(true, "bool"), body, false)
+    if counted {
+        local step = Vec<i32>()
+        local next = l.b.binary("+", l.b.localRef(counter, "usize"), l.b.intConst(1, "usize"), "usize")
+        step.push(l.b.assign(l.b.localRef(counter, "usize"), next))
+        l.b.setStep(loop, step)
+    }
+    inner.push(loop)
+    emitDefers(l, l.defers.length() - 1, &inner)
+    l.defers.pop()
+    l.scopes.pop()
+    return l.b.blockStmt(inner)
+}
+
+/// The type of the item `next` yields: payload 0 of variant `v` of `sum`.
+fn adoptItem(l: *Lowerer, sum: Sum, v: i32) -> i32 {
+    local variant = sum.owner.variants.get(((*sum.decl).variantsFirst + v as u32) as usize)
+    return payloadType(l, sum, variant, 0)
 }
