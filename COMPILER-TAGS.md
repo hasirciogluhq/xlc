@@ -268,7 +268,7 @@ src/codegen/arm32/isel/asm.xl:17:// @spec https://developer.arm.com/documentatio
 src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
 src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
-src/codegen/arm64/isel/asm.xl:13:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/asm.xl:16:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 src/codegen/arm64/isel/call.xl:23:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst

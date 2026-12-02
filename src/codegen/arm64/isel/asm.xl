@@ -8,14 +8,18 @@
 // hold a local, or the caller's value when this function does not use it); x18 and x29 cannot be
 // operands. Any other callee-saved register the template writes is its own care.
 // Instructions: nop yield wfe wfi sev isb dmb dsb ret, mov (register, sp, immediate), ldr and str
-// of an x or d register with an unsigned offset, ldp and stp of two x or d registers, add and sub
-// (immediate or register), and, orr, eor (register), br, blr, svc, brk.
+// of an x or d register with an unsigned offset, ldp and stp of two x or d registers (and of x
+// registers `ldp a, b, [n], #imm` post-index, `stp a, b, [n, #imm]!` pre-index), add and sub
+// (immediate or register), and, orr, eor (register), cmp (register or immediate), br, blr, svc,
+// brk, and b, b.cond (eq ne cs/hs cc/lo mi pl vs vc hi ls ge lt gt le), cbz, cbnz to a numeric
+// local label: `N:` defines it, `Nf` names the next definition, `Nb` the latest one.
 // @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 from "std" import String, Vec, format
 from "std/str" import fromParts
 from "../../../mir/model" import Terminator, Operand, AsmOperand, AO_IN, AO_OUT, AO_INOUT
 from "../encode" import SP, XZR, movReg64, add64Imm, sub64Imm, add64Reg, sub64Reg, and64Reg, orr64Reg, eor64Reg,
-    ldpOff64, stpOff64, ldpOffD, stpOffD, br, blr, svc, brk, ret, nop
+    ldpOff64, stpOff64, ldpOffD, stpOffD, ldpPost64, stpPre64, br, blr, svc, brk, ret, nop, b as bAlways, bCond, cbz64, cbnz64,
+    cmp64Imm, cmp64Reg
 from "emit" import movConst, loadTyped, storeTyped, loadFloat, storeFloat
 from "expr" import genOperandI
 from "gen" import Gen, Place
@@ -143,10 +147,86 @@ fn splitOperands(s: str) -> Vec<String> {
     return out
 }
 
+const LOCAL_LABELS: usize = 100
+
+/// The numeric local labels of one template: `fwd[N]` is the label `Nf` names (allocated at the
+/// first reference, -1 = none yet), `back[N]` the label of the latest `N:` (-1 = none).
+class AsmLabels {
+    fwd: Vec<i64>
+    back: Vec<i64>
+
+    fn init(self) {
+        self.fwd = Vec<i64>()
+        self.back = Vec<i64>()
+        for i in 0..LOCAL_LABELS {
+            self.fwd.push(-1)
+            self.back.push(-1)
+        }
+    }
+}
+
+/// The condition code of `b.cond`, 99 for none.
+fn branchCond(c: str) -> u32 {
+    switch {
+        case c == "eq" { return 0 }
+        case c == "ne" { return 1 }
+        case c == "cs" || c == "hs" { return 2 }
+        case c == "cc" || c == "lo" { return 3 }
+        case c == "mi" { return 4 }
+        case c == "pl" { return 5 }
+        case c == "vs" { return 6 }
+        case c == "vc" { return 7 }
+        case c == "hi" { return 8 }
+        case c == "ls" { return 9 }
+        case c == "ge" { return 10 }
+        case c == "lt" { return 11 }
+        case c == "gt" { return 12 }
+        case c == "le" { return 13 }
+    }
+    return 99
+}
+
+/// The number of a local label written `N` (a definition) or `Nf`/`Nb` (with `suffix` 'f' or
+/// 'b'), -1 when `t` is not one.
+fn labelNumber(t: str, suffix: u8) -> i64 {
+    local digits: usize = suffix == 0 ? t.len : t.len - 1
+    if t.len == 0 || digits == 0 || digits > 2 || (suffix != 0 && t.ptr[t.len - 1] != suffix) {
+        return -1
+    }
+    local v: i64 = 0
+    for i in 0..digits {
+        if !isDigit(t.ptr[i]) { return -1 }
+        v = v * 10 + (t.ptr[i] - b'0') as i64
+    }
+    return v
+}
+
+/// The label `t` (`Nf` or `Nb`) refers to, -1 when it is neither or `Nb` has no definition yet.
+fn labelRef(g: *Gen, lab: *AsmLabels, t: str) -> i64 {
+    local n: i64 = labelNumber(t, b'f')
+    if n >= 0 {
+        if *lab.fwd.get(n as usize) < 0 { lab.fwd.set(n as usize, g.newLabel() as i64) }
+        return *lab.fwd.get(n as usize)
+    }
+    n = labelNumber(t, b'b')
+    return n >= 0 ? *lab.back.get(n as usize) : -1
+}
+
 /// Assembles one line into `g.code`; false (reported) when it is outside the subset.
-fn assembleLine(g: *Gen, line: str) -> bool {
+fn assembleLine(g: *Gen, lab: *AsmLabels, line: str) -> bool {
     local text: str = trim(line)
     if text.len == 0 {
+        return true
+    }
+    // `N:` defines the local label N: it resolves the pending `Nf` and becomes the next `Nb`.
+    if text.ptr[text.len - 1] == b':' {
+        local n: i64 = labelNumber(fromParts(text.ptr, text.len - 1), 0)
+        if n < 0 { return badLine(g, line) }
+        local l: i64 = *lab.fwd.get(n as usize)
+        if l < 0 { l = g.newLabel() as i64 }
+        g.bind(l as u32)
+        lab.back.set(n as usize, l)
+        lab.fwd.set(n as usize, -1)
         return true
     }
     local sp: usize = text.len
@@ -159,7 +239,57 @@ fn assembleLine(g: *Gen, line: str) -> bool {
     local mn: str = fromParts(text.ptr, sp)
     local rest: str = sp < text.len ? trim(fromParts(&text.ptr[sp], text.len - sp)) : ""
     local ops = splitOperands(rest)
-    if mn == "nop" {
+    if (mn == "b" || (mn.len > 2 && mn.ptr[0] == b'b' && mn.ptr[1] == b'.')) && ops.length() == 1 {
+        local l: i64 = labelRef(g, lab, ops.get(0).asStr())
+        if l < 0 { return badLine(g, line) }
+        if mn == "b" {
+            bAlways(&g.code, 0)
+        } else {
+            local c: u32 = branchCond(fromParts(&mn.ptr[2], mn.len - 2))
+            if c == 99 { return badLine(g, line) }
+            bCond(&g.code, c, 0)
+        }
+        g.fixup(l as u32)
+    } else if (mn == "cbz" || mn == "cbnz") && ops.length() == 2 {
+        local r: Reg = parseReg(ops.get(0).asStr())
+        local l: i64 = labelRef(g, lab, ops.get(1).asStr())
+        if r.n < 0 || r.cls != 0 || l < 0 { return badLine(g, line) }
+        if mn == "cbz" { cbz64(&g.code, r.n as u32, 0) } else { cbnz64(&g.code, r.n as u32, 0) }
+        g.fixup(l as u32)
+    } else if mn == "cmp" && ops.length() == 2 {
+        local n: Reg = parseReg(ops.get(0).asStr())
+        local m: Reg = parseReg(ops.get(1).asStr())
+        local v: i64 = 0
+        if n.n < 0 || n.cls == 1 { return badLine(g, line) }
+        if m.n >= 0 && m.cls == 0 {
+            cmp64Reg(&g.code, n.n as u32, m.n as u32)
+        } else if parseImm(ops.get(1).asStr(), &v) && v >= 0 && v < 4096 {
+            cmp64Imm(&g.code, n.n as u32, v as u32)
+        } else {
+            return badLine(g, line)
+        }
+    } else if (mn == "ldp" || mn == "stp") && (ops.length() == 4 || (ops.length() == 3 && ops.get(2).asStr().len > 0 &&
+            ops.get(2).asStr().ptr[ops.get(2).asStr().len - 1] == b'!')) {
+        // `ldp a, b, [n], #imm` (post-index) and `stp a, b, [n, #imm]!` (pre-index), x registers.
+        local a: Reg = parseReg(ops.get(0).asStr())
+        local r2: Reg = parseReg(ops.get(1).asStr())
+        local base = Reg { n: -1, cls: 0 }
+        local off: i64 = 0
+        local post: bool = ops.length() == 4
+        local mem: str = ops.get(2).asStr()
+        if !post { mem = fromParts(mem.ptr, mem.len - 1) }
+        local memOff: i64 = 0
+        if a.n < 0 || r2.n < 0 || a.cls == 1 || r2.cls == 1 || !parseMem(mem, &base, &memOff) || base.n < 0 {
+            return badLine(g, line)
+        }
+        if post {
+            if memOff != 0 || !parseImm(ops.get(3).asStr(), &off) || mn != "ldp" { return badLine(g, line) }
+            ldpPost64(&g.code, a.n as u32, r2.n as u32, base.n as u32, off as i32)
+        } else {
+            if mn != "stp" { return badLine(g, line) }
+            stpPre64(&g.code, a.n as u32, r2.n as u32, base.n as u32, memOff as i32)
+        }
+    } else if mn == "nop" {
         nop(&g.code)
     } else if mn == "yield" {
         g.code.push(0xd503203f)
@@ -364,10 +494,16 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     }
     local line: usize = 0
     local s: str = text.asStr()
+    local lab = AsmLabels()
     for p in 0..s.len + 1 {
         if p == s.len || s.ptr[p] == b'\n' {
-            assembleLine(g, fromParts(&s.ptr[line], p - line))
+            assembleLine(g, &lab, fromParts(&s.ptr[line], p - line))
             line = p + 1
+        }
+    }
+    for k in 0..LOCAL_LABELS {
+        if *lab.fwd.get(k) >= 0 {
+            g.fail(format("an arm64 `asm` branch to `{}f` with no label `{}:` after it", k, k).asStr())
         }
     }
     // Outputs leave their registers before anything else can reuse them.
