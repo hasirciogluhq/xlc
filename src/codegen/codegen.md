@@ -293,8 +293,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - DLL entry: the weak `_DllMainCRTStartup(hinst, reason, reserved)` (data.xl `emitDllMain`) runs
   `_xl_initAll` on DLL_PROCESS_ATTACH (1), `_xl_finiAll` on DLL_PROCESS_DETACH (0) and returns
   TRUE. https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain
-- Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /subsystem:console
-  /entry:mainCRTStartup objs <lib>.lib...`; one import library per DLL (kernel32 always, plus
+- Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
+  /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
+  content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus
   every `@library`) generated from a `.def` file by `llvm-dlltool -m arm64`, so no Windows SDK is
   needed and any host links. `-shared`: `/dll /entry:_DllMainCRTStartup /export:<sym>` for each
   `export(c)` function (lld-link also writes the DLL's import library). Static: `llvm-lib /out:`.

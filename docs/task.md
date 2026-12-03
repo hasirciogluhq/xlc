@@ -10,8 +10,9 @@ functions) and the rules are in docs/plan.md.
   The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
 - Self-host on macOS arm64 with std v1.6.2: xlc built by `xl build` (stage 1) builds xlc
   (stage 2), which builds it again (stage 3), and again (stage 4). Stages 2, 3 and 4 are the
-  same bytes, and stage 3 passes e2e. test/selfhost/run.sh checks all of it; CI does not run
-  it yet.
+  same bytes, and stage 3 passes e2e. test/selfhost/run.sh checks all of it; CI runs it on the
+  five runners that build xlc (not on windows-11-arm, which has no `xl` tool and tests the
+  x86-64 xlc of windows-2025).
 - First gate, `hello.xl` with `--import std`: builds and runs.
 - Second gate, the `xl` tool (xlang repository, `src/main.xl`, std v1.6.2): no error; it builds,
   runs, and with `XLC=<stage 3>` builds xlc. Its own tests were not run with it.
@@ -60,8 +61,23 @@ were not. Seen with a program on 2026-12-02:
   builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
   that is a field is copied the same way (src/lower/own.xl moveOut).
 
-Never raised, not tried one by one: E0504, E0722, E0727, E0731, E0756, E0758, E0759,
-E0778, E0779, E0781, W0201, W0202, W0203, W0402, W0770, W0771. E0716 covers a `const`, a `str`
+Never raised: no source file outside the table names these codes (checked with grep on
+2026-12-03). The C++ compiler raised every one; most had a test. Where each was raised there
+(read with `git show 6ed7fa6^:<path>`):
+- E0504: src/sema/lower/expr/convert.cpp
+- E0722: src/sema/lower/item/aggregate.cpp
+- E0727: src/sema/lower/expr/expr.cpp, src/sema/lower/call/call.cpp
+- E0731: src/sema/lower/item/impls.cpp (no test there)
+- E0756: src/sema/lower/expr/field.cpp, src/sema/lower/expr/expr.cpp
+- E0758: src/sema/lower/item/global.cpp, src/sema/lower/item/aggregate.cpp
+- E0759: src/sema/lower/own/drop.cpp
+- E0778: src/sema/lower/item/c_abi.cpp (no test there)
+- E0779, E0781: src/sema/lower/expr/operators.cpp
+- W0201, W0202, W0203: src/sema/sema/layout.cpp
+- W0402: src/sema/lower/stmt/block.cpp
+- W0770, W0771: src/sema/lower/stmt/iterate.cpp
+
+E0716 covers a `const`, a `str`
 and a read-only slice; a field of a `str` (`s.len = n`) goes through the same check. E0760
 covers `return` only, as the reference says.
 
@@ -183,7 +199,8 @@ Any time, in commits of their own.
   dropped at the end of its block and one moved is dropped by its new owner; a hidden local
   receiver is not copied into a second temporary: try_drops.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
-  test/e2e/run.sh.
+  test/e2e/run.sh. CI runs it after the e2e tests (ci.yml). The Windows link passes `/Brepro`
+  to lld-link (src/driver/link.xl), so the time of the link is not in the image.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
   `xl build`; the parser avoids `try` on Windows (the released xlc there rejects it); x86-64
   backends for the x86-64 runners; `findTool` splits PATH at `;` and adds `.exe` on Windows;
@@ -233,10 +250,8 @@ Any time, in commits of their own.
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
    `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
    name, and a lowering error in an exe build that prints the diagnostic and exits 1.
-3. test/selfhost/run.sh in CI on every runner; on Windows the PE time stamp may need
-   `/Brepro` first.
-4. Run the `xl` tool built by xlc through its own tests (xlang repository).
-5. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
+3. Run the `xl` tool built by xlc through its own tests (xlang repository).
+4. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
    this tree these unit suites fail that pass with the release v1.0.0-rc.12, on every target.
    Each is a compiler regression since that release (the commit before MIR fails them too), not
    a stdlib bug; the tests use forms of the current language reference. overload, strings, try,
@@ -251,8 +266,8 @@ Any time, in commits of their own.
    diagnostic rows pass now, see "Done"):
    - shared_hook load (macOS): the `@init` of a dylib does not run when it is loaded
    - archive (macOS only): "extract count"
-6. The gaps below, then the codegen gaps.
-7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+5. The gaps below, then the codegen gaps.
+6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps

@@ -4,8 +4,8 @@
 # so stages 2, 3 and 4 must be the same bytes, and stage 3 must pass the e2e tests.
 #   test/selfhost/run.sh [path/to/xlc]        (default: $XLC, else `xlc` on PATH)
 # The stdlib and module flags are the ones `xl build` passes for this project (`xl env --json`).
-# The byte comparison is verified on macOS arm64; a linker that stamps the time into the image
-# (lld-link without /Brepro) would break it elsewhere.
+# CI runs it on every runner that has the `xl` tool. The byte comparison needs a linker that does
+# not stamp the time into the image: the driver passes /Brepro to lld-link for that.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
