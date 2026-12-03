@@ -61,6 +61,9 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   `class B : A { }` and `class C : B { fn init(self) { } }`, `C()` never runs `A.init`, and
   an `A` whose only `init` takes arguments gives no E0722 (src/lower/function.xl baseInitOf,
   src/lower/items.xl). The same before 2026-12-04.
+- Windows: two xlc objects without an `@entry` in one link both define the weak `_xl_initAll`,
+  `_xl_finiAll` and `_DllMainCRTStartup`, and lld-link refuses two weak definitions of one
+  name ("duplicate symbol"). Not tried on 2026-12-04; rc.12 wrote the hooks the same way.
 - A call of a name that no scope knows (`println("x")` without importing it) passes
   `--check`, and a build fails late with E0714 "a call of an unknown function"; rc.12 gave
   E0706 "unknown name". src/lower/call.xl lowerNamedCall emits the call by its bare name.
@@ -167,6 +170,11 @@ Any time, in commits of their own.
     `_xl_initAll`: test/e2e/dylib_hooks.xl (run.sh section 3d, macOS).
   - macOS links no longer warn "ignoring duplicate libraries: '-lSystem'"
     (driver/link.xl): test/e2e/mac_system.xl.
+  - A Windows program linked with a second xlc object (found by the xl tool's test "build
+    links a prebuilt object" on windows-2025): both objects defined the weak
+    `_DllMainCRTStartup` and the same default `.weak._DllMainCRTStartup.default`. The default
+    now ends in the object's first strong global (coff/index.xl), and an object with an
+    `@entry` has no DLL entry (*/isel/data.xl emitBoot): test/e2e/two_objects.xl.
   - x86-64 and i686 `asm` operands at any register width, the `{k:l|x|e|r}` modifiers, and
     clobbers that keep `reg` operands out and save callee-saved registers (x86/asm
     expandTemplate). `--emit=obj` of a program that imports std works for x86-64:

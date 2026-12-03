@@ -376,6 +376,23 @@ else
   done
   # The host's own C convention is section 2b; i686 runs through WOW64.
   if [ "$os" = windows ] && command -v clang-cl >/dev/null 2>&1; then winCabi i686-pc-windows-msvc; fi
+  # Two objects of xlc in one link: each defines the same weak names, and their defaults must not
+  # collide. The x86 programs run on Windows, the arm64 one on Windows on Arm.
+  for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+    obj="$work/two-$target.obj"; bin="$work/two-$target.exe"
+    if ! "$xlc" "$here/two_objects_lib.xl" --emit=obj --target "$target" -o "$obj" 2>"$work/w.err" ||
+       ! "$xlc" "$here/two_objects.xl" "$obj" --allow W0301 --target "$target" -o "$bin" 2>"$work/w.err"; then
+      bad "$target/two_objects" "build"; cat "$work/w.err"; continue
+    fi
+    runs=no
+    case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
+    if [ "$runs" = yes ]; then
+      "$bin"; got=$?
+      if [ "$got" = 0 ]; then ok "$target/two_objects"; else bad "$target/two_objects" "exit $got, want 0"; fi
+    else
+      ok "$target/two_objects (linked; run skipped: needs Windows)"
+    fi
+  done
 fi
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------

@@ -274,7 +274,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Symbols: storage class EXTERNAL 2, STATIC 3 (locals and section symbols), WEAK_EXTERNAL 105;
   Type 0x20 for functions. Each section has a STATIC section symbol with a format-5 aux record
   (Length, NumberOfRelocations, NumberOfLinenumbers, CheckSum, Number, Selection). A weak
-  definition `x` is written as the defined EXTERNAL `.weak.x.default` plus the WEAK_EXTERNAL `x`
+  definition `x` is written as the defined EXTERNAL `.weak.x.default.<g>` (`g` is the first
+  strong global of the object, so two objects never define the same default; the LLVM
+  spelling) plus the WEAK_EXTERNAL `x`
   with a format-3 aux record (TagIndex, Characteristics IMAGE_WEAK_EXTERN_SEARCH_ALIAS = 3 from
   winnt.h), the LLVM form; checked with lld-link against a strong definition.
 - Relocations: ADDR64 0x0E (8 data bytes, addend in place), BRANCH26 0x03 (`b` and `bl`),
@@ -296,7 +298,10 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Entry: `mainCRTStartup` (data.xl `emitWinStart`): argc/argv from the `register(args)`
   function when present, else 0/NULL; calls `main` (init, entry, fini) and passes the result to
   kernel32 `ExitProcess`, called through the import thunk.
-- DLL entry: the weak `_DllMainCRTStartup(hinst, reason, reserved)` (data.xl `emitDllMain`) runs
+- DLL entry: the weak `_DllMainCRTStartup(hinst, reason, reserved)` (data.xl `emitDllMain`),
+  only in an object without an `@entry` (a program is never a DLL, and lld-link refuses two
+  weak definitions of one name, so a program linked with a second xlc object must not carry
+  one), runs
   `_xl_initAll` on DLL_PROCESS_ATTACH (1), `_xl_finiAll` on DLL_PROCESS_DETACH (0) and returns
   TRUE. https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain
 - Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
