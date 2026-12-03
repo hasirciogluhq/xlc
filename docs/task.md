@@ -201,6 +201,11 @@ Any time, in commits of their own.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
   test/e2e/run.sh. CI runs it after the e2e tests (ci.yml). The Windows link passes `/Brepro`
   to lld-link (src/driver/link.xl), so the time of the link is not in the image.
+- The first CI run of the self-host check failed on every x86-64 runner: stage 2 panicked with
+  "String: out of memory" on any program with an import. A value held in memory that came on
+  the stack (the seventh argument and later) is one address word, but the x86-64 prologue
+  copied the size of the value from the stack, over the slots of the parameters before it
+  (src/codegen/x86_64/isel/func.xl genParams): `memTail` in test/e2e/many_args.xl.
 - CI green on all six runners (68eadd6). The fixes on the way: `build/` made before
   `xl build`; the parser avoids `try` on Windows (the released xlc there rejects it); x86-64
   backends for the x86-64 runners; `findTool` splits PATH at `;` and adds `.exe` on Windows;
@@ -295,5 +300,8 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   register allocator. `try` and landing pads are done, in the stdlib unwinder too.
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
+- x86-64 `asm`: an operand that is not a 64-bit register is E0714. `--emit=obj` of a program
+  that imports std fails on `std/cpu/features::cpuidRaw` and `xcr0Low`; an exe build prunes
+  them when unused (seen 2026-12-03 building xlc itself as an object).
 - Not verified: argv from the real Windows command line through the stdlib role, and
   `syscall` arguments 5 to 8 on Windows.
