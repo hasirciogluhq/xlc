@@ -16,15 +16,26 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
 2. Build and test. The compiler is an `xl` package written in xlang:
    ```
    xl build src/main.xl -o build/xlc       # the compiler
+   test/unit/run.sh build/xlc              # results that are the same on every OS and CPU
    test/e2e/run.sh build/xlc               # programs built, linked and run on the host
    test/native/run.sh                      # the encoders against the system assembler
-   test/selfhost/run.sh build/xlc          # xlc builds itself to the same bytes, then e2e
+   test/selfhost/run.sh build/xlc          # xlc builds itself to the same bytes, then unit and e2e
+   test/selfhost/run.sh --xl ../xlang build/xlc   # also through the xl tool, and its tests
    ```
+   With `--xl <xlang checkout>` (or `XL_SOURCE`) the self-built xlc builds the `xl` tool, that
+   `xl` builds xlc to the same bytes again and must pass the xl tool's own tests. `-o <file>`
+   keeps stage 3; the release ships it.
    `test/e2e/run.sh` also cross-builds Linux programs and runs them in Docker when `docker` and
    `ld.lld` are present, and links Windows executables when `lld-link` is present.
-3. Every fixed bug gets a test that fails without the fix: a small program in `test/e2e/` with
-   a row in `run.sh`, built by the compiler under test and run (its exit code names the failed
-   check). `xl test` would use the installed compiler, not yours.
+   On a Mac, `test/selfhost/cross.sh build/xlc` runs the self-host chain for the other targets:
+   x86-64 macOS under Rosetta, Linux x86-64 and arm64 in Docker, Windows x86-64 under CrossOver
+   (its header says what each needs). CI does not run it.
+3. Every fixed bug gets a test that fails without the fix. A result that is the same on every
+   OS and CPU is a unit test in `test/unit/`: a `*.test.xl` program on std/testing, or a
+   program in `test/unit/diag/` with a row in `test/unit/run.sh` (a refused program and its
+   error code, or an accepted one and its warning code). What depends on the OS, the CPU or a
+   real toolchain is a small program in `test/e2e/` with a row in `run.sh` (its exit code names
+   the failed check). Both scripts use the compiler you pass, not the installed one.
 4. Language behavior is also exercised by the tests of
    [xl-std](https://github.com/hasirciogluhq/xl-std); run them against your build for a semantic
    change.

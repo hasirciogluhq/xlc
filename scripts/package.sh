@@ -5,7 +5,8 @@
 #   version  release version without the leading "v" (1.0.0 or 1.0.0-rc.1)
 #   os       darwin | linux | windows
 #   arch     amd64 | arm64
-#   binary   path to the built compiler (xlc, or xlc.exe on windows)
+#   binary   path to the compiler to ship (xlc, or xlc.exe on windows); release.yml passes stage 3
+#            of test/selfhost/run.sh
 #
 # Output:
 #   dist/xlc_<version>_<os>_<arch>.tar.gz   (zip on windows)

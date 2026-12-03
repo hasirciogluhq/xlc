@@ -3,24 +3,34 @@
 Open work, in order. The goal, the later tracks (own linker, units and the cache, compile-time
 functions) and the rules are in docs/plan.md.
 
-## State on 2026-12-02
+## State on 2026-12-04
 
-- e2e on macOS arm64: 237 passed, 0 failed, none skipped (Docker, Rosetta and the cross
-  targets included), with the xlc built by `xl build` and with the self-built xlc of stage 3.
-  The Windows x86 programs also pass under Wine; macOS x86-64 under Rosetta.
-- Self-host on macOS arm64 with std v1.6.2: xlc built by `xl build` (stage 1) builds xlc
-  (stage 2), which builds it again (stage 3), and again (stage 4). Stages 2, 3 and 4 are the
-  same bytes, and stage 3 passes e2e. test/selfhost/run.sh checks all of it; CI runs it on the
-  five runners that build xlc (not on windows-11-arm, which has no `xl` tool and tests the
-  x86-64 xlc of windows-2025).
-- First gate, `hello.xl` with `--import std`: builds and runs.
-- Second gate, the `xl` tool (xlang repository, `src/main.xl`, std v1.6.2): no error; it builds,
-  runs, and with `XLC=<stage 3>` builds xlc. Its own tests were not run with it.
-- CI passes on all six runners (macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm,
-  windows-2025, windows-11-arm) since 68eadd6.
+Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 (see
+"Done"), before they were committed:
+- test/unit/run.sh: 88 diag and warning rows ok, 22 of 22 test files pass, with the xlc built
+  by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
+- e2e: 252 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
+  with the xlc built by `xl build` and with stage 3.
+- Self-host: xlc built by `xl build` (stage 1) builds xlc (stage 2), which builds it again
+  (stage 3), and again (stage 4). Stages 2, 3 and 4 are the same bytes. Through the `xl` tool
+  (xlang `development`, 208a856): stage 3 builds `xl`, that `xl` builds stage 3 byte for byte,
+  and it passes the xl tool's test/run.sh (104 passed, 0 failed). test/selfhost/run.sh
+  `--xl <dir>` checks all of it; CI runs it on the five runners that build xlc (not on
+  windows-11-arm, which has no `xl` tool and tests the x86-64 xlc of windows-2025).
+- test/selfhost/cross.sh (by hand, on the tree of its own change, before the other fixes of
+  2026-12-04): the chains for macOS x86-64, Linux x86-64 and arm64, and Windows x86-64 reach
+  the fixpoint (24 passed, 0 failed). Not run on the combined tree.
+- xl-std (copy of its main branch): unit 55 passed, 1 failed (containers, see "Next"); e2e
+  117 passed, 1 failed (diag/entry_order, see "Next"), 1 skipped (packages: no xlang CLI).
+  The compiler before the fixes gave unit 53/3 and e2e 116/2, with the same failures plus
+  controlflow, text and Darwin/shared_hook load.
+- First gate, `hello.xl` with `--import std`: builds and runs. Second gate, the `xl` tool:
+  see Self-host.
+- CI passed on all six runners (macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm,
+  windows-2025, windows-11-arm) at 68eadd6. The workflows changed on 2026-12-04 (the xl chain,
+  the release of stage 3) and have not run since.
 - The language is not complete: "Open bugs" lists wrong code and refused forms, "Missing
-  checks" the diagnostics never raised. Both were found on 2026-12-02 with probe programs
-  against the language reference (xlang-docs) and the diagnostic table.
+  checks" the forms a diagnostic still misses.
 
 ## MIR code generation
 
@@ -45,44 +55,80 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
 
-Wrong code, a crash, or a form the language reference describes that is refused. None is
-known: the ones found with probe programs on 2026-12-02 are fixed (see "Done").
+Wrong code, a crash, or a form the language reference describes that is refused. Found by the
+tracks of 2026-12-04 with probe programs; none has a test yet.
+- Only the direct base of a class is asked for its `init`. With `class A { fn init(self) }`,
+  `class B : A { }` and `class C : B { fn init(self) { } }`, `C()` never runs `A.init`, and
+  an `A` whose only `init` takes arguments gives no E0722 (src/lower/function.xl baseInitOf,
+  src/lower/items.xl). The same before 2026-12-04.
+- A call of a name that no scope knows (`println("x")` without importing it) passes
+  `--check`, and a build fails late with E0714 "a call of an unknown function"; rc.12 gave
+  E0706 "unknown name". src/lower/call.xl lowerNamedCall emits the call by its bare name.
+- `--incremental` never emits the boot code: src/cli/incremental.xl always passes
+  `hasOnly=true`, and select() (src/codegen/*/isel) runs emitBoot only without it. macOS fails
+  to link (no `_main`); on Linux the image has no `_start` and crashes (test/e2e/exit.xl).
+- `--link-arg -X` (the value as its own word, starting with `-`) is refused with "did not
+  expect argument `--link-arg`"; only `--link-arg=-X` works.
+- An assignment to a lent `case` binding (`switch *p { case O.Some(t) { t = v } }`) drops the
+  payload the place still owns and leaks the new value, so the old payload is dropped twice.
+  The reference names no diagnostic for a write through a view: it needs a decision there.
+- `&(c ? h.t : make(1))` takes the address of the chosen branch; a temporary branch is never
+  dropped (a leak).
+- Not a place, accepted with no error (rc.12 gave E0709): a field of a struct a call returns
+  (`getBox().n += 1`, `getBox().n = 1`; the compound form runs the call twice), and
+  `h[i] op= v` or `h[i].x op= v` on a type with `fn []` but no `fn []=` (it writes to the
+  temporary `fn []` returns).
+- With `fn []` and `fn []=`, an element type's own `fn op=` is called on the temporary
+  `fn []` returns, and an index or receiver that needs drop and has a call in it is computed
+  twice.
+- Writes to a `const` that E0716 misses: `K[0] = v` on a struct with `fn []=`, and `K += v` on
+  a struct with `fn +=` when the target has no call in it.
+- `local b = E.B` (a variant without data of a payload enum) and a `switch` on `c ? a : b`
+  with such an untyped `b` fail in the arm64 backend with E0714 "rvalue kind 5, type `void`".
+  Writing the type (`local b: E = E.B`) works.
+- A namespace-qualified variant of a generic enum (`m.Opt.None`, `m.Opt.Some(1)`) is E0706
+  "`m` has no lowered form here", with a target type too.
+- A module-level generic `fn ==<T>` next to non-generic `operator==` overloads makes every
+  `==` on structs E0709.
+- `--dump-layout` with no type name prints and records nothing: collect() in
+  src/sema/sema.xl tests `genericParamsOf(...).0` (genericFirst) instead of `.1`
+  (genericCount). `--dump-layout=Type` works.
+- A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
+  static archive that both declare it fail to link with "duplicate symbol".
+- A diagnostic in a generic function is reported once per instance (W0402, W0601, W0770).
+- Messages: an integer literal at or above 2^63 is sign-extended in src/sema/const_eval.xl
+  (`arr[18446744073709551615]` says "index -1"); E0723 names a class of another module with
+  its module key (`m_init::C`).
 
 ## Missing checks
 
-The diagnostic table (src/util/diagnostics.xl) describes these codes, but no check raises
-them, so the program is accepted. The table was carried over from the C++ compiler; its checks
-were not. Seen with a program on 2026-12-02:
-- E0723: `C { v: 2 }` builds for a class with an `init`.
-- E0701: `arr[5]` on a `[i32; 2]` builds and panics at run time.
-- E0761: `defer { half(1)? }` builds.
-- E0721: `struct Holder { t: Tok }` with a droppable class `Tok` builds.
-- E0720: in `switch *p { case O.Some(t) { return t } }` the move out of a lent binding
-  builds; the binding is a bitwise copy, so the payload then has two owners. A `?:` branch
-  that is a field is copied the same way (src/lower/own.xl moveOut).
+Every code of the diagnostic table (src/util/diagnostics.xl) is now raised by some check
+(grep on 2026-12-04), except E0740 to E0746. Those (manifest, lock, packages, native files)
+are the `xl` tool's checks, not xlc's (CLAUDE.md, "Scope"); their table entries can go when
+nothing in xlc names them. Forms a raised code still misses:
+- E0721: a field of a generic instance that needs drop only through a type argument
+  (`struct Entry<K, V> { key: K }` with `K = String`). Needs an xl-std release first:
+  std v1.6.2 collections/btreemap.xl:15 keeps `Entry<K, V>` in a Vec, and BTreeMap<String, V>
+  must keep compiling. Such fields are dropped. A field whose written type needs drop is
+  reported in every instance.
+- E0722: two `drop` methods in one class give E0401, as in the C++ compiler; the reference
+  says E0722. The table entry does not mention it.
+- E0727: a hook that shares its name with an overload is refused only when the hook overload
+  is the one chosen.
+- E0779: an operand written as a type parameter (`b: T`) is not checked, since an argument may
+  make it a pointer; the C++ compiler checked each instance.
+- E0781: only the method-call form on an inherent impl; an operator with a by-value droppable
+  operand behind a pointer gets E0720. The reference names only the method-call form.
+- E0701: a `const NAME: T = v` global is not taken as a constant index (literals, `define`,
+  `-D` values and enum members are).
+- W0770: a class whose inherent `next` takes `self` by value (`fn next(self: K)`) gets no
+  warning and the loop does not end; only structs are checked (src/lower/iterate.xl
+  lowerIterate).
+- W0402: closure parameters, pack-loop names and imports that hide a registered name; the
+  table says "a local definition or import".
 
-Never raised: no source file outside the table names these codes (checked with grep on
-2026-12-03). The C++ compiler raised every one; most had a test. Where each was raised there
-(read with `git show 6ed7fa6^:<path>`):
-- E0504: src/sema/lower/expr/convert.cpp
-- E0722: src/sema/lower/item/aggregate.cpp
-- E0727: src/sema/lower/expr/expr.cpp, src/sema/lower/call/call.cpp
-- E0731: src/sema/lower/item/impls.cpp (no test there)
-- E0756: src/sema/lower/expr/field.cpp, src/sema/lower/expr/expr.cpp
-- E0758: src/sema/lower/item/global.cpp, src/sema/lower/item/aggregate.cpp
-- E0759: src/sema/lower/own/drop.cpp
-- E0778: src/sema/lower/item/c_abi.cpp (no test there)
-- E0779, E0781: src/sema/lower/expr/operators.cpp
-- W0201, W0202, W0203: src/sema/sema/layout.cpp
-- W0402: src/sema/lower/stmt/block.cpp
-- W0770, W0771: src/sema/lower/stmt/iterate.cpp
-
-E0716 covers a `const`, a `str`
-and a read-only slice; a field of a `str` (`s.len = n`) goes through the same check. E0760
-covers `return` only, as the reference says.
-
-E0740 to E0746 (manifest, lock, packages, native files) are the `xl` tool's checks, not
-xlc's (CLAUDE.md, "Scope"); their table entries can go when nothing in xlc names them.
+E0716 covers a `const`, a `str` and a read-only slice; a field of a `str` (`s.len = n`) goes
+through the same check. E0760 covers `return` only, as the reference says.
 
 ## Cleanup
 
@@ -105,6 +151,81 @@ Any time, in commits of their own.
 
 ## Done
 
+- Fixes of 2026-12-04, each with a test that fails without it:
+  - The target of a compound assignment (`op=`, `++`, `--`, built-in or user operators) is
+    evaluated once: a target that runs code is kept as `&target` in a hidden `$lhsN`
+    (function.xl lowerCompound). `g[i] op= v` on a type with `fn []` and `fn []=` calls
+    `operator[]=(g, i, operator[](g, i) op v)`; it wrote to the temporary before, and it keeps
+    E0716 on a `const`: compound_target_once.test.xl, diag/const_index_compound.xl.
+  - Float literals are read with one rounding to the nearest double (std/str/num.toF64,
+    lexer/numbers.xl); `1e300` was four ulps high, and DBL_MAX, the smallest normal and the
+    subnormals were E0001. Subnormal literals are now accepted (rc.12 refused them because
+    macOS strtod sets ERANGE): float_literals.test.xl, diag/float_too_large.xl,
+    diag/float_too_small.xl.
+  - The `@init` hook of a dylib runs when it is loaded: on Mach-O the boot symbols are
+    private externals (N_PEXT, obj `Sym.hidden`); dyld bound the dylib's call to the host's
+    `_xl_initAll`: test/e2e/dylib_hooks.xl (run.sh section 3d, macOS).
+  - macOS links no longer warn "ignoring duplicate libraries: '-lSystem'"
+    (driver/link.xl): test/e2e/mac_system.xl.
+  - x86-64 and i686 `asm` operands at any register width, the `{k:l|x|e|r}` modifiers, and
+    clobbers that keep `reg` operands out and save callee-saved registers (x86/asm
+    expandTemplate). `--emit=obj` of a program that imports std works for x86-64:
+    test/e2e/asm_widths.xl, test/native/x86_asm.xl.
+  - A derived class with an `init` over a base with an `init` crashed the compiler
+    (function.xl baseInitOf): derived_init.test.xl.
+  - xl.layout records written by `--layout-record` are read back (sema/layout.xl): the reader
+    looked for `type=` keys: the rows of diag/layout/.
+  - Drops: a `?:` of locals used as a receiver, switch subject, discarded value or iterated
+    value was dropped twice; tuple literals copied their droppable locals;
+    `local (a, b) = make()` never dropped its elements; drop flags were not reset between
+    functions: owned_copies.test.xl.
+- Checks of 2026-12-04, each with a program in test/unit/diag (a row of test/unit/run.sh)
+  that the baseline accepted:
+  - E0720, a move out of a lent `case` binding, a `?:` branch that is a place, `?` on a
+    droppable place, a droppable field in a tuple literal, `local (a, b) = <place>` (own.xl):
+    lent_return, lent_argument, lent_nested, select_field, select_receiver, try_place,
+    tuple_field, tuple_apart_place.
+  - E0723, a field literal `T { ... }` or `new T { ... }` of a class with an `init`:
+    init_literal, init_new_literal, init_literal_generic.
+  - E0701, a constant index outside a fixed array, a constant slice end past its length:
+    index_const, index_const_expr, index_const_ptr, index_const_negative, slice_const_end.
+  - E0761, `?` in a `defer` body: defer_try, defer_try_arg.
+  - E0721, a struct field or global that needs drop, an array of a droppable type:
+    struct_drop_field, struct_drop_tuple, struct_drop_generic, global_drop, array_drop_local,
+    array_drop_param, array_drop_field, array_drop_global, array_drop_payload,
+    array_drop_generic, array_drop_tuple_local, array_drop_closure_param. Forms still
+    accepted: static_checks_accept.test.xl.
+  - E0504, a conversion to an interface the type has no impl of: iface_no_impl,
+    iface_no_impl_inst, iface_no_impl_generic, iface_no_impl_cross.
+  - E0731, a second impl of an interface for a type: impl_twice, impl_twice_generic,
+    impl_twice_cross.
+  - E0722, an `init` with a return type, a `drop` with parameters, a result or `virtual`, a
+    derived `init` whose base `init` needs arguments: init_ret, init_ret_generic,
+    drop_params, drop_ret, drop_virtual, base_init, base_init_cross.
+  - E0758, a droppable payload enum as a struct field or global: enum_field,
+    enum_field_generic, enum_field_cross, enum_global.
+  - E0759, an array of a droppable payload enum: enum_drop_array.
+  - E0727, a call or value of an `@init`, `@fini` or `@entry` function: hook_call,
+    entry_call, hook_value.
+  - E0756, a generic enum variant with no expected instance: variant_no_target,
+    variant_bare_no_target.
+  - E0779, a comparison operator with a by-value operand: compare_by_value,
+    compare_impl_self, compare_class, compare_generic (accepted: generic_compare.test.xl,
+    expression_forms.test.xl).
+  - E0781, a by-value droppable `self` through a pointer: self_value_pointer,
+    self_value_deref.
+  - E0778, an `export(c)` or `declare` function with a struct by value used as a `fn` value:
+    c_struct_value.
+  - Warnings, rows of `warnings` (exit 0 and the code): W0402 register_shadow, W0770
+    next_by_value, W0771 iter_and_next, W0201 layout/unknown, W0202 layout/record_fields,
+    W0203 layout/record_scheme.
+- The release ships stage 3, the compiler built by itself (release.yml,
+  `test/selfhost/run.sh -o`). With `--xl <xlang checkout>` the self-host check builds the `xl`
+  tool with stage 3, builds stage 3 again through it, and runs the xl tool's test/run.sh; CI
+  and release check out xlang `development` into build/xlang for it.
+- test/selfhost/cross.sh runs the self-host chain on a Mac for macOS x86-64 (Rosetta), Linux
+  x86-64 and arm64 (Docker) and Windows x86-64 (CrossOver, with Windows lld-link.exe and
+  llvm-dlltool.exe in XLC_WIN_LLVM). By hand, not in CI.
 - Diagnostics the reference describes, each with a program in test/unit/diag that must be
   refused (a row of `diagnostics` in test/unit/run.sh, run with `--check`; the rows moved there
   from test/e2e):
@@ -199,7 +320,8 @@ Any time, in commits of their own.
   dropped at the end of its block and one moved is dropped by its new owner; a hidden local
   receiver is not copied into a second temporary: try_drops.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
-  test/e2e/run.sh. CI runs it after the e2e tests (ci.yml). The Windows link passes `/Brepro`
+  test/unit/run.sh and test/e2e/run.sh. CI runs it after the unit tests of stage 1, and e2e
+  runs only there, on stage 3 (ci.yml). The Windows link passes `/Brepro`
   to lld-link (src/driver/link.xl), so the time of the link is not in the image.
 - The first CI run of the self-host check failed on every x86-64 runner: stage 2 panicked with
   "String: out of memory" on any program with an import. A value held in memory that came on
@@ -248,31 +370,29 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Missing checks", the tried ones first; each check with a program that must be refused
-   (test/unit/diag/, a row of `diagnostics` in test/unit/run.sh).
-2. e2e programs for the self-host fixes that have none yet: an array parameter across
+1. "Open bugs", each fix with a test that fails without it.
+2. "Missing checks": the forms a raised code still misses.
+3. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
    literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
    `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
    name, and a lowering error in an exe build that prints the diagnostic and exits 1.
-3. Run the `xl` tool built by xlc through its own tests (xlang repository).
-4. The xl-std suites (https://github.com/hasirciogluhq/xl-std, `test/unit/run.sh <xlc>`): with
-   this tree these unit suites fail that pass with the release v1.0.0-rc.12, on every target.
-   Each is a compiler regression since that release (the commit before MIR fails them too), not
-   a stdlib bug; the tests use forms of the current language reference. overload, strings, try,
-   enums, collections and generics pass now (see "Done"):
-   - containers: the E0404 on `sortBy` is fixed (see "Done"). The suite still does not build:
-     std/collections/deque.xl `grow` reads `fresh.capacity()` after `self.slots = fresh`, which
-     is E0780 by the reference (rc.12 did not report it). That is fixed in xl-std: with the two
-     lines swapped all 12 tests pass.
-   - controlflow: "compound target evaluated once" gets 2 evaluations
-   - text: "format specifiers" (the shortest large float)
-   In the xl-std e2e suite (`test/e2e/run.sh <xlc>`), also passing with rc.12 (the five
-   diagnostic rows pass now, see "Done"):
-   - shared_hook load (macOS): the `@init` of a dylib does not run when it is loaded
-   - archive (macOS only): "extract count"
-5. The gaps below, then the codegen gaps.
-6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+4. The xl-std suites (https://github.com/hasirciogluhq/xl-std): controlflow, text and the e2e
+   row shared_hook load pass now (see "Done"). What still fails is fixed in xl-std, not here:
+   - containers (unit) does not build: std/collections/deque.xl `grow` reads
+     `fresh.capacity()` after `self.slots = fresh`, which is E0780 by the reference (rc.12 did
+     not report it). With the two lines swapped all 12 tests pass.
+   - archive (e2e, macOS): "extract count" fails with every compiler, rc.12 too, when the
+     files the test writes carry an extended attribute (com.apple.provenance): bsdtar adds
+     AppleDouble `._` entries and std/archive/tar extract counts them. The test can use
+     `tar --no-mac-metadata` or COPYFILE_DISABLE=1, or extract can skip `._` entries.
+   - diag/entry_order (e2e) builds with `--emit=ir`, which xlc does not have (cli.xl accepts
+     exe|obj|header|static|shared); it fails the same way with the compiler before the fixes
+     of 2026-12-04. The row needs another `--emit` in xl-std.
+5. The first CI run of the new workflows: the xl chain on Windows (cygpath, `.exe` names,
+   7-Zip for the xl tool's test/run.sh, lld-link /Brepro) has not run yet.
+6. The gaps below, then the codegen gaps.
+7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps
@@ -289,8 +409,9 @@ checks" now hold. Check each in the source before starting.
 - Sema: `checkStatements` (src/sema/checks.xl) skips the init and step of a C-style `for`,
   `defer` and the cases of a `switch`.
 - Overloads: a byte-array parameter and a string literal; conversions to an interface
-  (src/lower/overload.xl).
-- Size: src/lower/function.xl has 1562 lines (split it); src/lang/parser/parser.xl has 4174.
+  (src/lower/overload.xl `convertible` does not decide them; the C++ used findImpl, so
+  `use(w: Writer)` next to `use(r: Reader)` is E0404 for a struct with only a Reader impl).
+- Size: src/lower/function.xl has 1918 lines (split it); src/lang/parser/parser.xl has 4174.
 
 ## Codegen
 
@@ -300,8 +421,12 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   register allocator. `try` and landing pads are done, in the stdlib unwinder too.
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
-- x86-64 `asm`: an operand that is not a 64-bit register is E0714. `--emit=obj` of a program
-  that imports std fails on `std/cpu/features::cpuidRaw` and `xcr0Low`; an exe build prunes
-  them when unused (seen 2026-12-03 building xlc itself as an object).
-- Not verified: argv from the real Windows command line through the stdlib role, and
-  `syscall` arguments 5 to 8 on Windows.
+- x86 `asm`: a clobber of ah..bh, or of a name that is no register of the mode, is ignored
+  with no message (the assembler cannot encode ah..bh yet).
+- arm64 `asm`: only x and d register names; `in("w0")` is taken as a `reg` operand, and
+  clobbers are ignored (src/codegen/arm64/isel/asm.xl).
+- xlc itself does not build for i686, not in `asm` code: E0706 `SYS_WRITE` at
+  std/sys/linux.xl:105 for i686-unknown-linux-gnu (needs an xl-std release), E0708 at
+  src/util/shuffle.xl:32 for i686-pc-windows-msvc.
+- Not verified: argv from the real Windows command line through the stdlib role, `syscall`
+  arguments 5 to 8 on Windows, and test/e2e/asm_widths.xl run on Windows (only linked here).

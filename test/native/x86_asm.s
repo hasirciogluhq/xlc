@@ -82,6 +82,10 @@ xchg dword ptr [rcx], edx
 lock cmpxchg qword ptr [rsi], rdx
 mov rax, qword ptr fs:[0x28]
 mov rcx, qword ptr gs:[rax]
+movzx ecx, sil
+mov ax, r9w
+lea r10, [rbx + 4]
+mov dil, r8b
 .code32
 mov eax, ebx
 int 0x80
@@ -108,3 +112,5 @@ push 100
 pop ebx
 mov dword ptr [eax], 0x12345678
 lock xadd dword ptr [edx], ecx
+movzx eax, dl
+mov bx, cx

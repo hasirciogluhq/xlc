@@ -232,11 +232,17 @@ codegen change.
   `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry and
   ld64 no fini option; dyld runs it at unload, `exit` at process end), Windows through
   `_DllMainCRTStartup`. test/e2e/run.sh section 3d checks both hooks on the host OS.
+- On Mach-O the three boot symbols `_xl_initAll`, `_xl_finiAll` and `_xl_dylibInit` are private
+  externals (N_PEXT, obj `Sym.hidden`): the objects of one link share them, the image does not
+  export them. A dylib that exported its weak hooks had its call to `_xl_initAll` bound by dyld to
+  the strong one of an xlang host, so the host's hooks ran instead of its own (test/e2e
+  dylib_hooks.xl).
 
 ## Linking
 
 - macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`),
-  static library with `libtool -static`.
+  static library with `libtool -static`. `@library("System")` adds no `-lSystem`: `cc` links
+  libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
 - Linux and the generic OS: `ld.lld -static -o out objs` (or GNU `ld` on a Linux host), shared
   with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`, static
   library with `llvm-ar rcs` or `ar rcs`. Works from any host: no C library, no sysroot. `--crt`
@@ -327,6 +333,15 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   absolute `[disp32]` in 32-bit mode.
 - **Assembler** (x86/asm): `__builtin_asm` templates in Intel syntax, both modes. Not yet:
   ah..bh, shld/shrd, SSE and x87 mnemonics, symbols.
+- **`asm` operands** (x86_64/isel/asm.xl, i686/isel/asm.xl): a named operand or clobber may name a
+  general register at any width (`"eax"`, `"ax"`, `"al"`, `"r9d"`, `"sil"`; on i686 eax..edi and
+  their 16- and 8-bit parts), never ah..bh, the stack or the frame pointer. `{k}` is the name the
+  operand gave, or the full-width name for `reg`; `{k:l}`, `{k:x}`, `{k:e}`, `{k:r}` (x86-64)
+  pick 8, 16, 32, 64 bits (x86/asm expandTemplate). An input fills the whole register, sign- or
+  zero-extended by its type; an output takes the low bits up to the narrower of the operand and
+  the place, extended by the place's type (into edx for an i686 64-bit place). A clobbered
+  register takes no `reg` operand, and a named or clobbered callee-saved one is pushed around the
+  template. test/e2e/asm_widths.xl (cpuid with 32-bit operands) and test/native/x86_asm.xl.
 - **Value model:** the arm32 model: every MIR local but a folded temporary in a frame-pointer
   slot; an operand or rvalue in rax
   (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686 returns a
@@ -438,3 +453,5 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 - Global initializers: lower/fold.xl folds arithmetic, casts and unary operators on literals
   into one literal, which the code generators can write (`global h: i16 = -2` was E0714).
 - Open: the arm32 gaps above; the Windows gaps above; the x86 gaps in "x86-64 and i686".
+  arm64 `asm` (arm64/isel/asm.xl) knows only x and d register names: a named operand such as
+  `in("w0")` is taken as a `reg` operand (put in x9..x15), and clobbers are ignored.

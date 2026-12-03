@@ -5,12 +5,12 @@
 // sema/instances.xl). Here a variant is built: `E.B` is `E { tag = 1 }`, `E.A(x)` is
 // `E { tag = 0, data = E$Data { A = E$A { _0 = x } } }`.
 //
-// A generic payload enum (`Option<T>`) is the instance the expected type names (`l.sumWant`). A
-// variant's values are moved into it; a `switch` moves the payload out of an owned subject
-// (`lowerSumSwitch`).
+// A generic payload enum (`Option<T>`) is the instance the expected type names (`l.sumWant`);
+// without one the variant is E0756 (`genericSumUnknown`). A variant's values are moved into it;
+// a `switch` moves the payload out of an owned subject (`lowerSumSwitch`).
 from "std" import String, Vec, format
 from "../hir/abi" import XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_LOCAL_REF, E_FIELD, E_INDEX, E_DEREF
-from "../lang/ast/ast" import XExpr, XStmt, XE_CALL, XE_FIELD, XE_NAME
+from "../lang/ast/ast" import XExpr, XStmt, XSpan, XE_CALL, XE_FIELD, XE_NAME
 from "./stmt" import switchChain
 from "../sema/sema" import Sema, SY_STRUCT
 from "../sema/item" import SDecl, SSumVariant
@@ -19,8 +19,8 @@ from "./state" import Lowerer, SE_TYPE
 from "./typing" import typeNameOf, adoptFrom, entryOwner
 from "./methods" import classLoc
 from "./function" import lowerExprAs, lowerExprWant, lowerBlockInto, hiddenLocal, addLocal, bindLocal,
-    emitDefers, endsInJump
-from "./own" import needsDrop, flagOf, registerDrop, moveOut
+    emitDefers, endsInJump, warnRegisteredShadow
+from "./own" import needsDrop, flagOf, registerDrop, moveOut, isLent, takeSelect
 
 /// A payload enum: the module that owns it and its declaration.
 export struct Sum {
@@ -46,6 +46,22 @@ export fn sumNamed(l: *Lowerer, name: str) -> Sum {
     local head = Sum { owner: owner, decl: decl }
     if baseOf(want) != baseOf(head) { return none }
     return want
+}
+
+/// Reports E0756 and returns true when `name` names a generic payload enum whose instance
+/// `sumNamed` found no expected type for, and `member` is one of its variants: `Result.Ok(v)`
+/// where the surrounding expression expects no instance of `Result`.
+export fn genericSumUnknown(l: *Lowerer, name: str, member: str, at: XSpan) -> bool {
+    local entry = l.lookupName(name)
+    if entry == nil || (*entry).kind != SE_TYPE || (*entry).item < 0 { return false }
+    local owner = entryOwner(l, entry)
+    local d = owner.declOfItem((*entry).item)
+    if d < 0 || (*owner.declAt(d as usize)).variantsCount == 0 { return false }
+    if owner.genericParamsOf((*entry).item).1 == 0 { return false }
+    if variantIndex(Sum { owner: owner, decl: owner.declAt(d as usize) }, member) < 0 { return false }
+    l.err("E0756", at, format("cannot infer the type arguments of enum `{}`", name).asStr(),
+        format("write the target type, e.g. `local r: {}<...> = {}.{}`", name, name, member).asStr())
+    return true
 }
 
 /// Same as `sumOfType`, for callers that have their own `sumOfType`.
@@ -249,13 +265,15 @@ export fn payloadRead(l: *Lowerer, sum: Sum, subject: u32, selfName: str, varian
 /// Who owns the payload: an owned value (a local with a drop flag, or a temporary, which the
 /// switch holds under a flag of its own) gives it to an arm that binds a droppable value. That
 /// arm clears the owner's flag on entry, and every payload value of the variant lands in a local
-/// with its own flag, `_` included (a by-value match). A place (field, element, pointee) only
-/// lends its payload: the bindings are bitwise views with no flag.
+/// with its own flag, `_` included (a by-value match). A place (field, element, pointee, or a
+/// binding that views a place's payload) only lends its payload: the bindings are bitwise views
+/// with no flag, recorded in `lentLocals`, and moving one is E0720 (own.xl moveOut).
 export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 {
     local selfName = typeNameOf(l, selfTy)
     local ename = baseOf(sum)
     l.scopes.push()
-    local value = lowerExprWant(l, (*st).expr, -1)
+    // A `c ? a : b` subject is a temporary of the switch: it takes the branch it evaluates.
+    local value = takeSelect(l, lowerExprWant(l, (*st).expr, -1), selfTy)
     if value < 0 {
         l.scopes.pop()
         return -1
@@ -267,9 +285,12 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
     local vk = (*l.b.exprAt(value)).kind
     local ownerFlag = -1
     local temporary = false
+    // A place lends its payload; so does a binding that is itself a view of a place's payload.
+    local place = vk == E_FIELD || vk == E_INDEX || vk == E_DEREF
     if vk == E_LOCAL_REF {
         ownerFlag = flagOf(l, (*l.b.exprAt(value)).localId)
-    } else if vk != E_FIELD && vk != E_INDEX && vk != E_DEREF && needsDrop(l, selfTy) {
+        place = ownerFlag < 0 && isLent(l, (*l.b.exprAt(value)).localId)
+    } else if !place && needsDrop(l, selfTy) {
         // A temporary is the switch's: dropped when the switch ends or is left by a jump.
         temporary = true
         l.defers.push(Vec<i32>())
@@ -376,8 +397,12 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
                     : addLocal(l, name, typeNameOf(l, pty))
                 binds.push(l.b.localStmt(id, name == "_" ? "" : name, typeNameOf(l, pty),
                     payloadRead(l, sum, subject, selfName, variant, a as u32)))
-                if name != "_" { bindLocal(l, name, id, pty) }
+                if name != "_" {
+                    warnRegisteredShadow(l, name, (*l.s.exprAt(nameIdx)).span)
+                    bindLocal(l, name, id, pty)
+                }
                 if owned { registerDrop(l, id, pty, true, &binds) }
+                if place && needsDrop(l, pty) { l.lentLocals.push(id) }
             }
         }
         local body = lowerBlockInto(l, (*c).body)

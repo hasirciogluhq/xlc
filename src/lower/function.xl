@@ -30,20 +30,24 @@ from "./overload" import mangledParams
 from "./queries" import lowerLayoutQuery, enumMemberValue, enumMemberValueIn, unaryOpName, binaryOpName, lowerArrayLen,
     isConstValue, enumMemberConst
 from "./call" import lowerCall, initCall, namespaceValue
-from "./sum" import sumNamed, sumOfType, lowerSumValue, lowerSumSwitch
+from "./sum" import sumNamed, sumOfType, lowerSumValue, lowerSumSwitch, genericSumUnknown
 from "./methods" import classSelfType, classLoc, baseLoc, methodsNamed
-from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp
+from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp,
+    takeSelect, rejectDroppableArray, rejectSumArray
 from "./vtable" import dropThrough
 from "./operators" import operatorOf, binaryOperatorOf, hasOperators, OP_BUILTIN, OP_MISSING,
-    compoundOperatorOf, indexAssignOperatorOf
-from "./typing" import listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
+    compoundOperatorOf, indexAssignOperatorOf, indexAssigns, callsOperator, blank
+from "./typing" import isPlace, hasSideEffects, listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
     effectiveType, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
     fieldTypeOf, arrayLength
 from "./diagnose" import coerceChecked, checkCast, checkIndex, checkSlice, checkDeref, checkField,
-    checkStructLit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkEscape
+    checkConstIndex, checkConstSlice,
+    checkStructLit, checkNoInit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkEscape,
+    checkCValue
 from "../sema/conversion" import implicitConversion, commonBinaryType, C_OK, C_WARN
 from "./builtins" import lowerRawWrite, needsDropTest
 from "./propagate" import lowerPropagate
+from "./hooks" import hookUse
 from "./iterate" import lowerForEach
 from "./closure" import lowerClosure
 from "./pack" import isPackName, isPackLen, lowerPackLoop
@@ -76,6 +80,10 @@ export fn beginFunction(l: *Lowerer, qname: str, localName: str, owner: str, ret
         l.fnParamCount = 0
         l.fnBody = Vec<i32>()
         l.fnUnwind = Vec<i32>()
+        // Local ids restart at 0 in every function: a flag or a view of the previous function
+        // must not be found for a local of this one.
+        l.dropFlags = Vec<i32>()
+        l.lentLocals = Vec<u32>()
         l.prelude = Vec<i32>()
         l.defers = Vec<Vec<i32>>()
         l.fnFlags = Vec<u32>()
@@ -208,10 +216,15 @@ export fn runFunction(l: *Lowerer, item: i32, d: *SDecl, qname: str, localName: 
         for i in 0..(*d).paramsCount as usize {
             local p = l.s.paramAt((*d).paramsFirst as usize + i)
             if (*p).isSelf != 0 { continue }
+            local pspan = (*p).span
             local pt = resolve(l.s, (*p).ty)
+            rejectDroppableArray(l, pt, pspan, "a parameter")
+            p = l.s.paramAt((*d).paramsFirst as usize + i)
             local ty = l.typeName(pt)
             local id = addLocal(l, l.s.text((*p).name), ty.asStr())
             local pname = l.s.text((*p).name)
+            rejectSumArray(l, pt, (*p).span, "a parameter")
+            warnRegisteredShadow(l, pname, (*p).span)
             if packAt >= 0 && pname.len > elementPrefix.length() &&
                pname[0..elementPrefix.length()] == elementPrefix.asStr() {
                 l.packLocals.push(id)
@@ -281,8 +294,9 @@ fn baseInitOf(l: *Lowerer, cls: str) -> String {
     if at.decl < 0 { return String("") }
     local base = baseLoc(at.owner, at.decl)
     if base.decl < 0 { return String("") }
+    // `for` over a Vec gives a pointer to each element, so the index is `*m`.
     for m in methodsNamed(base.owner, base.decl, "init") {
-        local md = base.owner.declAt(m as usize)
+        local md = base.owner.declAt(*m as usize)
         local plain = true
         for i in 0..(*md).paramsCount as usize {
             if (*base.owner.paramAt((*md).paramsFirst as usize + i)).isSelf == 0 { plain = false }
@@ -367,9 +381,11 @@ export fn lowerStmt(l: *Lowerer, idx: i32) -> i32 {
             // An expression statement: the value is discarded; a droppable one is dropped at once.
             local vt = exprType(l, (*st).expr)
             if needsDrop(l, vt) {
+                local taken = takeSelect(l, value, vt)
+                if taken < 0 { return -1 }
                 local tyName = typeNameOf(l, vt)
                 local tmp = hiddenLocal(l, "disc", tyName)
-                l.emitted.push(l.b.localStmt(tmp, "", tyName, value))
+                l.emitted.push(l.b.localStmt(tmp, "", tyName, taken))
                 return dropPlace(l, l.b.localRef(tmp, tyName), vt)
             }
             return l.b.exprStmt(value)
@@ -545,8 +561,11 @@ export fn lowerLet(l: *Lowerer, idx: i32) -> i32 {
             if vty < 0 { vty = effectiveType(l, (*st).expr, -1) }
         }
         local tyName = vty < 0 ? "void" : l.keep(l.s.types.text(vty).asStr())
+        rejectDroppableArray(l, vty, (*l.s.stmtAt(idx)).span, "a local")
         value = moveOut(l, value, vty, false)
         local id = addLocal(l, name, tyName)
+        rejectSumArray(l, vty, (*st).span, "a local")
+        warnRegisteredShadow(l, name, (*st).span)
         registerDrop(l, id, vty, value >= 0, &l.emitted)
         // Bound after the initializer: `local x = x` reads the outer `x`.
         local e = new ScopeEntry()
@@ -584,23 +603,36 @@ fn lowerTupleLocal(l: *Lowerer, idx: i32) -> i32 {
                 "write one name per tuple element")
             return -1
         }
+        // The elements move into the names, so the hidden tuple itself is never dropped: taking
+        // a droppable tuple local apart consumes it (its flag is cleared), a place cannot give its
+        // tuple away (E0720), and each droppable name owns its element with a flag of its own.
+        local held = moveOut(l, value, tupleTy, false)
+        // After E0720 the names are still bound, so their uses report nothing more.
+        local failed = held < 0
+        if failed { held = value }
         local tupleName = typeNameOf(l, tupleTy)
         local hold = hiddenLocal(l, "tuple", tupleName)
         local holdName = format("$tuple{}", l.hiddenCount - 1)
-        l.emitted.push(l.b.localStmt(hold, holdName.asStr(), tupleName, value))
+        l.emitted.push(l.b.localStmt(hold, holdName.asStr(), tupleName, held))
         local last = -1
         for i in 0..(*st).namesCount as usize {
             local name = l.s.flat.strOf(l.s.flat.pathSeg((*st).namesFirst + i as u32))
             local elemTy = (l.s.types.get(tupleTy).argsFirst + i as u32) as i32
+            rejectDroppableArray(l, elemTy, (*l.s.stmtAt(idx)).span, "a local")
             local elemName = typeNameOf(l, elemTy)
             local field = l.b.field(l.b.localRef(hold, tupleName), "", elemName, false, i as u32)
             local id = addLocal(l, name, elemName)
-            local decl = l.b.localStmt(id, name, elemName, field)
-            bindLocal(l, name, id, elemTy)
             if last >= 0 { l.emitted.push(last) }
+            if needsDrop(l, elemTy) {
+                registerDrop(l, id, elemTy, true, &l.emitted)
+            }
+            local decl = l.b.localStmt(id, name, elemName, field)
+            rejectSumArray(l, elemTy, (*st).span, "a local")
+            warnRegisteredShadow(l, name, (*st).span)
+            bindLocal(l, name, id, elemTy)
             last = decl
         }
-        return last
+        return failed ? -1 : last
     }
 
 /// `const NAME = expr` or `const NAME: T = expr` in a body (C++ global.cpp, lowerLocalConst): the
@@ -642,6 +674,7 @@ fn lowerLocalConst(l: *Lowerer, idx: i32) -> i32 {
         (*e).span = l.s.span((*st).span)
         (*e).qname = gname.clone()
         (*e).readonly = true
+        warnRegisteredShadow(l, name, (*st).span)
         if !l.scopes.declare(e) {
             local first = (*l.scopes.lookup(name)).span
             reportTwoSites(l, "E0401", format("`{}` is defined twice in this scope", name).asStr(),
@@ -728,6 +761,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 if lhs >= 0 && isTemporary(l, (*e).lhs) {
                     lhs = materializeTemp(l, lhs, exprType(l, (*e).lhs))
                 }
+                if lhs < 0 { return -1 }
                 return l.b.addrOf(lhs, exprTypeName(l, idx))
             }
             // `-x` and `~x` have the type of `x` as it was lowered: the operand took the context
@@ -769,6 +803,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 if sum.decl != nil as *SDecl {
                     return lowerSumValue(l, sum, e, l.s.exprTextAt(idx))
                 }
+                if genericSumUnknown(l, en, l.s.exprTextAt(idx), (*e).span) { return -1 }
                 local head = l.lookupName(en)
                 if head != nil && (*head).kind == SE_TYPE {
                     // The builtin `MemoryOrder` has no declaration: its members are numbered in
@@ -819,7 +854,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
         }
         if (*e).kind == XE_SLICE {
             local base = lowerExpr(l, (*e).lhs)
-            if !checkSlice(l, e) { return -1 }
+            if !checkSlice(l, e) || !checkConstSlice(l, e) { return -1 }
             // The bounds are `usize`, as the C++ slice lowering converts them.
             local bounds = l.s.types.makeInt(0, false)
             local lo = -1
@@ -832,11 +867,13 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             return sl
         }
         if (*e).kind == XE_TUPLE_LITERAL && listFits(l, idx, want) {
-            // A tuple written for a tuple type: every value takes its element type.
+            // A tuple written for a tuple type: every value takes its element type. A droppable
+            // value is moved into the tuple, which owns it from then on.
             local w = l.s.types.get(want)
             local typed = Vec<i32>()
             for i in 0..(*e).argsCount as usize {
-                local v = lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), (w.argsFirst + i as u32) as i32)
+                local et = (w.argsFirst + i as u32) as i32
+                local v = moveOut(l, lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), et), et, false)
                 if v < 0 { return -1 }
                 typed.push(v)
             }
@@ -868,7 +905,14 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             return l.b.arrayList(typed, typeNameOf(l, lt))
         }
         if (*e).kind == XE_TUPLE_LITERAL {
-            local items = lowerArgList(l, e)
+            // A droppable value is moved into the tuple, as in the typed form above.
+            local items = Vec<i32>()
+            for i in 0..(*e).argsCount as usize {
+                local a = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
+                local v = moveOut(l, lowerExpr(l, a), exprType(l, a), false)
+                if v < 0 { return -1 }
+                items.push(v)
+            }
             return l.b.tupleLit(items, exprTypeName(l, idx))
         }
         if (*e).kind == XE_ARRAY_REPEAT {
@@ -967,6 +1011,7 @@ export fn lowerIndex(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
                 bt = inner
             }
         }
+        if !checkConstIndex(l, e, bt) { return -1 }
         local at = l.b.index(base, sub, exprTypeName(l, idx))
         local bk = bt < 0 ? -1 : l.s.types.get(bt).kind
         if l.checkedSafety && (bk == T_STR || bk == T_SLICE || bk == T_ARRAY) {
@@ -1116,6 +1161,7 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
                         "the overload is picked by the `fn` type the context wants")
                     return -1
                 }
+                if hookUse(l, entryOwner(l, entry), d, name, (*l.s.exprAt(idx)).span, false) { return -1 }
                 local params = declParamsIn(l, entryOwner(l, entry), d)
                 local mangled = mangledParams(l.s, &params)
                 local key = overloadKey((*entry).qname.asStr(), &mangled)
@@ -1138,6 +1184,10 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id))
                 return l.b.funcRef(io.qualify(io.text(inst.name)).asStr(), typeNameOf(l, ft))
             }
+            // A hook is started by the generated code, never taken as a value (E0727).
+            local at = (*l.s.exprAt(idx)).span
+            if decls.length() == 1 && hookUse(l, eo, *decls.get(0), name, at, false) { return -1 }
+            if !checkCValue(l, entry, at) { return -1 }
             return l.b.funcRef((*entry).qname.asStr(), tyName)
         }
         if isConfig || (*entry).kind == SE_CONSTANT {
@@ -1273,44 +1323,182 @@ export fn bindLocal(l: *Lowerer, name: str, id: u32, ty: i32) {
         l.scopes.declare(e)
     }
 
-    /// `target = value`, or for a compound `target op= value` the assignment of the binary
-    /// `target op value` (the target is lowered twice, as the C++ pass clones its AST).
+    /// W0402 when the local name `name` (a `local`, a parameter, a loop or `case` binding) hides
+    /// a `register`ed global name. The role stays bound: registration binds it, not the name.
+export fn warnRegisteredShadow(l: *Lowerer, name: str, at: XSpan) {
+        if !l.s.hasComp || l.s.peers == nil || l.s.peers.registeredOwner(name) == nil { return }
+        l.s.diag.warning("W0402", l.s.span(at), format("`{}` shadows a registered global", name).asStr(),
+            "a `register`ed name is hidden here; its role binding is unaffected")
+    }
+
+    /// `target = value`; a compound `target op= value` (and `target++`, `target--`) is
+    /// lowerCompound.
 fn lowerAssign(l: *Lowerer, st: *XStmt) -> i32 {
-        // `a[i] = v`, `a++`, `a += b` on a struct or class: the call of its operator
-        // (operators.xl); without one, `a op= b` is `a = a op b` below.
-        local user = OP_BUILTIN
-        if (*st).hasCompoundOp != 0 {
-            user = compoundOperatorOf(l, (*st).target, (*st).target, (*st).compoundOp, (*st).expr, (*st).isIncDec != 0)
-        } else {
-            user = indexAssignOperatorOf(l, (*st).target, (*st).target, (*st).expr)
-        }
+        if (*st).hasCompoundOp != 0 { return lowerCompound(l, st) }
+        // `a[i] = v` on a struct or class: the call of its `fn []=` (operators.xl).
+        local user = indexAssignOperatorOf(l, (*st).target, (*st).target, (*st).expr)
         if user != OP_BUILTIN {
             local call = lowerOperator(l, (*st).target, user, -1)
             return call < 0 ? -1 : l.b.exprStmt(call)
         }
-        if !checkWritable(l, (*st).target) { return -1 }
-        local want = exprType(l, (*st).target)
-        local target = lowerExpr(l, (*st).target)
+        local out = Vec<i32>()
+        if !storeInto(l, (*st).target, false, 0, (*st).expr, &out) { return -1 }
+        return lastEmitted(l, &out)
+    }
+
+    /// The last statement of `out`; the ones before it go to `emitted`.
+fn lastEmitted(l: *Lowerer, out: *Vec<i32>) -> i32 {
+        local n = (*out).length()
+        for i in 0..n - 1 { l.emitted.push(*(*out).get(i)) }
+        return *(*out).get(n - 1)
+    }
+
+    /// The statements of `target = value`, or of `target = target op value` for a `compound`,
+    /// pushed to `out`; false when the target is not writable or a part does not lower.
+fn storeInto(l: *Lowerer, targetExpr: i32, compound: bool, op: i32, valueExpr: i32, out: *Vec<i32>) -> bool {
+        if !checkWritable(l, targetExpr) { return false }
+        local want = exprType(l, targetExpr)
+        local target = lowerExpr(l, targetExpr)
         local value = -1
-        if (*st).hasCompoundOp != 0 {
-            value = lowerBinaryOf(l, (*st).compoundOp, (*st).target, (*st).expr, want)
+        if compound {
+            value = lowerBinaryOf(l, op, targetExpr, valueExpr, want)
         } else {
-            value = moveOut(l, lowerExprAs(l, (*st).expr, want), want, false)
+            value = moveOut(l, lowerExprAs(l, valueExpr, want), want, false)
         }
-        if target < 0 || value < 0 { return -1 }
+        if target < 0 || value < 0 { return false }
         // A droppable target: the old value is dropped once the new one is computed. In a class
         // `init`, `self.f = v` initializes a field of zeroed memory, so nothing is dropped.
-        local te = l.s.exprAt((*st).target)
+        local te = l.s.exprAt(targetExpr)
         local raw = l.currentClass.length() > 0 && l.fnDecl != nil && l.s.text((*l.fnDecl).name) == "init" &&
             (*te).kind == XE_FIELD && (*l.s.exprAt((*te).lhs)).kind == XE_NAME && l.s.exprTextAt((*te).lhs) == "self"
         if !raw && needsDrop(l, want) {
-            local out = Vec<i32>()
-            dropAssign(l, target, value, want, &out)
-            local last = *out.get(out.length() - 1)
-            for i in 0..out.length() - 1 { l.emitted.push(*out.get(i)) }
-            return last
+            dropAssign(l, target, value, want, out)
+            return true
         }
-        return l.b.assign(target, value)
+        (*out).push(l.b.assign(target, value))
+        return true
+    }
+
+    /// `target op= value`, `target++` and `target--`: the target is evaluated once (C++
+    /// `lowerCompound`). On a struct or class it is the call of `fn op=` / `fn ++` / `fn --`
+    /// (operators.xl); otherwise `target = target op value`. A target that runs code (a call, a
+    /// user operator) and is a place has its address kept in a hidden `$lhsN`, and the statement
+    /// works on `*$lhsN`. `a[i] op= v` where `a` has `fn []=` is `a[i] = a[i] op v` through
+    /// `fn []` and `fn []=`, with `a` and `i` kept the same way when they run code. The hidden
+    /// locals and the statement form a block.
+fn lowerCompound(l: *Lowerer, st: *XStmt) -> i32 {
+        local target = (*st).target
+        local op = (*st).compoundOp
+        local te: XExpr = *l.s.exprAt(target)
+        local kept = Vec<i32>()
+        local viaIndex = te.kind == XE_INDEX && indexAssigns(l, te.lhs)
+        if viaIndex {
+            if !checkWritable(l, target) { return -1 }
+            local recv = te.lhs
+            if runsCode(l, recv) {
+                if storable(l, recv) {
+                    recv = keepPlace(l, recv, &kept)
+                } else if !needsDrop(l, exprType(l, recv)) {
+                    recv = keepValue(l, recv, &kept)
+                }
+            }
+            local index = te.rhs
+            if runsCode(l, index) && !needsDrop(l, exprType(l, index)) { index = keepValue(l, index, &kept) }
+            if recv < 0 || index < 0 { return -1 }
+            if recv != te.lhs || index != te.rhs {
+                local n: XExpr = blank(l, target)
+                n.kind = XE_INDEX
+                n.lhs = recv
+                n.rhs = index
+                target = l.s.synthExpr(n)
+            }
+        } else if runsCode(l, target) && storable(l, target) {
+            if !checkWritable(l, target) { return -1 }
+            target = keepPlace(l, target, &kept)
+            if target < 0 { return -1 }
+        }
+        local out = Vec<i32>()
+        local user = compoundOperatorOf(l, target, target, op, (*st).expr, (*st).isIncDec != 0)
+        if user == OP_BUILTIN && viaIndex {
+            local sum: XExpr = blank(l, target)
+            sum.kind = XE_BINARY
+            sum.binaryOp = op
+            sum.lhs = target
+            sum.rhs = (*st).expr
+            user = indexAssignOperatorOf(l, target, target, l.s.synthExpr(sum))
+        }
+        if user != OP_BUILTIN {
+            local call = lowerOperator(l, target, user, -1)
+            if call < 0 { return -1 }
+            out.push(l.b.exprStmt(call))
+        } else if !storeInto(l, target, true, op, (*st).expr, &out) {
+            return -1
+        }
+        if kept.length() == 0 { return lastEmitted(l, &out) }
+        for i in 0..out.length() { kept.push(*out.get(i)) }
+        return l.b.blockStmt(kept)
+    }
+
+    /// True when lowering the expression `idx` runs code: a call, a macro, `new` or a user
+    /// operator in any of its parts.
+fn runsCode(l: *Lowerer, idx: i32) -> bool {
+        return hasSideEffects(l, idx) || callsOperator(l, idx)
+    }
+
+    /// True when the expression `idx` is a place whose address can be kept: `isPlace`, except an
+    /// element `a[i]` of a struct or class, which is the value its `fn []` returns.
+fn storable(l: *Lowerer, idx: i32) -> bool {
+        local e = l.s.exprAt(idx)
+        if (*e).kind == XE_INDEX || (*e).kind == XE_FIELD {
+            local bt = resolve(l.s, exprType(l, (*e).lhs))
+            if bt < 0 { return false }
+            if (*e).kind == XE_INDEX && hasOperators(l, bt) { return false }
+            local k = l.s.types.get(bt).kind
+            if k == T_POINTER || (*e).kind == XE_INDEX && k == T_SLICE { return true }
+            return storable(l, (*e).lhs)
+        }
+        return isPlace(l, idx)
+    }
+
+    /// Keeps the address of the place `idx` in a hidden `$lhsN` (its statement goes to `kept`)
+    /// and returns the synthesized `*$lhsN`; -1 when the place does not lower.
+fn keepPlace(l: *Lowerer, idx: i32, kept: *Vec<i32>) -> i32 {
+        local t = exprType(l, idx)
+        if t < 0 { return -1 }
+        local place = lowerExpr(l, idx)
+        if place < 0 { return -1 }
+        local ptr = l.s.types.makePointer(t)
+        local name = keepLocal(l, idx, "lhs", ptr, l.b.addrOf(place, typeNameOf(l, ptr)), kept)
+        local n: XExpr = blank(l, idx)
+        n.kind = XE_UNARY
+        n.unaryOp = XU_DEREF
+        n.lhs = name
+        return l.s.synthExpr(n)
+    }
+
+    /// Keeps the value of `idx` in a hidden `$keepN` (its statement goes to `kept`) and returns
+    /// the synthesized name of it; -1 when the value does not lower.
+fn keepValue(l: *Lowerer, idx: i32, kept: *Vec<i32>) -> i32 {
+        local t = exprType(l, idx)
+        if t < 0 { return -1 }
+        local value = lowerExprAs(l, idx, t)
+        if value < 0 { return -1 }
+        return keepLocal(l, idx, "keep", t, value, kept)
+    }
+
+    /// A hidden local `$<prefix>N` of type `t` set to `value`, named in the current scope: its
+    /// statement goes to `kept`, and the synthesized name of it (at the span of `like`) is
+    /// returned.
+fn keepLocal(l: *Lowerer, like: i32, prefix: str, t: i32, value: i32, kept: *Vec<i32>) -> i32 {
+        local name = format("${}{}", prefix, l.hiddenCount)
+        local tyName = typeNameOf(l, t)
+        local id = hiddenLocal(l, prefix, tyName)
+        bindLocal(l, name.asStr(), id, t)
+        (*kept).push(l.b.localStmt(id, "", tyName, value))
+        local n: XExpr = blank(l, like)
+        n.kind = XE_NAME
+        n.text = l.s.str(name.asStr())
+        return l.s.synthExpr(n)
     }
 
 /// A C-style `for`: a block holding the initializer and a `while` whose step runs after the body
@@ -1358,6 +1546,7 @@ export fn lowerForRange(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
         local endName = format("$end{}", l.hiddenCount)
         local counter = addLocal(l, name, tyName)
         local end = hiddenLocal(l, "end", tyName)
+        warnRegisteredShadow(l, name, (*st).span)
         bindLocal(l, name, counter, t)
         local inner = Vec<i32>()
         inner.push(l.b.localStmt(counter, name, tyName, loValue))
@@ -1470,7 +1659,9 @@ fn lowerDefer(l: *Lowerer, st: *XStmt) -> i32 {
         }
         local flag = hiddenLocal(l, "dfr", "bool")
         l.fnFlags.push(flag)
+        l.deferDepth += 1
         local lowered = lowerStmt(l, inner)
+        l.deferDepth -= 1
         local body = Vec<i32>()
         body.push(l.b.assign(l.b.localRef(flag, "bool"), l.b.boolConst(false, "bool")))
         for e in 0..l.emitted.length() {
@@ -1524,6 +1715,7 @@ fn lowerTry(l: *Lowerer, st: *XStmt) -> i32 {
         local name = l.s.flat.strOf((*st).name)
         if name.len > 0 {
             local id = addLocal(l, name, "*u8")
+            warnRegisteredShadow(l, name, (*st).span)
             bindLocal(l, name, id, l.s.types.makePointer(l.s.types.makeInt(8, false)))
             local value = l.b.cast(l.b.addrOf(l.b.localRef(msg, msgTy), "*[u8; 256]"), "*u8", false)
             handler.push(l.b.localStmt(id, name, "*u8", value))
@@ -1641,22 +1833,10 @@ fn shortCircuit(l: *Lowerer, isAnd: bool, lhs: i32, pre: *Vec<i32>, rhs: i32) ->
     return l.b.localRef(c, "bool")
 }
 
-/// The lowered argument expressions of a record's `argsFirst/argsCount` range, in order.
-export fn lowerArgList(l: *Lowerer, e: *XExpr) -> Vec<i32> {
-    local out = Vec<i32>()
-    for i in 0..(*e).argsCount as usize {
-        local a = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
-        local v = lowerExpr(l, a)
-        if v < 0 { continue }
-        out.push(v)
-    }
-    return out
-}
-
 /// A struct literal: the field initializers in source order.
 export fn lowerStructLit(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local agg = aggregateTypeOf(l, e)
-    if !checkStructLit(l, e, agg) { return -1 }
+    if !checkStructLit(l, e, agg) || !checkNoInit(l, e, agg, false) { return -1 }
     local tyName = typeNameOf(l, agg)
     local first = lowerFieldInits(l, e, agg)
     local at = l.b.expr(E_STRUCT_LIT, tyName)
@@ -1716,6 +1896,7 @@ export fn lowerNew(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local key = String("")
     local args = Vec<i32>()
     if (*e).hasCallArgs != 0 && !initCall(l, e, agg, &key, &args) { return -1 }
+    if (*e).hasCallArgs == 0 && !checkNoInit(l, e, agg, true) { return -1 }
     local first = lowerFieldInits(l, e, agg)
     local count = l.b.fieldInits.length() as u32 - first
     // `new(p) T`: the memory `p` points at is initialized; nothing is allocated.

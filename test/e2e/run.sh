@@ -124,6 +124,7 @@ programs=(
   "f32_ops|0||1|"
   "init_hooks|0||1|"
   "inline_asm|0||1|"
+  "asm_widths|0||1|"
   "literal_ptr|0||1|"
   "try_leave|0||1|"
   "try_panic|0||1|"
@@ -170,7 +171,8 @@ done
 # On an Intel Mac section 2 already runs the host target natively; on an arm64 Mac the x86-64 programs run
 # under Rosetta (`arch -x86_64`).
 if [ "$os" = macos ] && [ "$(uname -m)" = arm64 ]; then
-  for row in "exit|42" "packs|0" "many_args|0" "atomics|0" "try_leave|0" "try_panic|0" "entry_args|0"; do
+  for row in "exit|42" "packs|0" "many_args|0" "atomics|0" "try_leave|0" "try_panic|0" "entry_args|0" \
+      "asm_widths|0"; do
     IFS='|' read -r name code <<<"$row"
     bin="$work/x86-$name"
     if ! "$xlc" "$here/$name.xl" --target x86_64-apple-darwin -o "$bin" 2>"$work/m.err"; then
@@ -179,6 +181,19 @@ if [ "$os" = macos ] && [ "$(uname -m)" = arm64 ]; then
     arch -x86_64 "$bin" >/dev/null 2>&1; got=$?
     if [ "$got" = "$code" ]; then ok "x86_64-macos/$name (Rosetta)"; else bad "x86_64-macos/$name" "exit $got, want $code"; fi
   done
+fi
+
+# --- 2l. macOS libSystem --------------------------------------------------------------------------------
+# `@library("System")` links libSystem once: the build prints nothing (no "ignoring duplicate libraries").
+if [ "$os" = macos ]; then
+  if ! "$xlc" "$here/mac_system.xl" -o "$work/mac_system" >"$work/l.err" 2>&1; then
+    bad "mac_system" "build"; cat "$work/l.err"
+  elif [ -s "$work/l.err" ]; then
+    bad "mac_system" "the build printed output"; cat "$work/l.err"
+  else
+    "$work/mac_system"; got=$?
+    if [ "$got" = 0 ]; then ok "mac_system"; else bad "mac_system" "exit $got, want 0"; fi
+  fi
 fi
 
 # --- 2b. the C convention -------------------------------------------------------------------------------
@@ -339,7 +354,8 @@ if ! command -v lld-link >/dev/null 2>&1 || ! command -v llvm-dlltool >/dev/null
 else
   for row in "x86_64-pc-windows-msvc|AMD64" "i686-pc-windows-msvc|I386"; do
     IFS='|' read -r target machine <<<"$row"
-    for row2 in "exit|42" "packs|0" "many_args|0" "try_leave|0" "try_panic|0" "entry_args|0" "win_api|0"; do
+    for row2 in "exit|42" "packs|0" "many_args|0" "try_leave|0" "try_panic|0" "entry_args|0" "win_api|0" \
+        "asm_widths|0"; do
       IFS='|' read -r name code <<<"$row2"
       bin="$work/win-$target-$name.exe"
       if ! "$xlc" "$here/$name.xl" --target "$target" -o "$bin" 2>"$work/w.err"; then
@@ -385,6 +401,28 @@ case "$os" in
       else ok "shared/$os"; fi
     fi ;;
 esac
+# macOS: dylib_hooks.xl as a dylib inserted into an xlang program (write.xl, which has its own strong
+# `_xl_initAll`) must run its own `@init` hook first and its own `@fini` hook at exit. Checked for the host
+# CPU and, on an arm64 Mac, for x86-64 under Rosetta (an x86-64 program runs there when started directly;
+# `arch` is a system binary and dyld would drop DYLD_INSERT_LIBRARIES for it).
+if [ "$os" = macos ]; then
+  dh_targets=native; [ "$(uname -m)" = arm64 ] && dh_targets="native x86_64-apple-darwin"
+  for t in $dh_targets; do
+    targ=; [ "$t" != native ] && targ="--target $t"
+    # shellcheck disable=SC2086 # targ is empty or two words
+    if ! "$xlc" "$here/dylib_hooks.xl" --emit=shared $targ -o "$work/libdh-$t.dylib" 2>"$work/dh.err" ||
+       ! "$xlc" "$here/write.xl" $targ -o "$work/dh-host-$t" 2>>"$work/dh.err"; then
+      bad "dylib_hooks/$t" "build"; cat "$work/dh.err"; continue
+    fi
+    out=$(DYLD_INSERT_LIBRARIES="$work/libdh-$t.dylib" "$work/dh-host-$t" 2>&1); got=$?
+    if [ "$got" != 0 ]; then bad "dylib_hooks/$t" "exit $got, want 0"; echo "$out"
+    elif [ "$(head -1 <<<"$out")" != "xlc e2e dylib init" ]; then
+      bad "dylib_hooks/$t" "the dylib's @init hook did not run first"; echo "$out"
+    elif ! grep -qF "xlc e2e write" <<<"$out" || ! grep -qF "xlc e2e dylib fini" <<<"$out"; then
+      bad "dylib_hooks/$t" "the host or the dylib's @fini hook did not run"; echo "$out"
+    else ok "dylib_hooks/$t"; fi
+  done
+fi
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 &&
    command -v clang >/dev/null 2>&1; then
   # arm32: the library is position independent (pc-relative `movw`/`movt`) and marked hard-float
@@ -481,7 +519,7 @@ fi
 # OrbStack the first exec from a shell inside a fresh bind mount can fail with "not found".
 linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|" "layout_attrs|0|" "many_args|0|" "atomics|0|"
   "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|" "try_leave|0|" "try_panic|0|"
-  "entry_args|0|" "layout_queries|0|" "literal_bitnot|0|")
+  "entry_args|0|" "layout_queries|0|" "literal_bitnot|0|" "asm_widths|0|")
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no docker"
 elif ! command -v ld.lld >/dev/null 2>&1; then

@@ -95,7 +95,8 @@ Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the wi
 runner), arm32 (armv7 Linux and the generic OS, A32), x86-64 and i686 (Linux, the generic OS,
 Windows; x86-64 also macOS). Every selector reads function bodies from MIR. Gaps in
 src/codegen/codegen.md: T32, GOT accesses and a
-register allocator on arm32; `--crt` and imported data on Windows.
+register allocator on arm32; `--crt` and imported data on Windows; the `asm` register names
+and clobbers on arm64.
 
 ## Rules
 

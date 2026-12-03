@@ -15,7 +15,8 @@ from "std" import String, Vec, format
 from "../hir/abi" import E_LOCAL_REF, E_FIELD, E_INDEX, E_DEREF, E_MOVE, E_MATERIALIZE, E_SELECT
 from "../sema/sema" import Sema
 from "../sema/item" import SDecl, SSumVariant
-from "../sema/types" import T_STRUCT, T_CLASS, T_TUPLE
+from "../sema/types" import T_STRUCT, T_CLASS, T_TUPLE, T_ARRAY
+from "../lang/ast/ast" import XSpan
 from "../sema/resolve" import resolve
 from "./state" import Lowerer
 from "./builder" import FnBuild
@@ -71,6 +72,43 @@ fn computeNeedsDrop(l: *Lowerer, t: i32) -> bool {
         }
     }
     return false
+}
+
+/// True when `t` is an array whose element type needs drop, at any depth of nested arrays.
+export fn droppableArray(l: *Lowerer, t: i32) -> bool {
+    if t < 0 { return false }
+    local rec = l.s.types.get(t)
+    if rec.kind != T_ARRAY || rec.elem < 0 { return false }
+    return needsDrop(l, rec.elem) || droppableArray(l, rec.elem)
+}
+
+/// True when `t`, or the element of an array below it, is a payload enum that needs drop. Such a
+/// type has codes of its own (E0758, E0759), so E0721 leaves it alone.
+export fn droppableSum(l: *Lowerer, t: i32) -> bool {
+    local cur = t
+    while cur >= 0 && l.s.types.get(cur).kind == T_ARRAY { cur = l.s.types.get(cur).elem }
+    if cur < 0 || !needsDrop(l, cur) { return false }
+    return sumOfType(l, cur).decl != nil as *SDecl
+}
+
+/// E0721 at `at` when `t` is an array of a type that needs drop (arrays do not drop their
+/// elements); `place` completes "cannot be ...". True when it reported.
+export fn rejectDroppableArray(l: *Lowerer, t: i32, at: XSpan, place: str) -> bool {
+    if !droppableArray(l, t) || droppableSum(l, t) { return false }
+    local msg = format("`{}` is an array of a type that needs drop and cannot be {}", typeNameOf(l, t), place)
+    l.err("E0721", at, msg.asStr(), "arrays do not drop their elements; use a `Vec<T>` instead")
+    return true
+}
+
+/// E0759 when `t` is an array (or an array of arrays) of a payload enum that needs drop: arrays
+/// do not drop their elements, so the payloads would never be dropped. `place` names where the
+/// type is written ("a local", "a parameter", ...). True after the diagnostic.
+export fn rejectSumArray(l: *Lowerer, t: i32, at: XSpan, place: str) -> bool {
+    if t < 0 || l.s.types.get(t).kind != T_ARRAY || !droppableSum(l, t) { return false }
+    l.err("E0759", at,
+        format("`{}` is an array of a payload enum that needs drop and cannot be {}", typeNameOf(l, t), place).asStr(),
+        "arrays do not drop their elements; use a `Vec<T>` instead")
+    return true
 }
 
 /// The name of the drop glue of `t`: `Qualified$dropGlue`, or `$tuple<mangled>$dropGlue`.
@@ -137,16 +175,31 @@ export fn registerDrop(l: *Lowerer, v: u32, t: i32, initialized: bool, out: *Vec
     (*l.defers.get(l.defers.length() - 1)).push(cleanup)
 }
 
+/// True when local `v` is a `case` binding that only views a payload a place keeps.
+export fn isLent(l: *Lowerer, v: u32) -> bool {
+    for i in 0..l.lentLocals.length() {
+        if *l.lentLocals.get(i) == v { return true }
+    }
+    return false
+}
+
 /// The value `value` of type `t` read where it is consumed (an argument, an initializer, a
 /// returned value, a stored field): a droppable local is moved, so its flag is cleared and its
 /// drop does not run. A field, element or pointee cannot be moved out (E0720) unless `fromSum`
-/// (the payload of a `case` binding, whose owner is consumed as a whole).
+/// (the payload of a `case` binding, whose owner is consumed as a whole), and neither can a
+/// `case` binding that views the payload of a place (`isLent`): a bitwise copy of either would
+/// give the value a second owner.
 export fn moveOut(l: *Lowerer, value: i32, t: i32, fromSum: bool) -> i32 {
     if value < 0 || !needsDrop(l, t) { return value }
     local e = l.b.exprAt(value)
     local k = (*e).kind
     if k == E_LOCAL_REF {
         local flag = flagOf(l, (*e).localId)
+        if flag < 0 && isLent(l, (*e).localId) {
+            l.s.diag.error("E0720", (*e).span, "cannot move a payload out of a `switch` on a field or pointer",
+                "switch on a local that owns the value (`switch r`, `r` taken by value), or use `?`")
+            return -1
+        }
         if flag < 0 { return value }
         local m = l.b.expr(E_MOVE, typeNameOf(l, t))
         (*l.b.exprAt(m)).lhs = value
@@ -156,10 +209,10 @@ export fn moveOut(l: *Lowerer, value: i32, t: i32, fromSum: bool) -> i32 {
     if k == E_SELECT {
         // `c ? a : b` consumes the branch it evaluates: each branch is moved on its own path
         // (a select evaluates one branch only), so `return ok ? path : String()` moves `path`.
-        // A field or element branch is read as it is, as before: it is not reported here.
-        local thenV = moveOut(l, (*e).rhs, t, true)
+        // A field, element or pointee branch is E0720 like any other.
+        local thenV = moveOut(l, (*e).rhs, t, fromSum)
         local at = (*l.b.exprAt(value)).argFirst as usize
-        local elseV = moveOut(l, *l.b.refs.get(at) as i32, t, true)
+        local elseV = moveOut(l, *l.b.refs.get(at) as i32, t, fromSum)
         if thenV < 0 || elseV < 0 { return -1 }
         (*l.b.exprAt(value)).rhs = thenV
         *l.b.refs.get(at) = elseV as u32
@@ -173,6 +226,15 @@ export fn moveOut(l: *Lowerer, value: i32, t: i32, fromSum: bool) -> i32 {
     return value
 }
 
+/// A droppable `c ? a : b` that becomes a temporary someone drops (a method receiver, the value a
+/// `for` iterates, a `switch` subject, a discarded value) consumes the branch it evaluates, as a
+/// by-value use does (moveOut): otherwise the temporary and the branch's owner would both drop
+/// the value. Any other value is returned as it is.
+export fn takeSelect(l: *Lowerer, value: i32, t: i32) -> i32 {
+    if value < 0 || (*l.b.exprAt(value)).kind != E_SELECT { return value }
+    return moveOut(l, value, t, false)
+}
+
 /// A temporary of type `t` whose address is taken (a method receiver, `&make()`): it is stored in
 /// a hidden `$tmpN` where it is evaluated (the E_MATERIALIZE place, so a short-circuit or a loop
 /// condition evaluates it when it runs), with its own flag; a droppable one is dropped when the
@@ -182,6 +244,8 @@ export fn materializeTemp(l: *Lowerer, value: i32, t: i32) -> i32 {
     local tyName = typeNameOf(l, t)
     if l.defers.length() == 0 { return value }
     if value >= 0 && (*l.b.exprAt(value)).kind == E_LOCAL_REF { return value }
+    local taken = takeSelect(l, value, t)
+    if taken < 0 { return -1 }
     local tmp = hiddenLocal(l, "tmp", tyName)
     local flag = hiddenLocal(l, "live", "bool")
     if needsDrop(l, t) {
@@ -192,7 +256,7 @@ export fn materializeTemp(l: *Lowerer, value: i32, t: i32) -> i32 {
     }
     local m = l.b.expr(E_MATERIALIZE, tyName)
     local p = l.b.exprAt(m)
-    (*p).lhs = value
+    (*p).lhs = taken
     (*p).localId = tmp
     (*p).index = flag
     return m

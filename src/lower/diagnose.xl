@@ -8,16 +8,23 @@
 // returns true and reports nothing: those forms are not checked here.
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XSpan, XE_NAME, XE_STRING_LITERAL, XE_INDEX, XE_FIELD,
-    XE_TERNARY, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_UNARY, XU_ADDROF, XU_DEREF
+    XE_TERNARY, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_UNARY, XU_ADDROF, XU_DEREF, XE_INT_LITERAL,
+    XE_BYTE_LITERAL, XE_BINARY, XE_CAST, XU_NEG, XU_BITNOT
 from "../sema/types" import Types, T_VOID, T_NEVER, T_BOOL, T_INT, T_FLOAT, T_POINTER, T_FN_PTR,
     T_ARRAY, T_ENUM, T_STRUCT, T_CLASS, T_INTERFACE, T_STR, T_SLICE, T_TUPLE
 from "../sema/conversion" import implicitConversion, C_OK, C_WARN, C_SIGNEDNESS, C_NEEDS_CAST
 from "../sema/resolve" import resolve
-from "./state" import Lowerer, SE_GLOBAL
+from "../sema/const_eval" import evalConst, configValue
+from "../sema/const_value" import CV_INT
+from "../sema/int128" import I128, i128Text
+from "./state" import Lowerer, ScopeEntry, SE_GLOBAL, SE_CONSTANT, SE_TYPE
+from "./overload" import declParamTypes, declRetType
+from "../sema/sema" import Sema
 from "./interface" import toInterface
 from "./typing" import exprType, typeNameOf, fieldPos, aggregateDecl, aggregateOwner, arrayLength,
     fieldTypeOf
 from "../sema/layout_calc" import attrHasIdent
+from "./methods" import classLoc, methodsNamed
 from "../util/source" import Span
 from "../util/diagnostics" import Diagnostic, Label, SEV_ERROR
 
@@ -164,6 +171,39 @@ export fn cCompatible(l: *Lowerer, t: i32) -> bool {
         return decl != nil && attrHasIdent(aggregateOwner(l, t), (*decl).attrsFirst, (*decl).attrsCount, "repr", "c")
     }
     return false
+}
+
+/// E0778 when the function `entry`, used as a `fn(...)` value at `at`, is `export(c)` or
+/// `declare`d and takes or returns a struct by value. It follows the C convention, but a call
+/// through a pointer uses the xlang one (a struct as the address of a copy), so it can only be
+/// called by name. Returns false after the report.
+export fn checkCValue(l: *Lowerer, entry: *ScopeEntry, at: XSpan) -> bool {
+    local owner = (*entry).owner != nil ? (*entry).owner : l.s
+    for i in 0..(*entry).overloads.length() {
+        local item = *(*entry).overloads.get(i)
+        local it = owner.items.get(item as usize)
+        if (*it).exportC == 0 && (*it).declared == 0 { continue }
+        local d = owner.declOfItem(item)
+        if d < 0 { continue }
+        local decl = owner.declAt(d as usize)
+        local passes = byValueStruct(owner, declRetType(owner, decl))
+        local ps = declParamTypes(owner, decl)
+        for k in 0..ps.length() { passes = passes || byValueStruct(owner, *ps.get(k)) }
+        if !passes { continue }
+        l.err("E0778", at,
+            format("`{}` passes a struct by value in the C convention and cannot be a `fn(...)` value",
+                (*entry).name.asStr()).asStr(),
+            "call it by name, or take and return the struct through a pointer")
+        return false
+    }
+    return true
+}
+
+/// True when `t`, a type of `owner`'s arena, is an aggregate passed by value.
+fn byValueStruct(owner: *Sema, t: i32) -> bool {
+    if t < 0 { return false }
+    local k = owner.types.get(t).kind
+    return k == T_STRUCT || k == T_CLASS || k == T_TUPLE
 }
 
 /// The spelling of a type, as the diagnostics quote it (the C++ `typeToString`).
@@ -329,6 +369,78 @@ export fn checkIndex(l: *Lowerer, e: *XExpr) -> bool {
     return true
 }
 
+/// True when the expression `idx` is built only of integer and byte literals, `define` constants,
+/// `-D` values and enum members, combined by operators and casts: the forms whose value is fixed
+/// at compile time. A name a local binds is not one, whatever `define` it shadows.
+fn isConstForm(l: *Lowerer, idx: i32) -> bool {
+    if idx < 0 { return false }
+    local e = l.s.exprAt(idx)
+    local k = (*e).kind
+    if k == XE_INT_LITERAL || k == XE_BYTE_LITERAL { return true }
+    if k == XE_NAME {
+        local name = l.s.exprTextAt(idx)
+        local entry = l.lookupName(name)
+        if entry == nil { return configValue(l.s, name) >= 0 }
+        return (*entry).kind == SE_CONSTANT
+    }
+    if k == XE_FIELD {
+        local lhs = l.s.exprAt((*e).lhs)
+        if (*lhs).kind != XE_NAME { return false }
+        local entry = l.lookupName(l.s.exprTextAt((*e).lhs))
+        return entry != nil && (*entry).kind == SE_TYPE
+    }
+    if k == XE_UNARY { return ((*e).unaryOp == XU_NEG || (*e).unaryOp == XU_BITNOT) && isConstForm(l, (*e).lhs) }
+    if k == XE_BINARY { return isConstForm(l, (*e).lhs) && isConstForm(l, (*e).rhs) }
+    if k == XE_CAST { return isConstForm(l, (*e).lhs) }
+    return false
+}
+
+/// The integer value of the constant expression `idx` (see `isConstForm`), or false when it has
+/// none. Nothing is reported: an expression that does not evaluate is left to the lowering.
+fn constIndex(l: *Lowerer, idx: i32, out: *I128) -> bool {
+    if !isConstForm(l, idx) { return false }
+    l.s.diag.beginQuiet()
+    local v = evalConst(l.s, idx)
+    l.s.diag.endQuiet()
+    if v < 0 { return false }
+    local cv = *l.s.consts.get(v as usize)
+    if (*cv).kind != CV_INT { return false }
+    (*out) = (*cv).intValue
+    return true
+}
+
+/// E0701 for the index of `base[index]` (the expression `e`) when the base type `bt` is an array
+/// of a constant length and the index is a constant outside `[0, length)`. Checked whatever the
+/// `--safety`. True when the access may be built.
+export fn checkConstIndex(l: *Lowerer, e: *XExpr, bt: i32) -> bool {
+    if kindOf(l.s.types, bt) != T_ARRAY { return true }
+    local n = arrayLength(l, bt)
+    if n < 0 { return true }
+    local v: I128
+    if !constIndex(l, (*e).rhs, &v) { return true }
+    if v.hi == 0 && v.lo < n as u64 { return true }
+    local a = tname(l, bt)
+    local msg = format("index {} is out of bounds for `{}` (length {})", i128Text(v).asStr(), a.asStr(), n)
+    l.err("E0701", (*l.s.exprAt((*e).rhs)).span, msg.asStr(), "constant index out of range")
+    return false
+}
+
+/// E0701 for `base[lo..hi]` (the expression `e`) on an array of a constant length when the end
+/// `hi` is a constant past the length. A start past the end is left to the run-time check.
+/// True when the slice may be built.
+export fn checkConstSlice(l: *Lowerer, e: *XExpr) -> bool {
+    local bt = exprType(l, (*e).lhs)
+    if kindOf(l.s.types, bt) != T_ARRAY { return true }
+    local n = arrayLength(l, bt)
+    if n < 0 { return true }
+    local v: I128
+    if (*e).rhs < 0 || !constIndex(l, (*e).rhs, &v) || (v.hi == 0 && v.lo <= n as u64) { return true }
+    local a = tname(l, bt)
+    local msg = format("slice end {} is past the length {} of `{}`", i128Text(v).asStr(), n, a.asStr())
+    l.err("E0701", (*l.s.exprAt((*e).rhs)).span, msg.asStr(), "the end bound counts from the start")
+    return false
+}
+
 /// `base[lo..hi]` (the expression `e`): the base is `str`, an array or a slice (E0709 otherwise).
 export fn checkSlice(l: *Lowerer, e: *XExpr) -> bool {
     local bk = kindOf(l.s.types, exprType(l, (*e).lhs))
@@ -425,6 +537,24 @@ export fn checkStructLit(l: *Lowerer, e: *XExpr, agg: i32) -> bool {
     local a = tname(l, agg)
     local msg = format("`{}` is not a struct or class", a.asStr())
     l.err("E0709", (*e).span, msg.asStr(), "cannot build it with `{ ... }`")
+    return false
+}
+
+/// E0723 when the class `agg` has an `init` of its own: the field literal `T { ... }`, or
+/// `new T { ... }`, would skip the constructor. `isNew` picks the wording of `new T`. True when
+/// the literal may stand.
+export fn checkNoInit(l: *Lowerer, e: *XExpr, agg: i32, isNew: bool) -> bool {
+    if kindOf(l.s.types, agg) != T_CLASS { return true }
+    local at = classLoc(l.s, agg)
+    if at.decl < 0 || methodsNamed(at.owner, at.decl, "init").length() == 0 { return true }
+    local a = tname(l, agg)
+    if isNew {
+        local msg = format("`{}` has an `init`; allocate it with `new {}(...)`", a.asStr(), a.asStr())
+        l.err("E0723", (*e).span, msg.asStr(), "a field literal would skip the constructor")
+    } else {
+        local msg = format("`{}` has an `init`; build it with `{}(...)`", a.asStr(), a.asStr())
+        l.err("E0723", (*e).span, msg.asStr(), "a class literal would skip the constructor")
+    }
     return false
 }
 
