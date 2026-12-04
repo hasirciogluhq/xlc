@@ -41,10 +41,9 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      macOS program (arm64, x86-64) is linked by src/link/macho.xl with libSystem, chained fixups and the ad-hoc
      signature, and so is a macOS dylib (`cc` only for `@library` imports and `--link-arg`).
      A Windows program or DLL (x86-64, i686, arm64) is linked by src/link/pe.xl with its import
-     tables written directly; it reads import libraries and writes a DLL's own (`lld-link`
-     only for `--crt`, archives of objects and `--link-arg`). Open: archives of objects in the
-     PE linker, and the remaining fallbacks to the system tools (`@library` imports on ELF and
-     macOS, `--crt`, `--link-arg`).
+     tables written directly; it reads static and import libraries and writes a DLL's own
+     (`lld-link` only for `--crt` and `--link-arg`). Open: the remaining fallbacks to the
+     system tools (`@library` imports on ELF and macOS, `--crt`, `--link-arg`).
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,

@@ -151,17 +151,20 @@ and for a program or dylib with `@library` imports of a library that is not part
 `--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link.xl `linkPeOwn`)
 for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables itself, so no
 import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
-`lld-link` is still run for `--crt`, for `--link-arg` options, and when an input is an archive
-of objects.
+`lld-link` is still run only for `--crt` (the CRT's libraries are found through LIB) and for
+`--link-arg` options.
 
-- Input: COFF objects (ours and prebuilt ones) and import libraries. Sections with
+- Input: COFF objects (ours and prebuilt ones) and `ar` archives (static libraries and import
+  libraries, mixed members allowed). An object member is read when it defines a name that is
+  still undefined and not satisfied by a weak external's alias, or the X of an `__imp_X` no
+  import names; the loop runs until nothing more is read, so archive order does not matter.
+  Sections with
   IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO and the `.debug*` and `.llvm*` sections are
   dropped; thread-local sections are refused; a section with IMAGE_SCN_LNK_NRELOC_OVFL has its
   relocation count in the first relocation entry. Of `.drectve` only `/EXPORT:sym` and
   `/EXPORT:sym,DATA` are read (what codegen/coff writes); other export forms are refused, other
-  options ignored. An import library (an `ar` archive whose members are all short import members
-  or `.idata$` objects) declares one import per short import member, by the name its name type
-  gives (NAME, NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$`
+  options ignored. A short import member of an archive declares one import, by the name its
+  name type gives (NAME, NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$`
   objects are not read, the linker writes the tables.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
@@ -169,8 +172,8 @@ of objects.
   takes the largest size and goes to the zero-filled end of `.data`.
 - Imports: kernel32 `ExitProcess` (the object's `mainCRTStartup` ends with it), every
   `@library` function, from `<library>.dll` with the library name in lowercase, and the imports
-  of the import libraries among the inputs. Every other undefined name is an error. A call of an import goes to a thunk at the end of `.text` that
-  jumps through its address slot (x86-64 `jmp [rip+slot]`, i686 `jmp [slot]` with a base
+  of the import libraries among the inputs. Every other undefined name is an error. A call of
+  an import goes to a thunk at the end of `.text` that jumps through its address slot (x86-64 `jmp [rip+slot]`, i686 `jmp [slot]` with a base
   relocation, arm64 `adrp`/`ldr`/`br x16`); `__imp_X` is the slot itself. `__imp_X` of a name
   the image defines is a slot in `.rdata` holding its address (a GOT access of the object).
 - Exports: the `/EXPORT` symbols of all objects, each defined (a weak external through its
@@ -202,8 +205,10 @@ of objects.
   `\x7f<dll>_NULL_THUNK_DATA`), then one short import member per export (code or data, name type
   NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
   bytes lld-link writes.
-- Not done: archives of objects, exports by ordinal, under another name or PRIVATE,
-  thread-local storage, resources, debug data, `/safeseh` tables.
+- Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
+  sections, such as the weak-definition thunks of a library object; they stay here), exports by
+  ordinal, under another name or PRIVATE, thread-local storage, resources, debug data,
+  `/safeseh` tables.
 - The same inputs give the same bytes.
 
 ## Tests
@@ -221,7 +226,7 @@ of objects.
   directory, a DIR64 base relocation; an arm64 object with more than 65535 relocations in one
   section (the NRELOC_OVFL form of the writer, each one applied); an undefined name; a DLL with
   a code and a DATA export (the export directory), and its import library read back to link a
-  program against it.
+  program against it; an archive of three objects of which the two the program needs are read.
 - test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
   RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME) and an undefined call.
 - The Linux rows of test/e2e/run.sh link their programs with the own linker and run them, and
@@ -240,7 +245,9 @@ of objects.
   the base relocations and the imports are the same. lld-link adds a debug directory. The DLL
   win_data_lib.xl on the three machines: the same exports, `.text`, `.data`, base relocations
   and unwind data; the import library has lld-link's member bytes; a program links against
-  either linker's import library with either linker.
+  either linker's import library with either linker. two_objects.xl against two_objects_lib.xl
+  as a static `.lib` on the three machines: the same exports and `.data`, the same code except
+  the thunk area and the unreferenced COMDAT thunks lld-link drops.
 - Checked by hand: a C program linked by `cc` against an xlc static library on macOS; `ld.lld`
   pulls a member out of the GNU archive for x86-64, i686, arm64 and armv7; `lld-link` does the
   same with the `.lib` for x64 and arm64; `llvm-nm --print-armap` reads every flavor.

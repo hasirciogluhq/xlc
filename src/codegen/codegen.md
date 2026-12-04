@@ -322,8 +322,8 @@ codegen change.
   the build path.
 - Windows: a program and a DLL are linked by xlc's own PE linker (src/link/pe.xl,
   docs/linker.md), which writes the import tables, the export directory and a DLL's import
-  library itself, for x86-64, i686 and arm64. lld-link stays for `--crt`, for `--link-arg` and
-  when an input is an archive of objects ("Windows arm64", Link).
+  library itself, and reads static and import libraries, for x86-64, i686 and arm64. lld-link
+  stays for `--crt` and `--link-arg` ("Windows arm64", Link).
 - arm32: the same with `-m armelf_linux_eabi` (GNU `ld` defaults to its host emulation).
 - Docker runs the results here: `docker run --rm --platform linux/arm64 -v DIR:/w busybox /w/prog`
   (`linux/arm/v7` for arm32).
@@ -394,7 +394,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
 - Link: xlc's own PE linker ("Linking"); a DLL's entry is `_DllMainCRTStartup` and its import
-  library is written next to it. With an archive of objects among the inputs or `--link-arg`:
+  library is written next to it. With `--crt` or `--link-arg`:
   `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
   /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
   content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus

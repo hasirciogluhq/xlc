@@ -6,8 +6,9 @@
 // Steps:
 // - read the objects; resolve one definition per global name. A COMDAT section is kept once per
 //   leader symbol (an associative one follows its leader section); a weak external takes its
-//   alias when nothing defines the name. An import library among the inputs declares one import
-//   per short import member;
+//   alias when nothing defines the name. In an archive among the inputs a short import member
+//   declares one import, and an object member is read when it defines a name still undefined
+//   (the loop runs until nothing more is read, so archive order does not matter);
 // - exports: the `/EXPORT` directives of the objects' `.drectve` sections, sorted by name, in an
 //   export directory in `.rdata` (a program has one too when an object names exports);
 // - imports: every name still undefined must be an import the program declared (`addImport`,
@@ -22,13 +23,13 @@
 // - apply the relocations and record a base relocation for every absolute address, so the image
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
-// bytes. Not done: archives of objects, exports by ordinal or under another name, TLS
+// bytes. Not done: exports by ordinal or under another name, TLS
 // (refused), resources, debug data, `/safeseh` tables.
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
-from "symbols" import coffName
+from "symbols" import coffName, definedSymbols
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
@@ -142,6 +143,11 @@ export class PeLinker {
     expSize: u64
     outName: String             // the image's file name (the DLL name of its exports)
     isDll: bool
+    // Archive members not read yet: `archive(member)`, the bytes, and each defined name's member.
+    lazyName: Vec<String>
+    lazyData: Vec<String>
+    lazyDone: Vec<bool>
+    lazyByName: HashMap<String, u32>
     error: String
 
     fn init(self) {
@@ -206,6 +212,10 @@ export class PeLinker {
         self.expSize = 0
         self.outName = String("a.exe")
         self.isDll = false
+        self.lazyName = Vec<String>()
+        self.lazyData = Vec<String>()
+        self.lazyDone = Vec<bool>()
+        self.lazyByName = HashMap<String, u32>()
         self.error = String()
     }
 
@@ -283,8 +293,9 @@ export class PeLinker {
         return true
     }
 
-    /// Adds an object, or an import library (see `isImportLibrary`): each short import member
-    /// declares one import; the descriptor objects are not needed, the tables are written here.
+    /// Adds an object or an archive. In an archive each short import member declares one import
+    /// (the `.idata$` descriptor objects are not needed, the tables are written here) and each
+    /// other object member is read on demand (`pullMembers`).
     fn addFile(self, name: str, data: String) -> bool {
         local b = data.asStr()
         if isArchive(b) {
@@ -301,11 +312,60 @@ export class PeLinker {
                     local sym = cstrAt(m, 20)
                     self.addImportFrom(cstrAt(m, 20 + sym.len + 1), imp.asStr())
                 } else if !isImportDescriptor(m) {
-                    return self.fail(format("{}: only import libraries are supported, not archives of objects", name))
+                    // An object member: read later, when it defines a name still undefined.
+                    local syms = Vec<String>()
+                    if !definedSymbols(m, &syms) {
+                        return self.fail(format("{}({}): not a COFF object", name, e.name.asStr()))
+                    }
+                    local id: u32 = self.lazyName.length() as u32
+                    self.lazyName.push(format("{}({})", name, e.name.asStr()))
+                    self.lazyData.push(String(m))
+                    self.lazyDone.push(false)
+                    for s in syms {
+                        if !self.lazyByName.containsKey(s.clone()) { self.lazyByName.put(s.clone(), id) }
+                    }
                 }
             }
             return true
         }
+        return self.addObject(name, data)
+    }
+
+    /// Reads the archive members that define a name still undefined, until none does. A weak
+    /// external with an alias loads nothing (as in lld-link). `__imp_X` with no import named X
+    /// loads the member defining X (the slot then holds its address).
+    fn pullMembers(self) -> bool {
+        local changed = true
+        while changed {
+            changed = false
+            local n: usize = self.globals.length()
+            for g in 0..n {
+                local gl: *PeGlobal = self.globals.get(g)
+                if gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 { continue }
+                local name = gl.name.clone()
+                local m = self.lazyByName.get(name.clone())
+                if m.isNone() {
+                    local prefix: str = self.machine == PE_I386 ? "__imp__" : "__imp_"
+                    if !name.startsWith(prefix) { continue }
+                    local c = String(sliceAt(name.asStr(), prefix.len, name.length() - prefix.len))
+                    if self.impByName.containsKey(c.clone()) { continue }
+                    local d = self.machine == PE_I386 ? format("_{}", c.asStr()) : c
+                    m = self.lazyByName.get(d)
+                    if m.isNone() { continue }
+                }
+                local id: usize = *m.unwrap() as usize
+                if *self.lazyDone.get(id) { continue }
+                self.lazyDone.set(id, true)
+                local bytes = self.lazyData.get(id).clone()
+                if !self.addObject(self.lazyName.get(id).asStr(), bytes) { return false }
+                changed = true
+            }
+        }
+        return true
+    }
+
+    fn addObject(self, name: str, data: String) -> bool {
+        local b = data.asStr()
         if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
         if !self.setMachine(name, le16(b, 0)) { return false }
         local nsec: usize = le16(b, 2) as usize
@@ -919,6 +979,7 @@ export class PeLinker {
         }
         // lld-link's default bases.
         self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
+        if !self.pullMembers() { return String() }
         if !self.resolveImports() { return String() }
         if !self.resolveExports() { return String() }
         if !self.layout() { return String() }
@@ -1445,18 +1506,6 @@ fn isImportDescriptor(m: str) -> bool {
     for i in 0..nsec {
         local h: usize = 20 + le16(m, 16) as usize + i * 40
         if sliceAt(m, h, 7) != ".idata$" { return false }
-    }
-    return true
-}
-
-/// True when the archive `b` is an import library the PE linker reads: every member a short
-/// import or an import descriptor object.
-export fn isImportLibrary(b: str) -> bool {
-    local members = Vec<ArEntry>()
-    if !readArchive(b, &members) { return false }
-    for e in members {
-        local m = memberBytes(b, e)
-        if !isShortImport(m) && !isImportDescriptor(m) { return false }
     }
     return true
 }
