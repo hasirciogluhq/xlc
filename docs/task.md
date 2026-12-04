@@ -579,9 +579,11 @@ Any time, in commits of their own.
    0421c42): deque `grow` reads the capacity before the move, tar extract skips AppleDouble
    `._` entries on macOS, and the entry_order row builds an object.
 4. The new CI workflows ran green on all runners, the Windows xl chain included (e0005c3).
-5. The gaps below, then the codegen gaps.
-6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
-   functions (C).
+5. The language gaps of the audit of 2026-11-16 are closed (E0713, E0780 on some paths, E0502
+   across modules, the exported overload list of an imported name, a string literal for a
+   byte-array parameter; W0401 was already reported). The codegen gaps: "Codegen" below.
+6. The tracks of docs/plan.md: units (U) phase 1 is done (docs/units.md); own linker (L) and
+   compile-time functions (C, starting with the MIR interpreter and `const` calls) are in work.
 
 ## Codegen
 

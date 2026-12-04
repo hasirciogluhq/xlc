@@ -1,0 +1,194 @@
+// Writing a unit (`xlc --emit=unit NAME`) and taking the objects out of the units a compilation
+// reads (docs/plan.md track U; the container is src/unit/format.xl, the loaded units
+// src/unit/set.xl).
+//
+// A unit of the module root NAME holds every module of NAME the compilation loaded (`--import
+// NAME` is implied): the source text of each, for the importer's front end, and one native
+// object per module with code, generated as the incremental build generates it (the module's own
+// functions and globals; generic instances and drop glue stay out, the importer makes them in its
+// root object, so no symbol is defined twice).
+//
+// The importer still parses, checks and lowers the modules of a unit (generic instances are made
+// from their bodies), but it builds no MIR for their functions, runs no flow analysis on them and
+// generates no code for them: their objects come from the unit. Those steps are most of the time
+// a program that imports the whole stdlib spends.
+from "std" import String, Vec, format
+from "std/io/fs" import fsReadAllString, fsWrite
+from "std/io/files" import removeFile
+from "../session/session" import Session
+from "../session/compilation" import normalize
+from "../hir/abi" import XlcHirModule, XlcHirStr, view
+from "../codegen/native" import emitNativeObj
+from "../util/source" import spanNone
+from "../cli/incremental" import hasCode
+from "format" import Container, writeUnit, metaText
+from "set" import compilerId
+
+/// The meta values every unit carries: the compiler, the target, the configuration, the root.
+export fn unitConfig(session: *Session) -> String {
+    return session.configKey("unit")
+}
+
+/// The path of module file `path` below the directory `dir` (both normalized), or "" when it is
+/// not below it: `vec.xl`, `collections/index.xl`.
+fn relPath(path: str, dir: str) -> String {
+    local d = normalize(dir)
+    local p = normalize(path)
+    local n = d.length()
+    if p.length() > n + 1 && p.asStr()[0..n] == d.asStr() && p.asStr()[n] == b'/' {
+        return String(p.asStr()[n + 1..p.length()])
+    }
+    return String("")
+}
+
+/// Writes the unit of the module root `name` to `output`. The program is lowered, analyzed and
+/// pruned (nothing outside the root is dropped). False after a reported failure.
+export fn emitUnit(session: *Session, name: str, output: *String) -> bool {
+    local module = session.hirModule()
+    if module == nil || session.hasErrors() { return false }
+    local mir = session.mirModule()
+    local id = compilerId()
+    if id.length() == 0 {
+        session.diagnose("E0714", spanNone(), "cannot hash the running compiler",
+            "a unit records the compiler that wrote it; its executable must be readable")
+        return false
+    }
+    local c = Container()
+    local keys = Vec<String>()
+    local values = Vec<String>()
+    keys.push(String("compiler"))
+    values.push(id.clone())
+    keys.push(String("target"))
+    values.push(session.config.target.triple.clone())
+    keys.push(String("config"))
+    values.push(unitConfig(session))
+    keys.push(String("root"))
+    values.push(String(name))
+    // The directory of the root, and every other module root with that directory: a module
+    // found through any of them is one module, keyed by the longest root name, and the importer
+    // must key it the same way, or the symbols of the unit's objects would not match.
+    local dir = String("")
+    for i in 0..session.comp.rootNames.length() {
+        if (*session.comp.rootNames.get(i)).asStr() == name { dir = (*session.comp.rootDirs.get(i)).clone() }
+    }
+    local aliases = String("")
+    for i in 0..session.comp.rootNames.length() {
+        local other = (*session.comp.rootNames.get(i)).asStr()
+        if other == name || normalize((*session.comp.rootDirs.get(i)).asStr()).asStr() != normalize(dir.asStr()).asStr() {
+            continue
+        }
+        if aliases.length() > 0 { aliases.push(b' ') }
+        aliases.append(other)
+    }
+    keys.push(String("aliases"))
+    values.push(aliases)
+    c.add("meta", metaText(&keys, &values).asStr())
+    local scratch = output.clone()
+    scratch.append(".tmp.o")
+    local count = 0
+    for i in 0..session.comp.order.length() {
+        local m = *session.comp.order.get(i)
+        local rel = dir.length() > 0 ? relPath(m.path.asStr(), dir.asStr()) : String("")
+        if !m.isLibrary || rel.length() == 0 { continue }
+        count++
+        c.add(format("src:{}", rel.asStr()).asStr(), session.sources.file(m.file).text.asStr())
+        if !hasCode(module, m.key.asStr()) { continue }
+        if !emitNativeObj(module, mir, &session.config.target, true, m.key.asStr(), &scratch) {
+            removeFile(&scratch)
+            if !session.hasErrors() {
+                session.diagnose("E0714", spanNone(),
+                    format("code generation for module `{}` failed without a diagnostic", m.key.asStr()).asStr(),
+                    "internal error: the back end returned no object")
+            }
+            return false
+        }
+        local bytes = fsReadAllString(scratch.cstr())
+        c.add(format("obj:{}", m.key.asStr()).asStr(), bytes.asStr())
+    }
+    removeFile(&scratch)
+    if count == 0 {
+        session.diagnose("E0711", spanNone(), format("no module of `{}` was loaded", name).asStr(),
+            format("name a module root `--module-root {}=DIR` whose directory holds `index.xl`", name).asStr())
+        return false
+    }
+    if !writeUnit(&c, output) {
+        session.diagnose("E0714", spanNone(), format("cannot write `{}`", output.asStr()).asStr(),
+            "check the directory and its permissions")
+        return false
+    }
+    return true
+}
+
+/// The objects of a program that reads units: for each module with code, the unit's object when
+/// a unit holds the module, else one generated here (the root object also holds the generic
+/// instances and drop glue). Every object is a scratch file next to `output`, listed in `temps`
+/// for the caller to remove. False after a reported failure.
+export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *String, objects: *Vec<String>,
+                             temps: *Vec<String>) -> bool {
+    local set = session.comp.units
+    local mir = session.mirModule()
+    local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
+    // The units' objects, one per module of a unit that has code.
+    for i in 0..session.comp.order.length() {
+        local m = *session.comp.order.get(i)
+        if m.unitRoot.length() == 0 || !hasCode(module, m.key.asStr()) { continue }
+        local data = set.objectOf(m.unitRoot.asStr(), m.key.asStr())
+        if data == nil {
+            session.diagnose("E0714", spanNone(),
+                format("the unit of `{}` has no object for module `{}`", m.unitRoot.asStr(), m.key.asStr()).asStr(),
+                "build the unit again")
+            return false
+        }
+        local path = format("{}.u{}{}", output.asStr(), i, ext)
+        if !writeBytes(&path, data.asStr()) {
+            session.diagnose("E0714", spanNone(), format("cannot write `{}`", path.asStr()).asStr(),
+                "check the directory and its permissions")
+            return false
+        }
+        temps.push(path.clone())
+        objects.push(path)
+    }
+    // Everything else in one object, the root's: the functions and globals of every module no
+    // unit holds are moved to the root module ("") for the call and moved back after it. Those
+    // of the units' modules stay outside it and are referenced like any other module's (not
+    // `declare`d: that would give their calls the C convention).
+    local fns = Vec<usize>()
+    local fnKeys = Vec<XlcHirStr>()
+    local globs = Vec<usize>()
+    local globKeys = Vec<XlcHirStr>()
+    local none = XlcHirStr { bytes: nil, len: 0 }
+    for i in 0..module.functionCount as usize {
+        local f = &module.functions[i]
+        if f.module.len > 0 && session.comp.unitRootOf(view(f.module)).length() == 0 {
+            fns.push(i)
+            fnKeys.push(f.module)
+            f.module = none
+        }
+    }
+    for i in 0..module.globalCount as usize {
+        local g = &module.globals[i]
+        if g.module.len > 0 && session.comp.unitRootOf(view(g.module)).length() == 0 {
+            globs.push(i)
+            globKeys.push(g.module)
+            g.module = none
+        }
+    }
+    local path = format("{}.tmp{}", output.asStr(), ext)
+    local ok = emitNativeObj(module, mir, &session.config.target, true, "", &path)
+    for k in 0..fns.length() { module.functions[*fns.get(k)].module = *fnKeys.get(k) }
+    for k in 0..globs.length() { module.globals[*globs.get(k)].module = *globKeys.get(k) }
+    if !ok {
+        if !session.hasErrors() {
+            session.diagnose("E0714", spanNone(), "code generation failed without a diagnostic",
+                "internal error: the back end returned no object")
+        }
+        return false
+    }
+    temps.push(path.clone())
+    objects.push(path)
+    return true
+}
+
+fn writeBytes(path: *String, data: str) -> bool {
+    return fsWrite(path.cstr(), data)
+}

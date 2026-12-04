@@ -187,6 +187,23 @@ elif ! grep -qF "error[E0709]" "$work/lower_error.out"; then bad "lower_error" "
 elif [ -e "$work/lower_error$exe" ]; then bad "lower_error" "an executable was written"
 else ok "lower_error"; fi
 
+# --- 2h. units: `--emit=unit` of a module root, and a program built with `--unit` -----------------------
+# unit_main.xl reads test/e2e/unitlib from its unit and links the unit's objects (the library's hook, a
+# generic instance made by the program, a method and an interface call; exit 0). A unit built with other
+# defines is refused.
+mkdir -p "$work/unit"
+if ! "$xlc" --emit=unit unitlib --module-root unitlib="$here/unitlib" -o "$work/unit/unitlib.xlu" 2>"$work/unit.err" ||
+   ! "$xlc" "$here/unit_main.xl" --unit unitlib="$work/unit/unitlib.xlu" -o "$work/unit/main$exe" 2>"$work/unit.err"; then
+  bad "unit" "build"; cat "$work/unit.err"
+else
+  "$work/unit/main$exe"; got=$?
+  if [ "$got" != 0 ]; then bad "unit" "exit $got, want 0"
+  elif "$xlc" "$here/unit_main.xl" --unit unitlib="$work/unit/unitlib.xlu" -DunitOther=1 -o "$work/unit/other$exe" \
+       2>"$work/unit.err"; then bad "unit" "a unit of another configuration was accepted"
+  elif ! grep -qF "another configuration" "$work/unit.err"; then bad "unit" "no configuration error"; cat "$work/unit.err"
+  else ok "unit"; fi
+fi
+
 # --- 2i. --incremental: one object per module, reused while its module and the compiler are the same ---
 # The HIR builder set no module on functions and globals, so the root object held the whole program;
 # and the cache key did not name the compiler build, so an object another build wrote was reused. A

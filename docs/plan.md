@@ -70,6 +70,10 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      directory. xlc never looks for a unit by itself.
    - Incremental inside one unit (later): the per-item fingerprints let xlc reuse the native
      code of unchanged functions from the previous unit file handed to it (`--previous`).
+   - Status 2026-12-04: phase 1 is in xlc (docs/units.md): `--emit=unit`, `--unit`, the
+     container with the sources and one object per module; the importer skips MIR, analysis
+     and code generation of the unit's modules. Open: the interface and template sections
+     (no source, no lowering of the unit's bodies), MIR sections, fingerprints, `--previous`.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
