@@ -173,13 +173,18 @@ codegen change.
 
 ## arm32 selector
 
-- Value model (simple, correct, not fast): every MIR local but a folded temporary in an
-  fp-relative frame slot; an operand or rvalue leaves its value in r0 or r0:r1 (floats as bits), a
-  memory value as its address in r0; a binary operation keeps the left value with `push {r0, r1}`.
-  See "try" below for the snapshot and the landing pad. r2, r3, r12, lr scratch;
-  r4-r10 unused except around `svc` (r4-r7 saved there) and in `main`/udivmod64 (saved).
-- Frame: `push {r11, lr}; mov r11, sp; movw/movt ip, #frame; sub sp, sp, ip`, epilog
-  `mov sp, r11; pop {r11, pc}`. Stack parameters at [fp + 8].
+- Value model (simple, correct, not fast): the hottest 4-byte integer locals live in r4-r10
+  (func.xl `assignHomes`, arm64's use-weight method of regs.xl; a local whose address is taken,
+  a memory value and every local of a function with a `try` or a landing pad stay in memory);
+  every other MIR local but a folded temporary has an fp-relative frame slot. An operand or
+  rvalue leaves its value in r0 or r0:r1 (floats as bits), a memory value as its address in r0; a
+  binary operation keeps the left value with `push {r0, r1}`. See "try" below for the snapshot
+  and the landing pad. r2, r3, r12, lr scratch; r4-r10 hold register locals, and code that
+  borrows them saves them: `svc` and the 64-bit atomics (r4-r7), `main`/udivmod64, `asm`.
+- Frame: `push {r11, lr}; mov r11, sp; push {r4, ...}` (the registers of the register locals,
+  r12 padding an odd count), `movw/movt ip, #frame; sub sp, r11, ip` (the frame counts the saved
+  registers; the slots lie under them), epilog `sub sp, r11, #saved; pop {r4, ...}` when
+  registers were saved, then `mov sp, r11; pop {r11, pc}`. Stack parameters at [fp + 8].
 - No integer divide instruction is assumed (`sdiv`/`udiv` are optional in armv7-a): division,
   64-bit shifts, `str ==` and float to 64-bit integer call file-local routines emitted on use
   (xl$udivmod32, xl$udivmod64, xl$lsl64, xl$lsr64, xl$asr64, xl$streq, xl$f2l, xl$f2ul).
@@ -197,9 +202,10 @@ codegen change.
 - f32 operands: the second goes to s1, the register the operation names (it went to s2, so every
   f32 `+ - * /` and compare read a stale s1; test/e2e/f32_ops.xl).
 - `__builtin_asm` (asm.xl): `reg` operands take r0-r3, then r12 (five at most), skipping the
-  named ones. No value lives in a register across the template; a named operand in r4-r10 is
-  saved around it (`push`, r12 as the 8-byte pad), fp, sp and pc cannot be operands, and any
-  other r4-r11 or sp write is the template's own care. arm64 saves a named x19-x28 operand the
+  named and the clobbered ones. No expression value lives in a register across the template; a
+  named operand or a clobber in r4-r10 (where register locals live) is saved around it (`push`,
+  r12 as the 8-byte pad), fp, sp and pc cannot be operands or clobbers, and any other r4-r11 or
+  sp write is the template's own care (test/e2e/asm_clobbers.xl). arm64 saves a named x19-x28 operand the
   same way (it may hold a local); x18 and x29 cannot be operands there. An operand passes one
   word (the low word of a 64-bit value; a 64-bit output gets a zero high word). The A32 subset is
   listed in the file header; anything else is reported as an error (test/e2e/inline_asm.xl).
@@ -212,8 +218,10 @@ codegen change.
   unwind table holds a (function, pad) pair per function (pad 0 for none). The stdlib unwinder
   has no arm32 branch yet (an xl-std repository change; not here): test/e2e/try_panic.xl carries
   its own, and runs on arm32 in Docker.
+- 64-bit integer to float: no VFP instruction, so hi * 2^32 + lo, each half converted exactly
+  (lo through s4: s2 lies under d1, which holds hi; test/e2e/int64_to_float.xl).
 - **Gaps (E0714 or wrong):** T32 (Thumb-2) encoding: only A32 is emitted; GOT accesses for
-  symbols of other shared objects; a register allocator.
+  symbols of other shared objects; floats, 64-bit and narrow integers never get a register.
 
 ## Entry and boot
 
@@ -393,9 +401,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   the place, extended by the place's type (into edx for an i686 64-bit place). A clobbered
   register takes no `reg` operand, and a named or clobbered callee-saved one is pushed around the
   template. test/e2e/asm_widths.xl (cpuid with 32-bit operands) and test/native/x86_asm.xl.
-- **Value model:** the arm32 model: every MIR local but a folded temporary in a frame-pointer
-  slot; an operand or rvalue in rax
-  (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686 returns a
+- **Value model:** the arm32 model without its register locals: every MIR local but a folded
+  temporary in a frame-pointer slot; an operand or rvalue in rax (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686 returns a
   float result in st0 at the C boundary only). Frames keep `push rbp; mov rbp, rsp`. Calls keep the
   stack 16-byte aligned (x86-64 all OSes, i686 Linux); the pushed depth is tracked statically.
 - **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,

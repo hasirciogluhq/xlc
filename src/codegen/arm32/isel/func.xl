@@ -3,16 +3,20 @@
 //
 //   push {r11, lr}            the frame record; fp (r11) points at it
 //   mov r11, sp
-//   movw ip, #lo; movt ip, #hi   the frame size, patched after the body (8-aligned: AAPCS32 5.2.1.2)
-//   sub sp, sp, ip
-//   ... the result address and the parameters to their slots, the blocks ...
+//   push {r4, ...}            the registers of the register locals (r12 pads an odd count)
+//   movw ip, #lo; movt ip, #hi   the frame size, saved registers included, patched after the
+//                                body (8-aligned: AAPCS32 5.2.1.2)
+//   sub sp, r11, ip
+//   ... the result address and the parameters to their homes, the blocks ...
 // epilog:
+//   sub sp, r11, #saved; pop {r4, ...}   when registers were saved
 //   mov sp, r11
 //   pop {r11, pc}
 //   cold blocks: `panic(message)` out of line
 //   landing pad (when the body has one): entered by the unwinder with fp = the frame
 //     movw/movt ip, #frame; sub sp, r11, ip    the pad's blocks, unwind(2) at `resume`
-// Every local but a folded temporary (common/mirinfo.xl) has a frame slot below fp: a scalar 8
+// The hottest 4-byte integer locals live in r4-r10 (`assignHomes`). Every other local but a
+// folded temporary (common/mirinfo.xl) has a frame slot below the saved registers: a scalar 8
 // bytes, a memory value its own size; a memory parameter's slot holds the address of the caller's
 // copy (`byRef`). Stack parameters start at [fp + 8]. The frame record is [fp] = the caller's fp,
 // [fp + 4] = the return address: the chain the unwinder walks. The blocks reached from the entry
@@ -21,13 +25,14 @@ from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
     TK_RETURN, TK_RESUME
-from "../encode" import R2, R3, R11, R12, SP, LR, PC, AL, OP_SUB, dpReg, movReg, movw, movt, load, store, push,
+from "../encode" import R2, R3, R11, R12, SP, LR, PC, AL, OP_SUB, dpReg, dpImm, modImm, movReg, movw, movt, load, store, push,
     pop, udf
 from "../encode/vfp" import vmovFromD, vmovFromS
 from "conv" import AC_CORE, AC_PAIR, AC_S, AC_D, AC_STACK, AC_COMP, AC_HFA, RC_MEM, ArgLoc, newConv, classify,
     resultClass
 from "gen" import Gen, Cold, PadRec
 from "../../common/mirinfo" import analyzeBody
+from "../../common/layout" import K_INT
 from "stmt" import genStatement, genReturn, genTry
 from "call" import genCall, genDrop, callUnwind
 from "expr" import genCond, localType
@@ -43,6 +48,16 @@ fn genParams(g: *Gen) {
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
         local off: i32 = *g.slot.get(i)
+        local h: i32 = *g.home.get(i)
+        if h >= 0 {
+            // A register local is a 4-byte integer: one core register or one stack word.
+            if l.cls == AC_CORE {
+                movReg(&g.code, h as u32, l.reg)
+            } else {
+                load(&g.code, h as u32, R11, (8 + l.stack) as i32, 4, false)
+            }
+            continue
+        }
         if l.cls == AC_CORE {
             store(&g.code, l.reg, R11, off, 4)
         } else if l.cls == AC_PAIR {
@@ -56,6 +71,7 @@ fn genParams(g: *Gen) {
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
         local off: i32 = *g.slot.get(i)
+        if *g.home.get(i) >= 0 { continue }
         if l.cls == AC_S {
             vmovFromS(&g.code, R2, l.reg)
             store(&g.code, R2, R11, off, 4)
@@ -183,6 +199,53 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
     g.tempTop = top
 }
 
+/// Puts the heaviest 4-byte integer locals in r4-r10 (g.home) and sets the mask the prolog saves.
+/// The method is arm64's (arm64/isel/regs.xl): every local is live in the whole body, so the
+/// choice is by the use weights of common/mirinfo.xl, and only a weight above 1 earns a register.
+/// A local whose address is taken, a folded temporary, a memory value and an aggregate parameter
+/// stay in memory. A function with a `try` or a landing pad keeps every local in memory: the
+/// unwinder enters the catch block and the pad without restoring the registers its callees used.
+fn assignHomes(g: *Gen) {
+    g.home = Vec<i32>()
+    g.saved = 0
+    local n: usize = g.body.locals.length()
+    for i in 0..n { g.home.push(-1) }
+    if g.info.tries || g.body.hasPad {
+        return
+    }
+    local count: u32 = 0
+    for r in 4..11 {
+        local best: i32 = -1
+        local bestWeight: u64 = 1
+        for i in 0..n {
+            local ty: str = localType(g, i as u32)
+            local fits: bool = !*g.byRef.get(i) && !g.isMem(ty) && g.lay.kind(ty) == K_INT &&
+                g.sizeOf(ty) == 4 && !g.info.isTaken(i as u32) && !g.info.isFolded(i as u32)
+            if fits && *g.home.get(i) < 0 && *g.info.weight.get(i) > bestWeight {
+                best = i as i32
+                bestWeight = *g.info.weight.get(i)
+            }
+        }
+        if best < 0 {
+            break
+        }
+        g.home.set(best as usize, r as i32)
+        g.saved |= (1 as u32) << r as u32
+        count += 1
+    }
+    // An even count keeps sp 8-aligned (AAPCS32 5.2.1.2): r12 pads an odd one.
+    if count % 2 == 1 { g.saved |= (1 as u32) << R12 }
+}
+
+/// The bytes the prolog pushes below fp for g.saved.
+fn savedBytes(g: *Gen) -> u32 {
+    local bytes: u32 = 0
+    for r in 0..16 {
+        if (g.saved & ((1 as u32) << r as u32)) != 0 { bytes += 4 }
+    }
+    return bytes
+}
+
 /// Generates function `fi`, which has a body.
 export fn genFunction(g: *Gen, fi: u32) {
     local f: *XlcHirFunction = &g.m.functions[fi as usize]
@@ -207,7 +270,15 @@ export fn genFunction(g: *Gen, fi: u32) {
         // where its words arrive by value into a slot of whole words.
         local ref: bool = i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi
         g.byRef.push(ref)
-        if g.info.isFolded(i as u32) {
+    }
+    assignHomes(g)
+    // The slots start under the registers the prolog saves.
+    g.tempTop = savedBytes(g)
+    g.frame = g.tempTop
+    for i in 0..g.body.locals.length() {
+        local ty: str = localType(g, i as u32)
+        local ref: bool = *g.byRef.get(i)
+        if g.info.isFolded(i as u32) || *g.home.get(i) >= 0 {
             g.slot.push(0)
             continue
         }
@@ -233,13 +304,18 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.bind(fi)
     push(&g.code, (1 << R11) | (1 << LR))
     movReg(&g.code, R11, SP)
+    if g.saved != 0 { push(&g.code, g.saved) }
     g.frameRefs.push(frameSize(g))
-    dpReg(&g.code, AL, OP_SUB, false, SP, SP, R12)
+    dpReg(&g.code, AL, OP_SUB, false, SP, R11, R12)
     if g.sretSlot != 0 { store(&g.code, 0, R11, g.sretSlot, 4) }
     genParams(g)
     genBlocks(g, &seen, 1)
 
     g.bind(g.epilog)
+    if g.saved != 0 {
+        dpImm(&g.code, AL, OP_SUB, false, SP, R11, modImm(savedBytes(g)))
+        pop(&g.code, g.saved)
+    }
     movReg(&g.code, SP, R11)
     pop(&g.code, (1 << R11) | (1 << PC))
     for i in 0..g.cold.length() {

@@ -606,8 +606,10 @@ checks" now hold. Check each in the source before starting.
 
 Every backend lowers every MIR statement, rvalue and terminator kind, and every `__builtin_`
 form the stdlib and the reference use is handled. The open gaps are in src/codegen/codegen.md:
-- arm32: A32 only, no T32 (Thumb-2); no GOT accesses for symbols of other shared objects; no
-  register allocator. `try` and landing pads are done, in the stdlib unwinder too.
+- arm32: A32 only, no T32 (Thumb-2); no GOT accesses for symbols of other shared objects. The
+  register allocator puts the hottest 4-byte integer locals in r4-r10; floats, 64-bit and narrow
+  integers stay in memory. `try` and landing pads are done, in the stdlib unwinder too. An
+  arm32 xlc built against xl-std main compiles xlc in Docker to the same bytes as the host.
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
 - x86 `asm`: a clobber of ah..bh, or of a name that is no register of the mode, is ignored
