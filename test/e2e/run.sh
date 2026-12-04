@@ -9,6 +9,7 @@
 # 2. It builds, links and runs native programs: each *.xl here is compiled with no stdlib and started.
 # 3. It writes an object file for every target it supports, whatever the host is.
 # 4. `-o -` streams every text and binary output to stdout instead of creating a file named `-`.
+# 5. `--dump-layout` prints the layouts of the program.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 xlc=${1:-${XLC:-xlc}}
@@ -153,6 +154,7 @@ programs=(
   "try_drops|0||1|"
   "literal_bitnot|0||1|"
   "config_values|0||1|-D port=4433 -D tag=xl -D fast"
+  "incremental|42||1|--incremental"
 )
 for row in "${programs[@]}"; do
   IFS='|' read -r name code want on_windows flags <<<"$row"
@@ -534,9 +536,10 @@ fi
 # The Linux and generic-OS targets cross-build static programs (own `_start`, raw syscalls, `ld.lld`)
 # and run them in a linux/arm64 or linux/arm/v7 container. Each binary is the container's command itself: under
 # OrbStack the first exec from a shell inside a fresh bind mount can fail with "not found".
+# name | expected exit code | expected stdout (a `grep -F` substring) | compiler flags
 linux_programs=("exit|42|" "write|0|xlc e2e write" "packs|0|" "layout_attrs|0|" "many_args|0|" "atomics|0|"
   "float_to_int64|0|" "const_globals|0|" "f32_ops|0|" "init_hooks|0|" "inline_asm|0|" "try_leave|0|" "try_panic|0|"
-  "entry_args|0|" "layout_queries|0|" "literal_bitnot|0|" "asm_widths|0|")
+  "entry_args|0|" "layout_queries|0|" "literal_bitnot|0|" "asm_widths|0|" "incremental|42||--incremental")
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no docker"
 elif ! command -v ld.lld >/dev/null 2>&1; then
@@ -548,9 +551,10 @@ else
     case "$target" in armv7*) platform=linux/arm/v7 ;; x86_64*) platform=linux/amd64 ;; i686*) platform=linux/386 ;; esac
     dockerRuns "$platform" || continue
     for row in "${linux_programs[@]}"; do
-      IFS='|' read -r name code want <<<"$row"
+      IFS='|' read -r name code want flags <<<"$row"
       bin="$work/linux-$target-$name"
-      if ! "$xlc" "$here/$name.xl" --target "$target" -o "$bin" 2>"$work/l.err"; then
+      # shellcheck disable=SC2086 # the flags column is a list of words
+      if ! "$xlc" "$here/$name.xl" $flags --target "$target" -o "$bin" 2>"$work/l.err"; then
         bad "$target/$name" "build"; cat "$work/l.err"; continue
       fi
       out=$(docker run --rm --platform "$platform" -v "$work":/w busybox "/w/$(basename "$bin")" 2>&1); got=$?
@@ -569,6 +573,14 @@ for row in "header|XLANG_OBJECT_H" "obj|answer"; do
   elif ! grep -aqF "$want" "$work/stdout.out"; then bad "stdout-$emit" "no output"; head -c 400 "$work/stdout.out"
   else ok "stdout-$emit"; fi
 done
+
+# --- 5. --dump-layout -----------------------------------------------------------------------------------
+# Without a type name it prints every non-generic struct and class of the root module (it printed nothing).
+if ! "$xlc" "$here/layout_queries.xl" --dump-layout >"$work/layout.out" 2>&1; then
+  bad "dump-layout" "failed"; cat "$work/layout.out"
+elif ! grep -q "^type Pair size=16 align=8 " "$work/layout.out"; then
+  bad "dump-layout" "no layout of Pair"; cat "$work/layout.out"
+else ok "dump-layout"; fi
 
 echo "e2e: $pass passed, $fail failed"
 [ "$fail" = 0 ]
