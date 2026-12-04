@@ -45,10 +45,17 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      `xlc --emit=unit` and read with `--unit name=path`:
      - interface: the exported names, types, layouts, enum values, constants, roles,
        `@init` order, so importers type-check without the source;
-     - HIR of everything an importer must instantiate or run: generic functions, classes and
-       methods (instantiated in the importer, as today), `@inline` bodies, macros, and the
-       compile-time functions of track C;
-     - native code: one object section for the target with every non-generic function;
+     - templates: the checked AST and the sema declarations of everything an importer must
+       instantiate: generic functions, classes, methods and impls, and macros. A generic is
+       lowered only per instance, from its AST with the type parameters bound, so neither HIR
+       nor MIR exists for it before the importer's types are known (decided 2026-12-04; the
+       plan first said HIR, written before MIR existed);
+     - MIR of the bodies an importer runs or inlines: `@inline` functions and the compile-time
+       functions of track C. The producer already ran the flow analyses on it, so the importer
+       does not check it again, and the interpreter of track C runs MIR (explicit blocks, no
+       nested expressions) rather than HIR;
+     - native code: one object section for the target with every non-generic function (no MIR
+       or HIR for them: the importer only links them);
      - fingerprints: a hash per item (signature hash and body hash), so a change in a body
        only rebuilds importers when the signature hash changed.
    - Why mixed and not only objects: generic and compile-time code has no machine code until
@@ -71,32 +78,32 @@ C. Compile-time functions and attributes (libraries extend the language without 
      the items it returns (methods, impls, functions) to the module, then checks them like
      hand-written code. Typical: equality, hashing, formatting, serialization, builders,
      registration tables.
-   - Execution: an interpreter over HIR inside xlc, not a native plugin. Portable (the unit
-     carries HIR, so it runs on any host for any target), deterministic, and sandboxed: no
+   - Execution: an interpreter over MIR inside xlc, not a native plugin (planned as HIR before
+     MIR existed; see track U). Portable (the unit
+     carries MIR, so it runs on any host for any target), deterministic, and sandboxed: no
      files, network, processes or clock; the only inputs are the declaration and the args.
      A compile-time function may call only other compile-time-able code (no syscall, no
      `declare fn`), checked with a diagnostic.
    - The API it sees: a read-only description of the declaration (name, fields, types,
      attributes, generic parameters) and a builder that returns new items as AST, not text,
      so spans and errors point at the attribute.
-   - Stored in the unit as HIR (track U); evaluated during sema of the importer, before
+   - Stored in the unit as MIR (track U); evaluated during sema of the importer, before
      lowering. Results are cached in the importer's unit by (function body hash, input
      declaration hash).
-   - Needs: the HIR interpreter (also gives `const` evaluation of calls), a stable `Decl`
+   - Needs: the MIR interpreter (also gives `const` evaluation of calls), a stable `Decl`
      description in the stdlib (`std/meta`), and track U for sharing across packages.
 
-Order of the tracks: U interface + HIR sections and the stdlib as a unit first (largest build
-time gain), then L (needed for the native-code sections and instance dedupe across units), then
-C (needs the interpreter and the unit HIR).
+Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
+build time gain), then L (needed for the native-code sections and instance dedupe across units),
+then C (needs the interpreter and the unit MIR).
 
 ## Codegen
 
 Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the windows-11-arm CI
-runner), arm32 (armv7 Linux and the generic OS, A32), x86-64 and i686 (Linux, the generic OS,
-Windows; x86-64 also macOS). Every selector reads function bodies from MIR. Gaps in
-src/codegen/codegen.md: T32, GOT accesses and a
-register allocator on arm32; `--crt` and imported data on Windows; the `asm` register names
-and clobbers on arm64.
+runner), arm32 (armv7 Linux and the generic OS, A32 and T32 for thumbv7, GOT accesses, a
+register allocator for 4-byte integers), x86-64 and i686 (Linux, the generic OS, Windows;
+x86-64 also macOS). Every selector reads function bodies from MIR. Gaps: docs/task.md
+"Codegen" and src/codegen/codegen.md.
 
 ## Rules
 

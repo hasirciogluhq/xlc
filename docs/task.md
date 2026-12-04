@@ -575,20 +575,10 @@ Any time, in commits of their own.
 
 1. "Open bugs" as they are found, each fix with a test that fails without it.
 2. "Missing checks": the forms a raised code still misses.
-3. The xl-std suites (https://github.com/hasirciogluhq/xl-std): controlflow, text and the e2e
-   row shared_hook load pass now (see "Done"). What still fails is fixed in xl-std, not here:
-   - containers (unit) does not build: std/collections/deque.xl `grow` reads
-     `fresh.capacity()` after `self.slots = fresh`, which is E0780 by the reference (rc.12 did
-     not report it). With the two lines swapped all 12 tests pass.
-   - archive (e2e, macOS): "extract count" fails with every compiler, rc.12 too, when the
-     files the test writes carry an extended attribute (com.apple.provenance): bsdtar adds
-     AppleDouble `._` entries and std/archive/tar extract counts them. The test can use
-     `tar --no-mac-metadata` or COPYFILE_DISABLE=1, or extract can skip `._` entries.
-   - diag/entry_order (e2e) builds with `--emit=ir`, which xlc does not have (cli.xl accepts
-     exe|obj|header|static|shared); it fails the same way with the compiler before the fixes
-     of 2026-12-04. The row needs another `--emit` in xl-std.
-4. The first CI run of the new workflows: the xl chain on Windows (cygpath, `.exe` names,
-   7-Zip for the xl tool's test/run.sh, lld-link /Brepro) has not run yet.
+3. The xl-std suites (https://github.com/hasirciogluhq/xl-std): done in std v1.6.4 (xl-std
+   0421c42): deque `grow` reads the capacity before the move, tar extract skips AppleDouble
+   `._` entries on macOS, and the entry_order row builds an object.
+4. The new CI workflows ran green on all runners, the Windows xl chain included (e0005c3).
 5. The gaps below, then the codegen gaps.
 6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
@@ -598,7 +588,6 @@ Any time, in commits of their own.
 From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
 checks" now hold. Check each in the source before starting.
 
-- The interface method signature check (E0713): src/lower/impls.xl.
 - Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
