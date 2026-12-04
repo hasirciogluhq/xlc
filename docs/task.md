@@ -6,8 +6,8 @@ functions) and the rules are in docs/plan.md.
 ## State on 2026-12-04
 
 Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 up to
-the refused forms (see "Done"):
-- test/unit/run.sh: 95 diag programs ok, 26 of 26 test files pass, with the xlc built
+the missing forms of diagnostics (see "Done"):
+- test/unit/run.sh: 101 diag programs ok, 26 of 26 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 255 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3.
@@ -96,7 +96,7 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   (genericCount). `--dump-layout=Type` works.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
-- A diagnostic in a generic function is reported once per instance (W0402, W0601, W0770).
+- A diagnostic in a generic function is reported once per instance (W0601, W0770).
 - Messages: an unknown member of a namespace import (`m.nosuch()`, `m.nosuch`) is E0706
   "`m` has no lowered form here" at `m`, not "no member `nosuch`" at the member
   (src/lower/call.xl namespaceCall, namespaceValue return -1 and the call falls through).
@@ -115,24 +115,24 @@ nothing in xlc names them. Forms a raised code still misses:
   std v1.6.2 collections/btreemap.xl:15 keeps `Entry<K, V>` in a Vec, and BTreeMap<String, V>
   must keep compiling. Such fields are dropped. A field whose written type needs drop is
   reported in every instance.
-- E0722: two `drop` methods in one class give E0401, as in the C++ compiler; the reference
-  says E0722. The table entry does not mention it.
-- E0727: a hook that shares its name with an overload is refused only when the hook overload
-  is the one chosen.
-- E0779: an operand written as a type parameter (`b: T`) is not checked, since an argument may
-  make it a pointer; the C++ compiler checked each instance.
-- E0781: only the method-call form on an inherent impl; an operator with a by-value droppable
-  operand behind a pointer gets E0720. The reference names only the method-call form.
-- E0701: a `const NAME: T = v` global is not taken as a constant index (literals, `define`,
-  `-D` values and enum members are).
-- W0770: a class whose inherent `next` takes `self` by value (`fn next(self: K)`) gets no
-  warning and the loop does not end; only structs are checked (src/lower/iterate.xl
-  lowerIterate).
-- W0402: closure parameters, pack-loop names and imports that hide a registered name; the
-  table says "a local definition or import".
+- E0727: a hook that shares its name with an overload is refused only when a call or a value
+  use picks the hook. That is what the reference says: an `@entry` function can be
+  overloaded, and E0727 is defined for a call or a value use of a hook only. Refusing an
+  overload of an `@init` or `@fini` function at its definition would be a new rule: it needs
+  a decision there.
+- E0779: plain and inherent-impl methods of a generic instance are lowered only when called,
+  so a by-value operand there is seen only in the forms lowered per instance (generic
+  interface impls, virtual methods of generic classes).
+- E0701: a `const` declared in a block is not a constant index; its scope entry does not
+  carry the initializer.
+- An iterator that needs drop, that `iter` returns by value and whose `next` takes `self` by
+  value: each `next` call moves the hidden iterator and drops it again (six calls gave six
+  drops of one state). It gets W0770 only, since no E0780 is raised for a hidden local.
+  Whether that is an error needs a decision.
 
-E0716 covers a `const`, a `str` and a read-only slice; a field of a `str` (`s.len = n`) goes
-through the same check. E0760 covers `return` only, as the reference says.
+E0716 covers a `const`, a `str`, a read-only slice and a lent `case` binding that needs drop;
+a field of a `str` (`s.len = n`) goes through the same check. E0760 covers `return` only, as
+the reference says.
 
 ## Cleanup
 
@@ -155,6 +155,27 @@ Any time, in commits of their own.
 
 ## Done
 
+- Missing forms of diagnostics, added on 2026-12-04, each with a test that fails without it:
+  - W0770: a class whose inherent `next` takes `self` by value is warned about like a struct
+    (a class value is copied, so the loop never ended). An iterator that needs drop and that
+    `iter` returns is moved into every call and is warned about too; behind a pointer it
+    stays E0781 (lower/iterate.xl): diag/next_by_value_class.xl.
+  - E0701: a module `const` (own or imported) with a constant initializer is a constant
+    index, alone or in an expression. `Sema.readConsts` lets `evalConst` read it for the
+    index check only, so `define` and enum values still read no `const` (lower/diagnose.xl,
+    sema/const_eval.xl): diag/index_const_global.xl.
+  - E0722: a second `drop` in a class is E0722, not E0401, in generic classes too; the table
+    entry says a class has at most one `drop` (lower/items.xl): diag/drop_twice.xl.
+  - E0779 is checked on each instance of a generic comparison operator: an operand written
+    `o: T` that an argument makes a value is reported once per location (operators.xl
+    checkComparisonInstance, run when an instance is lowered): diag/compare_instance.xl.
+  - E0781 also covers an operator of an inherent impl whose bare `self` takes a droppable
+    `*p` (`*p + x`, `-*p`); it was E0720. A module-level operator stays E0720 (operators.xl
+    selfOperandBehindPointer): diag/self_value_operator.xl.
+  - W0402 covers closure parameters, pack-loop names (once per loop) and imports that bind a
+    registered name to another declaration or to a module (compilation.xl
+    warnImportShadows); a body lowered per instance warns once:
+    diag/register_shadow_forms.xl.
 - Refused forms, fixed on 2026-12-04, each with a test that fails without it:
   - `E.B`, a variant without data of a payload enum that is not generic, has the enum's type
     (typing.xl fieldType). It was void, so `local b = E.B`, a `?:` branch, a tuple element, a
