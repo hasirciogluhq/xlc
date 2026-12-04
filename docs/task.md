@@ -5,12 +5,13 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-04
 
-Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 up to
-the missing forms of diagnostics (see "Done"):
-- test/unit/run.sh: 101 diag programs ok, 26 of 26 test files pass, with the xlc built
+Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
+"Done"):
+- test/unit/run.sh: 101 diag programs ok, 27 of 27 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
-- e2e: 255 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
-  with stage 3.
+- e2e: 268 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
+  with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
+  only, were built for x86-64, i686 and arm64 and the first two run under CrossOver.
 - Self-host: xlc built by `xl build` (stage 1) builds xlc (stage 2), which builds it again
   (stage 3), and again (stage 4). Stages 2, 3 and 4 are the same bytes. Through the `xl` tool
   (xlang `development`, 208a856): stage 3 builds `xl`, that `xl` builds stage 3 byte for byte,
@@ -18,10 +19,11 @@ the missing forms of diagnostics (see "Done"):
   `--xl <dir>` checks all of it; CI runs it on the five runners that build xlc (not on
   windows-11-arm, which has no `xl` tool and tests the x86-64 xlc of windows-2025).
 - test/selfhost/cross.sh (by hand, on the same tree): the chains for macOS x86-64, Linux
-  x86-64 and arm64, and Windows x86-64 (with XLC_WIN_LLVM) reach the fixpoint (25 passed,
+  x86-64 and arm64, and Windows x86-64 (with XLC_WIN_LLVM) reach the fixpoint (24 passed,
   0 failed).
 - `--check` of every module of std v1.6.2 gives the same diagnostics as before the fixes.
-- xl-std (copy of its main branch): unit 55 passed, 1 failed (containers, see "Next"); e2e
+- xl-std (copy of its main branch, on the tree before the second round of fixes; not run
+  again): unit 55 passed, 1 failed (containers, see "Next"); e2e
   117 passed, 1 failed (diag/entry_order, see "Next"), 1 skipped (packages: no xlang CLI).
   The compiler before the fixes gave unit 53/3 and e2e 116/2, with the same failures plus
   controlflow, text and Darwin/shared_hook load.
@@ -68,14 +70,18 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   arguments builds a zeroed `B` with no diagnostic, and `B { ... }` is accepted when only a
   base has an `init`, which skips it. The reference names E0722 and E0723 only for a class
   with an `init` of its own: it needs a decision there.
-- Windows: two xlc objects without an `@entry` in one link both define the weak `_xl_initAll`,
-  `_xl_finiAll` and `_DllMainCRTStartup`, and lld-link refuses two weak definitions of one
-  name ("duplicate symbol"). Not tried on 2026-12-04; rc.12 wrote the hooks the same way.
-- `--incremental` never emits the boot code: src/cli/incremental.xl always passes
-  `hasOnly=true`, and select() (src/codegen/*/isel) runs emitBoot only without it. macOS fails
-  to link (no `_main`); on Linux the image has no `_start` and crashes (test/e2e/exit.xl).
-- `--link-arg -X` (the value as its own word, starting with `-`) is refused with "did not
-  expect argument `--link-arg`"; only `--link-arg=-X` works.
+- ELF and Mach-O: when a link has more than one xlc object, only the `@init` and `@fini`
+  hooks of the object whose `_xl_initAll` the linker keeps run; a macOS program with two
+  library objects exits 100 where 111 is expected. Windows walks a per-link hook table since
+  2026-12-04; ELF needs `.init_array` and Mach-O `__mod_init_func`, or a table of their own
+  (src/codegen/codegen.md).
+- A `--emit=shared` DLL exports only the `export(c)` functions of the compiled source, not
+  those of a prebuilt object added to the link.
+- `--incremental` writes one object with the whole program: the HIR builder never sets
+  `XlcHirFunction.module` or `XlcHirGlobal.module` (src/lower/builder.xl materialize), so
+  hasCode() is false for every module but the root. Its cache key (the config key with
+  XLC_VERSION, and the source) does not name the compiler build, so an object an older xlc
+  of the same version wrote is reused.
 - A write to a field of a lent `case` binding (`switch *p { case O.Some(h) { h.t = v } }`)
   drops the field the place still owns and leaks the new value, as the assignment to the
   binding itself did before it became E0716. A lent binding that needs no drop is still an
@@ -91,9 +97,6 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   declaration in an overload set (a plain overload that fits, with a conversion too, wins
   today): it needs a decision there.
 - `fn <<T>(...)` lexes `<<` and is E0002; `fn < <T>` works.
-- `--dump-layout` with no type name prints and records nothing: collect() in
-  src/sema/sema.xl tests `genericParamsOf(...).0` (genericFirst) instead of `.1`
-  (genericCount). `--dump-layout=Type` works.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
 - A diagnostic in a generic function is reported once per instance (W0601, W0770).
@@ -155,6 +158,22 @@ Any time, in commits of their own.
 
 ## Done
 
+- Tool side, fixed on 2026-12-04, each with a test that fails without it:
+  - `--incremental` links and runs: the root module's object carries the boot code (main,
+    _start, the hook runners); every object was selected with `hasOnly` and none had it
+    (*/isel/index.xl select): test/e2e/incremental.xl (run.sh sections 2 and 3b).
+  - `--link-arg -X` takes the next word as its value like every other option; only
+    `--link-arg=-X` was read (cli.xl parseArgs): cli_values.test.xl.
+  - `--dump-layout` without a type name prints every struct and class that is not generic:
+    collect() tested genericFirst instead of genericCount (sema.xl): run.sh section 5.
+  - Windows: two xlc objects without an `@entry` in one link (two library objects in a DLL or
+    a program) no longer give lld-link "duplicate symbol" for `_xl_initAll`, `_xl_finiAll`
+    and `_DllMainCRTStartup`. The default of a weak code definition is one
+    `.weak.<name>.default` in every object, a COMDAT select-any jump thunk (coff/index.xl).
+    `_xl_initAll` and `_xl_finiAll` walk a per-link hook table in `.rdata$xlhk*`
+    (*/isel/data.xl emitHookTable, emitWalker), so the `@init` and `@fini` hooks of every
+    object run, those of linked objects before the program's; only one object's hooks ran
+    before: test/e2e/two_libs.xl, two_libs_host.xl.
 - Missing forms of diagnostics, added on 2026-12-04, each with a test that fails without it:
   - W0770: a class whose inherent `next` takes `self` by value is warned about like a struct
     (a class value is copied, so the loop never ended). An iterator that needs drop and that
