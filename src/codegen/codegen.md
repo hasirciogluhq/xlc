@@ -407,11 +407,17 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   8); a byte operand in registers 4..7 gets a REX prefix (spl..dil), so the i686 selector uses
   only al..bl for byte operands. RIP as a Mem base is `[rip + disp32]` in 64-bit mode and the
   absolute `[disp32]` in 32-bit mode.
-- **Assembler** (x86/asm): `__builtin_asm` templates in Intel syntax, both modes. Not yet:
-  ah..bh, shld/shrd, SSE and x87 mnemonics, symbols.
+- **Assembler** (x86/asm): `__builtin_asm` templates in Intel syntax, both modes. ah..bh are
+  byte registers 4..7 in an instruction with no REX prefix (the assembler passes them to the
+  encoder as 20..23, whose low three bits are the register and which take no REX); an
+  instruction that also names r8..r15, spl..dil, a 64-bit register or an r8..r15 address
+  register is refused, and so are spl..dil in 32-bit mode. Not yet: shld/shrd, SSE and x87
+  mnemonics, symbols. test/native/x86_asm.xl, test/unit/x86_asm_names.test.xl.
 - **`asm` operands** (x86_64/isel/asm.xl, i686/isel/asm.xl): a named operand or clobber may name a
   general register at any width (`"eax"`, `"ax"`, `"al"`, `"r9d"`, `"sil"`; on i686 eax..edi and
-  their 16- and 8-bit parts), never ah..bh, the stack or the frame pointer. `{k}` is the name the
+  their 16- and 8-bit parts), never the stack or the frame pointer. A clobber of ah..bh is one of
+  rax..rbx; an operand cannot be ah..bh. The clobbers "memory" and "cc" change nothing; any other
+  name that is no register of the mode is an E0714 error. `{k}` is the name the
   operand gave, or the full-width name for `reg`; `{k:l}`, `{k:x}`, `{k:e}`, `{k:r}` (x86-64)
   pick 8, 16, 32, 64 bits (x86/asm expandTemplate). An input fills the whole register, sign- or
   zero-extended by its type; an output takes the low bits up to the narrower of the operand and
@@ -536,5 +542,5 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   registers. A clobbered x register takes no `reg` operand; clobbered x19-x28 and d8-d15 are
   saved around the template; sp, x18 and x29 cannot be operands or clobbers.
   test/e2e/asm_clobbers.xl.
-- Open: the arm32 gaps above; the Windows gaps above; the x86 gaps in "x86-64 and i686"; the
-  arm64 assembler has no w-register (32-bit) instruction forms.
+- Open: the arm32 gaps above; the Windows gaps above; the x86 assembler gaps in "x86-64 and
+  i686"; the arm64 assembler has no w-register (32-bit) instruction forms.

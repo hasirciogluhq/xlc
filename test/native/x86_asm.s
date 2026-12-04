@@ -82,6 +82,20 @@ xchg dword ptr [rcx], edx
 lock cmpxchg qword ptr [rsi], rdx
 mov rax, qword ptr fs:[0x28]
 mov rcx, qword ptr gs:[rax]
+mov ah, bl
+mov ch, 5
+movzx eax, ah
+movsx ecx, bh
+add dh, cl
+xor ah, ah
+mov byte ptr [rdi], ah
+mov bh, byte ptr [rsi + 1]
+shr ah, 4
+test ch, ch
+sete dh
+inc bh
+cmp ah, 16
+xchg ch, dl
 movzx ecx, sil
 mov ax, r9w
 lea r10, [rbx + 4]
@@ -112,5 +126,9 @@ push 100
 pop ebx
 mov dword ptr [eax], 0x12345678
 lock xadd dword ptr [edx], ecx
+mov ah, bl
+movzx eax, ah
+mov byte ptr [esi], dh
+setne bh
 movzx eax, dl
 mov bx, cx
