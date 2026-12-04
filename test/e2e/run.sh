@@ -500,6 +500,37 @@ else
       ok "$target/two_libs (linked; run skipped: needs Windows)"
     fi
   done
+  # Imported data: win_data.xl reads `winDataAnswer`, a global the DLL win_data_lib.xl exports
+  # (`/EXPORT:winDataAnswer,DATA`). The program's object must reach it through the import address
+  # slot `__imp_winDataAnswer` (`__imp__winDataAnswer` on i386), the image must import it from the
+  # DLL, and the program exits 42 where it runs. A declared global was defined in the program's own
+  # object, and the DLL exported no data.
+  for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+    dir="$work/win-data-$target"; mkdir -p "$dir"
+    if ! "$xlc" "$here/win_data_lib.xl" --emit=shared --target "$target" -o "$dir/win_data_lib.dll" 2>"$work/w.err" ||
+       ! "$xlc" "$here/win_data.xl" --emit=obj --allow W0301 --target "$target" -o "$dir/win_data.obj" 2>"$work/w.err" ||
+       ! "$xlc" "$here/win_data.xl" "$dir/win_data_lib.lib" --allow W0301 --target "$target" \
+           -o "$dir/win_data.exe" 2>"$work/w.err"; then
+      bad "$target/win_data" "build"; cat "$work/w.err"; continue
+    fi
+    if command -v llvm-readobj >/dev/null 2>&1; then
+      if ! llvm-readobj -r "$dir/win_data.obj" | grep -Eq "__imp__?winDataAnswer"; then
+        bad "$target/win_data" "the object does not load winDataAnswer through __imp_"; continue
+      fi
+      if ! llvm-readobj --coff-exports "$dir/win_data_lib.dll" | grep -q "Name: winDataAnswer$" ||
+         ! llvm-readobj --coff-imports "$dir/win_data.exe" | grep -q "Symbol: winDataAnswer "; then
+        bad "$target/win_data" "the DLL does not export winDataAnswer or the program does not import it"; continue
+      fi
+    fi
+    runs=no
+    case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
+    if [ "$runs" = yes ]; then
+      (cd "$dir" && ./win_data.exe); got=$?
+      if [ "$got" = 42 ]; then ok "$target/win_data"; else bad "$target/win_data" "exit $got, want 42"; fi
+    else
+      ok "$target/win_data (linked; run skipped: needs Windows)"
+    fi
+  done
   # --crt: the static MSVC C runtime. Its libraries come from XLC_WIN_CRT, the root of an xwin splat
   # (crt/lib/<arch>, sdk/lib/ucrt/<arch>, sdk/lib/um/<arch>), or for x64 from LIB (a Visual Studio
   # developer prompt). The image's entry must be the CRT's mainCRTStartup (libcmt), which calls the

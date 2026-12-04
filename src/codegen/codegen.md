@@ -289,7 +289,8 @@ codegen change.
   dylib_hooks.xl).
 - Exports: an ELF shared object and a Mach-O dylib export every global definition of every object
   in them. A DLL exports only what is named: each object of a library (a program without an
-  `@entry`) names its `export(c)` functions with ` /EXPORT:<symbol>` linker directives in a
+  `@entry`) names its `export(c)` functions and globals (these with `,DATA`) with
+  ` /EXPORT:<symbol>` linker directives in a
   `.drectve` section (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE; native/index.xl `markExports`,
   coff writer), so a DLL exports those of the objects added to the link too. The symbol is spelled
   as in the object (i386 `_name`): lld-link reads a directive's name undecorated in MSVC mode and
@@ -399,8 +400,16 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   objects lack). Verified on macOS with the xwin CRT and SDK libraries (test/e2e/run.sh 3c-x86,
   XLC_WIN_CRT): x64 and arm64 images whose entry is libcmt's mainCRTStartup; a stdlib program
   links too. i686 is not linked here (no x86 CRT libraries); nothing ran on Windows yet.
-- **Gaps:** imported data needs `__imp_` slots from the import library (functions only are
-  verified).
+- Imported data: a `declare global x` is defined in another image; every selector reaches it
+  through its GOT access, which COFF turns into the import slot `__imp_x` (i686:
+  `mov eax, [__imp__x]`, DIR32). The writer then emits no record for `x` itself when nothing else
+  refers to it: the import library of a DATA export defines only `__imp_x`, and lld-link reports
+  every undefined record. A DLL exports its `export(c)` globals with `/EXPORT:x,DATA`.
+  test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows).
+  Before, a declared global was lowered as an ordinary definition of the program's object.
+- **Gaps:** a global initializer holding the address of a declared global is an ADDR64/DIR32
+  against `x`, which a DLL's DATA export cannot satisfy (the PE loader has no data relocation
+  against another image).
 - Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL

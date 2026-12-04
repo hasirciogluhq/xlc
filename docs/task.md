@@ -592,7 +592,10 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   integer locals in r4-r10; floats, 64-bit and narrow integers stay in memory (slower, not
   wrong). `try` and landing pads are done, in the stdlib unwinder too. An armv7 and a thumbv7
   xlc built against xl-std v1.6.4 each compile xlc in Docker to the same bytes as the host.
-- Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
+- Windows: `--crt` (static MSVC CRT, programs only) and imported data (`__imp_` slots, test/e2e
+  win_data.xl) are checked by linking only; nothing of them ran on Windows yet, and the i686 CRT
+  is not linked here. A global initializer holding the address of a declared global is a plain
+  ADDR64/DIR32 against it, which a DLL's data cannot satisfy.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
 - xlc builds for i686 Windows and Linux with std v1.6.4 (test/selfhost/run.sh checks the tree
   for i686 Windows). An i686 Linux xlc ran in Docker and wrote the same object as the host.
