@@ -303,12 +303,14 @@ codegen change.
 
 ## Linking
 
-- macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`),
-  static library with `libtool -static`. `@library("System")` adds no `-lSystem`: `cc` links
+- Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,
+  docs/linker.md); no archiver is run.
+- macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
+  `@library("System")` adds no `-lSystem`: `cc` links
   libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
 - Linux and the generic OS: `ld.lld -static -o out objs` (or GNU `ld` on a Linux host), shared
-  with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`, static
-  library with `llvm-ar rcs` or `ar rcs`. Works from any host: no C library, no sysroot. `--crt`
+  with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`. Works from
+  any host: no C library, no sysroot. `--crt`
   uses the host `cc` and needs a Linux host. -Bsymbolic binds the library's own symbols inside
   it: the selector reaches them pc-relative (`adrp`), which lld refuses against a preemptible
   symbol (arm64 `-shared` failed to link before). The SONAME keeps a program's DT_NEEDED free of
@@ -385,7 +387,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   every `@library`) generated from a `.def` file by `llvm-dlltool -m arm64`, so no Windows SDK is
   needed and any host links. `-shared`: `/dll /entry:_DllMainCRTStartup`; the exports are the
   `/EXPORT` directives of the objects ("Entry and boot", Exports), and lld-link also writes the
-  DLL's import library. A program adds `/noimplib`. Static: `llvm-lib /out:`.
+  DLL's import library. A program adds `/noimplib`.
 - Unwind data (winunwind.xl): every generated function gets an `.xdata` record (header, one
   epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (function, record). Spec:
