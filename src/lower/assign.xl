@@ -1,0 +1,282 @@
+// Lowering of assignments: `=`, the compound forms (`op=`, `++`, `--`) and the places they
+// store into; split out of function.xl.
+from "std" import String, Vec, format
+from "../hir/abi" import XlcHirLocal, XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_SELECT, S_RETURN, S_BREAK,
+    S_CONTINUE, view
+from "../lang/ast/ast" import XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL, XE_STRING_LITERAL,
+    XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE, XE_FIELD,
+    XE_CAST, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW,
+    XE_TERNARY, XE_TRY, XE_CLOSURE, XE_SPREAD,
+    XS_LOCAL, XS_DELETE, XS_CONST, XS_ASSIGN, XS_RETURN, XS_EXPR, XS_IF, XS_WHILE, XS_DO_WHILE,
+    XS_FOR, XS_FOR_RANGE, XS_FOR_PACK, XS_FOR_EACH, XS_SWITCH, XS_DEFER, XS_TRY, XS_CONTINUE,
+    XS_BREAK, XS_UNSAFE, XS_BLOCK
+from "../sema/sema" import Sema, SY_ENUM
+from "../sema/item" import SDecl, SItem, SParam
+from "../lang/ast/ast" import XStmt, XExpr, XU_NEG, XU_NOT, XU_DEREF, XU_ADDROF, XU_BITNOT,
+    XB_ADD, XB_SUB, XB_MUL, XB_DIV, XB_MOD, XB_EQ, XB_NE, XB_LT, XB_LE, XB_GT, XB_GE,
+    XB_AND, XB_OR, XB_BITAND, XB_BITOR, XB_BITXOR, XB_SHL, XB_SHR
+from "../sema/types" import T_NAMED, T_POINTER, T_SLICE, T_ARRAY, T_STR, T_INT, T_BOOL, T_ENUM, T_TUPLE, T_NEVER
+from "./stmt" import switchChain
+from "./flow" import checkReachesEnd
+from "../sema/resolve" import resolve
+from "./state" import Lowerer, LentTrack, ScopeEntry, ScopeStack, XlcHirLocalRec,
+    SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT, SE_TYPE, SE_NAMESPACE, SE_EXTERNAL
+from "./builder" import FnBuild, XlcHirGlobalRec
+from "../lang/ast/ast" import XD_ENUM
+from "./typing" import entryOwner, overloadByType, declParamsIn, declRetIn, functionDecls, mixedGenerics, writtenGeneric
+from "./generics" import genericValue, genericValueOf
+from "./helpers" import overloadKey
+from "./overload" import mangledParams
+from "./queries" import lowerLayoutQuery, enumMemberValue, enumMemberValueIn, unaryOpName, binaryOpName, lowerArrayLen,
+    isConstValue, enumMemberConst
+from "./call" import lowerCall, initCall, namespaceValue, namespaceMissing, typeHeadName
+from "./sum" import sumNamed, sumOfType, lowerSumValue, lowerSumSwitch, genericSumUnknown
+from "./methods" import classSelfType, classLoc, baseLoc, initHolder, plainInitKey
+from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp,
+    takeSelect, rejectDroppableArray, rejectSumArray
+from "./vtable" import dropThrough
+from "./operators" import operatorOf, binaryOperatorOf, hasOperators, OP_BUILTIN, OP_MISSING,
+    compoundOperatorOf, indexAssignOperatorOf, indexAssigns, callsOperator, blank, checkComparisonInstance,
+    selfOperandBehindPointer
+from "./typing" import isPlace, hasSideEffects, listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
+    effectiveType, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
+    fieldTypeOf, arrayLength
+from "./diagnose" import markLentWrite, coerceChecked, checkCast, checkIndex, checkSlice, checkDeref, checkField,
+    checkConstIndex, checkConstSlice, constFormValue,
+    checkStructLit, checkNoInit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkNotLent, checkEscape,
+    checkCValue
+from "../sema/conversion" import implicitConversion, commonBinaryType, C_OK, C_WARN
+from "./builtins" import lowerRawWrite, needsDropTest
+from "./propagate" import lowerPropagate
+from "./hooks" import hookUse
+from "./iterate" import lowerForEach
+from "./closure" import lowerClosure
+from "./pack" import isPackName, isPackLen, lowerPackLoop
+from "../sema/packs" import packInstanceOf, reportPackValue
+from "../sema/const_eval" import evalConst, arrayLengthOf, configValue
+from "../sema/const_value" import CV_INT, CV_FLOAT, CV_BOOL, CV_STRING
+from "../sema/layout_calc" import layoutOfName
+from "./function" import lowerBlockInto, hiddenLocal, lowerExprWant, lowerExpr, lowerStmt, lowerExprAs,
+    emitDefers, bindLocal, warnRegisteredShadow, addLocal, lowerStatements, lowerBinaryOf, coerceTo,
+    lowerOperator
+
+
+    /// `target = value`; a compound `target op= value` (and `target++`, `target--`) is
+    /// lowerCompound.
+export fn lowerAssign(l: *Lowerer, st: *XStmt) -> i32 {
+        if !checkNotLent(l, (*st).target) { return -1 }
+        if (*st).hasCompoundOp != 0 { return lowerCompound(l, st) }
+        // `a[i] = v` on a struct or class: the call of its `fn []=` (operators.xl).
+        local user = indexAssignOperatorOf(l, (*st).target, (*st).target, (*st).expr)
+        if user != OP_BUILTIN {
+            if !checkWritable(l, (*st).target) { return -1 }
+            local call = lowerOperator(l, (*st).target, user, -1)
+            return call < 0 ? -1 : l.b.exprStmt(call)
+        }
+        local out = Vec<i32>()
+        if !storeInto(l, (*st).target, false, 0, (*st).expr, &out) { return -1 }
+        return lastEmitted(l, &out)
+    }
+
+    /// The last statement of `out`; the ones before it go to `emitted`.
+export fn lastEmitted(l: *Lowerer, out: *Vec<i32>) -> i32 {
+        local n = (*out).length()
+        for i in 0..n - 1 { l.emitted.push(*(*out).get(i)) }
+        return *(*out).get(n - 1)
+    }
+
+    /// The statements of `target = value`, or of `target = target op value` for a `compound`,
+    /// pushed to `out`; false when the target is not a writable place (E0716, E0709) or a part
+    /// does not lower.
+export fn storeInto(l: *Lowerer, targetExpr: i32, compound: bool, op: i32, valueExpr: i32, out: *Vec<i32>) -> bool {
+        if !checkWritable(l, targetExpr) { return false }
+        local want = exprType(l, targetExpr)
+        local target = lowerExpr(l, targetExpr)
+        local value = -1
+        if compound {
+            value = lowerBinaryOf(l, op, targetExpr, valueExpr, want)
+        } else {
+            value = moveOut(l, lowerExprAs(l, valueExpr, want), want, false)
+        }
+        if target < 0 || value < 0 || !checkPlace(l, targetExpr) { return false }
+        // A droppable target: the old value is dropped once the new one is computed. In a class
+        // `init`, `self.f = v` initializes a field of zeroed memory, so nothing is dropped.
+        local te = l.s.exprAt(targetExpr)
+        local raw = l.currentClass.length() > 0 && l.fnDecl != nil && l.s.text((*l.fnDecl).name) == "init" &&
+            (*te).kind == XE_FIELD && (*l.s.exprAt((*te).lhs)).kind == XE_NAME && l.s.exprTextAt((*te).lhs) == "self"
+        if !raw && needsDrop(l, want) {
+            dropAssign(l, target, value, want, out)
+            return true
+        }
+        (*out).push(l.b.assign(target, value))
+        return true
+    }
+
+    /// `target op= value`, `target++` and `target--`: the target is evaluated once (C++
+    /// `lowerCompound`). On a struct or class it is the call of `fn op=` / `fn ++` / `fn --`
+    /// (operators.xl); otherwise `target = target op value`. A target that runs code (a call, a
+    /// user operator) and is a place has its address kept in a hidden `$lhsN`, and the statement
+    /// works on `*$lhsN`. A target that is not a place is E0709. `a[i] op= v` where `a` has
+    /// `fn []=` is `a[i] = a[i] op v` through `fn []` and `fn []=`, with `a` and `i` kept when
+    /// they run code: a place as above, a temporary receiver by its address (`&make()`), the
+    /// index by value. A droppable index would be moved into both (E0780). When the element type
+    /// has its own `fn op=`, it runs on a hidden copy of `a[i]`, which `fn []=` then stores. The
+    /// hidden locals and the statement form a block.
+export fn lowerCompound(l: *Lowerer, st: *XStmt) -> i32 {
+        local target = (*st).target
+        local op = (*st).compoundOp
+        local te: XExpr = *l.s.exprAt(target)
+        local kept = Vec<i32>()
+        local viaIndex = te.kind == XE_INDEX && indexAssigns(l, te.lhs)
+        if !checkWritable(l, target) { return -1 }
+        if viaIndex {
+            local recv = te.lhs
+            if runsCode(l, recv) {
+                recv = storable(l, recv) ? keepPlace(l, recv, &kept) : keepAddress(l, recv, &kept)
+            }
+            local index = te.rhs
+            if needsDrop(l, exprType(l, index)) {
+                l.err("E0780", (*l.s.exprAt(index)).span, "the index of `a[i] op= v` is moved twice",
+                    "`fn []` and `fn []=` both take it by value; take it by pointer and pass `&i`")
+                return -1
+            }
+            if runsCode(l, index) { index = keepValue(l, index, &kept) }
+            if recv < 0 || index < 0 { return -1 }
+            if recv != te.lhs || index != te.rhs {
+                local n: XExpr = blank(l, target)
+                n.kind = XE_INDEX
+                n.lhs = recv
+                n.rhs = index
+                target = l.s.synthExpr(n)
+            }
+        } else {
+            if !checkPlace(l, target) { return -1 }
+            if runsCode(l, target) && storable(l, target) {
+                target = keepPlace(l, target, &kept)
+                if target < 0 { return -1 }
+            }
+        }
+        local out = Vec<i32>()
+        local incdec = (*st).isIncDec != 0
+        local user = compoundOperatorOf(l, target, target, op, (*st).expr, incdec)
+        if viaIndex {
+            local value = -1
+            if user == OP_BUILTIN {
+                local sum: XExpr = blank(l, target)
+                sum.kind = XE_BINARY
+                sum.binaryOp = op
+                sum.lhs = target
+                sum.rhs = (*st).expr
+                value = l.s.synthExpr(sum)
+            } else {
+                value = keepValue(l, target, &kept)
+                if value < 0 { return -1 }
+                local step = lowerOperator(l, target, compoundOperatorOf(l, target, value, op, (*st).expr, incdec), -1)
+                if step < 0 { return -1 }
+                kept.push(l.b.exprStmt(step))
+            }
+            user = indexAssignOperatorOf(l, target, target, value)
+        }
+        if user != OP_BUILTIN {
+            local call = lowerOperator(l, target, user, -1)
+            if call < 0 { return -1 }
+            out.push(l.b.exprStmt(call))
+        } else if !storeInto(l, target, true, op, (*st).expr, &out) {
+            return -1
+        }
+        if kept.length() == 0 { return lastEmitted(l, &out) }
+        for i in 0..out.length() { kept.push(*out.get(i)) }
+        return l.b.blockStmt(kept)
+    }
+
+    /// True when lowering the expression `idx` runs code: a call, a macro, `new` or a user
+    /// operator in any of its parts.
+export fn runsCode(l: *Lowerer, idx: i32) -> bool {
+        return hasSideEffects(l, idx) || callsOperator(l, idx)
+    }
+
+    /// True when the expression `idx` is a place whose address can be kept: `isPlace`, except an
+    /// element `a[i]` of a struct or class, which is the value its `fn []` returns.
+export fn storable(l: *Lowerer, idx: i32) -> bool {
+        local e = l.s.exprAt(idx)
+        if (*e).kind == XE_INDEX || (*e).kind == XE_FIELD {
+            local bt = resolve(l.s, exprType(l, (*e).lhs))
+            if bt < 0 { return false }
+            if (*e).kind == XE_INDEX && hasOperators(l, bt) { return false }
+            local k = l.s.types.get(bt).kind
+            if k == T_POINTER || (*e).kind == XE_INDEX && k == T_SLICE { return true }
+            return storable(l, (*e).lhs)
+        }
+        return isPlace(l, idx)
+    }
+
+    /// Keeps the address of the place `idx` in a hidden `$lhsN` (its statement goes to `kept`)
+    /// and returns the synthesized `*$lhsN`; -1 when the place does not lower.
+export fn keepPlace(l: *Lowerer, idx: i32, kept: *Vec<i32>) -> i32 {
+        local t = exprType(l, idx)
+        if t < 0 { return -1 }
+        local place = lowerExpr(l, idx)
+        if place < 0 { return -1 }
+        local ptr = l.s.types.makePointer(t)
+        local name = keepLocal(l, idx, "lhs", ptr, l.b.addrOf(place, typeNameOf(l, ptr)), kept)
+        local n: XExpr = blank(l, idx)
+        n.kind = XE_UNARY
+        n.unaryOp = XU_DEREF
+        n.lhs = name
+        return l.s.synthExpr(n)
+    }
+
+    /// Keeps `&idx` in a hidden `$lhsN` (its statement goes to `kept`) and returns the synthesized
+    /// `*$lhsN`; -1 when it does not lower. A temporary `idx` lives in a hidden local and is
+    /// dropped like `&make()`.
+export fn keepAddress(l: *Lowerer, idx: i32, kept: *Vec<i32>) -> i32 {
+        local t = exprType(l, idx)
+        if t < 0 { return -1 }
+        local a: XExpr = blank(l, idx)
+        a.kind = XE_UNARY
+        a.unaryOp = XU_ADDROF
+        a.lhs = idx
+        local addr = lowerExpr(l, l.s.synthExpr(a))
+        if addr < 0 { return -1 }
+        local name = keepLocal(l, idx, "lhs", l.s.types.makePointer(t), addr, kept)
+        local n: XExpr = blank(l, idx)
+        n.kind = XE_UNARY
+        n.unaryOp = XU_DEREF
+        n.lhs = name
+        return l.s.synthExpr(n)
+    }
+
+    /// E0709 when the assignment target `idx` is not a place (`storable`): a field of a value a
+    /// call returns, or the value a `fn []` returns (`h[i]`, `h[i].x`). A target of unknown type
+    /// is not judged. Returns false after the report.
+export fn checkPlace(l: *Lowerer, idx: i32) -> bool {
+        if exprType(l, idx) < 0 || storable(l, idx) { return true }
+        l.err("E0709", (*l.s.exprAt(idx)).span, "cannot assign to this expression",
+            "not a place (variable, `*p`, field or element)")
+        return false
+    }
+
+    /// Keeps the value of `idx` in a hidden `$keepN` (its statement goes to `kept`) and returns
+    /// the synthesized name of it; -1 when the value does not lower.
+export fn keepValue(l: *Lowerer, idx: i32, kept: *Vec<i32>) -> i32 {
+        local t = exprType(l, idx)
+        if t < 0 { return -1 }
+        local value = lowerExprAs(l, idx, t)
+        if value < 0 { return -1 }
+        return keepLocal(l, idx, "keep", t, value, kept)
+    }
+
+    /// A hidden local `$<prefix>N` of type `t` set to `value`, named in the current scope: its
+    /// statement goes to `kept`, and the synthesized name of it (at the span of `like`) is
+    /// returned.
+export fn keepLocal(l: *Lowerer, like: i32, prefix: str, t: i32, value: i32, kept: *Vec<i32>) -> i32 {
+        local name = format("${}{}", prefix, l.hiddenCount)
+        local tyName = typeNameOf(l, t)
+        local id = hiddenLocal(l, prefix, tyName)
+        bindLocal(l, name.asStr(), id, t)
+        (*kept).push(l.b.localStmt(id, "", tyName, value))
+        local n: XExpr = blank(l, like)
+        n.kind = XE_NAME
+        n.text = l.s.str(name.asStr())
+        return l.s.synthExpr(n)
+    }

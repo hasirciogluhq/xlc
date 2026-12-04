@@ -1,0 +1,479 @@
+// Lowering of loops, jumps, `for`, `switch`, `defer`, `try` and the short-circuit operators;
+// split out of function.xl, which lowers the other statements and the expression walk.
+from "std" import String, Vec, format
+from "../hir/abi" import XlcHirLocal, XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_SELECT, S_RETURN, S_BREAK,
+    S_CONTINUE, view
+from "../lang/ast/ast" import XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL, XE_STRING_LITERAL,
+    XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE, XE_FIELD,
+    XE_CAST, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW,
+    XE_TERNARY, XE_TRY, XE_CLOSURE, XE_SPREAD,
+    XS_LOCAL, XS_DELETE, XS_CONST, XS_ASSIGN, XS_RETURN, XS_EXPR, XS_IF, XS_WHILE, XS_DO_WHILE,
+    XS_FOR, XS_FOR_RANGE, XS_FOR_PACK, XS_FOR_EACH, XS_SWITCH, XS_DEFER, XS_TRY, XS_CONTINUE,
+    XS_BREAK, XS_UNSAFE, XS_BLOCK
+from "../sema/sema" import Sema, SY_ENUM
+from "../sema/item" import SDecl, SItem, SParam
+from "../lang/ast/ast" import XStmt, XExpr, XU_NEG, XU_NOT, XU_DEREF, XU_ADDROF, XU_BITNOT,
+    XB_ADD, XB_SUB, XB_MUL, XB_DIV, XB_MOD, XB_EQ, XB_NE, XB_LT, XB_LE, XB_GT, XB_GE,
+    XB_AND, XB_OR, XB_BITAND, XB_BITOR, XB_BITXOR, XB_SHL, XB_SHR
+from "../sema/types" import T_NAMED, T_POINTER, T_SLICE, T_ARRAY, T_STR, T_INT, T_BOOL, T_ENUM, T_TUPLE, T_NEVER
+from "./stmt" import switchChain
+from "./flow" import checkReachesEnd
+from "../sema/resolve" import resolve
+from "./state" import Lowerer, LentTrack, ScopeEntry, ScopeStack, XlcHirLocalRec,
+    SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT, SE_TYPE, SE_NAMESPACE, SE_EXTERNAL
+from "./builder" import FnBuild, XlcHirGlobalRec
+from "../lang/ast/ast" import XD_ENUM
+from "./typing" import entryOwner, overloadByType, declParamsIn, declRetIn, functionDecls, mixedGenerics, writtenGeneric
+from "./generics" import genericValue, genericValueOf
+from "./helpers" import overloadKey
+from "./overload" import mangledParams
+from "./queries" import lowerLayoutQuery, enumMemberValue, enumMemberValueIn, unaryOpName, binaryOpName, lowerArrayLen,
+    isConstValue, enumMemberConst
+from "./call" import lowerCall, initCall, namespaceValue, namespaceMissing, typeHeadName
+from "./sum" import sumNamed, sumOfType, lowerSumValue, lowerSumSwitch, genericSumUnknown
+from "./methods" import classSelfType, classLoc, baseLoc, initHolder, plainInitKey
+from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp,
+    takeSelect, rejectDroppableArray, rejectSumArray
+from "./vtable" import dropThrough
+from "./operators" import operatorOf, binaryOperatorOf, hasOperators, OP_BUILTIN, OP_MISSING,
+    compoundOperatorOf, indexAssignOperatorOf, indexAssigns, callsOperator, blank, checkComparisonInstance,
+    selfOperandBehindPointer
+from "./typing" import isPlace, hasSideEffects, listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
+    effectiveType, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
+    fieldTypeOf, arrayLength
+from "./diagnose" import markLentWrite, coerceChecked, checkCast, checkIndex, checkSlice, checkDeref, checkField,
+    checkConstIndex, checkConstSlice, constFormValue,
+    checkStructLit, checkNoInit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkNotLent, checkEscape,
+    checkCValue
+from "../sema/conversion" import implicitConversion, commonBinaryType, C_OK, C_WARN
+from "./builtins" import lowerRawWrite, needsDropTest
+from "./propagate" import lowerPropagate
+from "./hooks" import hookUse
+from "./iterate" import lowerForEach
+from "./closure" import lowerClosure
+from "./pack" import isPackName, isPackLen, lowerPackLoop
+from "../sema/packs" import packInstanceOf, reportPackValue
+from "../sema/const_eval" import evalConst, arrayLengthOf, configValue
+from "../sema/const_value" import CV_INT, CV_FLOAT, CV_BOOL, CV_STRING
+from "../sema/layout_calc" import layoutOfName
+from "./function" import lowerBlockInto, hiddenLocal, lowerExprWant, lowerExpr, lowerStmt, lowerExprAs,
+    emitDefers, bindLocal, warnRegisteredShadow, addLocal, lowerStatements, lowerBinaryOf, coerceTo,
+    lowerOperator
+
+
+
+/// The body of a loop labeled `label` ("" for none): lowered with the loop on the loop stack, so
+/// a `break` or `continue` in it finds its target.
+/// `while cond { body }`. The condition is lowered in a frame of the loop: what it puts in front
+/// of itself (a `?`, a hidden local) and the temporaries it drops run on every test, so such a
+/// loop is `while true { pre; if !cond { drops; break } { body } drops }`.
+export fn lowerWhile(l: *Lowerer, st: *XStmt) -> i32 {
+        l.enterLoop(String(l.s.flat.strOf((*st).label)))
+        l.loopMarks.push(l.defers.length() as i32)
+        l.scopes.push()
+        l.defers.push(Vec<i32>())
+        local outer = l.emitted.clone()
+        l.emitted = Vec<i32>()
+        local cond = lowerExpr(l, (*st).expr)
+        local pre = l.emitted.clone()
+        l.emitted = outer
+        local body = lowerBlockInto(l, (*st).body)
+        local frame = l.defers.length() - 1
+        local plain = pre.length() == 0 && (*l.defers.get(frame)).length() == 0
+        local out = -1
+        if plain {
+            out = l.b.whileStmt(cond, body, false)
+        } else {
+            local inner = pre.clone()
+            local leave = Vec<i32>()
+            emitDefers(l, frame, &leave)
+            leave.push(l.b.breakStmt(0))
+            inner.push(l.b.ifStmt(l.b.unary("!", cond, "bool"), leave, Vec<i32>()))
+            local jumps = endsInJump(l, &body)
+            inner.push(l.b.blockStmt(body))
+            if !jumps { emitDefers(l, frame, &inner) }
+            out = l.b.whileStmt(l.b.boolConst(true, "bool"), inner, false)
+        }
+        l.defers.pop()
+        l.scopes.pop()
+        l.loopMarks.pop()
+        l.leaveLoop()
+        return out
+    }
+
+export fn loopBody(l: *Lowerer, label: str, block: i32) -> Vec<i32> {
+        l.enterLoop(String(label))
+        l.loopMarks.push(l.defers.length() as i32)
+        local body = lowerBlockInto(l, block)
+        l.loopMarks.pop()
+        l.leaveLoop()
+        return body
+    }
+
+    /// The `depth` of a `break` or `continue`: the number of loops it leaves, 0 for the innermost.
+    /// A label names an enclosing loop; -1 when there is no loop, or none with that label.
+export fn jumpDepth(l: *Lowerer, label: str, isBreak: bool) -> i32 {
+        local n = l.loops.length()
+        // An element of an unrolled pack loop is a frame `$item:<label>` (pack.xl): `continue`
+        // stops at it, `break` passes it to leave the whole loop.
+        for i in 0..n {
+            local frame = (*l.loops.get(n - 1 - i)).asStr()
+            local item = frame.len >= 6 && frame[0..6] == "$item:"
+            if item {
+                if !isBreak && (label.len == 0 || frame[6..] == label) { return i as i32 }
+                continue
+            }
+            if label.len == 0 || frame == label { return i as i32 }
+        }
+        return -1
+    }
+
+    /// The E0709 of a jump with no loop to target (C++ `lowerJump`).
+export fn reportJump(l: *Lowerer, at: XSpan, isBreak: bool, label: str) {
+        local word = isBreak ? "break" : "continue"
+        if l.loops.length() == 0 {
+            l.err("E0709", at, format("`{}` outside of a loop", word).asStr(), "there is no enclosing loop")
+            return
+        }
+        l.err("E0709", at, format("no enclosing loop is labeled `{}`", label).asStr(),
+            "write `label: while ...` on the loop first")
+    }
+
+/// A C-style `for`: a block holding the initializer and a `while` whose step runs after the body
+/// (the C++ pass keeps the step apart and the flat form does the same; the walker of the codegen
+/// runs it under every `continue`).
+export fn lowerCFor(l: *Lowerer, st: *XStmt) -> i32 {
+        l.scopes.push()
+        local inner = Vec<i32>()
+        if (*st).init >= 0 {
+            local init = lowerStmt(l, (*st).init)
+            if init >= 0 { inner.push(init) }
+        }
+        local cond = (*st).expr >= 0 ? lowerExpr(l, (*st).expr) : l.b.boolConst(true, "bool")
+        local body = loopBody(l, l.s.flat.strOf((*st).label), (*st).body)
+        local loop = l.b.whileStmt(cond, body, false)
+        if (*st).step >= 0 {
+            local step = Vec<i32>()
+            local s = lowerStmt(l, (*st).step)
+            if s >= 0 { step.push(s) }
+            l.b.setStep(loop, step)
+        }
+        inner.push(loop)
+        l.scopes.pop()
+        return l.b.blockStmt(inner)
+    }
+
+/// `for i in lo..hi` (or `..=`): a block holding the counter `i` (the lower bound), a hidden
+/// `$endN` (the upper bound, read once) and a `while i < $endN` whose step is `i = i + 1`. An
+/// untyped literal bound takes the type of the other one (C++ `lowerForRange`).
+export fn lowerForRange(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
+        local name = l.s.stmtTextAt(idx)
+        local lo = (*st).expr
+        local hi = (*st).expr2
+        local hint = -1
+        if isLiteralExpr(l, lo) && !isLiteralExpr(l, hi) {
+            local probe = exprType(l, hi)
+            if probe >= 0 && isIntType(l, probe) { hint = probe }
+        }
+        l.scopes.push()
+        local loValue = lowerExprWant(l, lo, hint)
+        local t = effectiveType(l, lo, hint)
+        local tyName = typeNameOf(l, t)
+        local hiValue = lowerExprWant(l, hi, t)
+        local hiCoerced = coerceTo(l, hi, hiValue, t)
+        local endName = format("$end{}", l.hiddenCount)
+        local counter = addLocal(l, name, tyName)
+        local end = hiddenLocal(l, "end", tyName)
+        warnRegisteredShadow(l, name, (*st).span)
+        bindLocal(l, name, counter, t)
+        local inner = Vec<i32>()
+        inner.push(l.b.localStmt(counter, name, tyName, loValue))
+        inner.push(l.b.localStmt(end, endName.asStr(), tyName, hiCoerced))
+        local cmp = l.b.binary((*st).rangeInclusive != 0 ? "<=" : "<",
+            l.b.localRef(counter, tyName), l.b.localRef(end, tyName), "bool")
+        local body = loopBody(l, l.s.flat.strOf((*st).label), (*st).body)
+        local loop = l.b.whileStmt(cmp, body, false)
+        local inc = l.b.binary("+", l.b.localRef(counter, tyName), l.b.intConst(1, tyName), tyName)
+        local step = Vec<i32>()
+        step.push(l.b.assign(l.b.localRef(counter, tyName), inc))
+        l.b.setStep(loop, step)
+        inner.push(loop)
+        l.scopes.pop()
+        return l.b.blockStmt(inner)
+    }
+
+/// A `case` value `v` that is a constant an earlier `case` of the same switch already handles is
+/// E0709 at the value (C++ stmt/switch.cpp). `seen` holds the low 64 bits of the constants so far.
+export fn checkCaseValue(l: *Lowerer, v: i32, seen: *Vec<u64>) {
+    local cv = evalConst(l.s, v)
+    if cv < 0 || (*l.s.consts.get(cv as usize)).kind != CV_INT { return }
+    local key = (*l.s.consts.get(cv as usize)).intValue.lo
+    for i in 0..(*seen).length() {
+        if *(*seen).get(i) == key {
+            l.err("E0709", (*l.s.exprAt(v)).span, "duplicate `case` value",
+                "this value is already handled by an earlier `case`")
+            return
+        }
+    }
+    (*seen).push(key)
+}
+
+/// A `switch`: an if/else chain over the case values; the default case is the last `else`.
+export fn lowerSwitch(l: *Lowerer, idx: i32, st: *XStmt) -> i32 {
+    if (*st).expr < 0 {
+        return lowerConditionSwitch(l, st)
+    }
+    // `switch` on an integer, bool or enum: the subject is a hidden local `$swN`, and each case
+    // is `$swN == v || ...` (C++ stmt/switch.cpp). Sum types are not ported yet.
+    local t = exprType(l, (*st).expr)
+    local k = t < 0 ? -1 : l.s.types.get(t).kind
+    if t >= 0 {
+        local sum = sumOfType(l, t)
+        if sum.decl != nil as *SDecl { return lowerSumSwitch(l, st, sum, t) }
+    }
+    if t < 0 {
+        // The subject has no type: lowering it reports why.
+        lowerExprWant(l, (*st).expr, -1)
+        return -1
+    }
+    if k != T_INT && k != T_BOOL && k != T_ENUM {
+        local shown = typeNameOf(l, t)
+        l.err("E0709", (*l.s.exprAt((*st).expr)).span,
+            format("cannot `switch` on `{}`", shown).asStr(),
+            "a `switch` subject is an integer, a bool or an enum; compare other values with `if`")
+        return -1
+    }
+    local tyName = typeNameOf(l, t)
+    l.scopes.push()
+    local value = lowerExprWant(l, (*st).expr, -1)
+    local subject = hiddenLocal(l, "sw", tyName)
+    local inner = Vec<i32>()
+    inner.push(l.b.localStmt(subject, format("$sw{}", l.hiddenCount - 1).asStr(), tyName, value))
+    local conds = Vec<i32>()
+    local bodies = Vec<Vec<i32>>()
+    local defaultBody = Vec<i32>()
+    local seen = Vec<u64>()
+    local hasDefault = false
+    for i in 0..(*st).casesCount as usize {
+        local c = l.s.flat.caseAt(((*st).casesFirst + i as u32) as i32)
+        if (*c).isDefault != 0 {
+            if hasDefault {
+                l.err("E0709", (*c).span, "a `switch` has more than one `default`", "remove the duplicate")
+            }
+            hasDefault = true
+            defaultBody = lowerBlockInto(l, (*c).body)
+            continue
+        }
+        if (*c).valuesCount == 0 {
+            l.err("E0709", (*c).span, "`case` needs at least one value", "write `case 1, 2 { ... }`")
+        }
+        for j in 0..(*c).valuesCount as usize {
+            checkCaseValue(l, l.s.refAt("expr", ((*c).valuesFirst + j as u32) as i32), &seen)
+        }
+        local cond = -1
+        for j in 0..(*c).valuesCount as usize {
+            local v = l.s.refAt("expr", ((*c).valuesFirst + j as u32) as i32)
+            local eq = l.b.binary("==", l.b.localRef(subject, tyName), lowerExprWant(l, v, t), "bool")
+            cond = cond < 0 ? eq : l.b.binary("||", cond, eq, "bool")
+        }
+        local body = lowerBlockInto(l, (*c).body)
+        // A case with no value was reported above; its body is checked and its arm is dropped.
+        if cond < 0 { continue }
+        conds.push(cond)
+        bodies.push(body)
+    }
+    local chain = switchChain(l, &conds, &bodies, &defaultBody)
+    for i in 0..chain.length() {
+        inner.push(*chain.get(i))
+    }
+    l.scopes.pop()
+    return l.b.blockStmt(inner)
+}
+
+/// `defer stmt` (C++ statement.cpp, Defer): the statement runs under a flag that the defer sets
+/// here, so a panic that unwinds runs only the defers reached. The guard `if $dfrN { $dfrN = false;
+/// stmt }` goes to the innermost block's frame (run at its end and at every jump out of it) and
+/// to the unwind list. The flag is declared at the head of the function.
+export fn lowerDefer(l: *Lowerer, st: *XStmt) -> i32 {
+        local inner = (*st).step
+        local k = (*l.s.stmtAt(inner)).kind
+        if k == XS_RETURN || k == XS_BREAK || k == XS_CONTINUE || k == XS_DEFER || k == XS_LOCAL || k == XS_CONST {
+            l.err("E0709", (*st).span, "this statement cannot be deferred",
+                "a `defer` runs when the block is left; it cannot return, jump, declare a variable or defer again")
+            return -1
+        }
+        local flag = hiddenLocal(l, "dfr", "bool")
+        l.fnFlags.push(flag)
+        l.deferDepth += 1
+        local lowered = lowerStmt(l, inner)
+        l.deferDepth -= 1
+        local body = Vec<i32>()
+        body.push(l.b.assign(l.b.localRef(flag, "bool"), l.b.boolConst(false, "bool")))
+        for e in 0..l.emitted.length() {
+            body.push(*l.emitted.get(e))
+        }
+        l.emitted = Vec<i32>()
+        if lowered >= 0 { body.push(lowered) }
+        local guard = l.b.ifStmt(l.b.localRef(flag, "bool"), body, Vec<i32>())
+        l.fnUnwind.push(guard)
+        (*l.defers.get(l.defers.length() - 1)).push(guard)
+        return l.b.assign(l.b.localRef(flag, "bool"), l.b.boolConst(true, "bool"))
+    }
+
+/// `try { } catch e { }` (C++ stmt/try_catch.cpp): two hidden locals, the snapshot the unwinder
+/// fills and the message buffer; the body ends with the call that leaves the snapshot (`unwind`
+/// with op 0), and the handler binds `e` to the message. Needs the registered `unwind` role.
+export fn lowerTry(l: *Lowerer, st: *XStmt) -> i32 {
+        if l.b.unwindFunction.asStr().len == 0 {
+            l.err("E0501", (*st).span, "`try` has no registered `unwind` function",
+                "register one with `register(unwind) fn ...`, or import a library that does")
+            return -1
+        }
+        local snapTy = "[usize; 32]"
+        local msgTy = "[u8; 256]"
+        local snap = hiddenLocal(l, "snap", snapTy)
+        local msg = hiddenLocal(l, "msg", msgTy)
+        // The body runs in a frame whose only defer is the leave call (C++ try_catch.cpp).
+        local leaveArgs = Vec<i32>()
+        leaveArgs.push(l.b.intConst(0, "i32"))
+        local addr = l.b.addrOf(l.b.localRef(snap, snapTy), "*[usize; 32]")
+        leaveArgs.push(l.b.cast(addr, "*usize", false))
+        leaveArgs.push(l.b.nil("*u8"))
+        local range = l.b.args(leaveArgs)
+        local leave = l.b.exprStmt(l.b.call(l.b.unwindFunction.asStr(), range.0, range.1, "void"))
+        l.scopes.push()
+        l.defers.push(Vec<i32>())
+        (*l.defers.get(l.defers.length() - 1)).push(leave)
+        local unwindFirst = l.fnUnwind.length()
+        local body = lowerStatements(l, (*st).body)
+        if !endsInJump(l, &body) {
+            emitDefers(l, l.defers.length() - 1, &body)
+        }
+        l.defers.pop()
+        l.scopes.pop()
+        // The handler: the cleanups the body registered (newest first), then `e` as a `*u8`.
+        l.scopes.push()
+        local handler = Vec<i32>()
+        for i in 0..l.fnUnwind.length() - unwindFirst {
+            handler.push(*l.fnUnwind.get(l.fnUnwind.length() - 1 - i))
+        }
+        local name = l.s.flat.strOf((*st).name)
+        if name.len > 0 {
+            local id = addLocal(l, name, "*u8")
+            warnRegisteredShadow(l, name, (*st).span)
+            bindLocal(l, name, id, l.s.types.makePointer(l.s.types.makeInt(8, false)))
+            local value = l.b.cast(l.b.addrOf(l.b.localRef(msg, msgTy), "*[u8; 256]"), "*u8", false)
+            handler.push(l.b.localStmt(id, name, "*u8", value))
+        }
+        if (*st).elseBody >= 0 {
+            local rest = lowerBlockInto(l, (*st).elseBody)
+            for i in 0..rest.length() {
+                handler.push(*rest.get(i))
+            }
+        }
+        l.scopes.pop()
+        local t = l.b.tryStmt(body, handler, msg)
+        (*l.b.stmtAt(t)).localId = snap
+        // The two locals come before the `try` in the enclosing list (through `emitted`).
+        l.emitted.push(l.b.localStmt(snap, "", snapTy, -1))
+        l.emitted.push(l.b.localStmt(msg, "", msgTy, -1))
+        return t
+    }
+
+/// True when the last statement of `list` leaves the block (return, break or continue).
+export fn endsInJump(l: *Lowerer, list: *Vec<i32>) -> bool {
+        if (*list).length() == 0 { return false }
+        local k = (*l.b.stmtAt(*(*list).get((*list).length() - 1))).kind
+        return k == S_RETURN || k == S_BREAK || k == S_CONTINUE
+    }
+
+/// A subject-less `switch { case c { } default { } }`: the chain `if c { } else { }` over the
+/// conditions, which are lowered as bool. A chain of one `if` is that `if`; the C++ pass splices
+/// a longer chain into the enclosing list, which the lowering here does not do yet.
+///
+/// What a condition puts in front of itself (a hoisted `?`) runs only when that condition is
+/// tested: the statements of a later case go into the `else` of the case before it, and those
+/// of a later value of one case run only when the values before it are false.
+export fn lowerConditionSwitch(l: *Lowerer, st: *XStmt) -> i32 {
+    local boolT = l.s.types.makeBool()
+    local conds = Vec<i32>()
+    local pres = Vec<Vec<i32>>()
+    local bodies = Vec<Vec<i32>>()
+    local defaultBody = Vec<i32>()
+    for i in 0..(*st).casesCount as usize {
+        local c = l.s.flat.caseAt(((*st).casesFirst + i as u32) as i32)
+        if (*c).isDefault != 0 {
+            defaultBody = lowerBlockInto(l, (*c).body)
+            continue
+        }
+        local cond = -1
+        local outer = l.emitted.clone()
+        l.emitted = Vec<i32>()
+        for j in 0..(*c).valuesCount as usize {
+            local v = l.s.refAt("expr", ((*c).valuesFirst + j as u32) as i32)
+            local pre = Vec<i32>()
+            local test = lowerCaught(l, v, boolT, &pre)
+            if cond < 0 || test < 0 {
+                for k in 0..pre.length() { l.emitted.push(*pre.get(k)) }
+                cond = cond < 0 ? test : cond
+            } else if pre.length() > 0 {
+                cond = shortCircuit(l, false, cond, &pre, test)
+            } else {
+                cond = l.b.binary("||", cond, test, "bool")
+            }
+        }
+        pres.push(l.emitted.clone())
+        l.emitted = outer
+        conds.push(cond)
+        bodies.push(lowerBlockInto(l, (*c).body))
+    }
+    if conds.length() == 0 { return l.b.blockStmt(defaultBody) }
+    // switchChain (stmt.xl) with the statements of each case in front of its `if`.
+    local chain = defaultBody.clone()
+    for k in 0..conds.length() {
+        local i = conds.length() - 1 - k
+        local ifIdx = l.b.ifStmt(*conds.get(i), (*bodies.get(i)).clone(), chain)
+        if i == 0 {
+            for e in 0..(*pres.get(0)).length() { l.emitted.push(*(*pres.get(0)).get(e)) }
+            return ifIdx
+        }
+        chain = (*pres.get(i)).clone()
+        chain.push(ifIdx)
+    }
+    return -1
+}
+
+/// `idx` lowered as `ty`, with what it puts in front of itself (a hoisted `?`) caught in `pre`
+/// instead of `l.emitted`, for a caller that runs it only on the path the value is used on.
+export fn lowerCaught(l: *Lowerer, idx: i32, ty: i32, pre: *Vec<i32>) -> i32 {
+    local outer = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local value = lowerExprAs(l, idx, ty)
+    for i in 0..l.emitted.length() { (*pre).push(*l.emitted.get(i)) }
+    l.emitted = outer
+    return value
+}
+
+/// lowerCaught with `lowerExprWant`: `want` is a hint, not a conversion.
+export fn lowerCaughtWant(l: *Lowerer, idx: i32, want: i32, pre: *Vec<i32>) -> i32 {
+    local outer = l.emitted.clone()
+    l.emitted = Vec<i32>()
+    local value = lowerExprWant(l, idx, want)
+    for i in 0..l.emitted.length() { (*pre).push(*l.emitted.get(i)) }
+    l.emitted = outer
+    return value
+}
+
+/// `lhs && rhs` (`isAnd`) or `lhs || rhs` whose right side needs the statements `pre` first.
+/// They run only when the right side is evaluated, so the value is the hidden local `$sc`:
+///     local $sc = lhs;  if $sc { pre; $sc = rhs }        (`if !$sc` for `||`)
+export fn shortCircuit(l: *Lowerer, isAnd: bool, lhs: i32, pre: *Vec<i32>, rhs: i32) -> i32 {
+    local c = hiddenLocal(l, "sc", "bool")
+    l.emitted.push(l.b.localStmt(c, "", "bool", lhs))
+    local body = (*pre).clone()
+    body.push(l.b.assign(l.b.localRef(c, "bool"), rhs))
+    local test = l.b.localRef(c, "bool")
+    if !isAnd { test = l.b.unary("!", test, "bool") }
+    l.emitted.push(l.b.ifStmt(test, body, Vec<i32>()))
+    return l.b.localRef(c, "bool")
+}

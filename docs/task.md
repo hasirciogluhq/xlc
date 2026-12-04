@@ -208,7 +208,7 @@ Any time, in commits of their own.
   it, an operand is passed by address per the chosen overload, and the name as a value takes
   the plain overload of the wanted `fn` type, else the generic instance (typing.xl
   chooseOverload, operators.xl byPointer, function.xl). `fn <<T>` parses as `<` with type
-  parameters, and a generic operator whose name holds `<` gets its type env (parser.xl
+  parameters, and a generic operator whose name holds `<` gets its type env (parser/items.xl
   parseOperatorName, instances.xl envOf): generic_overload_mix.test.xl,
   diag/overload_generic_mix.xl.
 - A lent `case` binding is read-only as a whole (decided on 2026-12-04): a write to a field
@@ -292,7 +292,7 @@ Any time, in commits of their own.
     diag/base_init_chain.xl, diag/base_init_chain_cross.xl.
   - Not a place: an assignment or compound assignment to a field of a value a call returns,
     or to the value a `fn []` without `fn []=` returns (`getBox().n += 1`, `h[i] = v`,
-    `h[i].x op= v`), is E0709 (function.xl checkPlace). These statements built and wrote to a
+    `h[i].x op= v`), is E0709 (assign.xl checkPlace). These statements built and wrote to a
     temporary, and the compound form ran the call twice: diag/assign_not_place.xl.
   - `g[i] op= v` through `fn []` and `fn []=`: an element type's own `fn op=` or `fn ++` runs
     on a hidden copy of `g[i]` that `fn []=` stores; the result was lost on the temporary. A
@@ -300,7 +300,7 @@ Any time, in commits of their own.
     dropped once. A droppable index would be moved into both operators and is E0780:
     index_compound_once.test.xl, diag/index_compound_drop.xl.
   - E0716 on a `const` written through a user operator: `K[i] = v` through `fn []=`, and
-    `K op= v`, `K++` through `fn op=` or `fn ++` on a target with no call in it (function.xl
+    `K op= v`, `K++` through `fn op=` or `fn ++` on a target with no call in it (assign.xl
     lowerAssign, lowerCompound): diag/const_user_operator.xl.
   - An assignment to a lent `case` binding that needs drop
     (`switch *p { case O.Some(t) { t = v } }`, also `op=`, `++`, `--`) dropped the payload
@@ -314,7 +314,7 @@ Any time, in commits of their own.
 - Fixes of 2026-12-04, each with a test that fails without it:
   - The target of a compound assignment (`op=`, `++`, `--`, built-in or user operators) is
     evaluated once: a target that runs code is kept as `&target` in a hidden `$lhsN`
-    (function.xl lowerCompound). `g[i] op= v` on a type with `fn []` and `fn []=` calls
+    (assign.xl lowerCompound). `g[i] op= v` on a type with `fn []` and `fn []=` calls
     `operator[]=(g, i, operator[](g, i) op v)`; it wrote to the temporary before, and it keeps
     E0716 on a `const`: compound_target_once.test.xl, diag/const_index_compound.xl.
   - Float literals are read with one rounding to the nearest double (std/str/num.toF64,
@@ -482,6 +482,12 @@ Any time, in commits of their own.
   reported at the field with the instance named (items.xl checkFieldDrop):
   diag/struct_drop_type_arg.xl. static_checks_accept.test.xl holds the droppable argument in a
   generic class now.
+- Split by concern, the text of each function kept: src/lower/function.xl (2088 lines) into
+  function.xl (the other statements and the expression walk), control.xl (loops, jumps, `for`,
+  `switch`, `defer`, `try`, short-circuit) and assign.xl (assignments and compound forms);
+  src/lang/parser/parser.xl (4215 lines) into parser.xl (the Parser class, attributes, types),
+  expr.xl, stmt.xl and items.xl, whose methods became free functions on `ps: *Parser`. The xlc
+  built from the split source and the one built before it compile xlc to the same bytes.
 - An overload whose parameter is an interface fits a struct or class argument (or a pointer to
   one) only when the type implements the interface (overload.xl convertible, interface.xl
   implementsInterface), so `use(w: Writer)` next to `use(r: Reader)` picks the Reader one for a
@@ -595,7 +601,6 @@ checks" now hold. Check each in the source before starting.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
 - Overloads: a byte-array parameter and a string literal.
-- Size: src/lower/function.xl has 1918 lines (split it); src/lang/parser/parser.xl has 4174.
 
 ## Codegen
 
