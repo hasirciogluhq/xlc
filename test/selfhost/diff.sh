@@ -39,15 +39,28 @@ if [ "${1:-}" = --one ]; then
   kind=$2 file=$3
   std=()
   case "$kind" in unit | compiler) while IFS= read -r a; do std+=("$a"); done <"$DIFF_WORK/std-args" ;; esac
-  # run SIDE ID ARGS...: the compiler of SIDE in its own directory; leaves rc, err and out.o there.
+  # The directories of every input this call runs, made with one process: a process costs much
+  # on Windows, so the two compiler runs and one `cmp` are nearly all an input starts.
+  dirs=()
+  case "$kind" in
+    e2e) n=$(basename "$file" .xl); for t in $TARGETS; do dirs+=("$DIFF_WORK/a/e2e/$n/$t" "$DIFF_WORK/b/e2e/$n/$t"); done ;;
+    diag) n=${file#"$root/test/unit/diag/"}; dirs+=("$DIFF_WORK/a/diag/${n%.xl}" "$DIFF_WORK/b/diag/${n%.xl}") ;;
+    unit) n=$(basename "$file" .test.xl); dirs+=("$DIFF_WORK/a/unit/$n" "$DIFF_WORK/b/unit/$n") ;;
+    compiler) dirs+=("$DIFF_WORK/b/compiler/$file") ;;
+  esac
+  mkdir -p "${dirs[@]}"
+  # run SIDE ID ARGS...: the compiler of SIDE in its own directory; leaves err and out.o there and
+  # its exit status in rc_a or rc_b.
+  rc_a=0 rc_b=0
   run() {
     local side=$1 id=$2 x d
     shift 2
     if [ "$side" = a ]; then x=$DIFF_A; else x=$DIFF_B; fi
     d="$DIFF_WORK/$side/$id"
-    mkdir -p "$d"
-    (cd "$d" && "$x" "$@") >"$d/err" 2>&1
-    echo $? >"$d/rc"
+    cd "$d" || exit 1
+    "$x" "$@" >err 2>&1
+    eval "rc_$side=\$?"
+    cd "$DIFF_WORK" || exit 1
   }
   # same ID: A and B agree on the input.
   fail=0
@@ -55,8 +68,8 @@ if [ "${1:-}" = --one ]; then
     local a="$DIFF_WORK/a/$1" b="$DIFF_WORK/b/$1" oa=no ob=no why=
     [ -f "$a/out.o" ] && oa=yes
     [ -f "$b/out.o" ] && ob=yes
-    if ! cmp -s "$a/rc" "$b/rc"; then why="exit $(cat "$a/rc") vs $(cat "$b/rc")"
-    elif ! cmp -s "$a/err" "$b/err"; then why="the messages differ"
+    if [ "$rc_a" != "$rc_b" ]; then why="exit $rc_a vs $rc_b"
+    elif { [ -s "$a/err" ] || [ -s "$b/err" ]; } && ! cmp -s "$a/err" "$b/err"; then why="the messages differ"
     elif [ "$oa" != "$ob" ]; then why="only one wrote an object"
     elif [ "$oa" = yes ] && ! cmp -s "$a/out.o" "$b/out.o"; then why="the objects differ"
     fi
@@ -68,24 +81,21 @@ if [ "${1:-}" = --one ]; then
   }
   case "$kind" in
     e2e)
-      n=$(basename "$file" .xl)
       for t in $TARGETS; do
         for side in a b; do run $side "e2e/$n/$t" "$file" --emit obj --target "$t" -o out.o; done
         same "e2e/$n/$t"
       done ;;
     diag)
-      n=${file#"$root/test/unit/diag/"}
       for side in a b; do run $side "diag/${n%.xl}" "$file" --check; done
       same "diag/${n%.xl}" ;;
     unit)
-      n=$(basename "$file" .test.xl)
       for side in a b; do run $side "unit/$n" "$file" "${std[@]}" --emit obj -o out.o; done
       same "unit/$n" ;;
     compiler)
       t=$file
       run b "compiler/$t" "$root/src/main.xl" "${std[@]}" --emit obj --target "$t" -o out.o
       d="$DIFF_WORK/b/compiler/$t"
-      if [ "$(cat "$d/rc")" = 0 ] && [ -f "$d/out.o" ]; then
+      if [ "$rc_b" = 0 ] && [ -f "$d/out.o" ]; then
         echo "$t $(sha "$d/out.o")" >"$DIFF_WORK/digest-$t"
       else
         echo "FAIL [selfhost/compiler/$t] B does not build the tree for $t"
