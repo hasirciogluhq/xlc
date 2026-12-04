@@ -51,6 +51,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   also add an e2e test.
 - Run the tests of what changed while working, and each full suite once at the end.
 - A release MUST be built only from a tree whose tests pass on the OS being built.
+- Temporary, may be removed later: Windows tests SHOULD NOT be run locally (CrossOver/Wine,
+  `cxrun`), in this repository or in xl-std. CI tests Windows on Windows runners. When a
+  script runs Windows legs because `cxrun` is on PATH, run it with `cxrun` off PATH.
 
 ## Grammar and tags
 
