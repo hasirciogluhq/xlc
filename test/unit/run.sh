@@ -6,8 +6,6 @@
 #    in comments, so a new test is one new file:
 #      N = 6    // expect: error[E0716]         a diagnostic of this code on this line
 #      // expect-file: warning[W0301]           one of this code on any line, or on none
-#      x > {    // expect-maybe: error[E0002]   allowed on this line, not required (an error
-#                                               after the first one, which Windows never reaches)
 #    Several codes may follow one `expect:`. `xlc --check` (no code generation, no linker) must
 #    report every expected diagnostic and no other error or warning, and exit 1 when an error is
 #    expected, else 0. Every `.xl` file under diag/ is run, except `*_helper.xl` (a module other
@@ -29,12 +27,11 @@ expected() {
     kind = ""
     at = index($0, "// expect-file:")
     if (at > 0) { kind = "F"; rest = substr($0, at + 15) }
-    else { at = index($0, "// expect-maybe:"); if (at > 0) { kind = "M"; rest = substr($0, at + 16) } }
-    if (kind == "") { at = index($0, "// expect:"); if (at > 0) { kind = "L"; rest = substr($0, at + 10) } }
+    else { at = index($0, "// expect:"); if (at > 0) { kind = "L"; rest = substr($0, at + 10) } }
     if (kind == "") next
     while (match(rest, /(error|warning)\[[EW][0-9]+\]/)) {
       code = substr(rest, RSTART, RLENGTH)
-      if (kind == "F") print "F " code; else print kind " " code " " NR
+      if (kind == "L") print "L " code " " NR; else print "F " code
       rest = substr(rest, RSTART + RLENGTH)
     }
   }' "$1"
@@ -61,7 +58,6 @@ compare() {
   awk '
     $1 == "L" { wantLine[$2 " " $3] = 1; if ($2 ~ /^error/) err = 1; n++ }
     $1 == "F" { wantFile[$2] = 1; if ($2 ~ /^error/) err = 1; n++ }
-    $1 == "M" { mayLine[$2 " " $3] = 1 }
     $1 == "A" { got[m++] = $2 " " $3 }
     END {
       bad = 0
@@ -70,7 +66,6 @@ compare() {
         split(got[i], g, " ")
         if (got[i] in wantLine) seenLine[got[i]] = 1
         else if (g[1] in wantFile) seenFile[g[1]] = 1
-        else if (got[i] in mayLine) continue
         else { print "  not expected: " g[1] " on line " g[2]; bad = 1 }
       }
       for (k in wantLine) if (!(k in seenLine)) { split(k, g, " "); print "  missing: " g[1] " on line " g[2]; bad = 1 }

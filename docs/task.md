@@ -188,11 +188,16 @@ Any time, in commits of their own.
     `local (a, b) = make()` never dropped its elements; drop flags were not reset between
     functions: owned_copies.test.xl.
 - test/unit/diag: each program names the diagnostics it expects in `// expect:` comments on
-  the lines that get them (`// expect-file:` for one without a line; `// expect-maybe:` for
-  one that may be missing, used by syntax_error.xl because the parser stops at the first
-  error on Windows), and test/unit/run.sh
+  the lines that get them (`// expect-file:` for one without a line), and test/unit/run.sh
   runs every file there. The row tables are gone; a diagnostic on another line, or one the
   program does not name, now fails the test.
+- The parser recovers after a syntax error on Windows too: it uses no `try` there (rc.12
+  rejects it), so `failAt` halts the parse, every open construct returns, and the recovery
+  site resumes at the error and resynchronizes (parser.xl `resume`). Only the first error of
+  a file was reported: diag/syntax_error.xl names all four on every OS.
+- A diagnostic about a whole function points at its name: the HIR function carries the span
+  (builder.xl FnBuild.span). E0753 and W0301 for a function had no line:
+  diag/two_entries.xl, diag/c_struct_value.xl. W0301 for a `declare`d global still has none.
 - Checks of 2026-12-04, each with a program in test/unit/diag that the baseline accepted:
   - E0720, a move out of a lent `case` binding, a `?:` branch that is a place, `?` on a
     droppable place, a droppable field in a tuple literal, `local (a, b) = <place>` (own.xl):
