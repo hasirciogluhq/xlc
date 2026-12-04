@@ -85,31 +85,41 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
-   - A library declares `@attribute fn name(d: *Decl) -> Items` (names open). A user writes
-     `@name(args)` on a declaration; the compiler calls the function at compile time and adds
-     the items it returns (methods, impls, functions) to the module, then checks them like
-     hand-written code. Typical: equality, hashing, formatting, serialization, builders,
-     registration tables.
+   - A library declares `@attribute fn name(decl: str, args...) -> str`. A user writes
+     `@name(args)` on a struct, class, enum or function; the compiler calls the function at
+     compile time and adds the items it returns (methods, impls, functions) to the module, then
+     checks them like hand-written code. Typical: equality, hashing, formatting,
+     serialization, builders, registration tables.
+   - Plain values cross, so the compiler knows no library type and std needs no `Decl`:
+     `decl` is a text that sema builds, one line per fact (`struct P`, `generic T`,
+     `field x i32`, `member Red`, `value i32`, `method get`, `param x i32`, `returns i32`;
+     types as written). An argument is an integer, a string or an identifier (`true`/`false`
+     for a `bool`). The result is xlang source; src/session/compilation.xl appends it to the
+     module's text and parses the module again, so an error in it points into the added text.
+     One round: an attribute on a generated item is not expanded. E0784: a bad definition or
+     use. The format is in src/interp/attribute.xl.
    - Execution: an interpreter over MIR inside xlc, not a native plugin (planned as HIR before
      MIR existed; see track U). Portable (the unit
      carries MIR, so it runs on any host for any target), deterministic, and sandboxed: no
      files, network, processes or clock; the only inputs are the declaration and the args.
      A compile-time function may call only other compile-time-able code (no syscall, no
      `declare fn`), checked with a diagnostic.
-   - The API it sees: a read-only description of the declaration (name, fields, types,
-     attributes, generic parameters) and a builder that returns new items as AST, not text,
-     so spans and errors point at the attribute.
-   - Stored in the unit as MIR (track U); evaluated during sema of the importer, before
-     lowering. Results are cached in the importer's unit by (function body hash, input
-     declaration hash).
-   - Needs: the MIR interpreter (also gives `const` evaluation of calls), a stable `Decl`
-     description in the stdlib (`std/meta`), and track U for sharing across packages.
+   - Stored in the unit as MIR (track U); evaluated after the imports are linked, before
+     analysis. A unit stores the expanded module, so an importer does not expand it again.
+     Results are cached in the importer's unit by (function body hash, input declaration
+     hash).
+   - Needs: the MIR interpreter (also gives `const` evaluation of calls), and track U for
+     sharing across packages.
    - Status 2026-12-04: phase 1 is in xlc (src/interp): a call in a `const`, a global
      initializer or an array length runs in a MIR interpreter (a sandbox: E0782 refuses what
      it forbids, E0783 reports a panic, a fault or a limit). Functions are lowered on demand
-     from the AST into a compile-time HIR builder. Open: calls with arguments, aggregate
-     results, the `Decl` value, inherent `impl` methods and methods of generic class
-     instances, MIR read from a unit, the result cache.
+     from the AST into a compile-time HIR builder. Phase 2: a call takes the block `const`s
+     it names as arguments; impl methods and methods of generic class instances; a struct,
+     array or tuple result becomes a literal (a class result stays E0715, a pointer, payload
+     enum or union inside is E0782); attributes as above. Open: a block `const` in an array
+     length (E0707), std `String` and `Vec` at compile time (they allocate through the
+     `currentAllocator` interface global, which the sandbox refuses; going through the
+     registered `alloc`/`free` would fix it in std), MIR read from a unit, the result cache.
 
 Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
 build time gain), then L (needed for the native-code sections and instance dedupe across units),
