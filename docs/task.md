@@ -81,8 +81,6 @@ nothing in xlc names them. Forms a raised code still misses:
 - E0779: plain and inherent-impl methods of a generic instance are lowered only when called,
   so a by-value operand there is seen only in the forms lowered per instance (generic
   interface impls, virtual methods of generic classes).
-- E0701: a `const` declared in a block is not a constant index; its scope entry does not
-  carry the initializer.
 
 E0727 is complete: a hook that shares its name with an overload is refused only when a call
 or a value use picks the hook, as the reference says (an `@entry` function can be
@@ -247,7 +245,10 @@ Any time, in commits of their own.
   - E0701: a module `const` (own or imported) with a constant initializer is a constant
     index, alone or in an expression. `Sema.readConsts` lets `evalConst` read it for the
     index check only, so `define` and enum values still read no `const` (lower/diagnose.xl,
-    sema/const_eval.xl): diag/index_const_global.xl.
+    sema/const_eval.xl): diag/index_const_global.xl. A `const` in a block with a constant
+    initializer is one too: its scope entry keeps the value (ScopeEntry.constValue) and
+    `evalConst` reads it through `Sema.blockConstNames`, so it hides a module `const` of the
+    same name: diag/index_const_block.xl.
   - E0722: a second `drop` in a class is E0722, not E0401, in generic classes too; the table
     entry says a class has at most one `drop` (lower/items.xl): diag/drop_twice.xl.
   - E0779 is checked on each instance of a generic comparison operator: an operand written
@@ -360,7 +361,8 @@ Any time, in commits of their own.
   - E0723, a field literal `T { ... }` or `new T { ... }` of a class with an `init`:
     init_literal, init_new_literal, init_literal_generic.
   - E0701, a constant index outside a fixed array, a constant slice end past its length:
-    index_const, index_const_expr, index_const_ptr, index_const_negative, slice_const_end.
+    index_const, index_const_expr, index_const_ptr, index_const_negative, index_const_global,
+    index_const_block, slice_const_end.
   - E0761, `?` in a `defer` body: defer_try, defer_try_arg.
   - E0721, a struct field or global that needs drop, an array of a droppable type:
     struct_drop_field, struct_drop_tuple, struct_drop_generic, global_drop, array_drop_local,
