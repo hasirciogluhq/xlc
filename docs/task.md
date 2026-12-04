@@ -5,21 +5,22 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-04
 
-Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 (see
-"Done"), before they were committed:
-- test/unit/run.sh: 88 diag programs ok, 22 of 22 test files pass, with the xlc built
+Verified on macOS arm64 with std v1.6.2, on the tree with the wrong-code fixes of 2026-12-04,
+second round (see "Done"):
+- test/unit/run.sh: 91 diag programs ok, 24 of 24 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
-- e2e: 252 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
-  with the xlc built by `xl build` and with stage 3.
+- e2e: 255 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
+  with stage 3.
 - Self-host: xlc built by `xl build` (stage 1) builds xlc (stage 2), which builds it again
   (stage 3), and again (stage 4). Stages 2, 3 and 4 are the same bytes. Through the `xl` tool
   (xlang `development`, 208a856): stage 3 builds `xl`, that `xl` builds stage 3 byte for byte,
   and it passes the xl tool's test/run.sh (104 passed, 0 failed). test/selfhost/run.sh
   `--xl <dir>` checks all of it; CI runs it on the five runners that build xlc (not on
   windows-11-arm, which has no `xl` tool and tests the x86-64 xlc of windows-2025).
-- test/selfhost/cross.sh (by hand, on the tree of its own change, before the other fixes of
-  2026-12-04): the chains for macOS x86-64, Linux x86-64 and arm64, and Windows x86-64 reach
-  the fixpoint (24 passed, 0 failed). Not run on the combined tree.
+- test/selfhost/cross.sh (by hand, on the same tree): the chains for macOS x86-64, Linux
+  x86-64 and arm64, and Windows x86-64 (with XLC_WIN_LLVM) reach the fixpoint (25 passed,
+  0 failed).
+- `--check` of every module of std v1.6.2 gives the same diagnostics as before the fixes.
 - xl-std (copy of its main branch): unit 55 passed, 1 failed (containers, see "Next"); e2e
   117 passed, 1 failed (diag/entry_order, see "Next"), 1 skipped (packages: no xlang CLI).
   The compiler before the fixes gave unit 53/3 and e2e 116/2, with the same failures plus
@@ -27,8 +28,8 @@ Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-0
 - First gate, `hello.xl` with `--import std`: builds and runs. Second gate, the `xl` tool:
   see Self-host.
 - CI passed on all six runners (macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm,
-  windows-2025, windows-11-arm) at 68eadd6. The workflows changed on 2026-12-04 (the xl chain,
-  the release of stage 3) and have not run since.
+  windows-2025, windows-11-arm) at 34e427d, with the workflows of 2026-12-04 (the xl chain,
+  the release of stage 3).
 - The language is not complete: "Open bugs" lists wrong code and refused forms, "Missing
   checks" the forms a diagnostic still misses.
 
@@ -57,10 +58,16 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 
 Wrong code, a crash, or a form the language reference describes that is refused. Found by the
 tracks of 2026-12-04 with probe programs; none has a test yet.
-- Only the direct base of a class is asked for its `init`. With `class A { fn init(self) }`,
-  `class B : A { }` and `class C : B { fn init(self) { } }`, `C()` never runs `A.init`, and
-  an `A` whose only `init` takes arguments gives no E0722 (src/lower/function.xl baseInitOf,
-  src/lower/items.xl). The same before 2026-12-04.
+- A spurious E0703 "`Derived` contains itself by value": a root-module class with an `init`
+  that derives from an imported class with no `init` whose own base has `init(self, v: i32)`.
+  It depends on the length of the imported module's key (`init_chain_helper.xl` triggers it,
+  `chain_helper.xl` does not), so a string offset of one module is probably read in another
+  module's pool (src/sema/layout_calc.xl layoutOf). diag/base_init_chain_cross.xl names its
+  helper to stay clear of it.
+- `B()` where `B` has no `init` and the nearest base with an `init` has none without
+  arguments builds a zeroed `B` with no diagnostic, and `B { ... }` is accepted when only a
+  base has an `init`, which skips it. The reference names E0722 and E0723 only for a class
+  with an `init` of its own: it needs a decision there.
 - Windows: two xlc objects without an `@entry` in one link both define the weak `_xl_initAll`,
   `_xl_finiAll` and `_DllMainCRTStartup`, and lld-link refuses two weak definitions of one
   name ("duplicate symbol"). Not tried on 2026-12-04; rc.12 wrote the hooks the same way.
@@ -72,20 +79,14 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   to link (no `_main`); on Linux the image has no `_start` and crashes (test/e2e/exit.xl).
 - `--link-arg -X` (the value as its own word, starting with `-`) is refused with "did not
   expect argument `--link-arg`"; only `--link-arg=-X` works.
-- An assignment to a lent `case` binding (`switch *p { case O.Some(t) { t = v } }`) drops the
-  payload the place still owns and leaks the new value, so the old payload is dropped twice.
-  The reference names no diagnostic for a write through a view: it needs a decision there.
-- `&(c ? h.t : make(1))` takes the address of the chosen branch; a temporary branch is never
-  dropped (a leak).
-- Not a place, accepted with no error (rc.12 gave E0709): a field of a struct a call returns
-  (`getBox().n += 1`, `getBox().n = 1`; the compound form runs the call twice), and
-  `h[i] op= v` or `h[i].x op= v` on a type with `fn []` but no `fn []=` (it writes to the
-  temporary `fn []` returns).
-- With `fn []` and `fn []=`, an element type's own `fn op=` is called on the temporary
-  `fn []` returns, and an index or receiver that needs drop and has a call in it is computed
-  twice.
-- Writes to a `const` that E0716 misses: `K[0] = v` on a struct with `fn []=`, and `K += v` on
-  a struct with `fn +=` when the target has no call in it.
+- A write to a field of a lent `case` binding (`switch *p { case O.Some(h) { h.t = v } }`)
+  drops the field the place still owns and leaks the new value, as the assignment to the
+  binding itself did before it became E0716. A lent binding that needs no drop is still an
+  assignable copy, and a lent binding captured by a closure is not checked. The reference
+  does not say whether a view is read-only as a whole: it needs a decision there.
+- `byPointer` (src/lower/operators.xl) looks at every overload of an operator name with the
+  same arity: `fn [](g: *Bag, ...)` next to `fn [](g: Grid, ...)` in one module passes `bag`
+  by value, and `bag[i] = v` is E0404. It should decide per chosen overload.
 - `local b = E.B` (a variant without data of a payload enum) and a `switch` on `c ? a : b`
   with such an untyped `b` fail in the arm64 backend with E0714 "rvalue kind 5, type `void`".
   Writing the type (`local b: E = E.B`) works.
@@ -154,6 +155,33 @@ Any time, in commits of their own.
 
 ## Done
 
+- Wrong-code fixes of 2026-12-04, second round, each with a test that fails without it:
+  - A derived `init` runs the argument-less `init` of the nearest base class that declares an
+    `init`, and a class without an `init` built with `T()` runs it too. Only the direct base
+    was asked, so `A.init` never ran under a middle class without an `init`, and E0722 was
+    missed past one (lower/methods.xl initHolder): derived_init.test.xl,
+    diag/base_init_chain.xl, diag/base_init_chain_cross.xl.
+  - Not a place: an assignment or compound assignment to a field of a value a call returns,
+    or to the value a `fn []` without `fn []=` returns (`getBox().n += 1`, `h[i] = v`,
+    `h[i].x op= v`), is E0709 (function.xl checkPlace). These statements built and wrote to a
+    temporary, and the compound form ran the call twice: diag/assign_not_place.xl.
+  - `g[i] op= v` through `fn []` and `fn []=`: an element type's own `fn op=` or `fn ++` runs
+    on a hidden copy of `g[i]` that `fn []=` stores; the result was lost on the temporary. A
+    receiver that runs code and is not a place is kept as `&recv`, so it is computed and
+    dropped once. A droppable index would be moved into both operators and is E0780:
+    index_compound_once.test.xl, diag/index_compound_drop.xl.
+  - E0716 on a `const` written through a user operator: `K[i] = v` through `fn []=`, and
+    `K op= v`, `K++` through `fn op=` or `fn ++` on a target with no call in it (function.xl
+    lowerAssign, lowerCompound): diag/const_user_operator.xl.
+  - An assignment to a lent `case` binding that needs drop
+    (`switch *p { case O.Some(t) { t = v } }`, also `op=`, `++`, `--`) dropped the payload
+    the place still owns and leaked the new value; it is now E0716 (diagnose.xl
+    checkNotLent). The enum name of a `switch` dangled once an arm interned a type
+    (sum.xl lowerSumSwitch): diag/lent_assign.xl.
+  - `&(c ? a : b)` is `c ? &a : &b`: a temporary branch lives in a hidden local, dropped once
+    at the end of its block and only when its branch ran, and a place branch is the place
+    itself. It was spilled to a copy nothing owned, so a temporary leaked and a write missed
+    the place: select_address.test.xl.
 - Fixes of 2026-12-04, each with a test that fails without it:
   - The target of a compound assignment (`op=`, `++`, `--`, built-in or user operators) is
     evaluated once: a target that runs code is kept as `&target` in a hidden `$lhsN`
