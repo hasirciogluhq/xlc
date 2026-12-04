@@ -482,6 +482,10 @@ Any time, in commits of their own.
   reported at the field with the instance named (items.xl checkFieldDrop):
   diag/struct_drop_type_arg.xl. static_checks_accept.test.xl holds the droppable argument in a
   generic class now.
+- An overload whose parameter is an interface fits a struct or class argument (or a pointer to
+  one) only when the type implements the interface (overload.xl convertible, interface.xl
+  implementsInterface), so `use(w: Writer)` next to `use(r: Reader)` picks the Reader one for a
+  struct with only `impl Reader`; it was E0404: interface_overloads.test.xl.
 - `switch` on a float, a string or a pointer is E0709 at the subject ("cannot `switch` on
   `f64`"), not E0500 "not lowered yet": the reference allows integers, bools and enums
   (function.xl lowerSwitch): diag/switch_subject.xl.
@@ -590,9 +594,7 @@ checks" now hold. Check each in the source before starting.
 - Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
-- Overloads: a byte-array parameter and a string literal; conversions to an interface
-  (src/lower/overload.xl `convertible` does not decide them; the C++ used findImpl, so
-  `use(w: Writer)` next to `use(r: Reader)` is E0404 for a struct with only a Reader impl).
+- Overloads: a byte-array parameter and a string literal.
 - Size: src/lower/function.xl has 1918 lines (split it); src/lang/parser/parser.xl has 4174.
 
 ## Codegen
