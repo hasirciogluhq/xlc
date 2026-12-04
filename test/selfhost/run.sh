@@ -1,7 +1,8 @@
 #!/bin/bash
 # Self-host check: the compiler under test builds xlc from this tree (stage 2), stage 2 builds it
 # again (stage 3), and stage 3 once more (stage 4). Stage 2 already runs code this tree generated,
-# so stages 2, 3 and 4 must be the same bytes, and stage 3 must pass the unit and e2e tests.
+# so stages 2, 3 and 4 must be the same bytes, and stage 3 must pass the unit and e2e tests and
+# check the tree for i686, a 32-bit target.
 #
 # With the source of the `xl` tool (a checkout of github.com/hasirciogluhq/xlang) the chain is
 # closed through it: stage 3 builds `xl` (`xl build` of its src/main.xl), that `xl` builds xlc from
@@ -90,6 +91,17 @@ if cmp -s "$work/stage2/xlc$exe" "$stage3" && cmp -s "$stage3" "$work/stage4/xlc
 else
   echo "FAIL [selfhost/fixpoint] stages 2, 3 and 4 differ"
   exit 1
+fi
+
+# The tree must also compile for a 32-bit target, where `usize` is not `u64`: stage 3 checks it
+# for i686 Windows (no code generation, no linker).
+if (cd "$root" && "$stage3" src/main.xl "${args[@]}" --target i686-pc-windows-msvc --check) \
+     >"$work/i686.log" 2>&1; then
+  echo "ok   [selfhost/i686] the tree compiles for i686"
+else
+  echo "FAIL [selfhost/i686] the tree does not compile for i686"
+  sed -n 1,40p "$work/i686.log"
+  fail=1
 fi
 
 "$root/test/unit/run.sh" "$stage3" || fail=1

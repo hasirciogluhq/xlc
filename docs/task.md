@@ -614,8 +614,9 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   with no message (the assembler cannot encode ah..bh yet).
 - arm64 `asm`: the assembler has no w-register (32-bit) instruction forms; a `wN` operand
   binds xN (src/codegen/arm64/isel/asm.xl).
-- xlc itself does not build for i686, not in `asm` code: E0706 `SYS_WRITE` at
-  std/sys/linux.xl:105 for i686-unknown-linux-gnu (needs an xl-std release), E0708 at
-  src/util/shuffle.xl:32 for i686-pc-windows-msvc.
+- xlc builds for i686 (test/selfhost/run.sh checks the tree for i686 Windows). For i686 Linux
+  std v1.6.2 still fails with E0706 `SYS_WRITE` at std/sys/linux.xl:105; xl-std main has the
+  fix, so it needs an xl-std release. Built against xl-std main, an i686 Linux xlc ran in
+  Docker and wrote the same object as the host.
 - Not verified: argv from the real Windows command line through the stdlib role, `syscall`
   arguments 5 to 8 on Windows, and test/e2e/asm_widths.xl run on Windows (only linked here).
