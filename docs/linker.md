@@ -22,7 +22,8 @@ src/driver/link.xl one output at a time. This document describes what it does to
 
 ## Static archives
 
-`--emit=static` writes the archive itself: driver/link.xl `archive` reads each object, takes its
+`--emit=static` writes the archive itself, of the compiled object and the prebuilt objects given
+after the root (an archive among them is refused): driver/link.xl `archive` reads each object, takes its
 defined symbols and calls `writeArchive`. No `libtool`, `llvm-ar` or `llvm-lib` is run. The
 flavor follows the target OS:
 - GNU (Linux, the generic OS): a `/` symbol index (big-endian count and member header offsets,
@@ -46,9 +47,16 @@ long-name members; the linker will read each member's own symbol table.
 
 `--emit=exe` for Linux and the generic OS links a static program with `ElfLinker` (driver/link.xl
 `linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32); `--emit=shared` links a shared
-library with it too. `ld.lld` is still run for `--crt`, and for a program or library with
-`@library` imports or `--link-arg` options: the system linker searches the libraries, and the
-options are written for it. There is no other switch back to `ld.lld`.
+library with it too. `ld.lld` is still run for `--crt`, for `--link-arg` options other than
+`-LDIR` and `-Wl,-rpath,DIR` (written for the system linker), and for an i386 shared library
+that imports from a shared object. There is no other switch back to `ld.lld`.
+
+- Libraries: an `@library` library is searched in the `-L` directories, as `ld.lld` searches
+  them (it has no directories of its own). A program links static, so only `libNAME.a` counts;
+  its members are read like any archive's. A shared library takes `libNAME.so` before
+  `libNAME.a` per directory: the shared object's DT_SONAME (else its file name) becomes a
+  DT_NEEDED and the imports that name the library stay undefined (see "Shared library"). A
+  library found nowhere is an error. `-Wl,-rpath,DIR` adds DT_RUNPATH to a shared library.
 
 - Input: ELF relocatable objects (ours and prebuilt ones, REL or RELA) and `ar` archives of them.
   An archive member is read when it defines a symbol that is referenced, not only weakly, and still
@@ -81,19 +89,26 @@ options are written for it. There is no other switch back to `ld.lld`.
   pc-relative), THM_CALL, THM_JUMP24, GOT_PREL, GOT_BREL, V4BX. A call between Arm and Thumb code
   becomes `blx`; a plain branch between them would need a veneer and is an error, as is a branch
   out of range. Relaxations are not done (a GOT access stays a GOT access).
-- Shared library (`shared`): what `ld.lld -shared -Bsymbolic` makes of our objects, with no
-  imports. ET_DYN at base 0. The library's own symbols bind inside it, so its only dynamic
-  relocations are RELATIVE ones (R_X86_64_RELATIVE, R_386_RELATIVE, R_AARCH64_RELATIVE,
-  R_ARM_RELATIVE): one per absolute pointer-sized field and one per GOT slot. RELA on x86-64 and
+- Shared library (`shared`): what `ld.lld -shared -Bsymbolic` makes of our objects. ET_DYN at
+  base 0. The library's own symbols bind inside it: RELATIVE relocations (R_X86_64_RELATIVE,
+  R_386_RELATIVE, R_AARCH64_RELATIVE, R_ARM_RELATIVE), one per absolute pointer-sized field and
+  one per GOT slot. RELA on x86-64 and
   aarch64, REL on i386 and arm. A narrower absolute field (a 32-bit address on x86-64) and an
   absolute pointer into a read-only section are refused, as text relocations. `.dynsym`,
   `.dynstr`, `.hash` and the relocations go after the read-only data in the R+X segment;
   `.dynamic` is the last writable section, in PT_DYNAMIC. Exported: every defined global or weak
   symbol of default visibility. DT_INIT and DT_FINI name `_xl_initAll` and `_xl_finiAll` (the
   driver sets them), DT_SONAME is the file name, DT_FLAGS is DF_SYMBOLIC. An undefined strong
-  symbol is an error, as in a program.
-- Not done: thread-local sections (refused), string merging, section garbage collection, veneers,
-  imports from other shared objects.
+  symbol is an error, as in a program, unless an `@library` import names a shared object's
+  library: then it is an import. The imports follow the exports in `.dynsym` (undefined, global,
+  weak when every reference is weak). A GOT slot of an import is bound by GLOB_DAT, a
+  pointer-sized field by the absolute relocation (R_X86_64_64, R_AARCH64_ABS64, R_ARM_ABS32)
+  against it; a call or branch goes through a stub in `.plt` that jumps through the import's
+  GOT slot (x86-64 `jmp *slot(%rip)`, aarch64 `adrp`/`ldr`/`br x17`, arm a pc-relative `ldr pc`
+  in Arm code). Binding is eager: no PLT0, no lazy JUMP_SLOT. Any other reference to an import is
+  refused. An i386 library does not import (its code keeps no GOT pointer for a stub).
+- Not done: a dynamically linked program, thread-local sections (refused), string merging,
+  section garbage collection, veneers (a Thumb tail call to an Arm stub is an error).
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 

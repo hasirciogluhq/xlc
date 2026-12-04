@@ -1,9 +1,14 @@
 // The ELF linker: links relocatable ELF objects and `ar` archives of them into a static
 // executable (ET_EXEC, no dynamic loader, no interpreter) for x86-64, i386, aarch64 and arm
 // (A32 and T32). It is what `--emit=exe` runs for Linux and the generic OS (driver/link.xl).
-// With `shared` it writes a shared library instead (ET_DYN at base 0, as `-Bsymbolic` with no
-// imports): `.dynsym`, `.dynstr`, `.hash`, RELATIVE relocations for the absolute pointers and
-// the GOT slots, and `.dynamic` with DT_INIT, DT_FINI and DT_SONAME (`--emit=shared`).
+// With `shared` it writes a shared library instead (ET_DYN at base 0, as `-Bsymbolic`):
+// `.dynsym`, `.dynstr`, `.hash`, RELATIVE relocations for the absolute pointers and the GOT
+// slots, and `.dynamic` with DT_INIT, DT_FINI and DT_SONAME (`--emit=shared`). A shared library
+// may import from other shared objects what the driver allows (`@library` imports): DT_NEEDED
+// names them, the imports follow the exports in `.dynsym`, a GOT slot of an import is bound by
+// GLOB_DAT, a pointer to one by an absolute relocation, and a call reaches one through a stub in
+// `.plt` that jumps through its GOT slot (no lazy binding; not on i386, whose code keeps no GOT
+// pointer).
 //
 // Steps:
 // - read the objects; an archive member is read when it defines a symbol still undefined (the
@@ -21,8 +26,9 @@
 //   exception-index bounds);
 // - apply the relocations (reloc.xl) and write the file: header, program headers, contents,
 //   `.symtab` with the global definitions, section headers.
-// Not done: TLS sections (refused), dynamic linking, section garbage collection, string merging
-// (merged string sections are kept whole), Arm veneers (a branch out of range is an error).
+// Not done: TLS sections (refused), a dynamically linked program, section garbage collection,
+// string merging (merged string sections are kept whole), Arm veneers (a branch out of range, or
+// a Thumb tail call to an Arm stub, is an error).
 // @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
 from "std" import String, Vec, HashMap, format
 from "std/str" import fromParts
@@ -71,6 +77,8 @@ const DT_REL: u64 = 17
 const DT_RELSZ: u64 = 18
 const DT_RELENT: u64 = 19
 const DT_FLAGS: u64 = 30
+const DT_NEEDED: u64 = 1
+const DT_RUNPATH: u64 = 29
 const DF_SYMBOLIC: u64 = 2
 
 /// A target of the link: the machine and the class of its objects.
@@ -101,9 +109,11 @@ class Global {
     commonAddr: u64
     linker: bool      // defined by the linker (value in `value`)
     value: u64
+    dyn: i64          // a shared library's import: its index among the imports, -1 otherwise
 
     fn init(self, name: String) {
         self.name = name
+        self.dyn = -1
         self.def = -1
         self.weakDef = false
         self.strongRef = false
@@ -204,8 +214,31 @@ export class ElfLinker {
     hashOut: i64
     relOut: i64
     dynamicOut: i64
+    // A shared library's imports from other shared objects: the sonames it needs (DT_NEEDED), its
+    // run paths (DT_RUNPATH), the undefined names it may import (`allowImport`), the globals it
+    // imports in .dynsym order after the exports, and a stub per imported function it calls (the
+    // stub jumps through the function's GOT slot). Per dynamic relocation: its type and its
+    // symbol (0, or the import's index + 1).
+    needed: Vec<String>
+    runpaths: Vec<String>
+    importable: HashMap<String, u32>
+    imports: Vec<u32>
+    stubOf: HashMap<String, u32>
+    stubFlat: Vec<u64>
+    stubOut: i64
+    dynType: Vec<u32>
+    dynSym: Vec<u32>
 
     fn init(self) {
+        self.needed = Vec<String>()
+        self.runpaths = Vec<String>()
+        self.importable = HashMap<String, u32>()
+        self.imports = Vec<u32>()
+        self.stubOf = HashMap<String, u32>()
+        self.stubFlat = Vec<u64>()
+        self.stubOut = -1
+        self.dynType = Vec<u32>()
+        self.dynSym = Vec<u32>()
         self.shared = false
         self.soname = String()
         self.initName = String()
@@ -254,6 +287,23 @@ export class ElfLinker {
         self.gotTargets = Vec<u64>()
         self.gotOut = -1
         self.error = String()
+    }
+
+    /// The shared library needs the shared object `soname` (DT_NEEDED), once per name.
+    fn addNeeded(self, soname: str) {
+        for n in self.needed { if n.asStr() == soname { return } }
+        self.needed.push(String(soname))
+    }
+
+    /// The shared library may import `name` when nothing it links defines it.
+    fn allowImport(self, name: str) {
+        self.importable.put(String(name), 1 as u32)
+    }
+
+    /// The loader also searches `path` for the shared library's needed objects (DT_RUNPATH).
+    fn addRunpath(self, path: str) {
+        for p in self.runpaths { if p.asStr() == path { return } }
+        self.runpaths.push(String(path))
     }
 
     fn fail(self, message: String) -> bool {
@@ -650,8 +700,24 @@ export class ElfLinker {
                     local sym: usize = wide ? (info >> 32) as usize : (info >> 8) as usize
                     local rtype: u32 = wide ? (info & 0xffffffff) as u32 : (info & 0xff) as u32
                     local flat: usize = symBase + sym
+                    local imp: i64 = self.importOf(flat)
                     if mode == 0 {
-                        if usesGot(self.arch.machine, rtype) {
+                        local viaGot = usesGot(self.arch.machine, rtype)
+                        if imp >= 0 && !viaGot && !isAbsPtr(self.arch.machine, rtype) {
+                            // A call reaches an import through a stub and its GOT slot; nothing
+                            // else but the GOT or an absolute pointer reaches one.
+                            if !isCall(self.arch.machine, rtype) || self.arch.machine == EM_386 {
+                                return self.fail(format("{}: `{}` is in another shared object; relocation type {} cannot reach it (only a call, a GOT access or a pointer in writable data can)",
+                                    self.fileName.get(f).asStr(), self.flatName(flat).asStr(), rtype))
+                            }
+                            local key = self.gotKey(flat)
+                            if !self.stubOf.containsKey(key.clone()) {
+                                self.stubOf.put(key, self.stubFlat.length() as u32)
+                                self.stubFlat.push(flat as u64)
+                            }
+                            viaGot = true
+                        }
+                        if viaGot {
                             local key = self.gotKey(flat)
                             if !self.gotKeys.containsKey(key.clone()) {
                                 self.gotKeys.put(key, self.gotTargets.length() as u32)
@@ -683,6 +749,11 @@ export class ElfLinker {
                     }
                     site.s = self.symAddr(flat)
                     site.sFunc = (*self.symInfo.get(self.defOf(flat)) & 0xf) == STT_FUNC
+                    if imp >= 0 && isCall(self.arch.machine, rtype) {
+                        // The stub is Arm code on arm (bit 0 clear).
+                        site.s = self.stubAddr(*self.stubOf.get(self.gotKey(flat)).unwrap())
+                        site.sFunc = true
+                    }
                     if usesGot(self.arch.machine, rtype) {
                         site.g = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
                     }
@@ -698,9 +769,13 @@ export class ElfLinker {
                             return self.fail(format("{}: an absolute address in the read-only section {} (symbol `{}`) would need a text relocation",
                                 self.fileName.get(f).asStr(), o.name.asStr(), self.flatName(flat).asStr()))
                         }
+                        // A pointer to an import is bound by name (its addend is what the field
+                        // holds now), any other one is RELATIVE to the base.
                         local held: u64 = wide ? le64(fromParts(field, 8), 0) : le32(fromParts(field, 4), 0) as u64
                         self.dynAt.push(site.p)
                         self.dynValue.push(held)
+                        self.dynType.push(imp >= 0 ? absType(self.arch.machine) : relativeType(self.arch.machine))
+                        self.dynSym.push(imp >= 0 ? (imp + 1) as u32 : 0)
                     }
                 }
             }
@@ -713,7 +788,60 @@ export class ElfLinker {
         local g: i64 = *self.symGlobal.get(flat)
         if g < 0 { return false }
         local gl: *Global = self.globals.get(g as usize)
-        return gl.def < 0 && gl.common == 0 && !gl.linker && !self.linkerDefined(gl.name.asStr())
+        return gl.def < 0 && gl.common == 0 && !gl.linker && gl.dyn < 0 && !self.linkerDefined(gl.name.asStr())
+    }
+
+    /// The import index of the global `flat` names, -1 when it is no import.
+    fn importOf(self, flat: usize) -> i64 {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g < 0 { return -1 }
+        return self.globals.get(g as usize).dyn
+    }
+
+    /// The size of one stub (see `writeStubs`).
+    fn stubSize(self) -> u64 {
+        return self.arch.machine == EM_X86_64 ? 8 : 16
+    }
+
+    fn stubAddr(self, i: u32) -> u64 {
+        return self.outs.get(self.stubOut as usize).addr + (i as u64) * self.stubSize()
+    }
+
+    /// Writes the stubs: each jumps through the GOT slot of its import, position-independent.
+    ///   x86-64   jmp *slot(%rip); int3; int3
+    ///   aarch64  adrp x16, slot; ldr x17, [x16, :lo12:slot]; br x17; nop
+    ///   arm      ldr ip, [pc, #4]; add ip, pc, ip; ldr pc, [ip]; .word slot - (stub + 12)
+    fn writeStubs(self, p: *u8) {
+        if self.stubOut < 0 { return }
+        local o: *OutSec = self.outs.get(self.stubOut as usize)
+        for i in 0..self.stubFlat.length() {
+            local flat = *self.stubFlat.get(i) as usize
+            local slot = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
+            local at = (o.off + (i as u64) * self.stubSize()) as usize
+            local s = o.addr + (i as u64) * self.stubSize()
+            local words = Vec<u32>()
+            if self.arch.machine == EM_X86_64 {
+                p[at] = 0xff
+                p[at + 1] = 0x25
+                wr32(&p[at + 2], (slot as i64 - (s + 6) as i64) as u32)
+                p[at + 6] = 0xcc
+                p[at + 7] = 0xcc
+                continue
+            }
+            if self.arch.machine == EM_AARCH64 {
+                local pages = ((slot >> 12) as i64 - (s >> 12) as i64) as u64
+                words.push(0x90000010 | (((pages & 3) as u32) << 29) | ((((pages >> 2) & 0x7ffff) as u32) << 5))
+                words.push(0xf9400211 | ((((slot & 0xfff) >> 3) as u32) << 10))
+                words.push(0xd61f0220)
+                words.push(0xd503201f)
+            } else {
+                words.push(0xe59fc004)
+                words.push(0xe08fc00c)
+                words.push(0xe59cf000)
+                words.push((slot as i64 - (s + 12) as i64) as u32)
+            }
+            for k in 0..words.length() { wr32(&p[at + k * 4], *words.get(k)) }
+        }
     }
 
     /// The flat index of the symbol that defines `flat`: its global definition, or itself.
@@ -795,11 +923,21 @@ export class ElfLinker {
             return String()
         }
         if !self.pullMembers() { return String() }
+        // A shared library imports what nothing defines and the driver allows (`allowImport`).
+        if self.shared {
+            for gi in 0..self.globals.length() {
+                local gl: *Global = self.globals.get(gi)
+                if gl.def >= 0 || gl.common > 0 || !self.importable.containsKey(gl.name.clone()) { continue }
+                if self.linkerDefined(gl.name.asStr()) { continue }
+                gl.dyn = self.imports.length() as i64
+                self.imports.push(gi as u32)
+            }
+        }
         // Undefined symbols.
         local missing = String()
         local count: usize = 0
         for gl in self.globals {
-            if gl.def >= 0 || gl.common > 0 || !gl.strongRef { continue }
+            if gl.def >= 0 || gl.common > 0 || !gl.strongRef || gl.dyn >= 0 { continue }
             if self.linkerDefined(gl.name.asStr()) { continue }
             if count < 20 {
                 missing.append("\n  ")
@@ -821,6 +959,10 @@ export class ElfLinker {
             local got: *OutSec = self.outs.get(self.gotOut as usize)
             got.align = w
             got.size = (self.gotTargets.length() as u64) * w
+        }
+        if self.stubFlat.length() > 0 {
+            self.stubOut = self.synthetic(".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+                (self.stubFlat.length() as u64) * self.stubSize(), 16, 0)
         }
         // Commons go to `.bss`.
         local hasCommon = false
@@ -849,10 +991,21 @@ export class ElfLinker {
                 dynstr.append(gl.name.asStr())
                 dynstr.push(0)
             }
-            local nsym: u64 = (exports.length() + 1) as u64
+            // Then the names of the imports, the needed objects and the run path.
+            for gi in self.imports {
+                dynstr.append(self.globals.get(*gi as usize).name.asStr())
+                dynstr.push(0)
+            }
+            for n in self.needed {
+                dynstr.append(n.asStr())
+                dynstr.push(0)
+            }
+            dynstr.append(joinRunpaths(&self.runpaths).asStr())
+            dynstr.push(0)
+            local nsym: u64 = (exports.length() + self.imports.length() + 1) as u64
             local rela = usesRela(self.arch.machine)
             local relEnt: u64 = rela ? (self.arch.wide ? 24 : 12) : (self.arch.wide ? 16 : 8)
-            local dynEntries: u64 = 13
+            local dynEntries: u64 = 13 + self.needed.length() as u64 + (self.runpaths.length() > 0 ? 1 : 0)
             self.dynsymOut = self.synthetic(".dynsym", SHT_DYNSYM, SHF_ALLOC, nsym * (self.arch.wide ? 24 : 16), w, self.arch.wide ? 24 : 16)
             self.dynstrOut = self.synthetic(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr.length() as u64, 1, 0)
             self.hashOut = self.synthetic(".hash", SHT_HASH, SHF_ALLOC, (2 + 2 * nsym) * 4, 4, 4)
@@ -997,15 +1150,19 @@ export class ElfLinker {
             }
         }
         if !self.relocations(1, p, 0) { return String() }
+        self.writeStubs(p)
         if self.shared {
-            // Every GOT slot holds an address of the library.
+            // Every GOT slot holds an address of the library (RELATIVE) or an import (GLOB_DAT).
             if self.gotOut >= 0 {
                 local got: *OutSec = self.outs.get(self.gotOut as usize)
                 for i in 0..self.gotTargets.length() {
                     local flat = *self.gotTargets.get(i) as usize
                     if self.undefinedWeak(flat) { continue }
+                    local imp = self.importOf(flat)
                     self.dynAt.push(got.addr + (i as u64) * w)
                     self.dynValue.push(self.symAddr(flat))
+                    self.dynType.push(imp >= 0 ? globDatType(self.arch.machine) : relativeType(self.arch.machine))
+                    self.dynSym.push(imp >= 0 ? (imp + 1) as u32 : 0)
                 }
             }
             if !self.writeDynamic(&file, &order, &exports, &dynstr) { return String() }
@@ -1084,8 +1241,36 @@ export class ElfLinker {
             }
             strAt += (gl.name.length() + 1) as u32
         }
-        // .hash: nbucket = nchain = the symbol count; the chains link symbols of one bucket.
-        local nsym: u32 = (exports.length() + 1) as u32
+        // The imports: undefined, global (weak when every reference is weak), no type.
+        for gi in self.imports {
+            local gl: *Global = self.globals.get(*gi as usize)
+            local info: u32 = gl.strongRef ? 0x10 : 0x20
+            if wide {
+                put32(&syms, strAt)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, SHN_UNDEF)
+                put64(&syms, 0)
+                put64(&syms, 0)
+            } else {
+                put32(&syms, strAt)
+                put32(&syms, 0)
+                put32(&syms, 0)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, SHN_UNDEF)
+            }
+            strAt += (gl.name.length() + 1) as u32
+        }
+        local neededAt = Vec<u32>()
+        for n in self.needed {
+            neededAt.push(strAt)
+            strAt += (n.length() + 1) as u32
+        }
+        local runpathAt = strAt
+        // .hash: nbucket = nchain = the symbol count; the chains link the defined symbols of one
+        // bucket (an import is looked up elsewhere).
+        local nsym: u32 = (exports.length() + self.imports.length() + 1) as u32
         local buckets = Vec<u32>()
         local chains = Vec<u32>()
         for i in 0..nsym {
@@ -1106,7 +1291,6 @@ export class ElfLinker {
         // The relocations, sorted by address as loaders like them.
         local rel = String()
         local rela = usesRela(self.arch.machine)
-        local rtype = relativeType(self.arch.machine)
         local idx = Vec<usize>()
         for i in 0..self.dynAt.length() { idx.push(i) }
         for i in 1..idx.length() {
@@ -1123,13 +1307,16 @@ export class ElfLinker {
         }
         for i in idx {
             local at = *self.dynAt.get(*i)
+            local rtype = *self.dynType.get(*i)
+            local s = *self.dynSym.get(*i)
+            local sym: u64 = s == 0 ? 0 : (exports.length() + s as usize) as u64
             if wide {
                 put64(&rel, at)
-                put64(&rel, rtype as u64)
+                put64(&rel, (sym << 32) | rtype as u64)
                 if rela { put64(&rel, *self.dynValue.get(*i)) }
             } else {
                 put32(&rel, at as u32)
-                put32(&rel, rtype)
+                put32(&rel, ((sym << 8) | rtype as u64) as u32)
                 if rela { put32(&rel, *self.dynValue.get(*i) as u32) }
             }
         }
@@ -1140,6 +1327,8 @@ export class ElfLinker {
         local dyn = String()
         local entries: u64 = 0
         local o = &self.outs
+        for at in neededAt { self.putDyn(&dyn, DT_NEEDED, *at as u64, &entries) }
+        if self.runpaths.length() > 0 { self.putDyn(&dyn, DT_RUNPATH, runpathAt as u64, &entries) }
         self.putDyn(&dyn, DT_HASH, o.get(self.hashOut as usize).addr, &entries)
         self.putDyn(&dyn, DT_STRTAB, o.get(self.dynstrOut as usize).addr, &entries)
         self.putDyn(&dyn, DT_SYMTAB, o.get(self.dynsymOut as usize).addr, &entries)
@@ -1156,7 +1345,8 @@ export class ElfLinker {
         if init != 0 { self.putDyn(&dyn, DT_INIT, init, &entries) }
         local fini = self.definedAddr(self.finiName.asStr())
         if fini != 0 { self.putDyn(&dyn, DT_FINI, fini, &entries) }
-        while entries < 13 { self.putDyn(&dyn, DT_NULL, 0, &entries) }
+        local planned: u64 = 13 + self.needed.length() as u64 + (self.runpaths.length() > 0 ? 1 : 0)
+        while entries < planned { self.putDyn(&dyn, DT_NULL, 0, &entries) }
         // Copy each into its place.
         self.place(file, self.dynstrOut, dynstr)
         self.place(file, self.dynsymOut, &syms)
@@ -1392,6 +1582,77 @@ fn isAbsNarrow(machine: u32, rtype: u32) -> bool {
     if machine == EM_AARCH64 { return rtype == 258 || (rtype >= 263 && rtype <= 270) }   // ABS32, MOVW_UABS_*
     if machine == EM_ARM { return rtype == 43 || rtype == 44 || rtype == 47 || rtype == 48 }   // MOVW/MOVT_ABS
     return false
+}
+
+/// True when `rtype` is a call or branch of `machine`, which reaches an import through a stub.
+fn isCall(machine: u32, rtype: u32) -> bool {
+    if machine == EM_X86_64 || machine == EM_386 { return rtype == 4 }      // PLT32
+    if machine == EM_AARCH64 { return rtype == 282 || rtype == 283 }        // JUMP26, CALL26
+    // PC24, THM_CALL, CALL, JUMP24, THM_JUMP24
+    return rtype == 1 || rtype == 10 || rtype == 28 || rtype == 29 || rtype == 30
+}
+
+/// The dynamic relocation of `machine` that binds a GOT slot to a symbol (GLOB_DAT).
+fn globDatType(machine: u32) -> u32 {
+    if machine == EM_X86_64 || machine == EM_386 { return 6 }
+    if machine == EM_AARCH64 { return 1025 }
+    return 21
+}
+
+/// The dynamic relocation of `machine` that stores a symbol's address in a pointer.
+fn absType(machine: u32) -> u32 {
+    if machine == EM_X86_64 || machine == EM_386 { return 1 }   // R_X86_64_64, R_386_32
+    if machine == EM_AARCH64 { return 257 }                     // R_AARCH64_ABS64
+    return 2                                                    // R_ARM_ABS32
+}
+
+/// The run paths as DT_RUNPATH holds them: joined with `:`.
+fn joinRunpaths(paths: *Vec<String>) -> String {
+    local out = String()
+    for p in paths {
+        if out.length() > 0 { out.push(b':') }
+        out.append(p.asStr())
+    }
+    return out
+}
+
+fn wr32(f: *u8, v: u32) {
+    for k in 0..4 { f[k] = ((v >> ((k * 8) as u32)) & 0xff) as u8 }
+}
+
+/// The name a program or library that links the ELF shared object `data` needs it by: its
+/// DT_SONAME, else `fallback`; "" when `data` is no shared object.
+export fn sharedName(data: str, fallback: str) -> String {
+    local b = data
+    if b.len < 52 || le32(b, 0) != 0x464c457f || le16(b, 16) != 3 { return String() }
+    local wide = u8At(b, 4) == 2
+    local shoff: u64 = wide ? le64(b, 40) : le32(b, 32) as u64
+    local shent: u64 = wide ? le16(b, 58) as u64 : le16(b, 46) as u64
+    local shnum: u64 = wide ? le16(b, 60) as u64 : le16(b, 48) as u64
+    if shent == 0 || shoff + shnum * shent > b.len as u64 { return String(fallback) }
+    for i in 0..shnum {
+        local h = (shoff + i * shent) as usize
+        if le32(b, h + 4) != SHT_DYNAMIC { continue }
+        local off: u64 = wide ? le64(b, h + 24) : le32(b, h + 16) as u64
+        local size: u64 = wide ? le64(b, h + 32) : le32(b, h + 20) as u64
+        local link = le32(b, h + (wide ? 40 : 24)) as u64
+        if off + size > b.len as u64 || link >= shnum { return String(fallback) }
+        local sh = (shoff + link * shent) as usize
+        local strOff: u64 = wide ? le64(b, sh + 24) : le32(b, sh + 16) as u64
+        local strSize: u64 = wide ? le64(b, sh + 32) : le32(b, sh + 20) as u64
+        if strOff + strSize > b.len as u64 { return String(fallback) }
+        local ent: u64 = wide ? 16 : 8
+        for k in 0..size / ent {
+            local e = (off + k * ent) as usize
+            local tag: u64 = wide ? le64(b, e) : le32(b, e) as u64
+            if tag == DT_NULL { break }
+            if tag != DT_SONAME { continue }
+            local v: u64 = wide ? le64(b, e + 8) : le32(b, e + 4) as u64
+            if v >= strSize { return String(fallback) }
+            return String(cstrAt(b, (strOff + v) as usize))
+        }
+    }
+    return String(fallback)
 }
 
 /// The RELATIVE dynamic relocation type of `machine`.

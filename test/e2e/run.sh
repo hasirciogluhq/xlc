@@ -895,6 +895,17 @@ else
     fi
     docker run --rm --platform "$platform" -v "$work":/w busybox "/w/linux-$target-two_libs"; got=$?
     if [ "$got" = 0 ]; then ok "$target/two_libs"; else bad "$target/two_libs" "exit $got, want 0"; fi
+    # The same library as an archive: two_libs_host.xl names it with `@library("two_libs")`, and xlc's
+    # own linker finds libtwo_libs.a in the `-L` directory and links the members it needs, hooks included.
+    ar_dir="$work/ar-$target"; mkdir -p "$ar_dir"
+    if ! "$xlc" "$here/two_libs_a.xl" "$work/tl-$target-b.o" --emit=static --allow W0301 --target "$target" \
+           -o "$ar_dir/libtwo_libs.a" 2>"$work/l.err" ||
+       ! "$xlc" "$here/two_libs_host.xl" --target "$target" --link-arg -L"$ar_dir" \
+           -o "$work/linux-$target-ar_host" 2>"$work/l.err"; then
+      bad "$target/archive_lib" "build"; cat "$work/l.err"; continue
+    fi
+    docker run --rm --platform "$platform" -v "$work":/w busybox "/w/linux-$target-ar_host"; got=$?
+    if [ "$got" = 0 ]; then ok "$target/archive_lib"; else bad "$target/archive_lib" "exit $got, want 0"; fi
   done
 fi
 

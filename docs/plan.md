@@ -35,16 +35,19 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      reader parses the standard formats, not only what xlc writes.
    - Tests: e2e rows link and run per OS; the linker driver (src/driver/link.xl) is deleted
      at the end.
-   - Status 2026-12-04 (docs/linker.md): `--emit=static` writes the GNU, BSD and COFF archives
+   - Status 2026-12-05 (docs/linker.md): `--emit=static` writes the GNU, BSD and COFF archives
      itself; a static ELF program (x86-64, i386, aarch64, arm) is linked by src/link/elf.xl
-     and so is an ELF shared library (`ld.lld` only for `@library` imports and `--link-arg`); a
+     with the `@library` archives, and so is an ELF shared library, which also imports from the
+     `@library` shared objects (`ld.lld` only for `--crt`, other `--link-arg` options and an
+     i386 library that imports); `--link-arg -LDIR` and `-Wl,-rpath,DIR` are the own linkers'
+     (decided 2026-12-05: the CLI keeps its options, the linkers take the two common ones); a
      macOS program (arm64, x86-64) is linked by src/link/macho.xl with libSystem, chained fixups and the ad-hoc
      signature, and so is a macOS dylib; both load the dylib of each `@library` library (`cc`
      only for `--crt` and `--link-arg` options other than `-L` and `-Wl,-rpath,`).
      A Windows program or DLL (x86-64, i686, arm64) is linked by src/link/pe.xl with its import
      tables written directly; it reads static and import libraries and writes a DLL's own
      (`lld-link` only for `--crt` and `--link-arg`). Open: the remaining fallbacks to the
-     system tools (`@library` imports on ELF, `--crt`, `--link-arg`).
+     system tools (`--crt`, the other `--link-arg` options, i386 shared-library imports).
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,

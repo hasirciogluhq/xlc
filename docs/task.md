@@ -24,7 +24,8 @@ in xlc names them.
 The tracks of docs/plan.md; only the open parts:
 - U, units (docs/units.md): a smaller AST section.
 - L, linker (docs/linker.md): the system tools stay for `--crt`, for `--link-arg` options the
-  own linkers do not take, and for `@library` imports on Linux.
+  own linkers do not take (all but `-L` and `-Wl,-rpath,`), and for an i386 shared library that
+  imports from a shared object.
 - MIR optimizations.
 
 ## Codegen
