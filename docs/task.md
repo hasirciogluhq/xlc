@@ -588,8 +588,9 @@ Any time, in commits of their own.
 From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
 checks" now hold. Check each in the source before starting.
 
-- Across modules: a role registered twice (E0502), W0401, the overload list of an imported
-  name.
+- Across modules: a role registered twice (E0502). W0401 is done (src/session/compilation.xl
+  bind); an imported name brings only the exported overloads (src/lower/state.xl
+  importedEntry).
 - Overloads: a byte-array parameter and a string literal.
 
 ## Codegen
