@@ -9,7 +9,7 @@ Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-
 "Done"):
 - test/unit/run.sh: 106 diag programs ok, 29 of 29 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
-- e2e: 268 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
+- e2e: 282 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
   only, were built for x86-64, i686 and arm64 and the first two run under CrossOver.
 - Self-host: xlc built by `xl build` (stage 1) builds xlc (stage 2), which builds it again
@@ -73,13 +73,6 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   `chain_helper.xl` does not), so a string offset of one module is probably read in another
   module's pool (src/sema/layout_calc.xl layoutOf). diag/base_init_chain_cross.xl names its
   helper to stay clear of it.
-- ELF and Mach-O: when a link has more than one xlc object, only the `@init` and `@fini`
-  hooks of the object whose `_xl_initAll` the linker keeps run; a macOS program with two
-  library objects exits 100 where 111 is expected. Windows walks a per-link hook table since
-  2026-12-04; ELF needs `.init_array` and Mach-O `__mod_init_func`, or a table of their own
-  (src/codegen/codegen.md).
-- A `--emit=shared` DLL exports only the `export(c)` functions of the compiled source, not
-  those of a prebuilt object added to the link.
 - `--incremental` writes one object with the whole program: the HIR builder never sets
   `XlcHirFunction.module` or `XlcHirGlobal.module` (src/lower/builder.xl materialize), so
   hasCode() is false for every module but the root. Its cache key (the config key with
@@ -149,6 +142,18 @@ Any time, in commits of their own.
 
 ## Done
 
+- ELF and Mach-O ran only the `@init` and `@fini` hooks of the object whose `_xl_initAll`
+  the linker kept (a macOS program with two library objects exited 245 instead of 0). Every
+  object now adds a pointer to its (init, fini) pair to a hook table: ELF `xl_hooks` with the
+  linker's hidden `__start_` and `__stop_` bounds, Mach-O `__DATA,__xl_hooks` (no dead strip)
+  with `section$start$` and `section$end$`. `_xl_initAll` and `_xl_finiAll` walk the image's
+  own table, and a program runs its own hooks after those of the objects it links (fini in
+  reverse), as on Windows, on every CPU (arm32 got a walker). Windows: a DLL exports the
+  `export(c)` functions of prebuilt objects added to the link; each library object names
+  them in `.drectve` `/EXPORT` directives, the driver's `/export` list is gone, and a
+  program link adds `/noimplib`. test/e2e two_libs runs on macOS (native and Rosetta) and in
+  the Linux containers (program and shared library), and its host calls a function of the
+  added object.
 - A lent `case` binding names the payload inside the place instead of a bitwise copy
   (decided on 2026-12-04): a hidden `$view` pointer, read through like a closure capture,
   and the switch subject is the place's address (sum.xl lowerSumSwitch). A method with a
