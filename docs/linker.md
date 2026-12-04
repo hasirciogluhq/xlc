@@ -84,8 +84,9 @@ switch back to `ld.lld`.
 ## Mach-O executables and dylibs
 
 `--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link.xl
-`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt` and for a program or dylib
-with `@library` imports or `--link-arg` options, as on Linux.
+`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt`, for `--link-arg` options,
+and for a program or dylib with `@library` imports of a library that is not part of libSystem
+(`System`, `c`, `m`, `pthread` and `dl` are).
 
 - Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
   ELF linker reads them. Debug sections, `__eh_frame` and `__compact_unwind` are dropped (xlang
