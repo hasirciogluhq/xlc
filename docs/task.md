@@ -7,7 +7,7 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
 "Done"):
-- test/unit/run.sh: 107 diag programs ok, 29 of 29 test files pass, with the xlc built
+- test/unit/run.sh: 107 diag programs ok, 31 of 31 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 286 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
@@ -71,11 +71,7 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
 - A diagnostic in a generic function is reported once per instance (W0601, W0770).
-- An exported `const` or `global` read through a namespace import (`m.K`, `m.G`) is E0706
-  "`m` has no lowered form here": namespaceValue (src/lower/call.xl) rewrites only functions.
-- Messages: an integer literal at or above 2^63 is sign-extended in src/sema/const_eval.xl
-  (`arr[18446744073709551615]` says "index -1"); E0723 names a class of another module with
-  its module key (`m_init::C`).
+- Messages: E0723 names a class of another module with its module key (`m_init::C`).
 
 ## Missing checks
 
@@ -124,6 +120,12 @@ Any time, in commits of their own.
 
 ## Done
 
+- An exported `const` or `global` read through a namespace import (`m.K`, `m.G`) is a value:
+  namespaceValue (src/lower/call.xl) rewrote only functions, so it was E0706 "`m` has no
+  lowered form here" (test/unit/namespace_values.test.xl).
+- An integer literal at or above 2^63 is positive in the constant evaluator: evalConst
+  (src/sema/const_eval.xl) sign-extended it, so `[u8; 0xFFFFFFFFFFFFFFFF >> 62]` was E0707
+  and `arr[18446744073709551615]` said "index -1" (test/unit/wide_literals.test.xl).
 - The reference (xlang-docs, commit 2a34f8c of its main branch) says what the compiler does:
   lent `case` bindings (views of the place, E0716 on direct writes), the `init` of the
   nearest base and E0722 at a class without one, E0723 through a base's `init` and on
