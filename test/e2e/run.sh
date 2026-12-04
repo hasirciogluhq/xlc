@@ -187,6 +187,20 @@ elif ! grep -qF "error[E0709]" "$work/lower_error.out"; then bad "lower_error" "
 elif [ -e "$work/lower_error$exe" ]; then bad "lower_error" "an executable was written"
 else ok "lower_error"; fi
 
+# --- 2f. compile-time evaluation on a 1 MB stack --------------------------------------------------------
+# The interpreter recursed on the host stack, so `deep()` in ct_failed.xl crashed the compiler on
+# Windows (a 1 MB main stack) before its 512-call limit. With a 1 MB stack the check exits 1 with
+# every E0783. Skipped where `ulimit -s` cannot be set; Windows has the 1 MB stack by default.
+if (ulimit -s 1024) 2>/dev/null; then
+  (ulimit -s 1024; "$xlc" --check "$here/../unit/diag/ct_failed.xl") >"$work/ct_stack.out" 2>&1; got=$?
+else
+  "$xlc" --check "$here/../unit/diag/ct_failed.xl" >"$work/ct_stack.out" 2>&1; got=$?
+fi
+n=$(grep -c "^error\[E0783\]" "$work/ct_stack.out")
+if [ "$got" != 1 ]; then bad "ct_stack" "exit $got, want 1"; tail -5 "$work/ct_stack.out"
+elif [ "$n" != 7 ]; then bad "ct_stack" "$n E0783 diagnostics, want 7"
+else ok "ct_stack"; fi
+
 # --- 2h. units: `--emit=unit` of a module root, and a program built with `--unit` -----------------------
 # unit_main.xl reads test/e2e/unitlib from its unit and links the unit's objects (the library's hook, a
 # generic instance made by the program, a method and an interface call; exit 0). A unit built with other
