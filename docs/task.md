@@ -23,8 +23,8 @@ in xlc names them.
 
 The tracks of docs/plan.md; only the open parts:
 - U, units (docs/units.md): a smaller AST section.
-- L, linker (docs/linker.md): the system tools stay for `--crt`, `--link-arg`, and `@library`
-  imports on Linux and on macOS beyond libSystem.
+- L, linker (docs/linker.md): the system tools stay for `--crt`, for `--link-arg` options the
+  own linkers do not take, and for `@library` imports on Linux.
 - MIR optimizations.
 
 ## Codegen

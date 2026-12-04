@@ -338,6 +338,17 @@ if [ "$os" = macos ]; then
     "$work/mac_system"; got=$?
     if [ "$got" = 0 ]; then ok "mac_system"; else bad "mac_system" "exit $got, want 0"; fi
   fi
+  # `@library("z")`: xlc's own linker loads libz next to libSystem (mac_dylib.xl), for both CPUs (x86-64
+  # under Rosetta on an arm64 Mac).
+  for t in native x86_64-apple-darwin; do
+    targ=; [ "$t" != native ] && targ="--target $t"
+    # shellcheck disable=SC2086 # targ is empty or two words
+    if ! "$xlc" "$here/mac_dylib.xl" $targ -o "$work/mac_dylib-$t" 2>"$work/l.err"; then
+      bad "mac_dylib/$t" "build"; cat "$work/l.err"; continue
+    fi
+    "$work/mac_dylib-$t"; got=$?
+    if [ "$got" = 0 ]; then ok "mac_dylib/$t"; else bad "mac_dylib/$t" "exit $got, want 0"; fi
+  done
 fi
 
 # --- 2b. the C convention -------------------------------------------------------------------------------

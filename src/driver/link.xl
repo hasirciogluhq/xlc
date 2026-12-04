@@ -6,11 +6,13 @@
 //
 // macOS (Mach-O). A program needs dyld and libSystem (macOS has no stable syscall ABI for static
 // programs and the kernel refuses a static arm64 executable); dyld calls `main` through LC_MAIN.
-//   exe     xlc's own Mach-O linker (src/link/macho.xl, entry `_main`, imports from libSystem);
-//           with `@library` imports or `--link-arg` options the system C compiler driver:
-//           `cc -arch arm64 -o out objects... -lLIB...` (no `-lSystem`: `cc` links it already)
+//   exe     xlc's own Mach-O linker (src/link/macho.xl, entry `_main`, imports from libSystem
+//           and from the dylib of each `@library` library, found in the `-L` directories and
+//           where `cc` looks); with `--link-arg` options other than `-L` and `-Wl,-rpath,` the
+//           system C compiler driver: `cc -arch arm64 -o out objects... -lLIB...` (no
+//           `-lSystem`: `cc` links it already)
 //   shared  xlc's own Mach-O linker too (MH_DYLIB, `_xl_dylibInit` in `__mod_init_func`); with
-//           `@library` imports or `--link-arg` `cc` with `-dynamiclib -Wl,-init,__xl_dylibInit`
+//           other `--link-arg` options `cc` with `-dynamiclib -Wl,-init,__xl_dylibInit`
 //           (the `@init` hooks run at load, the `@fini` hooks at unload or exit)
 //   --crt   `clang++` for programs that still carry C++ code (the xlc binary itself); host only
 //
@@ -52,7 +54,7 @@ from "../cli/path" import fileNameOf
 from "../link/archive" import ArMember, writeArchive, AR_GNU, AR_BSD, AR_COFF
 from "../link/symbols" import definedSymbols
 from "../link/elf" import ElfLinker
-from "../link/macho" import MachoLinker
+from "../link/macho" import MachoLinker, dylibIdentity
 from "../link/pe" import PeLinker
 
 /// One `@library("lib") declare fn sym` import of the program.
@@ -303,12 +305,62 @@ fn linkWindows(r: *LinkRequest) -> bool {
     return ok
 }
 
+/// The `--link-arg` options xlc's own ELF and Mach-O linkers take: `-LDIR` (a directory searched
+/// for the `@library` libraries) and `-Wl,-rpath,DIR` (a run path of the output). False when an
+/// option is another one: the system linker gets them all then.
+fn ownArgs(r: *LinkRequest, dirs: *Vec<String>, rpaths: *Vec<String>) -> bool {
+    for a in r.extraArgs {
+        local s = a.asStr()
+        if s.len > 2 && s[0..2] == "-L" {
+            dirs.push(String(s[2..s.len]))
+        } else if s.len > 11 && s[0..11] == "-Wl,-rpath," {
+            rpaths.push(String(s[11..s.len]))
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+/// The first file `lib<name><ext>` in `dirs`, an ext of `exts` in order per directory; "" when
+/// none is.
+fn findLibrary<A>(name: str, dirs: *Vec<String>, exts: A) -> String {
+    for d in dirs {
+        for e in exts {
+            local p = format("{}/lib{}{}", d.asStr(), name, *e)
+            if exists(&p) && !isDir(&p) { return p }
+        }
+    }
+    return String()
+}
+
+/// The directories searched for an `@library` library of a macOS output after the `-L` ones:
+/// LIBRARY_PATH, the SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK), and
+/// /usr/local/lib, as `cc` searches them.
+fn macosLibraryDirs(dirs: *Vec<String>) {
+    local lp = String("LIBRARY_PATH")
+    local list = envGet(&lp).unwrapOr(String())
+    if list.length() > 0 {
+        for d in list.split(":") { if d.length() > 0 { dirs.push(d.clone()) } }
+    }
+    local root = String("SDKROOT")
+    local sdk = envGet(&root).unwrapOr(String())
+    if sdk.length() == 0 {
+        local clt = String("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+        local xcode = String("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")
+        sdk = isDir(&clt) ? clt : isDir(&xcode) ? xcode : String()
+    }
+    if sdk.length() > 0 { dirs.push(format("{}/usr/lib", sdk.asStr())) }
+    dirs.push(String("/usr/local/lib"))
+}
+
 fn linkMacos(r: *LinkRequest) -> bool {
-    // A program or a dylib links with xlc's own linker. `cc` stays for `--crt`, `@library` imports
-    // of other libraries than libSystem (searched by the system linker) and `--link-arg` options,
-    // written for `ld64`.
-    if !r.crt && onlyLibSystem(r) && r.extraArgs.length() == 0 {
-        return linkMachoOwn(r)
+    // A program or a dylib links with xlc's own linker. `cc` stays for `--crt` and for
+    // `--link-arg` options other than `-L` and `-Wl,-rpath,` (written for `ld64`).
+    local dirs = Vec<String>()
+    local rpaths = Vec<String>()
+    if !r.crt && ownArgs(r, &dirs, &rpaths) {
+        return linkMachoOwn(r, &dirs, &rpaths)
     }
     local args = Vec<String>()
     local tool = findTool([r.crt && !r.shared ? "clang++" : "cc", "clang"], "C compiler driver (`cc`)",
@@ -330,21 +382,27 @@ fn linkMacos(r: *LinkRequest) -> bool {
     return runTool(&tool, &args)
 }
 
-/// True when every `@library` import of `r` names a part of libSystem: `System` itself, and `c`,
-/// `m`, `pthread` and `dl`, whose stubs in the SDK re-export it. The own Mach-O linker imports
-/// every undefined name from libSystem.
-fn onlyLibSystem(r: *LinkRequest) -> bool {
-    for imp in r.imports {
-        local l = imp.library.asStr()
-        if l != "System" && l != "c" && l != "m" && l != "pthread" && l != "dl" { return false }
+/// True when the `@library` library `l` is a part of libSystem: `System` itself, and `c`, `m`,
+/// `pthread` and `dl`, whose stubs in the SDK re-export it. The own Mach-O linker imports every
+/// undefined name it is not told otherwise about from libSystem.
+fn isLibSystem(l: str) -> bool {
+    return l == "System" || l == "c" || l == "m" || l == "pthread" || l == "dl"
+}
+
+/// `dirs` as a list for a message.
+fn joinDirs(dirs: *Vec<String>) -> String {
+    local out = String()
+    for d in dirs {
+        if out.length() > 0 { out.append(", ") }
+        out.append(d.asStr())
     }
-    return true
+    return out.length() > 0 ? out : String("no directory")
 }
 
 /// Links the program or dylib `r` with xlc's own Mach-O linker (src/link/macho.xl). A dylib's
 /// install name is the output path as given (what `ld64` does), and dyld runs its
 /// `_xl_dylibInit` (arm64/isel/data.xl) when it loads it.
-fn linkMachoOwn(r: *LinkRequest) -> bool {
+fn linkMachoOwn(r: *LinkRequest, dirs: *Vec<String>, rpaths: *Vec<String>) -> bool {
     local l = MachoLinker()
     l.dylib = r.shared
     l.installName = r.output.clone()
@@ -352,6 +410,48 @@ fn linkMachoOwn(r: *LinkRequest) -> bool {
     for o in r.objects {
         if !exists(o) { return fail(format("cannot read '{}'", o.asStr())) }
         if !l.addFile(o.asStr(), fsReadAllString(o.cstr())) { return fail(l.error.clone()) }
+    }
+    for p in rpaths { l.addRpath(p.asStr()) }
+    // An `@library` library other than libSystem: its stub (`.tbd`) or dylib is loaded and the
+    // imports it names bind to it; a static library (`.a`) is linked in. Searched as `cc` does:
+    // per directory a dylib before an archive.
+    macosLibraryDirs(dirs)
+    local cpu: u32 = r.arch.asStr() == "x86_64" ? 0x01000007 : 0x0100000c
+    local done = Vec<String>()
+    local ords = Vec<u32>()
+    for imp in r.imports {
+        local lib = imp.library.asStr()
+        if isLibSystem(lib) { continue }
+        local ord: u32 = 0
+        local seen = false
+        for i in 0..done.length() {
+            if (*done.get(i)).asStr() == lib {
+                ord = *ords.get(i)
+                seen = true
+            }
+        }
+        if !seen {
+            local path = findLibrary(lib, dirs, [".tbd", ".dylib", ".a"])
+            if path.length() == 0 {
+                return fail(format("library `{}` not found: no lib{}.tbd, .dylib or .a in {}", lib, lib, joinDirs(dirs).asStr()))
+            }
+            local data = fsReadAllString(path.cstr())
+            if path.asStr().len > 2 && path.asStr()[path.length() - 2..path.length()] == ".a" {
+                if !l.addFile(path.asStr(), data) { return fail(l.error.clone()) }
+            } else {
+                local name = String()
+                local current: u32 = 0
+                local compat: u32 = 0
+                if !dylibIdentity(data.asStr(), cpu, &name, &current, &compat) {
+                    return fail(format("'{}' is not a dylib or a text stub for {}", path.asStr(), r.arch.asStr()))
+                }
+                ord = l.addDylib(name.asStr(), current, compat)
+                if ord > 250 { return fail(String("more than 249 dylibs to load")) }
+            }
+            done.push(String(lib))
+            ords.push(ord)
+        }
+        if ord > 0 { l.bind(format("_{}", imp.symbol.asStr()).asStr(), ord) }
     }
     local ident = fileNameOf(r.output.asStr())
     local bytes = l.link("_main", ident.asStr())

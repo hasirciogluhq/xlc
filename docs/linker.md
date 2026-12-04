@@ -100,9 +100,16 @@ options are written for it. There is no other switch back to `ld.lld`.
 ## Mach-O executables and dylibs
 
 `--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link.xl
-`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt`, for `--link-arg` options,
-and for a program or dylib with `@library` imports of a library that is not part of libSystem
-(`System`, `c`, `m`, `pthread` and `dl` are).
+`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt` and for `--link-arg` options
+other than `-LDIR` and `-Wl,-rpath,DIR`, which the own linker takes.
+
+- Libraries: an `@library` library that is not part of libSystem (`System`, `c`, `m`, `pthread`
+  and `dl` are) is searched as `cc` searches it: in the `-L` directories, then LIBRARY_PATH, the
+  SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK) and /usr/local/lib; per
+  directory `libNAME.tbd`, `libNAME.dylib`, then `libNAME.a`. A text stub or a dylib (also a
+  universal one) gives its install name and versions: the output loads it (LC_LOAD_DYLIB, ordinal
+  2 on) and the imports the library names bind to it. An archive is linked in. A library found
+  nowhere is an error. `-Wl,-rpath,DIR` adds an LC_RPATH.
 
 - Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
   ELF linker reads them. Debug sections, `__eh_frame` and `__compact_unwind` are dropped (xlang
@@ -110,9 +117,9 @@ and for a program or dylib with `@library` imports of a library that is not part
 - Resolution: one definition per external name; a strong one wins over `N_WEAK_DEF` ones, two
   strong ones are an error, a common symbol goes to `__DATA,__common`. The linker defines
   `__mh_execute_header` and `___dso_handle` (the image's header) and `section$start$SEG$SECT`
-  and `section$end$SEG$SECT` (the hook table's bounds). Every other undefined name is imported
-  from /usr/lib/libSystem.B.dylib, the only dylib the output loads; a name libSystem does not
-  export is found by dyld when the program starts, not by the linker.
+  and `section$end$SEG$SECT` (the hook table's bounds). An undefined name an `@library` import
+  binds comes from that library's dylib; every other one from /usr/lib/libSystem.B.dylib. A name
+  the dylib does not export is found missing by dyld when the program starts, not by the linker.
 - Layout: a position-independent executable (MH_PIE) at 0x100000000: `__PAGEZERO` (4 GiB, no
   access), `__TEXT` (the header and load commands, `__text`, `__stubs`, the other read-only
   sections), `__DATA` (`__got`, the writable sections, the zero-filled ones last) and
