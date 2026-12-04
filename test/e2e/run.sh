@@ -397,7 +397,8 @@ else
   done
   # Two library objects of xlc, neither with an `@entry`, in a program and in a DLL: both define
   # the weak `_xl_initAll`, `_xl_finiAll` and `_DllMainCRTStartup`, and the `@init` hooks of every
-  # object must run (two_libs.xl, two_libs_host.xl).
+  # object must run (two_libs.xl, two_libs_host.xl). The DLL exports the `export(c)` functions of
+  # the added object too (`/EXPORT` directives of its object), checked on every host.
   # The arm64 DLL is also checked on every host: its entry is the COMDAT thunk of the weak
   # `_DllMainCRTStartup` (coff/index.xl), one `b` that must reach the body, whose third
   # instruction compares the reason with 1. lld-link ORs a BRANCH26 distance into the field, and
@@ -424,6 +425,9 @@ else
            -o "$dir/two_libs.dll" 2>"$work/w.err" ||
        ! "$xlc" "$here/two_libs_host.xl" --target "$target" -o "$dir/host.exe" 2>"$work/w.err"; then
       bad "$target/two_libs" "build"; cat "$work/w.err"; continue
+    fi
+    if command -v llvm-readobj >/dev/null 2>&1 && ! llvm-readobj --coff-exports "$dir/two_libs.dll" | grep -q "Name: twoLibsB$"; then
+      bad "$target/two_libs" "the DLL does not export twoLibsB of the added object"; continue
     fi
     if [ "$target" = aarch64-pc-windows-msvc ] && command -v llvm-readobj >/dev/null 2>&1 &&
        command -v llvm-objdump >/dev/null 2>&1 && ! armDllEntryOk "$dir/two_libs.dll"; then
@@ -486,6 +490,27 @@ if [ "$os" = macos ]; then
       bad "dylib_hooks/$t" "the host or the dylib's @fini hook did not run"; echo "$out"
     else ok "dylib_hooks/$t"; fi
   done
+  # Two library objects of xlc, neither with an `@entry`, in a program and in a dylib (two_libs.xl,
+  # two_libs_host.xl): the `@init` hooks of every object must run, not only those of the object whose
+  # `_xl_initAll` ld64 kept, and the dylib exports the functions of the added object.
+  for t in $dh_targets; do
+    targ=; [ "$t" != native ] && targ="--target $t"
+    dir="$work/two-libs-$t"; mkdir -p "$dir"
+    # shellcheck disable=SC2086 # targ is empty or two words
+    if ! "$xlc" "$here/two_libs_a.xl" --emit=obj --allow W0301 $targ -o "$dir/a.o" 2>"$work/tl.err" ||
+       ! "$xlc" "$here/two_libs_b.xl" --emit=obj $targ -o "$dir/b.o" 2>"$work/tl.err" ||
+       ! "$xlc" "$here/two_libs.xl" "$dir/a.o" "$dir/b.o" --allow W0301 $targ -o "$dir/two_libs" 2>"$work/tl.err" ||
+       ! "$xlc" "$here/two_libs_a.xl" "$dir/b.o" --emit=shared --allow W0301 $targ -o "$dir/libtwo_libs.dylib" \
+           2>"$work/tl.err" ||
+       ! "$xlc" "$here/two_libs_host.xl" $targ --link-arg -L"$dir" --link-arg -Wl,-rpath,"$dir" -o "$dir/host" \
+           2>"$work/tl.err"; then
+      bad "two_libs/$t" "build"; cat "$work/tl.err"; continue
+    fi
+    "$dir/two_libs"; got=$?
+    "$dir/host"; got2=$?
+    if [ "$got" = 0 ] && [ "$got2" = 0 ]; then ok "two_libs/$t"
+    else bad "two_libs/$t" "exit $got (program), $got2 (dylib host), want 0 and 0"; fi
+  done
 fi
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 &&
    command -v clang >/dev/null 2>&1; then
@@ -519,6 +544,23 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
     fi
     docker run --rm --platform "$platform" -v "$so":/w "$image" /w/host; got=$?
     if [ "$got" = 7 ]; then ok "shared/$target"; else bad "shared/$target" "exit $got, want 7"; fi
+    # two_libs_host.xl loads libtwo_libs.so, made of two_libs_a.xl and the object of two_libs_b.xl: the
+    # loader must run the `@init` hooks of both objects (DT_INIT walks the library's own hook table), and
+    # the library exports the functions of the added object. The xlang host is linked dynamic and
+    # without a C library: its own `_start`, the platform's loader, non-PIE (the i686 code keeps no GOT
+    # pointer in ebx for a PIC PLT).
+    tl="$work/tl-$target"; mkdir -p "$tl"
+    emu=; case "$target" in armv7*) emu="-m armelf_linux_eabi" ;; i686*) emu="-m elf_i386" ;; x86_64*) emu="-m elf_x86_64" ;; esac
+    # shellcheck disable=SC2086 # emu is empty or two words
+    if ! "$xlc" "$here/two_libs_b.xl" --emit=obj --target "$target" -o "$tl/b.o" 2>"$work/s.err" ||
+       ! "$xlc" "$here/two_libs_a.xl" "$tl/b.o" --emit=shared --allow W0301 --target "$target" -o "$tl/libtwo_libs.so" \
+           2>"$work/s.err" ||
+       ! "$xlc" "$here/two_libs_host.xl" --emit=obj --target "$target" -o "$tl/host.o" 2>"$work/s.err" ||
+       ! ld.lld $emu -dynamic-linker "$loader" -rpath /w -o "$tl/host" "$tl/host.o" "$tl/libtwo_libs.so" 2>"$work/s.err"; then
+      bad "two_libs-shared/$target" "build"; cat "$work/s.err"; continue
+    fi
+    docker run --rm --platform "$platform" -v "$tl":/w "$image" /w/host; got=$?
+    if [ "$got" = 0 ]; then ok "two_libs-shared/$target"; else bad "two_libs-shared/$target" "exit $got, want 0"; fi
   done
 else
   echo "skip [e2e/shared/linux] needs docker, clang and ld.lld"
@@ -612,6 +654,17 @@ else
       elif [ -n "$want" ] && ! grep -qF "$want" <<<"$out"; then bad "$target/$name" "stdout lacks '$want'"; echo "$out"
       else ok "$target/$name"; fi
     done
+    # two_libs.xl linked with two library objects of xlc: the `@init` hooks of every object must run, not
+    # only those of the object whose `_xl_initAll` the linker kept.
+    if ! "$xlc" "$here/two_libs_a.xl" --emit=obj --allow W0301 --target "$target" -o "$work/tl-$target-a.o" \
+           2>"$work/l.err" ||
+       ! "$xlc" "$here/two_libs_b.xl" --emit=obj --target "$target" -o "$work/tl-$target-b.o" 2>"$work/l.err" ||
+       ! "$xlc" "$here/two_libs.xl" "$work/tl-$target-a.o" "$work/tl-$target-b.o" --allow W0301 --target "$target" \
+           -o "$work/linux-$target-two_libs" 2>"$work/l.err"; then
+      bad "$target/two_libs" "build"; cat "$work/l.err"; continue
+    fi
+    docker run --rm --platform "$platform" -v "$work":/w busybox "/w/linux-$target-two_libs"; got=$?
+    if [ "$got" = 0 ]; then ok "$target/two_libs"; else bad "$target/two_libs" "exit $got, want 0"; fi
   done
 fi
 

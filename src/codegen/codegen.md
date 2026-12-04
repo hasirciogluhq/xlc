@@ -219,10 +219,29 @@ codegen change.
 
 - Every whole-program object defines `_xl_initAll`, `_xl_finiAll` and the C `main(argc, argv)`
   stub that runs init, the `@entry` function (symbol `xl$entry`), fini, and returns the result.
-- Windows: the two hooks walk the hook table of the link ("Windows arm64", Hook table), so the
-  hooks of every xlc object of a link run. On ELF and Mach-O each hook calls the hooks of its own
-  object, and a link keeps one copy (the strong one of the program, else the first weak one), so
-  the hooks of the other objects do not run.
+- One link may hold several xlc objects, and it keeps one copy of `_xl_initAll` and
+  `_xl_finiAll` (the strong one of the program, else one weak one), so the two do not call the
+  hooks of their own object: they walk the hook table of the image (data.xl `emitHookTable`,
+  `emitWalker`), so the hooks of every xlc object in it run. Each object has the file-local
+  `xl$initHooks` and `xl$finiHooks`, a pair of their addresses, and one table word (obj
+  SEC_HOOKS) that points at the pair. `_xl_initAll` calls the init function of each non-zero
+  entry forward, `_xl_finiAll` the fini function backward. Order: the hooks of the objects a
+  program links run before its own, as a module's run after its imports, and their fini hooks
+  after; the objects without an `@entry` run in link order. test/e2e/two_libs.xl.
+- The table on Windows: grouped `.rdata$` sections ("Windows arm64", Hook table).
+- The table on ELF: the section `xl_hooks` (alloc, write), one pointer per object in link order.
+  Its name is a C identifier, so the linker defines `__start_xl_hooks` and `__stop_xl_hooks`
+  around it in each image (an executable or a shared object); the walkers reference them as
+  hidden undefined symbols (STV_HIDDEN), so each image walks its own table. xlc programs have
+  their own `_start` and no C library start-up, so nothing walks `.init_array`; the table is
+  walked by xlc's own code.
+- The table on Mach-O: the section `__DATA,__xl_hooks`, S_ATTR_NO_DEAD_STRIP (`--crt` links with
+  `-dead_strip`, and nothing names the entries). ld64 defines its bounds per image as
+  `section$start$__DATA$__xl_hooks` and `section$end$__DATA$__xl_hooks`, written without the `_`
+  prefix (macho writer).
+- ELF and Mach-O keep link order, so the program's own word is 0, and its strong walkers call its
+  own hooks after the table (`_xl_initAll`) or before it (`_xl_finiAll`). The weak walkers of a
+  library object walk the table only.
 - macOS: `ld` (through `cc`) adds crt and libSystem; dyld calls `main` through LC_MAIN. The
   kernel refuses static arm64 executables, so there is no `_start` on macOS.
 - Linux and the generic OS: the object also defines a **weak** `_start`: the kernel enters with
@@ -235,12 +254,22 @@ codegen change.
   Mach-O through `-init __xl_dylibInit` (data.xl: it runs `_xl_initAll`, then registers
   `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry and
   ld64 no fini option; dyld runs it at unload, `exit` at process end), Windows through
-  `_DllMainCRTStartup`. test/e2e/run.sh section 3d checks both hooks on the host OS.
-- On Mach-O the three boot symbols `_xl_initAll`, `_xl_finiAll` and `_xl_dylibInit` are private
-  externals (N_PEXT, obj `Sym.hidden`): the objects of one link share them, the image does not
-  export them. A dylib that exported its weak hooks had its call to `_xl_initAll` bound by dyld to
-  the strong one of an xlang host, so the host's hooks ran instead of its own (test/e2e
+  `_DllMainCRTStartup`. Each runs the hooks of every object in that library, and only those: its
+  walkers read its own table. test/e2e/run.sh section 3d checks both hooks on the host OS, and
+  two_libs_host.xl a library made of two objects.
+- The boot symbols `_xl_initAll`, `_xl_finiAll` and (Mach-O) `_xl_dylibInit` are hidden (obj
+  `Sym.hidden`; Mach-O N_PEXT, ELF STV_HIDDEN): the objects of one link share them, the image does
+  not export them. A dylib that exported its weak hooks had its call to `_xl_initAll` bound by dyld
+  to the strong one of an xlang host, so the host's hooks ran instead of its own (test/e2e
   dylib_hooks.xl).
+- Exports: an ELF shared object and a Mach-O dylib export every global definition of every object
+  in them. A DLL exports only what is named: each object of a library (a program without an
+  `@entry`) names its `export(c)` functions with ` /EXPORT:<symbol>` linker directives in a
+  `.drectve` section (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE; native/index.xl `markExports`,
+  coff writer), so a DLL exports those of the objects added to the link too. The symbol is spelled
+  as in the object (i386 `_name`): lld-link reads a directive's name undecorated in MSVC mode and
+  exports `_name` as `name`. A program object names none; a program linked with a library object
+  exports that library's functions and links with `/noimplib`.
 
 ## Linking
 
@@ -314,22 +343,19 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   only in an object without an `@entry` (a program is never a DLL), runs
   `_xl_initAll` on DLL_PROCESS_ATTACH (1), `_xl_finiAll` on DLL_PROCESS_DETACH (0) and returns
   TRUE. https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain
-- Hook table (all Windows targets, data.xl `emitHookTable`): one link may hold several xlc
-  objects, and only one copy of the weak `_xl_initAll` and `_xl_finiAll` is kept, so they do not
-  call the hooks of their own object. Each object has the file-local `xl$initHooks` and
-  `xl$finiHooks`, a pair of their addresses, and one pointer to the pair in the grouped section
-  `.rdata$xlhkm` (`$xlhkp` for the object with the `@entry`), with a 0 word in `.rdata$xlhka`
-  and one in `.rdata$xlhkz`. The linker merges `.rdata$*` into `.rdata` sorted by the part after
-  `$`, the objects of one group in link order, so from its own `$xlhka` word to its own `$xlhkz`
-  word every object sees the entries of all. `_xl_initAll` calls the init function of each
-  non-zero entry forward, `_xl_finiAll` the fini function backward: the hooks of the objects a
-  program links run before its own, and their fini hooks after. test/e2e/two_libs.xl.
+- Hook table (all Windows targets; "Entry and boot" has the common part): each object's pointer
+  to its pair is in the grouped section `.rdata$xlhkm` (`$xlhkp` for the object with the
+  `@entry`), with a 0 word in `.rdata$xlhka` and one in `.rdata$xlhkz`. The linker merges
+  `.rdata$*` into `.rdata` sorted by the part after `$`, the objects of one group in link order,
+  so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
+  and the program's entry comes after those of the objects it links.
 - Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
   /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
   content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus
   every `@library`) generated from a `.def` file by `llvm-dlltool -m arm64`, so no Windows SDK is
-  needed and any host links. `-shared`: `/dll /entry:_DllMainCRTStartup /export:<sym>` for each
-  `export(c)` function (lld-link also writes the DLL's import library). Static: `llvm-lib /out:`.
+  needed and any host links. `-shared`: `/dll /entry:_DllMainCRTStartup`; the exports are the
+  `/EXPORT` directives of the objects ("Entry and boot", Exports), and lld-link also writes the
+  DLL's import library. A program adds `/noimplib`. Static: `llvm-lib /out:`.
 - Unwind data (winunwind.xl): every generated function gets an `.xdata` record (header, one
   epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (function, record). Spec:
@@ -410,7 +436,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   e_flags); Mach-O CPU_TYPE_X86_64 with subtype 3; COFF machine 0x8664 and 0x14c. Writers:
   elf/, macho/ (writeMacho(o, x64)), coff/ (writeCoff(o, machine)).
 - **Entry and boot (Linux, generic OS):** the object defines `_start` (weak, the kernel's entry),
-  `main` (C convention), `_xl_initAll`, `_xl_finiAll`, `xl$entry`. i686 `_start` reads argc and
+  `main` (C convention), `_xl_initAll`, `_xl_finiAll` (the hook table walkers, "Entry and
+  boot"), `xl$entry`. i686 `_start` reads argc and
   argv from the stack and exits with `exit_group` (int 0x80 exit_group is 252).
 - **Entry and boot (Windows):** x86-64 defines `mainCRTStartup` and `_DllMainCRTStartup`, as
   arm64 does. The i686 selector names them `mainCRTStartup` and `DllMainCRTStartup`, and the COFF
