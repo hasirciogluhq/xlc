@@ -4,7 +4,7 @@ The goal of xlc and the features still to add. The open work, in order, is in do
 
 ## Goal
 
-Reached on 2026-12-02 (docs/task.md, "State"):
+Reached on 2026-12-02:
 - First gate: the self-built xlc compiles `hello.xl` with `--import std` and runs it.
 - Second gate: the self-built xlc builds the `xl` tool (xlang repo, `src/main.xl`, std v1.6.2).
 - Self-host: xlc built by xlc builds itself to the same bytes (test/selfhost/run.sh).
