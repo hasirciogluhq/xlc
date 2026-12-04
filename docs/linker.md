@@ -116,8 +116,8 @@ and for a program or dylib with `@library` imports of a library that is not part
   refused.
 - Load commands: the four segments, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE (only
   `__mh_execute_header`), LC_SYMTAB and LC_DYSYMTAB (the named local symbols, the defined
-  externals, the imports with library ordinal 1), LC_LOAD_DYLINKER, LC_UUID (from the SHA-256 of
-  the file), LC_BUILD_VERSION (macOS 12.0), LC_MAIN (`_main`), LC_LOAD_DYLIB (libSystem) and
+  externals, the imports with library ordinal 1), LC_LOAD_DYLINKER, LC_UUID (from FNV-1a hashes
+  of the file), LC_BUILD_VERSION (macOS 12.0), LC_MAIN (`_main`), LC_LOAD_DYLIB (libSystem) and
   LC_CODE_SIGNATURE.
 - Signature: ad-hoc and linker-signed, as ld64 writes it: a SuperBlob with one CodeDirectory
   (version 0x20400, SHA-256 hashes of each 4 KiB page up to the signature, the identifier is
