@@ -282,6 +282,17 @@ if [ "$os" = macos ] && [ "$(uname -m)" = arm64 ]; then
     arch -x86_64 "$bin" >/dev/null 2>&1; got=$?
     if [ "$got" = "$code" ]; then ok "x86_64-macos/$name (Rosetta)"; else bad "x86_64-macos/$name" "exit $got, want $code"; fi
   done
+  # c_abi with a clang peer: clang's x86-64 object has pc-relative relocations against sections
+  # (SIGNED, SIGNED_4 to local data), which xlc's Mach-O linker reads.
+  if ! cc -arch x86_64 -O2 -fPIC -fno-stack-protector -c "$here/c_abi.c" -o "$work/x86-c_abi_peer.o" 2>"$work/m.err"; then
+    bad "x86_64-macos/c_abi" "C peer"; cat "$work/m.err"
+  elif ! "$xlc" "$here/c_abi.xl" "$work/x86-c_abi_peer.o" --allow W0301 --target x86_64-apple-darwin \
+       -o "$work/x86-c_abi" 2>"$work/m.err"; then
+    bad "x86_64-macos/c_abi" "build"; cat "$work/m.err"
+  else
+    arch -x86_64 "$work/x86-c_abi"; got=$?
+    if [ "$got" = 0 ]; then ok "x86_64-macos/c_abi (Rosetta)"; else bad "x86_64-macos/c_abi" "call $got came back wrong"; fi
+  fi
 fi
 
 # --- 2l. macOS libSystem --------------------------------------------------------------------------------

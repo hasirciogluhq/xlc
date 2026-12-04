@@ -128,8 +128,9 @@ and for a program or dylib with `@library` imports of a library that is not part
 - Relocations: arm64 UNSIGNED, SUBTRACTOR, BRANCH26, PAGE21, PAGEOFF12 (scaled by the load or
   store size the instruction encodes), GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, ADDEND; x86-64
   UNSIGNED, SIGNED (and SIGNED_1/2/4), BRANCH, GOT_LOAD, GOT, SUBTRACTOR. A section-relative
-  (non-extern) entry is read for UNSIGNED and SUBTRACTOR pairs only; scattered entries are
-  refused.
+  (non-extern) entry is read for UNSIGNED, SUBTRACTOR pairs and the x86-64 pc-relative types
+  (SIGNED, SIGNED_1/2/4, BRANCH: the field is the target's distance in the object from the end
+  of the instruction, as clang writes for local data); scattered entries are refused.
 - Load commands: the four segments, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE (only
   `__mh_execute_header`), LC_SYMTAB and LC_DYSYMTAB (the named local symbols, the defined
   externals, the imports with library ordinal 1), LC_LOAD_DYLINKER, LC_UUID (from FNV-1a hashes
@@ -220,7 +221,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - test/unit/link_macho.test.xl: an arm64 executable linked from an object of the compiler's own
   writer: the header and LC_MAIN, a call through a stub, an `adrp`/`add` pair, a rebase, a bind
   and the import's name in the chained fixups, the signature's place; the export trie of several
-  names that share prefixes; a dylib (its id, its exports); a duplicate definition.
+  names that share prefixes; a dylib (its id, its exports); a duplicate definition; an x86-64
+  object whose SIGNED, SIGNED_4 and BRANCH entries name a section. test/e2e/run.sh links
+  c_abi.xl with a clang x86-64 peer and runs it under Rosetta on an arm64 Mac.
 - test/unit/link_pe.test.xl: an x86-64 executable linked from an object of the compiler's own
   writer: the headers, a call through a thunk and the import address table, the import
   directory, a DIR64 base relocation; an arm64 object with more than 65535 relocations in one
