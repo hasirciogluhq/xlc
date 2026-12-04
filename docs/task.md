@@ -78,9 +78,6 @@ nothing in xlc names them. Forms a raised code still misses:
   std v1.6.2 collections/btreemap.xl:15 keeps `Entry<K, V>` in a Vec, and BTreeMap<String, V>
   must keep compiling. Such fields are dropped. A field whose written type needs drop is
   reported in every instance.
-- E0779: plain and inherent-impl methods of a generic instance are lowered only when called,
-  so a by-value operand there is seen only in the forms lowered per instance (generic
-  interface impls, virtual methods of generic classes).
 
 E0727 is complete: a hook that shares its name with an overload is refused only when a call
 or a value use picks the hook, as the reference says (an `@entry` function can be
@@ -254,6 +251,10 @@ Any time, in commits of their own.
   - E0779 is checked on each instance of a generic comparison operator: an operand written
     `o: T` that an argument makes a value is reported once per location (operators.xl
     checkComparisonInstance, run when an instance is lowered): diag/compare_instance.xl.
+    The methods of a class instance and the operators of an inherent `impl<T> P<T>` (generic
+    functions the parser makes, lowered only when called) are checked when the instance is
+    made (items.xl lowerInstanceItem, operators.xl checkComparisonMethods and
+    checkInherentComparisons): diag/compare_lazy_methods.xl.
   - E0781 also covers an operator of an inherent impl whose bare `self` takes a droppable
     `*p` (`*p + x`, `-*p`); it was E0720. A module-level operator stays E0720 (operators.xl
     selfOperandBehindPointer): diag/self_value_operator.xl.
@@ -384,7 +385,8 @@ Any time, in commits of their own.
   - E0756, a generic enum variant with no expected instance: variant_no_target,
     variant_bare_no_target.
   - E0779, a comparison operator with a by-value operand: compare_by_value,
-    compare_impl_self, compare_class, compare_generic (accepted: generic_compare.test.xl,
+    compare_impl_self, compare_class, compare_generic, compare_instance,
+    compare_lazy_methods (accepted: generic_compare.test.xl,
     expression_forms.test.xl).
   - E0781, a by-value droppable `self` through a pointer: self_value_pointer,
     self_value_deref.
