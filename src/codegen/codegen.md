@@ -150,6 +150,10 @@ codegen change.
   https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html
 - Sections in ELF: `.text` (AX), `.rodata.str1.1` (AMS, entsize 1), `.data.rel.ro` (WA, the
   vtables and tables with pointers), `.data` (WA).
+- String literals go to the merged string section (`__cstring`, `.rodata.str1.1`) unless they
+  hold a NUL: the linker cuts that section at every NUL and folds equal pieces into one, so
+  `"x\x00y"` could come back with other bytes after its first NUL. Those go to SEC_CONST
+  (obj `hasNul`, each selector's `literal`; test/unit/nul_literals.test.xl).
 - ELF32 (arm): ELFCLASS32, EM_ARM 40, REL (RELA is also allowed; REL keeps the addend in the
   instruction or data word), e_flags 0x05000000 (EABI v5) | 0x400 (EF_ARM_ABI_FLOAT_HARD).
   R_ARM_ABS32 2, CALL 28 (`bl`, encoded 0xebfffffe so the REL addend is -8), JUMP24 29,
