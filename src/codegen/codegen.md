@@ -387,8 +387,20 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
   registers of a frame suspended in a call with stack arguments are read from shifted slots (sp
   is lowered around that `bl`; the walk itself is right); the boot stubs have no records.
-- **Gaps:** `--crt` is rejected; imported data needs `__imp_` slots from the import library
-  (functions only are verified).
+- `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
+  the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
+  rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the
+  static MSVC CRT instead of `/nodefaultlib`: `/defaultlib:libcmt /defaultlib:libvcruntime
+  /defaultlib:libucrt /defaultlib:kernel32`, found through LIB or `--link-arg /libpath:`. The
+  CRT's `mainCRTStartup` (libcmt exe_main.obj) is the entry: it initializes the CRT, calls
+  `main` with the real argc/argv and passes the result to `exit`. A weak `mainCRTStartup` of
+  ours would not do: lld-link loads no archive member for a weak external, so ours would stay.
+  `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup` calls a `DllMain` the
+  objects lack). Verified on macOS with the xwin CRT and SDK libraries (test/e2e/run.sh 3c-x86,
+  XLC_WIN_CRT): x64 and arm64 images whose entry is libcmt's mainCRTStartup; a stdlib program
+  links too. i686 is not linked here (no x86 CRT libraries); nothing ran on Windows yet.
+- **Gaps:** imported data needs `__imp_` slots from the import library (functions only are
+  verified).
 - Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
@@ -477,7 +489,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   (`_ExitProcess` on i386): the kernel32 import library names kernel32 exports undecorated
   (llvm-dlltool -m i386 gives `_ExitProcess` and `__imp__ExitProcess`). `_xl_initAll` and
   `_xl_finiAll` walk the hook table as on arm64 ("Windows arm64", Hook table), with 4-byte words
-  on i686.
+  on i686. Under `--crt` both define the C `main` instead of `mainCRTStartup` ("Windows arm64",
+  `--crt`).
 - **Win64 boot (x86-64):** `mainCRTStartup` runs `_xl_initAll`; when the program has a
   `register(args)` role, it calls that role with the address of argc (`[rbp - 16]`), which writes
   argc there and returns argv; then it calls the entry with argc and argv, `_xl_finiAll`, and

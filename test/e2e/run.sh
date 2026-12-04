@@ -500,6 +500,36 @@ else
       ok "$target/two_libs (linked; run skipped: needs Windows)"
     fi
   done
+  # --crt: the static MSVC C runtime. Its libraries come from XLC_WIN_CRT, the root of an xwin splat
+  # (crt/lib/<arch>, sdk/lib/ucrt/<arch>, sdk/lib/um/<arch>), or for x64 from LIB (a Visual Studio
+  # developer prompt). The image's entry must be the CRT's mainCRTStartup (libcmt), which calls the
+  # object's C `main`; the object defines no mainCRTStartup of its own then. exit.xl exits 42 through
+  # the CRT's `exit` where it runs.
+  for row in "x86_64-pc-windows-msvc|x86_64" "aarch64-pc-windows-msvc|aarch64"; do
+    IFS='|' read -r target dir <<<"$row"
+    crtlib=
+    [ "$dir" = x86_64 ] && crtlib=${LIB:-}
+    [ -n "${XLC_WIN_CRT:-}" ] && crtlib="$XLC_WIN_CRT/crt/lib/$dir;$XLC_WIN_CRT/sdk/lib/ucrt/$dir;$XLC_WIN_CRT/sdk/lib/um/$dir"
+    if [ -z "$crtlib" ]; then echo "skip [e2e/$target/crt] no XLC_WIN_CRT or LIB"; continue; fi
+    bin="$work/crt-$target.exe"; map="$work/crt-$target.map"
+    if ! LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" -o "$bin" --link-arg "/map:$map" \
+         2>"$work/w.err"; then
+      bad "$target/crt" "build"; cat "$work/w.err"; continue
+    fi
+    start=$(awk '$2 == "mainCRTStartup" && $4 ~ /^libcmt:/ { print $1 }' "$map")
+    if [ -z "$start" ] || ! grep -q "entry point at *$start\$" "$map" ||
+       ! awk '$2 == "main" && $4 ~ /tmp\.o$/ { found = 1 } END { exit !found }' "$map"; then
+      bad "$target/crt" "the entry is not the CRT's mainCRTStartup, or the object's main is missing"; continue
+    fi
+    runs=no
+    case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
+    if [ "$runs" = yes ]; then
+      "$bin"; got=$?
+      if [ "$got" = 42 ]; then ok "$target/crt"; else bad "$target/crt" "exit $got, want 42"; fi
+    else
+      ok "$target/crt (linked; run skipped: needs Windows)"
+    fi
+  done
 fi
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------
