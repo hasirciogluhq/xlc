@@ -35,6 +35,8 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      reader parses the standard formats, not only what xlc writes.
    - Tests: e2e rows link and run per OS; the linker driver (src/driver/link.xl) is deleted
      at the end.
+   - Status 2026-12-04: step 1 is in xlc (docs/linker.md): `--emit=static` writes the GNU, BSD
+     and COFF archives itself. Open: the ELF, Mach-O and PE executables, shared libraries.
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,
@@ -72,8 +74,9 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      code of unchanged functions from the previous unit file handed to it (`--previous`).
    - Status 2026-12-04: phase 1 is in xlc (docs/units.md): `--emit=unit`, `--unit`, the
      container with the sources and one object per module; the importer skips MIR, analysis
-     and code generation of the unit's modules. Open: the interface and template sections
-     (no source, no lowering of the unit's bodies), MIR sections, fingerprints, `--previous`.
+     and code generation of the unit's modules. Phase 2: an instance object with its symbol
+     list; the importer lowers no body of the unit's functions. Open: the interface and
+     template sections (no source parse), MIR sections, fingerprints, `--previous`.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).

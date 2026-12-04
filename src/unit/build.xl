@@ -5,24 +5,31 @@
 // A unit of the module root NAME holds every module of NAME the compilation loaded (`--import
 // NAME` is implied): the source text of each, for the importer's front end, and one native
 // object per module with code, generated as the incremental build generates it (the module's own
-// functions and globals; generic instances and drop glue stay out, the importer makes them in its
-// root object, so no symbol is defined twice).
+// functions and globals), and one instance object: the generic instances and drop glue those
+// modules use, with their symbols listed in the section `instances`.
 //
-// The importer still parses, checks and lowers the modules of a unit (generic instances are made
-// from their bodies), but it builds no MIR for their functions, runs no flow analysis on them and
-// generates no code for them: their objects come from the unit. Those steps are most of the time
-// a program that imports the whole stdlib spends.
+// The importer still parses and checks the modules of a unit and lowers their declarations, but
+// not the bodies of their functions (only generic instances get bodies), and it builds no MIR,
+// runs no flow analysis and generates no code for them: their objects come from the unit. An
+// instance the importer makes that the unit's instance object defines stays out of the
+// importer's root object, so no symbol is defined twice. Those steps are most of the time a
+// program that imports the whole stdlib spends.
 from "std" import String, Vec, format
 from "std/io/fs" import fsReadAllString, fsWrite
 from "std/io/files" import removeFile
 from "../session/session" import Session
 from "../session/compilation" import normalize
-from "../hir/abi" import XlcHirModule, XlcHirStr, view
+from "../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirStr, view
 from "../codegen/native" import emitNativeObj
 from "../util/source" import spanNone
 from "../cli/incremental" import hasCode
 from "format" import Container, writeUnit, metaText
-from "set" import compilerId
+from "set" import compilerId, INSTANCES
+
+/// The symbol of function `f` in an object: its symbol, else its name (codegen `fnSymbol`).
+fn symbolOf(f: *XlcHirFunction) -> str {
+    return view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
+}
 
 /// The meta values every unit carries: the compiler, the target, the configuration, the root.
 export fn unitConfig(session: *Session) -> String {
@@ -105,6 +112,42 @@ export fn emitUnit(session: *Session, name: str, output: *String) -> bool {
         local bytes = fsReadAllString(scratch.cstr())
         c.add(format("obj:{}", m.key.asStr()).asStr(), bytes.asStr())
     }
+    // The generic instances and the drop glue the unit's code uses (the root module "", which a
+    // unit build has no source for) go in one more object, and their symbols in the section
+    // `instances`: a program that reads the unit then lowers none of the unit's bodies and leaves
+    // those symbols out of its own root object. What the instance object of a unit this build
+    // reads already defines stays out of this one.
+    if count > 0 {
+        local moved = Vec<usize>()
+        local saved = Vec<XlcHirStr>()
+        local list = String("")
+        local key = XlcHirStr { bytes: INSTANCES.ptr, len: INSTANCES.len as u32 }
+        for i in 0..module.functionCount as usize {
+            local f = &module.functions[i]
+            if f.module.len == 0 && f.hasBody != 0 && f.declared == 0 {
+                local sym = symbolOf(f)
+                if session.comp.units.instanceUnit(sym) >= 0 { continue }
+                moved.push(i)
+                saved.push(f.module)
+                f.module = key
+                list.append(sym)
+                list.push(b'\n')
+            }
+        }
+        local ok = emitNativeObj(module, mir, &session.config.target, true, INSTANCES, &scratch)
+        for k in 0..moved.length() { module.functions[*moved.get(k)].module = *saved.get(k) }
+        if !ok {
+            removeFile(&scratch)
+            if !session.hasErrors() {
+                session.diagnose("E0714", spanNone(), "code generation of the unit's instances failed without a diagnostic",
+                    "internal error: the back end returned no object")
+            }
+            return false
+        }
+        local bytes = fsReadAllString(scratch.cstr())
+        c.add(format("obj:{}", INSTANCES).asStr(), bytes.asStr())
+        c.add("instances", list.asStr())
+    }
     removeFile(&scratch)
     if count == 0 {
         session.diagnose("E0711", spanNone(), format("no module of `{}` was loaded", name).asStr(),
@@ -128,38 +171,49 @@ export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *
     local set = session.comp.units
     local mir = session.mirModule()
     local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
-    // The units' objects, one per module of a unit that has code.
-    for i in 0..session.comp.order.length() {
-        local m = *session.comp.order.get(i)
-        if m.unitRoot.length() == 0 || !hasCode(module, m.key.asStr()) { continue }
-        local data = set.objectOf(m.unitRoot.asStr(), m.key.asStr())
-        if data == nil {
-            session.diagnose("E0714", spanNone(),
-                format("the unit of `{}` has no object for module `{}`", m.unitRoot.asStr(), m.key.asStr()).asStr(),
-                "build the unit again")
-            return false
+    // The units' objects. A unit whose instance object is used: all of its objects (the
+    // instances name functions of modules the program may not load), else one per module of it
+    // the program loaded that has code.
+    local n = 0
+    for u in 0..set.count() {
+        local name = (*set.names.get(u)).asStr()
+        local c = *set.containers.get(u)
+        local whole = set.hasInstances(name)
+        for s in 0..c.sections.length() {
+            local sec = *c.sections.get(s)
+            local sname = sec.name.asStr()
+            if sname.len <= 4 || sname[0..4] != "obj:" { continue }
+            local key = sname[4..sname.len as usize]
+            if !whole && (key == INSTANCES || session.comp.unitRootOf(key).asStr() != name || !hasCode(module, key)) { continue }
+            local path = format("{}.u{}{}", output.asStr(), n, ext)
+            n++
+            if !writeBytes(&path, sec.data.asStr()) {
+                session.diagnose("E0714", spanNone(), format("cannot write `{}`", path.asStr()).asStr(),
+                    "check the directory and its permissions")
+                return false
+            }
+            temps.push(path.clone())
+            objects.push(path)
         }
-        local path = format("{}.u{}{}", output.asStr(), i, ext)
-        if !writeBytes(&path, data.asStr()) {
-            session.diagnose("E0714", spanNone(), format("cannot write `{}`", path.asStr()).asStr(),
-                "check the directory and its permissions")
-            return false
-        }
-        temps.push(path.clone())
-        objects.push(path)
     }
     // Everything else in one object, the root's: the functions and globals of every module no
     // unit holds are moved to the root module ("") for the call and moved back after it. Those
     // of the units' modules stay outside it and are referenced like any other module's (not
-    // `declare`d: that would give their calls the C convention).
+    // `declare`d: that would give their calls the C convention). So do the instances and drop
+    // glue a used instance object defines: they move to its key.
     local fns = Vec<usize>()
     local fnKeys = Vec<XlcHirStr>()
     local globs = Vec<usize>()
     local globKeys = Vec<XlcHirStr>()
     local none = XlcHirStr { bytes: nil, len: 0 }
+    local held = XlcHirStr { bytes: INSTANCES.ptr, len: INSTANCES.len as u32 }
     for i in 0..module.functionCount as usize {
         local f = &module.functions[i]
-        if f.module.len > 0 && session.comp.unitRootOf(view(f.module)).length() == 0 {
+        if f.module.len == 0 && set.instanceUnit(symbolOf(f)) >= 0 {
+            fns.push(i)
+            fnKeys.push(f.module)
+            f.module = held
+        } else if f.module.len > 0 && session.comp.unitRootOf(view(f.module)).length() == 0 {
             fns.push(i)
             fnKeys.push(f.module)
             f.module = none
