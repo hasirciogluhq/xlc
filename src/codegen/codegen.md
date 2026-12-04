@@ -308,7 +308,9 @@ codegen change.
 - macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
   `@library("System")` adds no `-lSystem`: `cc` links
   libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
-- Linux and the generic OS: `ld.lld -static -o out objs` (or GNU `ld` on a Linux host), shared
+- Linux and the generic OS: a static program is linked by xlc's own ELF linker (src/link/elf.xl,
+  docs/linker.md). With `@library` imports or `--link-arg` it is `ld.lld -static -o out objs` (or
+  GNU `ld` on a Linux host); shared
   with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`. Works from
   any host: no C library, no sysroot. `--crt`
   uses the host `cc` and needs a Linux host. -Bsymbolic binds the library's own symbols inside

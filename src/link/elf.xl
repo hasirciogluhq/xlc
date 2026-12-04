@@ -1,0 +1,1104 @@
+// The ELF static linker: links relocatable ELF objects and `ar` archives of them into a static
+// executable (ET_EXEC, no dynamic loader, no interpreter) for x86-64, i386, aarch64 and arm
+// (A32 and T32). It is what `--emit=exe` runs for Linux and the generic OS (driver/link.xl).
+//
+// Steps:
+// - read the objects; an archive member is read when it defines a symbol still undefined (the
+//   loop runs until nothing more is pulled in, so the order of archives does not matter);
+// - resolve: one definition per global name (a strong one wins over weak ones, two strong ones
+//   are an error, a common symbol takes the largest size); a COMDAT group is kept once per
+//   signature; an undefined weak symbol is 0;
+// - lay out: the allocated input sections, grouped into output sections by name prefix, in two
+//   PT_LOAD segments: read-only and code (headers, `.text`, `.rodata`, ...) then read-write
+//   (`.data`, `xl_hooks`, `.got`, `.bss`), each segment's file offset congruent to its address
+//   modulo the page size;
+// - make a GOT slot (the target's absolute address) for every target of a GOT relocation;
+// - define the linker symbols programs and C libraries use (`__start_<sec>`, `__stop_<sec>`,
+//   `_GLOBAL_OFFSET_TABLE_`, `__bss_start`, `_edata`, `_end`, `__ehdr_start`, the array and
+//   exception-index bounds);
+// - apply the relocations (reloc.xl) and write the file: header, program headers, contents,
+//   `.symtab` with the global definitions, section headers.
+// Not done: TLS sections (refused), dynamic linking, section garbage collection, string merging
+// (merged string sections are kept whole), Arm veneers (a branch out of range is an error).
+// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+from "std" import String, Vec, HashMap, format
+from "std/str" import fromParts
+from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
+from "archive" import ArEntry, readArchive, isArchive
+from "symbols" import definedSymbols
+from "reloc" import RelocSite, apply, usesGot, implicitAddend, EM_386, EM_ARM, EM_X86_64, EM_AARCH64
+
+const SHT_PROGBITS: u32 = 1
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
+const SHT_RELA: u32 = 4
+const SHT_NOBITS: u32 = 8
+const SHT_REL: u32 = 9
+const SHT_INIT_ARRAY: u32 = 14
+const SHT_FINI_ARRAY: u32 = 15
+const SHT_PREINIT_ARRAY: u32 = 16
+const SHT_GROUP: u32 = 17
+const SHT_ARM_EXIDX: u32 = 0x70000001
+const SHF_WRITE: u64 = 1
+const SHF_ALLOC: u64 = 2
+const SHF_EXECINSTR: u64 = 4
+const SHF_TLS: u64 = 0x400
+const SHN_UNDEF: u32 = 0
+const SHN_ABS: u32 = 0xfff1
+const SHN_COMMON: u32 = 0xfff2
+const STT_SECTION: u32 = 3
+const STT_FUNC: u32 = 2
+
+/// A target of the link: the machine and the class of its objects.
+class Arch {
+    machine: u32
+    wide: bool
+    flags: u32
+    page: u64
+    base: u64
+
+    fn init(self) {
+        self.machine = 0
+        self.wide = false
+        self.flags = 0
+        self.page = 0x1000
+        self.base = 0
+    }
+}
+
+/// A global symbol: its name and where it is defined.
+class Global {
+    name: String
+    def: i64          // flat symbol index of the definition, -1 when none
+    weakDef: bool
+    strongRef: bool   // some object references it without `weak`
+    common: u64       // the size of a common definition (0: none)
+    commonAlign: u64
+    commonAddr: u64
+    linker: bool      // defined by the linker (value in `value`)
+    value: u64
+
+    fn init(self, name: String) {
+        self.name = name
+        self.def = -1
+        self.weakDef = false
+        self.strongRef = false
+        self.common = 0
+        self.commonAlign = 1
+        self.commonAddr = 0
+        self.linker = false
+        self.value = 0
+    }
+}
+
+/// One output section.
+class OutSec {
+    name: String
+    stype: u32
+    flags: u64
+    align: u64
+    addr: u64
+    off: u64
+    size: u64
+
+    fn init(self, name: String, stype: u32, flags: u64) {
+        self.name = name
+        self.stype = stype
+        self.flags = flags
+        self.align = 1
+        self.addr = 0
+        self.off = 0
+        self.size = 0
+    }
+}
+
+/// The linker's state over all inputs.
+export class ElfLinker {
+    arch: Arch
+    // Files.
+    fileName: Vec<String>
+    fileData: Vec<String>
+    fileSecBase: Vec<usize>     // index into secMap of the file's section 0
+    fileSecCount: Vec<usize>
+    fileSymBase: Vec<usize>     // flat index of the file's symbol 0
+    fileSymCount: Vec<usize>
+    // Per file section: the input section id, or -1 (dropped).
+    secMap: Vec<i64>
+    // Input sections.
+    isFile: Vec<u32>
+    isIdx: Vec<u32>
+    isOut: Vec<u32>
+    isOff: Vec<u64>
+    isSize: Vec<u64>
+    isAlign: Vec<u64>
+    isAddr: Vec<u64>
+    // Flat symbols of all files.
+    symValue: Vec<u64>
+    symInfo: Vec<u32>
+    symShndx: Vec<u32>
+    symFile: Vec<u32>
+    symGlobal: Vec<i64>
+    // Globals.
+    globals: Vec<Global>
+    globalIds: HashMap<String, u32>
+    groups: HashMap<String, u32>
+    // Archives: members not read yet, and which member defines which name.
+    lazyFile: Vec<u32>          // the archive (index into lazyData)
+    lazyAt: Vec<usize>
+    lazySize: Vec<usize>
+    lazyName: Vec<String>
+    lazyDone: Vec<bool>
+    lazyData: Vec<String>
+    lazyByName: HashMap<String, u32>
+    // Output.
+    outs: Vec<OutSec>
+    gotKeys: HashMap<String, u32>
+    gotTargets: Vec<u64>
+    gotOut: i64
+    error: String
+
+    fn init(self) {
+        self.arch = Arch()
+        self.fileName = Vec<String>()
+        self.fileData = Vec<String>()
+        self.fileSecBase = Vec<usize>()
+        self.fileSecCount = Vec<usize>()
+        self.fileSymBase = Vec<usize>()
+        self.fileSymCount = Vec<usize>()
+        self.secMap = Vec<i64>()
+        self.isFile = Vec<u32>()
+        self.isIdx = Vec<u32>()
+        self.isOut = Vec<u32>()
+        self.isOff = Vec<u64>()
+        self.isSize = Vec<u64>()
+        self.isAlign = Vec<u64>()
+        self.isAddr = Vec<u64>()
+        self.symValue = Vec<u64>()
+        self.symInfo = Vec<u32>()
+        self.symShndx = Vec<u32>()
+        self.symFile = Vec<u32>()
+        self.symGlobal = Vec<i64>()
+        self.globals = Vec<Global>()
+        self.globalIds = HashMap<String, u32>()
+        self.groups = HashMap<String, u32>()
+        self.lazyFile = Vec<u32>()
+        self.lazyAt = Vec<usize>()
+        self.lazySize = Vec<usize>()
+        self.lazyName = Vec<String>()
+        self.lazyDone = Vec<bool>()
+        self.lazyData = Vec<String>()
+        self.lazyByName = HashMap<String, u32>()
+        self.outs = Vec<OutSec>()
+        self.gotKeys = HashMap<String, u32>()
+        self.gotTargets = Vec<u64>()
+        self.gotOut = -1
+        self.error = String()
+    }
+
+    fn fail(self, message: String) -> bool {
+        if self.error.length() == 0 { self.error = message }
+        return false
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Section header fields of file `f`.
+
+    fn shdrAt(self, f: usize, i: usize) -> usize {
+        local b = self.fileData.get(f).asStr()
+        local wide = self.arch.wide
+        local shoff: u64 = wide ? le64(b, 0x28) : le32(b, 0x20) as u64
+        local entsize: u32 = le16(b, wide ? 0x3a : 0x2e)
+        return (shoff + (i as u64) * (entsize as u64)) as usize
+    }
+
+    fn shName(self, f: usize, i: usize) -> u32 { return le32(self.fileData.get(f).asStr(), self.shdrAt(f, i)) }
+    fn shType(self, f: usize, i: usize) -> u32 { return le32(self.fileData.get(f).asStr(), self.shdrAt(f, i) + 4) }
+
+    fn shFlags(self, f: usize, i: usize) -> u64 {
+        local b = self.fileData.get(f).asStr()
+        local h = self.shdrAt(f, i)
+        return self.arch.wide ? le64(b, h + 8) : le32(b, h + 8) as u64
+    }
+
+    fn shOffset(self, f: usize, i: usize) -> u64 {
+        local b = self.fileData.get(f).asStr()
+        local h = self.shdrAt(f, i)
+        return self.arch.wide ? le64(b, h + 24) : le32(b, h + 16) as u64
+    }
+
+    fn shSize(self, f: usize, i: usize) -> u64 {
+        local b = self.fileData.get(f).asStr()
+        local h = self.shdrAt(f, i)
+        return self.arch.wide ? le64(b, h + 32) : le32(b, h + 20) as u64
+    }
+
+    fn shLink(self, f: usize, i: usize) -> u32 {
+        return le32(self.fileData.get(f).asStr(), self.shdrAt(f, i) + (self.arch.wide ? 40 : 24))
+    }
+
+    fn shInfo(self, f: usize, i: usize) -> u32 {
+        return le32(self.fileData.get(f).asStr(), self.shdrAt(f, i) + (self.arch.wide ? 44 : 28))
+    }
+
+    fn shAlign(self, f: usize, i: usize) -> u64 {
+        local b = self.fileData.get(f).asStr()
+        local h = self.shdrAt(f, i)
+        local a: u64 = self.arch.wide ? le64(b, h + 48) : le32(b, h + 32) as u64
+        return a == 0 ? 1 : a
+    }
+
+    fn shEntsize(self, f: usize, i: usize) -> u64 {
+        local b = self.fileData.get(f).asStr()
+        local h = self.shdrAt(f, i)
+        return self.arch.wide ? le64(b, h + 56) : le32(b, h + 36) as u64
+    }
+
+    /// The name of section `i` of file `f`.
+    fn secName(self, f: usize, i: usize) -> str {
+        local b = self.fileData.get(f).asStr()
+        local shstrndx: usize = le16(b, self.arch.wide ? 0x3e : 0x32) as usize
+        local strs = sliceAt(b, self.shOffset(f, shstrndx) as usize, self.shSize(f, shstrndx) as usize)
+        return cstrAt(strs, self.shName(f, i) as usize)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Input.
+
+    /// Adds the file `name` with bytes `data`: an object, or an archive whose members are read
+    /// when needed.
+    fn addFile(self, name: str, data: String) -> bool {
+        if isArchive(data.asStr()) {
+            local es = Vec<ArEntry>()
+            if !readArchive(data.asStr(), &es) { return self.fail(format("{}: malformed archive", name)) }
+            local a: u32 = self.lazyData.length() as u32
+            for e in es {
+                local member = sliceAt(data.asStr(), e.at, e.size)
+                local names = Vec<String>()
+                if !definedSymbols(member, &names) { continue }
+                local id: u32 = self.lazyAt.length() as u32
+                self.lazyFile.push(a)
+                self.lazyAt.push(e.at)
+                self.lazySize.push(e.size)
+                self.lazyName.push(format("{}({})", name, e.name.asStr()))
+                self.lazyDone.push(false)
+                for n in names {
+                    if !self.lazyByName.containsKey(n.clone()) { self.lazyByName.put(n.clone(), id) }
+                }
+            }
+            self.lazyData.push(data)
+            return true
+        }
+        return self.addObject(String(name), data)
+    }
+
+    fn global(self, name: str) -> u32 {
+        local key = String(name)
+        local found = self.globalIds.get(key.clone())
+        if found.isSome() { return *found.unwrap() }
+        local id: u32 = self.globals.length() as u32
+        self.globals.push(Global(key.clone()))
+        self.globalIds.put(key, id)
+        return id
+    }
+
+    fn checkHeader(self, name: str, b: str) -> bool {
+        if b.len < 52 || u8At(b, 0) != 0x7f || u8At(b, 1) != 0x45 || u8At(b, 2) != 0x4c || u8At(b, 3) != 0x46 {
+            return self.fail(format("{}: not an ELF object", name))
+        }
+        local wide: bool = u8At(b, 4) == 2
+        if u8At(b, 5) != 1 { return self.fail(format("{}: not a little-endian ELF object", name)) }
+        if le16(b, 16) != 1 { return self.fail(format("{}: not a relocatable object (ET_REL)", name)) }
+        local machine: u32 = le16(b, 18)
+        if machine != EM_X86_64 && machine != EM_386 && machine != EM_AARCH64 && machine != EM_ARM {
+            return self.fail(format("{}: machine {} is not supported", name, machine))
+        }
+        if self.arch.machine == 0 {
+            self.arch.machine = machine
+            self.arch.wide = wide
+            self.arch.flags = le32(b, wide ? 0x30 : 0x24)
+            if machine == EM_X86_64 {
+                self.arch.page = 0x1000
+                self.arch.base = 0x400000
+            } else if machine == EM_386 {
+                self.arch.page = 0x1000
+                self.arch.base = 0x8048000
+            } else if machine == EM_AARCH64 {
+                self.arch.page = 0x10000
+                self.arch.base = 0x400000
+            } else {
+                self.arch.page = 0x10000
+                self.arch.base = 0x10000
+            }
+        } else if machine != self.arch.machine || wide != self.arch.wide {
+            return self.fail(format("{}: machine {} differs from the other objects ({})", name, machine, self.arch.machine))
+        }
+        local shoff: u64 = wide ? le64(b, 0x28) : le32(b, 0x20) as u64
+        local entsize: u64 = le16(b, wide ? 0x3a : 0x2e) as u64
+        local shnum: u64 = le16(b, wide ? 0x3c : 0x30) as u64
+        if shoff + entsize * shnum > b.len as u64 || shnum == 0 {
+            return self.fail(format("{}: section headers outside the file", name))
+        }
+        return true
+    }
+
+    fn outSection(self, name: String, stype: u32, flags: u64) -> u32 {
+        for i in 0..self.outs.length() {
+            if self.outs.get(i).name.equals(&name) {
+                local o: *OutSec = self.outs.get(i)
+                // A NOBITS piece in a PROGBITS section (or the reverse) makes it PROGBITS.
+                if o.stype != stype && o.stype == SHT_NOBITS { o.stype = stype }
+                o.flags = o.flags | (flags & (SHF_WRITE | SHF_EXECINSTR))
+                return i as u32
+            }
+        }
+        self.outs.push(OutSec(name, stype, flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)))
+        return (self.outs.length() - 1) as u32
+    }
+
+    fn addObject(self, name: String, data: String) -> bool {
+        if !self.checkHeader(name.asStr(), data.asStr()) { return false }
+        local f: usize = self.fileName.length()
+        self.fileName.push(name)
+        self.fileData.push(data)
+        local b = self.fileData.get(f).asStr()
+        local wide = self.arch.wide
+        local shnum: usize = le16(b, wide ? 0x3c : 0x30) as usize
+        self.fileSecBase.push(self.secMap.length())
+        self.fileSecCount.push(shnum)
+        for i in 0..shnum { self.secMap.push(-1) }
+        local base: usize = *self.fileSecBase.get(f)
+        // The symbol table first: a group's signature is a symbol name.
+        local symtab: usize = 0
+        for i in 1..shnum { if self.shType(f, i) == SHT_SYMTAB { symtab = i } }
+        // COMDAT groups: a group seen before drops its member sections here.
+        local dropped = Vec<bool>()
+        for i in 0..shnum { dropped.push(false) }
+        for i in 1..shnum {
+            if self.shType(f, i) != SHT_GROUP { continue }
+            local off: usize = self.shOffset(f, i) as usize
+            local n: usize = (self.shSize(f, i) / 4) as usize
+            local sig = self.symName(f, self.shLink(f, i) as usize, self.shInfo(f, i) as usize)
+            if (le32(b, off) & 1) == 0 { continue }   // not GRP_COMDAT
+            if self.groups.containsKey(String(sig)) {
+                for k in 1..n {
+                    local m: usize = le32(b, off + 4 * k) as usize
+                    if m < shnum { dropped.set(m, true) }
+                }
+            } else {
+                self.groups.put(String(sig), f as u32)
+            }
+        }
+        for i in 1..shnum {
+            local ty: u32 = self.shType(f, i)
+            local flags: u64 = self.shFlags(f, i)
+            if (flags & SHF_ALLOC) == 0 || *dropped.get(i) { continue }
+            if ty != SHT_PROGBITS && ty != SHT_NOBITS && ty != SHT_INIT_ARRAY && ty != SHT_FINI_ARRAY &&
+                    ty != SHT_PREINIT_ARRAY && ty != SHT_ARM_EXIDX && ty != 7 {   // 7: SHT_NOTE
+                continue
+            }
+            if (flags & SHF_TLS) != 0 {
+                return self.fail(format("{}: thread-local sections are not supported", self.fileName.get(f).asStr()))
+            }
+            local on = outName(self.secName(f, i))
+            local stype: u32 = ty == SHT_NOBITS ? SHT_NOBITS : ty == SHT_ARM_EXIDX ? SHT_ARM_EXIDX
+                : ty == SHT_INIT_ARRAY || ty == SHT_FINI_ARRAY || ty == SHT_PREINIT_ARRAY ? ty : SHT_PROGBITS
+            local out: u32 = self.outSection(on, stype, flags)
+            local id: i64 = self.isFile.length() as i64
+            self.isFile.push(f as u32)
+            self.isIdx.push(i as u32)
+            self.isOut.push(out)
+            self.isOff.push(self.shOffset(f, i))
+            self.isSize.push(self.shSize(f, i))
+            self.isAlign.push(self.shAlign(f, i))
+            self.isAddr.push(0)
+            self.secMap.set(base + i, id)
+            local o: *OutSec = self.outs.get(out as usize)
+            if self.shAlign(f, i) > o.align { o.align = self.shAlign(f, i) }
+        }
+        return self.readSymbols(f, symtab)
+    }
+
+    /// The name of symbol `k` of the table in section `symtab` of file `f`.
+    fn symName(self, f: usize, symtab: usize, k: usize) -> str {
+        local b = self.fileData.get(f).asStr()
+        local ent: u64 = self.arch.wide ? 24 : 16
+        local s: usize = (self.shOffset(f, symtab) + (k as u64) * ent) as usize
+        local strndx: usize = self.shLink(f, symtab) as usize
+        local strs = sliceAt(b, self.shOffset(f, strndx) as usize, self.shSize(f, strndx) as usize)
+        return cstrAt(strs, le32(b, s) as usize)
+    }
+
+    fn readSymbols(self, f: usize, symtab: usize) -> bool {
+        self.fileSymBase.push(self.symValue.length())
+        if symtab == 0 {
+            self.fileSymCount.push(0)
+            return true
+        }
+        local b = self.fileData.get(f).asStr()
+        local wide = self.arch.wide
+        local ent: u64 = wide ? 24 : 16
+        local n: usize = (self.shSize(f, symtab) / ent) as usize
+        self.fileSymCount.push(n)
+        local first: usize = self.shOffset(f, symtab) as usize
+        local base: usize = *self.fileSecBase.get(f)
+        for k in 0..n {
+            local s: usize = first + k * (ent as usize)
+            local info: u32 = u8At(b, s + (wide ? 4 : 12))
+            local shndx: u32 = le16(b, s + (wide ? 6 : 14))
+            local value: u64 = wide ? le64(b, s + 8) : le32(b, s + 4) as u64
+            local size: u64 = wide ? le64(b, s + 16) : le32(b, s + 8) as u64
+            local flat: usize = self.symValue.length()
+            self.symValue.push(value)
+            self.symInfo.push(info)
+            self.symShndx.push(shndx)
+            self.symFile.push(f as u32)
+            local bind: u32 = info >> 4
+            if k == 0 || bind == 0 {
+                self.symGlobal.push(-1)
+                continue
+            }
+            local g: u32 = self.global(self.symName(f, symtab, k))
+            self.symGlobal.push(g as i64)
+            local gl: *Global = self.globals.get(g as usize)
+            local weak: bool = bind == 2
+            if shndx == SHN_UNDEF {
+                if !weak { gl.strongRef = true }
+                continue
+            }
+            if shndx == SHN_COMMON {
+                if size > gl.common { gl.common = size }
+                if value > gl.commonAlign { gl.commonAlign = value }
+                continue
+            }
+            // A definition in a dropped COMDAT section is the kept group's copy: ignore it.
+            if shndx < SHN_ABS && (shndx as usize >= *self.fileSecCount.get(f) || *self.secMap.get(base + shndx as usize) < 0) {
+                continue
+            }
+            if gl.def < 0 || (gl.weakDef && !weak) {
+                gl.def = flat as i64
+                gl.weakDef = weak
+            } else if !weak && !gl.weakDef {
+                local other: u32 = *self.symFile.get(gl.def as usize)
+                return self.fail(format("duplicate symbol `{}` in {} and {}", gl.name.asStr(),
+                    self.fileName.get(other as usize).asStr(), self.fileName.get(f).asStr()))
+            }
+        }
+        return true
+    }
+
+    /// Reads the archive members that define a strongly referenced undefined symbol, until none
+    /// is left to read.
+    fn pullMembers(self) -> bool {
+        local changed = true
+        while changed {
+            changed = false
+            local n: usize = self.globals.length()
+            for g in 0..n {
+                local gl: *Global = self.globals.get(g)
+                if gl.def >= 0 || gl.common > 0 || !gl.strongRef { continue }
+                local m = self.lazyByName.get(gl.name.clone())
+                if m.isNone() { continue }
+                local id: usize = *m.unwrap() as usize
+                if *self.lazyDone.get(id) { continue }
+                self.lazyDone.set(id, true)
+                local ar = self.lazyData.get(*self.lazyFile.get(id) as usize).asStr()
+                local bytes = String(sliceAt(ar, *self.lazyAt.get(id), *self.lazySize.get(id)))
+                if !self.addObject(self.lazyName.get(id).clone(), bytes) { return false }
+                changed = true
+            }
+        }
+        return true
+    }
+
+    /// True when `name` is a symbol the linker defines; `__start_X`/`__stop_X` need an output
+    /// section X.
+    fn linkerDefined(self, name: str) -> bool {
+        local fixed: [str; 22] = ["_GLOBAL_OFFSET_TABLE_", "__ehdr_start", "__executable_start", "__bss_start",
+            "_edata", "edata", "_end", "end", "_etext", "etext", "__etext", "__exidx_start", "__exidx_end",
+            "__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end",
+            "__preinit_array_start", "__preinit_array_end", "__rela_iplt_start", "__rela_iplt_end",
+            "__rel_iplt_start"]
+        for s in fixed { if name == *s { return true } }
+        if name == "__rel_iplt_end" { return true }
+        local cut: usize = name.len >= 8 && sliceAt(name, 0, 8) == "__start_" ? 8
+            : name.len >= 7 && sliceAt(name, 0, 7) == "__stop_" ? 7 : 0
+        if cut == 0 { return false }
+        local sec = String(sliceAt(name, cut, name.len - cut))
+        for o in self.outs { if o.name.equals(&sec) { return true } }
+        return false
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Layout.
+
+    fn isRead(self, o: u32) -> bool {
+        local s: *OutSec = self.outs.get(o as usize)
+        return (s.flags & SHF_WRITE) == 0
+    }
+
+    /// The output sections in file order: code, read-only, read-write data, the GOT, NOBITS.
+    fn order(self) -> Vec<u32> {
+        local v = Vec<u32>()
+        for pass in 0..4 {
+            for i in 0..self.outs.length() {
+                local s: *OutSec = self.outs.get(i)
+                local x: bool = (s.flags & SHF_EXECINSTR) != 0
+                local w: bool = (s.flags & SHF_WRITE) != 0
+                local nob: bool = s.stype == SHT_NOBITS
+                local p: i32 = x && !w ? 0 : !w ? 1 : !nob ? 2 : 3
+                if i as i64 == self.gotOut { p = 2 }
+                if p == pass { v.push(i as u32) }
+            }
+        }
+        return v
+    }
+
+    /// The key of the GOT slot of the flat symbol `flat`: its global's id, or the flat index of a
+    /// local symbol.
+    fn gotKey(self, flat: usize) -> String {
+        local g: i64 = *self.symGlobal.get(flat)
+        return g >= 0 ? format("g{}", g) : format("l{}", flat)
+    }
+
+    /// Calls `visit` style work: walks every relocation of every kept section. `mode` 0 collects
+    /// GOT slots, 1 applies.
+    fn relocations(self, mode: u32, out: *u8, phOff: u64) -> bool {
+        local wide = self.arch.wide
+        for f in 0..self.fileName.length() {
+            local shnum: usize = *self.fileSecCount.get(f)
+            local base: usize = *self.fileSecBase.get(f)
+            local symBase: usize = *self.fileSymBase.get(f)
+            for i in 1..shnum {
+                local ty: u32 = self.shType(f, i)
+                if ty != SHT_REL && ty != SHT_RELA { continue }
+                local target: usize = self.shInfo(f, i) as usize
+                if target >= shnum { continue }
+                local is: i64 = *self.secMap.get(base + target)
+                if is < 0 { continue }
+                local rela: bool = ty == SHT_RELA
+                local ent: u64 = self.shEntsize(f, i)
+                if ent == 0 { ent = wide ? (rela ? 24 : 16) : (rela ? 12 : 8) }
+                local n: usize = (self.shSize(f, i) / ent) as usize
+                local first: usize = self.shOffset(f, i) as usize
+                local b = self.fileData.get(f).asStr()
+                for k in 0..n {
+                    local e: usize = first + k * (ent as usize)
+                    local off: u64 = wide ? le64(b, e) : le32(b, e) as u64
+                    local info: u64 = wide ? le64(b, e + 8) : le32(b, e + 4) as u64
+                    local sym: usize = wide ? (info >> 32) as usize : (info >> 8) as usize
+                    local rtype: u32 = wide ? (info & 0xffffffff) as u32 : (info & 0xff) as u32
+                    local flat: usize = symBase + sym
+                    if mode == 0 {
+                        if usesGot(self.arch.machine, rtype) {
+                            local key = self.gotKey(flat)
+                            if !self.gotKeys.containsKey(key.clone()) {
+                                self.gotKeys.put(key, self.gotTargets.length() as u32)
+                                self.gotTargets.push(flat as u64)
+                            }
+                        }
+                        continue
+                    }
+                    if off >= *self.isSize.get(is as usize) {
+                        return self.fail(format("{}: relocation outside its section", self.fileName.get(f).asStr()))
+                    }
+                    local site = RelocSite()
+                    site.machine = self.arch.machine
+                    site.rtype = rtype
+                    site.p = *self.isAddr.get(is as usize) + off
+                    local fieldOff: u64 = self.fileOffsetOf(is as usize) + off
+                    local field: *u8 = &out[fieldOff as usize]
+                    if rela {
+                        site.a = wide ? le64(b, e + 16) as i64 : le32(b, e + 8) as i32 as i64
+                    } else {
+                        site.a = implicitAddend(self.arch.machine, rtype, field)
+                    }
+                    site.s = self.symAddr(flat)
+                    site.sFunc = (*self.symInfo.get(self.defOf(flat)) & 0xf) == STT_FUNC
+                    if usesGot(self.arch.machine, rtype) {
+                        site.g = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
+                    }
+                    site.got = self.gotOut >= 0 ? self.outs.get(self.gotOut as usize).addr : 0
+                    local err = apply(&site, field)
+                    if err.length() > 0 {
+                        return self.fail(format("{}: {} (symbol `{}`)", self.fileName.get(f).asStr(), err.asStr(),
+                            self.flatName(flat).asStr()))
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// The flat index of the symbol that defines `flat`: its global definition, or itself.
+    fn defOf(self, flat: usize) -> usize {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g < 0 { return flat }
+        local d: i64 = self.globals.get(g as usize).def
+        return d >= 0 ? d as usize : flat
+    }
+
+    fn flatName(self, flat: usize) -> String {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g >= 0 { return self.globals.get(g as usize).name.clone() }
+        return String("<local>")
+    }
+
+    /// The address of the flat symbol `flat`.
+    fn symAddr(self, flat: usize) -> u64 {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g >= 0 {
+            local gl: *Global = self.globals.get(g as usize)
+            if gl.def >= 0 { return self.localAddr(gl.def as usize) }
+            if gl.common > 0 { return gl.commonAddr }
+            if gl.linker { return gl.value }
+            return 0
+        }
+        return self.localAddr(flat)
+    }
+
+    fn localAddr(self, flat: usize) -> u64 {
+        local shndx: u32 = *self.symShndx.get(flat)
+        local value: u64 = *self.symValue.get(flat)
+        if shndx == SHN_ABS { return value }
+        if shndx == SHN_UNDEF || shndx >= 0xff00 { return 0 }
+        local f: usize = *self.symFile.get(flat) as usize
+        if shndx as usize >= *self.fileSecCount.get(f) { return 0 }
+        local is: i64 = *self.secMap.get(*self.fileSecBase.get(f) + shndx as usize)
+        if is < 0 { return 0 }
+        return *self.isAddr.get(is as usize) + value
+    }
+
+    fn gotAddr(self, slot: u32) -> u64 {
+        local w: u64 = self.arch.wide ? 8 : 4
+        return self.outs.get(self.gotOut as usize).addr + (slot as u64) * w
+    }
+
+    /// The output file offset of input section `is`.
+    fn fileOffsetOf(self, is: usize) -> u64 {
+        local o: *OutSec = self.outs.get(*self.isOut.get(is) as usize)
+        return o.off + (*self.isAddr.get(is) - o.addr)
+    }
+
+    fn setLinker(self, name: str, value: u64) {
+        local found = self.globalIds.get(String(name))
+        if found.isNone() { return }
+        local gl: *Global = self.globals.get(*found.unwrap() as usize)
+        if gl.def >= 0 || gl.common > 0 { return }
+        gl.linker = true
+        gl.value = value
+    }
+
+    fn outByName(self, name: str) -> i64 {
+        for i in 0..self.outs.length() { if self.outs.get(i).name.asStr() == name { return i as i64 } }
+        return -1
+    }
+
+    fn boundsOf(self, sec: str, start: str, stop: str) {
+        local i: i64 = self.outByName(sec)
+        if i < 0 { return }
+        local o: *OutSec = self.outs.get(i as usize)
+        self.setLinker(start, o.addr)
+        self.setLinker(stop, o.addr + o.size)
+    }
+
+    /// Links everything added into the executable bytes. Empty and `error` set on failure.
+    fn link(self, entry: str) -> String {
+        if self.fileName.length() == 0 {
+            self.fail(String("no objects to link"))
+            return String()
+        }
+        if !self.pullMembers() { return String() }
+        // Undefined symbols.
+        local missing = String()
+        local count: usize = 0
+        for gl in self.globals {
+            if gl.def >= 0 || gl.common > 0 || !gl.strongRef { continue }
+            if self.linkerDefined(gl.name.asStr()) { continue }
+            if count < 20 {
+                missing.append("\n  ")
+                missing.append(gl.name.asStr())
+            }
+            count += 1
+        }
+        if count > 0 {
+            self.fail(format("{} undefined symbol(s):{}", count, missing.asStr()))
+            return String()
+        }
+        // GOT slots, and the GOT itself when a relocation needs one (or `_GLOBAL_OFFSET_TABLE_`).
+        local nothing: *u8 = nil
+        if !self.relocations(0, nothing, 0) { return String() }
+        local needGot: bool = self.gotTargets.length() > 0 || self.globalIds.containsKey(String("_GLOBAL_OFFSET_TABLE_"))
+        local w: u64 = self.arch.wide ? 8 : 4
+        if needGot {
+            self.gotOut = self.outSection(String(".got"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE) as i64
+            local got: *OutSec = self.outs.get(self.gotOut as usize)
+            got.align = w
+            got.size = (self.gotTargets.length() as u64) * w
+        }
+        // Commons go to `.bss`.
+        local hasCommon = false
+        for gl in self.globals { if gl.def < 0 && gl.common > 0 { hasCommon = true } }
+        local bssOut: i64 = -1
+        if hasCommon {
+            bssOut = self.outSection(String(".bss"), SHT_NOBITS, SHF_ALLOC | SHF_WRITE) as i64
+        }
+        local exidx: i64 = self.outByName(".ARM.exidx")
+        // Headers.
+        local ehsize: u64 = self.arch.wide ? 64 : 52
+        local phent: u64 = self.arch.wide ? 56 : 32
+        local phnum: u64 = exidx >= 0 ? 4 : 3
+        local page: u64 = self.arch.page
+        local addr: u64 = self.arch.base + ehsize + phnum * phent
+        local off: u64 = ehsize + phnum * phent
+        local order = self.order()
+        local rwStart: u64 = 0
+        local rwOff: u64 = 0
+        local rxEnd: u64 = 0
+        local inRw = false
+        for oi in order {
+            local o: *OutSec = self.outs.get(*oi as usize)
+            if !inRw && (o.flags & SHF_WRITE) != 0 {
+                inRw = true
+                rxEnd = off
+                // The read-write segment starts on a new page, at the same offset in the page as
+                // its file offset.
+                addr = alignUp(addr, page) + (off % page)
+                rwStart = addr
+                rwOff = off
+            }
+            addr = alignUp(addr, o.align)
+            if o.stype != SHT_NOBITS { off = alignUp(off, o.align) }
+            // Keep offset and address congruent within the segment.
+            if o.stype != SHT_NOBITS && inRw { off = rwOff + (addr - rwStart) }
+            if o.stype != SHT_NOBITS && !inRw { off = addr - self.arch.base }
+            o.addr = addr
+            o.off = off
+            local size: u64 = 0
+            for is in 0..self.isFile.length() {
+                if *self.isOut.get(is) != *oi { continue }
+                size = alignUp(size, *self.isAlign.get(is))
+                self.isAddr.set(is, addr + size)
+                size += *self.isSize.get(is)
+            }
+            if *oi as i64 == self.gotOut { size = (self.gotTargets.length() as u64) * w }
+            if *oi as i64 == bssOut {
+                for gl in self.globals {
+                    if gl.def >= 0 || gl.common == 0 { continue }
+                    size = alignUp(size, gl.commonAlign)
+                    gl.commonAddr = addr + size
+                    size += gl.common
+                }
+            }
+            o.size = size
+            addr += size
+            if o.stype != SHT_NOBITS { off += size }
+        }
+        if !inRw {
+            rxEnd = off
+            addr = alignUp(addr, page) + (off % page)
+            rwStart = addr
+            rwOff = off
+        }
+        local fileEnd: u64 = off
+        // Linker symbols.
+        self.setLinker("__ehdr_start", self.arch.base)
+        self.setLinker("__executable_start", self.arch.base)
+        self.setLinker("_etext", self.arch.base + rxEnd)
+        self.setLinker("etext", self.arch.base + rxEnd)
+        self.setLinker("__etext", self.arch.base + rxEnd)
+        local dataEnd: u64 = rwStart + (fileEnd - rwOff)
+        self.setLinker("_edata", dataEnd)
+        self.setLinker("edata", dataEnd)
+        self.setLinker("__bss_start", dataEnd)
+        self.setLinker("_end", addr)
+        self.setLinker("end", addr)
+        if self.gotOut >= 0 { self.setLinker("_GLOBAL_OFFSET_TABLE_", self.outs.get(self.gotOut as usize).addr) }
+        self.boundsOf(".ARM.exidx", "__exidx_start", "__exidx_end")
+        self.boundsOf(".init_array", "__init_array_start", "__init_array_end")
+        self.boundsOf(".fini_array", "__fini_array_start", "__fini_array_end")
+        self.boundsOf(".preinit_array", "__preinit_array_start", "__preinit_array_end")
+        for name in [String("__rela_iplt_start"), String("__rela_iplt_end"), String("__rel_iplt_start"),
+                String("__rel_iplt_end")] {
+            self.setLinker(name.asStr(), self.arch.base)
+        }
+        for i in 0..self.outs.length() {
+            local o: *OutSec = self.outs.get(i)
+            if !isIdentifier(o.name.asStr()) { continue }
+            self.setLinker(format("__start_{}", o.name.asStr()).asStr(), o.addr)
+            self.setLinker(format("__stop_{}", o.name.asStr()).asStr(), o.addr + o.size)
+        }
+        // The entry.
+        local entryAddr: u64 = 0
+        local ef = self.globalIds.get(String(entry))
+        if ef.isSome() {
+            local gl: *Global = self.globals.get(*ef.unwrap() as usize)
+            if gl.def >= 0 { entryAddr = self.localAddr(gl.def as usize) }
+        }
+        if entryAddr == 0 {
+            self.fail(format("the entry symbol `{}` is not defined", entry))
+            return String()
+        }
+        // The bytes: contents, GOT, relocations, then the symbol table and section headers.
+        local file = String()
+        fill(&file, fileEnd as usize, 0)
+        local p: *u8 = file.asStr().ptr
+        // x86 code is padded with `int3` between input sections, as ld.lld does.
+        if self.arch.machine == EM_X86_64 || self.arch.machine == EM_386 {
+            for o in self.outs {
+                if (o.flags & SHF_EXECINSTR) == 0 || o.stype == SHT_NOBITS { continue }
+                for k in 0..o.size as usize { p[o.off as usize + k] = 0xcc }
+            }
+        }
+        for is in 0..self.isFile.length() {
+            local o: *OutSec = self.outs.get(*self.isOut.get(is) as usize)
+            if o.stype == SHT_NOBITS { continue }
+            local src = self.fileData.get(*self.isFile.get(is) as usize).asStr()
+            if self.shType(*self.isFile.get(is) as usize, *self.isIdx.get(is) as usize) == SHT_NOBITS { continue }
+            local at: usize = *self.isOff.get(is) as usize
+            local to: usize = self.fileOffsetOf(is) as usize
+            local n: usize = *self.isSize.get(is) as usize
+            if at + n > src.len {
+                self.fail(format("{}: a section runs past the end of the file", self.fileName.get(*self.isFile.get(is) as usize).asStr()))
+                return String()
+            }
+            for k in 0..n { p[to + k] = src.ptr[at + k] }
+        }
+        if self.gotOut >= 0 {
+            local got: *OutSec = self.outs.get(self.gotOut as usize)
+            for i in 0..self.gotTargets.length() {
+                local v: u64 = self.symAddr(*self.gotTargets.get(i) as usize)
+                local at: usize = (got.off + (i as u64) * w) as usize
+                for k in 0..w as usize { p[at + k] = ((v >> ((k * 8) as u64)) & 0xff) as u8 }
+            }
+        }
+        if !self.relocations(1, p, 0) { return String() }
+        // Headers.
+        local head = String()
+        self.writeEhdr(&head, entryAddr, phnum)
+        local rxSize: u64 = rxEnd
+        self.writePhdr(&head, 1, 5, 0, self.arch.base, rxSize, rxSize, page)
+        self.writePhdr(&head, 1, 6, rwOff, rwStart, fileEnd - rwOff, addr - rwStart, page)
+        self.writePhdr(&head, 0x6474e551, 6, 0, 0, 0, 0, 16)   // PT_GNU_STACK: no executable stack
+        if exidx >= 0 {
+            local x: *OutSec = self.outs.get(exidx as usize)
+            self.writePhdr(&head, 0x70000001, 4, x.off, x.addr, x.size, x.size, 4)
+        }
+        for i in 0..head.length() { p[i] = head.at(i) }
+        self.writeTail(&file, &order)
+        // e_shoff and e_shnum, e_shstrndx were reserved in writeEhdr; writeTail patches them.
+        return file
+    }
+
+    fn writeEhdr(self, out: *String, entry: u64, phnum: u64) {
+        local wide = self.arch.wide
+        out.append("\x7fELF")
+        out.push(wide ? 2 : 1)
+        out.push(1)
+        out.push(1)
+        fill(out, 9, 0)
+        put16(out, 2)                          // ET_EXEC
+        put16(out, self.arch.machine)
+        put32(out, 1)
+        if wide {
+            put64(out, entry)
+            put64(out, 64)                     // e_phoff
+            put64(out, 0)                      // e_shoff, patched
+        } else {
+            put32(out, entry as u32)
+            put32(out, 52)
+            put32(out, 0)
+        }
+        put32(out, self.arch.machine == EM_ARM ? self.arch.flags : 0)
+        put16(out, wide ? 64 : 52)
+        put16(out, wide ? 56 : 32)
+        put16(out, phnum as u32)
+        put16(out, wide ? 64 : 40)
+        put16(out, 0)                          // e_shnum, patched
+        put16(out, 0)                          // e_shstrndx, patched
+    }
+
+    fn writePhdr(self, out: *String, ptype: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) {
+        if self.arch.wide {
+            put32(out, ptype)
+            put32(out, flags)
+            put64(out, off)
+            put64(out, vaddr)
+            put64(out, vaddr)
+            put64(out, filesz)
+            put64(out, memsz)
+            put64(out, align)
+        } else {
+            put32(out, ptype)
+            put32(out, off as u32)
+            put32(out, vaddr as u32)
+            put32(out, vaddr as u32)
+            put32(out, filesz as u32)
+            put32(out, memsz as u32)
+            put32(out, flags)
+            put32(out, align as u32)
+        }
+    }
+
+    /// Appends `.symtab`, `.strtab`, `.shstrtab` and the section header table, and patches the
+    /// header fields that point at them.
+    fn writeTail(self, file: *String, order: *Vec<u32>) {
+        local wide = self.arch.wide
+        // The symbol table: the null symbol, then every defined global (all global: no locals).
+        local strtab = String()
+        strtab.push(0)
+        local syms = String()
+        fill(&syms, wide ? 24 : 16, 0)
+        local secIndex = Vec<u32>()
+        for i in 0..self.outs.length() { secIndex.push(0) }
+        for k in 0..order.length() { secIndex.set(*order.get(k) as usize, (k + 1) as u32) }
+        for gl in self.globals {
+            local value: u64 = 0
+            local shndx: u32 = SHN_ABS
+            local info: u32 = 0x10
+            if gl.def >= 0 {
+                local d: usize = gl.def as usize
+                value = self.localAddr(d)
+                info = *self.symInfo.get(d)
+                local sh: u32 = *self.symShndx.get(d)
+                if sh != SHN_ABS {
+                    local f: usize = *self.symFile.get(d) as usize
+                    local is: i64 = *self.secMap.get(*self.fileSecBase.get(f) + sh as usize)
+                    shndx = is >= 0 ? *secIndex.get(*self.isOut.get(is as usize) as usize) : SHN_ABS
+                }
+            } else if gl.common > 0 {
+                value = gl.commonAddr
+                info = 0x11
+                local b: i64 = self.outByName(".bss")
+                shndx = b >= 0 ? *secIndex.get(b as usize) : SHN_ABS
+            } else if gl.linker {
+                value = gl.value
+            } else {
+                continue
+            }
+            local name: u32 = strtab.length() as u32
+            strtab.append(gl.name.asStr())
+            strtab.push(0)
+            if wide {
+                put32(&syms, name)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, shndx)
+                put64(&syms, value)
+                put64(&syms, 0)
+            } else {
+                put32(&syms, name)
+                put32(&syms, value as u32)
+                put32(&syms, 0)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, shndx)
+            }
+        }
+        local shstr = String()
+        shstr.push(0)
+        local nameOf = Vec<u32>()
+        for k in 0..order.length() {
+            nameOf.push(shstr.length() as u32)
+            shstr.append(self.outs.get(*order.get(k) as usize).name.asStr())
+            shstr.push(0)
+        }
+        local symName: u32 = shstr.length() as u32
+        shstr.append(".symtab\x00")
+        local strName: u32 = shstr.length() as u32
+        shstr.append(".strtab\x00")
+        local shstrName: u32 = shstr.length() as u32
+        shstr.append(".shstrtab\x00")
+        while file.length() % 8 != 0 { file.push(0) }
+        local symOff: u64 = file.length() as u64
+        file.append(syms.asStr())
+        local strOff: u64 = file.length() as u64
+        file.append(strtab.asStr())
+        local shstrOff: u64 = file.length() as u64
+        file.append(shstr.asStr())
+        while file.length() % 8 != 0 { file.push(0) }
+        local shoff: u64 = file.length() as u64
+        local n: usize = order.length()
+        // Null, the output sections, .symtab, .strtab, .shstrtab.
+        fill(file, wide ? 64 : 40, 0)
+        for k in 0..n {
+            local o: *OutSec = self.outs.get(*order.get(k) as usize)
+            self.writeShdr(file, *nameOf.get(k), o.stype, o.flags, o.addr, o.off, o.size, 0, 0, o.align, 0)
+        }
+        local symEnt: u64 = wide ? 24 : 16
+        self.writeShdr(file, symName, SHT_SYMTAB, 0, 0, symOff, syms.length() as u64, (n + 2) as u32, 1, 8, symEnt)
+        self.writeShdr(file, strName, SHT_STRTAB, 0, 0, strOff, strtab.length() as u64, 0, 0, 1, 0)
+        self.writeShdr(file, shstrName, SHT_STRTAB, 0, 0, shstrOff, shstr.length() as u64, 0, 0, 1, 0)
+        local p: *u8 = file.asStr().ptr
+        local shnum: u32 = (n + 4) as u32
+        if wide {
+            for k in 0..8 { p[0x28 + k] = ((shoff >> ((k * 8) as u64)) & 0xff) as u8 }
+            p[0x3c] = (shnum & 0xff) as u8
+            p[0x3d] = (shnum >> 8) as u8
+            p[0x3e] = ((shnum - 1) & 0xff) as u8
+            p[0x3f] = ((shnum - 1) >> 8) as u8
+        } else {
+            for k in 0..4 { p[0x20 + k] = ((shoff >> ((k * 8) as u64)) & 0xff) as u8 }
+            p[0x30] = (shnum & 0xff) as u8
+            p[0x31] = (shnum >> 8) as u8
+            p[0x32] = ((shnum - 1) & 0xff) as u8
+            p[0x33] = ((shnum - 1) >> 8) as u8
+        }
+    }
+
+    fn writeShdr(self, out: *String, name: u32, stype: u32, flags: u64, addr: u64, off: u64, size: u64,
+            link: u32, info: u32, align: u64, entsize: u64) {
+        put32(out, name)
+        put32(out, stype)
+        if self.arch.wide {
+            put64(out, flags)
+            put64(out, addr)
+            put64(out, off)
+            put64(out, size)
+            put32(out, link)
+            put32(out, info)
+            put64(out, align)
+            put64(out, entsize)
+        } else {
+            put32(out, flags as u32)
+            put32(out, addr as u32)
+            put32(out, off as u32)
+            put32(out, size as u32)
+            put32(out, link)
+            put32(out, info)
+            put32(out, align as u32)
+            put32(out, entsize as u32)
+        }
+    }
+}
+
+/// The output section name of an input section name: the standard prefixes merge (`.text.f`
+/// into `.text`; `.data.rel.ro.x` into `.data.rel.ro`, checked before `.data`), every other name
+/// stays.
+export fn outName(name: str) -> String {
+    local prefixes: [str; 11] = [".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".init_array",
+        ".fini_array", ".preinit_array", ".ARM.exidx", ".gcc_except_table", ".eh_frame"]
+    for p in prefixes {
+        local s: str = *p
+        if name.len >= s.len && sliceAt(name, 0, s.len) == s && (name.len == s.len || name.ptr[s.len] == b'.') {
+            return String(s)
+        }
+    }
+    return String(name)
+}
+
+/// `v` rounded up to a multiple of `a` (a power of two).
+export fn alignUp(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v }
+    return (v + a - 1) & ~(a - 1)
+}
+
+/// True when `s` is a C identifier (the sections that get `__start_`/`__stop_` symbols).
+fn isIdentifier(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        local c: u8 = s.ptr[i]
+        local alpha: bool = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+        if !alpha && !(i > 0 && c >= b'0' && c <= b'9') { return false }
+    }
+    return true
+}

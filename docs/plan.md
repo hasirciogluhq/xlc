@@ -35,8 +35,10 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      reader parses the standard formats, not only what xlc writes.
    - Tests: e2e rows link and run per OS; the linker driver (src/driver/link.xl) is deleted
      at the end.
-   - Status 2026-12-04: step 1 is in xlc (docs/linker.md): `--emit=static` writes the GNU, BSD
-     and COFF archives itself. Open: the ELF, Mach-O and PE executables, shared libraries.
+   - Status 2026-12-04 (docs/linker.md): `--emit=static` writes the GNU, BSD and COFF archives
+     itself; a static ELF program (x86-64, i386, aarch64, arm) is linked by src/link/elf.xl
+     (`ld.lld` only for `@library` imports and `--link-arg`). Open: the Mach-O and PE
+     executables, shared libraries.
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,

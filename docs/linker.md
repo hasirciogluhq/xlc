@@ -12,6 +12,9 @@ src/driver/link.xl one output at a time. This document describes what it does to
   global or weak binding with a section, common or absolute. A COFF weak external does not count
   (lld-link loads no archive member for it).
 - src/link/archive.xl: the `ar` writer and reader.
+- src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
+  implicit addend of a REL entry), pure functions over one field.
+- src/link/elf.xl: the ELF static linker (`ElfLinker`: `addFile` per input, then `link`).
 
 ## Static archives
 
@@ -33,10 +36,62 @@ Every header has date 0, uid 0, gid 0 and mode 644, so the same objects give the
 `readArchive` lists the members of an archive in any of the three flavors, without the index and
 long-name members; the linker will read each member's own symbol table.
 
+## ELF static executables
+
+`--emit=exe` for Linux and the generic OS links a static program with `ElfLinker` (driver/link.xl
+`linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32). `ld.lld` is still run for a
+shared library, for `--crt`, and for a program with `@library` imports or `--link-arg` options:
+the system linker searches the libraries, and the options are written for it. There is no other
+switch back to `ld.lld`.
+
+- Input: ELF relocatable objects (ours and prebuilt ones, REL or RELA) and `ar` archives of them.
+  An archive member is read when it defines a symbol that is referenced, not only weakly, and still
+  undefined; the loop runs until nothing more is read, so archive order does not matter.
+- Resolution: one definition per global name. A strong definition wins over weak ones; two strong
+  ones are an error; a common symbol takes the largest size and goes to `.bss` when nothing
+  defines the name. A COMDAT group is kept once per signature. An undefined weak symbol is 0.
+  A strong undefined symbol is an error, naming up to 20 of them.
+- Output sections: input sections with SHF_ALLOC merge by name prefix (`.text.*` into `.text`,
+  `.rodata.*`, `.data.rel.ro.*`, `.data.*`, `.bss.*`, the init, fini and preinit arrays,
+  `.ARM.exidx`, `.gcc_except_table`, `.eh_frame`); every other name, like `xl_hooks`, stays. Input
+  order is kept inside a section. Merged string sections are copied whole, not merged.
+- Layout: the ELF header and program headers at the base address (x86-64 and aarch64 0x400000,
+  i386 0x8048000, arm 0x10000), then code, then read-only data, in one R+X PT_LOAD. Then the
+  writable sections, `.got` and `.bss` in an R+W PT_LOAD on a new page (4 KiB on x86, 64 KiB on
+  Arm), its file offset congruent to its address. PT_GNU_STACK makes the stack non-executable; arm
+  adds PT_ARM_EXIDX when the objects have unwind tables. x86 code is padded with `int3`.
+- GOT: one slot per target of a GOT relocation, holding the target's address (static: no dynamic
+  relocation). `_GLOBAL_OFFSET_TABLE_` is the start of `.got`.
+- Linker symbols, defined when referenced and not defined by an object: `__start_X` and
+  `__stop_X` for every output section X whose name is a C identifier (the hook table
+  `xl_hooks`), `__ehdr_start`, `__executable_start`, `_etext`, `_edata`, `__bss_start`, `_end`,
+  `__exidx_start`/`__exidx_end`, the array bounds, and the empty IRELATIVE bounds
+  (`__rela_iplt_start` ...) that static C libraries read.
+- Relocations (reloc.xl): x86-64 64, PC32, PLT32, GOTPCREL(X), REX_GOTPCRELX, 32, 32S, PC64,
+  GOT32, GOTPC32; i386 32, PC32, PLT32, GOT32(X), GOTOFF, GOTPC; aarch64 ABS64/32, PREL64/32,
+  ADR_PREL_PG_HI21, ADR_PREL_LO21, ADD_ABS_LO12_NC, LDST8..128_ABS_LO12_NC, ADR_GOT_PAGE,
+  LD64_GOT_LO12_NC, JUMP26, CALL26, CONDBR19, TSTBR14, LD_PREL_LO19, MOVW_UABS_G0..G3; arm ABS32,
+  REL32, TARGET1/2, PREL31, CALL, JUMP24, PC24, the A32 and T32 MOVW/MOVT (absolute and
+  pc-relative), THM_CALL, THM_JUMP24, GOT_PREL, GOT_BREL, V4BX. A call between Arm and Thumb code
+  becomes `blx`; a plain branch between them would need a veneer and is an error, as is a branch
+  out of range. Relaxations are not done (a GOT access stays a GOT access).
+- Not done: thread-local sections (refused), string merging, section garbage collection, veneers,
+  dynamic linking.
+- Output: `.symtab` with the global symbols and the section headers come after the contents. The
+  same inputs give the same bytes.
+
 ## Tests
 
 - test/unit/link_archive.test.xl: the layout of each flavor, the index offsets, the round trip
   through the reader and the defined symbols of a hand-built ELF64 object.
+- test/unit/link_reloc.test.xl: the fields of the relocation types, implicit addends, Arm/Thumb
+  call interworking and range errors.
+- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them.
+- Checked by hand against `ld.lld -O0 --no-relax` with a linker script that places each output
+  section at our address: every allocated section has the same bytes, for every e2e program on
+  the five Linux targets, for the xlc image itself on x86-64, aarch64 and i686, and for c_abi.xl
+  with a clang-built peer (non-PIC and PIC, as an object and in an archive) on all five. The only
+  differences are expected: lld merges equal `.ARM.exidx` entries and gives i386 a `.got.plt`.
 - Checked by hand: a C program linked by `cc` against an xlc static library on macOS; `ld.lld`
   pulls a member out of the GNU archive for x86-64, i686, arm64 and armv7; `lld-link` does the
   same with the `.lib` for x64 and arm64; `llvm-nm --print-armap` reads every flavor.
