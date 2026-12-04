@@ -4,6 +4,9 @@
 // take the owning `Sema` explicitly. Results live in the Sema's `consts` arena and are returned
 // as indices (-1: not constant).
 from "std" import String, Vec, format
+from "./item" import SDecl
+from "../lang/ast/ast" import XStmt, XBlock, XExpr, XType, XClosure, XParam, XFieldInit, XSwitchCase,
+    XS_CONST, XS_LOCAL, XE_NEW, XE_STRUCT_LITERAL, XT_ARRAY, XD_FN, XD_CLASS, XD_STRUCT, XD_IMPL
 from "../lang/ast/ast" import XStr, XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL,
     XE_STRING_LITERAL, XE_BYTE_LITERAL, XE_NAME, XE_FIELD, XE_UNARY, XE_BINARY, XE_CAST, XE_CALL,
     XU_NEG, XU_NOT, XU_BITNOT, XB_ADD, XB_SUB, XB_MUL, XB_DIV, XB_MOD, XB_EQ, XB_NE, XB_LT, XB_LE,
@@ -40,7 +43,7 @@ export fn configValue(s: *Sema, name: str) -> i32 {
 /// into another module's arena as its value.
 export fn arrayLengthOf(ctx: *void, exprIdx: i32) -> i64 {
     local s = ctx as *Sema
-    local v = evalConst(s, exprIdx)
+    local v = evalLength(s, exprIdx)
     if v < 0 { return -1 }
     local cv = *s.consts.get(v as usize)
     if (*cv).kind != CV_INT || (*cv).intValue.hi != 0 { return -1 }
@@ -59,6 +62,7 @@ export fn arrayLengthQuiet(ctx: *void, exprIdx: i32) -> i64 {
 
 /// The compile-time value of the expression at `exprIdx`, or -1 after reporting E0707.
 export fn evalConst(s: *Sema, exprIdx: i32) -> i32 {
+    if s.lengthBusy != exprIdx && isLength(s, exprIdx) { return evalLength(s, exprIdx) }
     local e = s.exprAt(exprIdx)
     if (*e).kind == XE_INT_LITERAL || (*e).kind == XE_BYTE_LITERAL {
         // A literal is never negative (`-1` is a negation): 2^63 and above stay positive.
@@ -143,7 +147,14 @@ fn evalName(s: *Sema, exprIdx: i32) -> i32 {
         local k = s.blockConstNames.length()
         while k > 0 {
             k = k - 1
-            if s.blockConstNames.get(k).asStr() == name { return *s.blockConstValues.get(k) }
+            if s.blockConstNames.get(k).asStr() != name { continue }
+            // -1: a `local` (evalLength); -2: a `const` whose initializer is not constant, which
+            // its lowering reports.
+            local v = *s.blockConstValues.get(k)
+            if v == -1 {
+                s.notConstant((*e).span, format("`{}` is a variable, not a constant", name).asStr())
+            }
+            return v < 0 ? -1 : v
         }
         local value = -1
         if constGlobal(s, name, &value) { return value }
@@ -517,4 +528,164 @@ fn evalCall(s: *Sema, exprIdx: i32) -> i32 {
     }
     // Any other call runs in the interpreter (src/interp/consteval.xl).
     return ctEvalCall(s, exprIdx)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Array lengths
+//
+// A length reads module `const`s, and in a function body the block `const`s declared before it
+// in an enclosing block (`const A = 3` then `local x: [u8; A]` or `[u8; f(A)]`). A length is
+// evaluated wherever its type is spelled, laid out or checked, long after (or before) the body
+// is walked, so the block bindings each length sees are found once per module by a walk of every
+// body and kept on the Sema (`lengthExprs`). A `local` of the same name hides a `const`: the
+// length is then not constant.
+
+/// The ConstValue of the array length `exprIdx` of `s`, -1 when it is not constant (reported
+/// unless the diagnostics are quiet).
+export fn evalLength(s: *Sema, exprIdx: i32) -> i32 {
+    if !s.lengthScopes {
+        s.lengthScopes = true
+        collectLengthScopes(s)
+    }
+    local savedNames = s.blockConstNames.length()
+    local savedRead = s.readConsts
+    local savedBusy = s.lengthBusy
+    s.lengthBusy = exprIdx
+    s.readConsts = true
+    for k in 0..s.lengthExprs.length() {
+        if *s.lengthExprs.get(k) != exprIdx { continue }
+        local first = *s.lengthFirst.get(k)
+        for i in 0..*s.lengthCount.get(k) as usize {
+            local stmt = *s.lengthStmts.get(first as usize + i)
+            local st = s.stmtAt(stmt)
+            local name = String(s.stmtTextAt(stmt))
+            local value = -1
+            if (*st).kind == XS_CONST {
+                // Reported by the lowering of the statement, not by every length that reads it.
+                s.diag.beginQuiet()
+                value = (*st).expr >= 0 ? evalConst(s, (*st).expr) : -1
+                s.diag.endQuiet()
+                if value < 0 { value = -2 }
+            }
+            s.blockConstNames.push(name)
+            s.blockConstValues.push(value)
+        }
+        break
+    }
+    local v = evalConst(s, exprIdx)
+    while s.blockConstNames.length() > savedNames {
+        s.blockConstNames.pop()
+        s.blockConstValues.pop()
+    }
+    s.readConsts = savedRead
+    s.lengthBusy = savedBusy
+    return v
+}
+
+/// True when the expression `exprIdx` of `s` is the length of an array type: `evalConst` hands it
+/// to `evalLength`, whoever asks for it.
+fn isLength(s: *Sema, exprIdx: i32) -> bool {
+    if s.lengthMarks.length() == 0 {
+        for i in 0..s.flat.r.exprCount as usize { s.lengthMarks.push(false) }
+        // One more, so a module without expressions is marked as done.
+        s.lengthMarks.push(false)
+        for i in 0..s.flat.r.typeCount as usize {
+            local t = s.flat.typeAt(i as i32)
+            if (*t).kind == XT_ARRAY && (*t).length >= 0 && ((*t).length as usize) < s.lengthMarks.length() {
+                s.lengthMarks.set((*t).length as usize, true)
+            }
+        }
+    }
+    return exprIdx >= 0 && (exprIdx as usize) < s.lengthMarks.length() && *s.lengthMarks.get(exprIdx as usize)
+}
+
+/// Fills `lengthExprs` from every function body of `s`: methods, impl methods and generic
+/// functions included.
+fn collectLengthScopes(s: *Sema) {
+    local stack = Vec<i32>()
+    for i in 0..s.items.length() {
+        if s.itemInstanceOf(i as i32) >= 0 { continue }
+        local declIdx = s.declOfItem(i as i32)
+        if declIdx < 0 { continue }
+        local d: SDecl = *s.declAt(declIdx as usize)
+        if d.kind == XD_FN && d.hasBody != 0 { lengthBlock(s, d.body, &stack) }
+        if d.kind == XD_CLASS || d.kind == XD_STRUCT || d.kind == XD_IMPL {
+            for m in 0..d.methodsCount as usize {
+                local md: SDecl = *s.declAt(d.methodsFirst as usize + m)
+                if md.hasBody != 0 { lengthBlock(s, md.body, &stack) }
+            }
+        }
+    }
+}
+
+fn lengthBlock(s: *Sema, blockIdx: i32, stack: *Vec<i32>) {
+    if blockIdx < 0 { return }
+    local saved = stack.length()
+    local b: XBlock = *s.blockAt(blockIdx)
+    for i in 0..b.stmtsCount as usize {
+        lengthStmt(s, s.refAt("stmt", (b.stmtsFirst + i as u32) as i32), stack)
+    }
+    while stack.length() > saved { stack.pop() }
+}
+
+fn lengthStmt(s: *Sema, stmtIdx: i32, stack: *Vec<i32>) {
+    if stmtIdx < 0 { return }
+    local st: XStmt = *s.stmtAt(stmtIdx)
+    // The binding of a `for` initializer lives in the loop.
+    local saved = stack.length()
+    if st.hasType != 0 { lengthType(s, st.typeIdx, stack) }
+    lengthExpr(s, st.target, stack)
+    lengthExpr(s, st.expr, stack)
+    lengthExpr(s, st.expr2, stack)
+    lengthStmt(s, st.init, stack)
+    lengthStmt(s, st.step, stack)
+    lengthBlock(s, st.body, stack)
+    lengthBlock(s, st.elseBody, stack)
+    for i in 0..st.casesCount as usize {
+        local c: XSwitchCase = *s.flat.caseAt((st.casesFirst + i as u32) as i32)
+        lengthBlock(s, c.body, stack)
+    }
+    while stack.length() > saved { stack.pop() }
+    // A binding is seen by the statements after it, not by its own type or initializer.
+    if (st.kind == XS_CONST || st.kind == XS_LOCAL) && st.name.len > 0 { stack.push(stmtIdx) }
+}
+
+fn lengthExpr(s: *Sema, exprIdx: i32, stack: *Vec<i32>) {
+    if exprIdx < 0 { return }
+    local e: XExpr = *s.exprAt(exprIdx)
+    if e.kind == XE_CAST || e.kind == XE_NEW || e.kind == XE_STRUCT_LITERAL { lengthType(s, e.typeIdx, stack) }
+    lengthExpr(s, e.lhs, stack)
+    lengthExpr(s, e.rhs, stack)
+    for i in 0..e.argsCount as usize {
+        lengthExpr(s, s.refAt("expr", (e.argsFirst + i as u32) as i32), stack)
+    }
+    for i in 0..e.fieldsCount as usize {
+        local f = (s.flat.r.fieldInits as usize + (e.fieldsFirst + i as u32) as usize * sizeOf(XFieldInit)) as *XFieldInit
+        lengthExpr(s, (*f).value, stack)
+    }
+    if e.closure >= 0 {
+        local c: XClosure = *((s.flat.r.closures as usize + e.closure as usize * sizeOf(XClosure)) as *XClosure)
+        for i in 0..c.paramsCount as usize {
+            local p = (s.flat.r.params as usize + (c.paramsFirst + i as u32) as usize * sizeOf(XParam)) as *XParam
+            if (*p).hasType != 0 { lengthType(s, (*p).typeIdx, stack) }
+        }
+        if c.hasRet != 0 { lengthType(s, c.ret, stack) }
+        lengthBlock(s, c.body, stack)
+    }
+}
+
+/// Records each array length in the AST type `typeIdx` with the bindings on `stack`.
+fn lengthType(s: *Sema, typeIdx: i32, stack: *Vec<i32>) {
+    if typeIdx < 0 { return }
+    local t: XType = *s.flat.typeAt(typeIdx)
+    if t.kind == XT_ARRAY && t.length >= 0 && stack.length() > 0 {
+        s.lengthExprs.push(t.length)
+        s.lengthFirst.push(s.lengthStmts.length() as u32)
+        s.lengthCount.push(stack.length() as u32)
+        for i in 0..stack.length() { s.lengthStmts.push(*stack.get(i)) }
+    }
+    lengthType(s, t.elem, stack)
+    lengthType(s, t.ret, stack)
+    for i in 0..t.paramsCount as usize { lengthType(s, s.flat.ref(s.flat.r.typeRefs, t.paramsFirst + i as u32), stack) }
+    for i in 0..t.argsCount as usize { lengthType(s, s.flat.ref(s.flat.r.typeRefs, t.argsFirst + i as u32), stack) }
 }

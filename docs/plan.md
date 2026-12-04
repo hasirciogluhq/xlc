@@ -120,10 +120,12 @@ C. Compile-time functions and attributes (libraries extend the language without 
      from the AST into a compile-time HIR builder. Phase 2: a call takes the block `const`s
      it names as arguments; impl methods and methods of generic class instances; a struct,
      array or tuple result becomes a literal (a class result stays E0715, a pointer, payload
-     enum or union inside is E0782); attributes as above. Open: a block `const` in an array
-     length (E0707), std `String` and `Vec` at compile time (they allocate through the
-     `currentAllocator` interface global, which the sandbox refuses; going through the
-     registered `alloc`/`free` would fix it in std), MIR read from a unit, the result cache.
+     enum or union inside is E0782); attributes as above; an array length reads module
+     `const`s and the block `const`s before it (`[u8; A]`, `[u8; f(A)]`, per instance in a
+     generic body; a `local` of the same name hides one). Open: std `String` and `Vec` at
+     compile time (they allocate through the `currentAllocator` interface global, which the
+     sandbox refuses; going through the registered `alloc`/`free` would fix it in std), MIR
+     read from a unit, the result cache.
 
 Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
 build time gain), then L (needed for the native-code sections and instance dedupe across units),
