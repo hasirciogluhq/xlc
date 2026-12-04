@@ -36,7 +36,7 @@ a family of forms per tag. Goes only on the parser function that accepts the for
 the one place that decides what is accepted. Never on a helper, on sema, on HIR or on codegen.
 
     /// @grammar `for i in lo..hi { body }`, `for x, i in s { body }`
-    Stmt Parser::parseFor() {
+    export fn parseFor(ps: *Parser) -> i32 {
 
 When a form changes, its tag changes in the same edit. A new form without a tag is an incomplete
 change.
@@ -59,18 +59,18 @@ after the code is read once belongs in the declaration's doc comment instead.
 A fact the code relies on and does not re-check, stated right above the code that keeps it. Says
 what must stay true, and what breaks when it stops being true.
 
-    /// @invariant `pos_` is always at or before `tokens_.size() - 1`, so `cur()` never reads past
-    /// the `End` token that the constructor appends.
-    const Token& cur() const { return tokens_[pos_]; }
+    /// @invariant `pos` is always at or before `count - 1`, so `cur()` never reads past
+    /// @invariant the `End` token the lexer appends.
+    fn cur(self) -> CToken { return self.tokens[self.pos] }
 
 ## @ownership
 
-Who owns a heap value, who frees it, and who must not. Used where C++ ownership is not obvious
-from a `unique_ptr` or a `shared_ptr`: raw pointers that point into another node, references
-that outlive a call, handles that the caller keeps.
+Who owns a heap value, who frees it, and who must not. Used where the types do not say it: raw
+pointers that point into another node, views that outlive a call, handles that the caller keeps.
 
-    /// @ownership `lhs` and `rhs` are moved into the node; the caller keeps nothing.
-    ExprPtr Parser::makeBinary(BinaryOp op, ExprPtr lhs, ExprPtr rhs) {
+    /// @ownership the result is a view into `data`; the caller keeps `data` alive while it
+    /// @ownership uses the result and frees nothing of it.
+    fn sliceAt(data: str, at: usize, n: usize) -> str {
 
 ## @errno
 
@@ -87,8 +87,8 @@ Only Linux, macOS and Windows values are recorded, each with its source.
 A struct or union layout that matters: offsets, padding, alignment, field order and why. Used
 where a layout is part of a contract, not where `@repr(c)` already says it.
 
-    /// @layout `Span` is 5 words: `file` (4 bytes), `line`, `column`, `end_line`, `end_column`.
-    /// It is copied by value everywhere, so no field may ever become a heap pointer.
+    /// @layout `XSpan` is five `u32`: `file`, `line`, `column`, `endLine`, `endColumn`.
+    /// @layout It is copied by value everywhere, so no field may ever become a heap pointer.
 
 ## @abi
 
@@ -112,15 +112,15 @@ now, and what would make it wrong later. Anything that is a real limitation of t
 goes into xlang-docs/known-limitations.md.
 
     /// @todo Only the little-endian targets are handled; a big-endian target would need the
-    /// byte swap in `emitConstant`, so the target list is checked in `config.cpp`.
+    /// @todo byte swap in `emitConstant`, so the target list is checked in `parseTarget`.
 
 ## @cost
 
 A measured or clearly reasoned cost at a hot point: an allocation per call, a copy, a quadratic
 loop. Says the size and what would fix it, so it is visible without a profiler.
 
-    /// @cost One `std::string` per token: acceptable because a token is 24 bytes and a file has
-    /// a few thousand of them; a substring view would remove it if it ever shows up.
+    /// @cost One `String` per token: acceptable because a token is 24 bytes and a file has
+    /// @cost a few thousand of them; a `str` view would remove it if it ever shows up.
 
 ## Adding a tag
 

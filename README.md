@@ -23,7 +23,7 @@ A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name 
 `x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
 x86 target.
 The facts behind each target and its known gaps are in
-[src/codegen/codegen.md](src/codegen/codegen.md).
+[docs/codegen.md](docs/codegen.md).
 
 ```
 xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|shared]
@@ -249,7 +249,7 @@ src/hir/         the flat HIR (abi.xl), its dump (dump.xl) and the reachability 
 src/mir/         HIR -> MIR (control-flow graph per function): builder/, model.xl, dump.xl
 src/analysis/    static analyses over MIR (moves.xl, findings.xl): read only, findings sorted by
                  position
-src/codegen/     the code generator (details in codegen.md): target/ (triples), native/ (picks the
+src/codegen/     the code generator (details in docs/codegen.md): target/ (triples), native/ (picks the
                  selector and writer per target), arm64/ and arm32/ (encode/ the instruction
                  encoders, isel/ the instruction selectors), x86/ (encode/ the x86 encoder and
                  asm/ the `__builtin_asm` assembler, both modes), x86_64/ and i686/ (isel/ the

@@ -45,7 +45,7 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    [xl-std](https://github.com/hasirciogluhq/xl-std); run them against your build for a semantic
    change.
 5. Update the documentation for user-visible changes: this repository (`README.md`,
-   `src/codegen/codegen.md`) and [xlang-docs](https://github.com/hasirciogluhq/xlang-docs).
+   `docs/codegen.md`) and [xlang-docs](https://github.com/hasirciogluhq/xlang-docs).
 6. Install the git hooks once per clone: `scripts/install-hooks.sh`. The pre-commit hook checks
    the compiler comment tags (`COMPILER-TAGS.md`); `scripts/tags.sh check` runs it by hand.
 7. Open a pull request against `main` and fill in the template.

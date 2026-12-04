@@ -14,7 +14,7 @@ Now: the language as xlang-docs describes it, in this order:
    diagnostic (docs/task.md, "Open bugs").
 2. Every check of the diagnostic table (src/util/diagnostics.xl) is made (docs/task.md,
    "Missing checks").
-3. The backend gaps (src/codegen/codegen.md).
+3. The backend gaps (docs/codegen.md).
 Then the tracks below.
 
 ## Later tracks
@@ -151,7 +151,7 @@ Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the wi
 runner), arm32 (armv7 Linux and the generic OS, A32 and T32 for thumbv7, GOT accesses, a
 register allocator for 4-byte integers), x86-64 and i686 (Linux, the generic OS, Windows;
 x86-64 also macOS). Every selector reads function bodies from MIR. Gaps: docs/task.md
-"Codegen" and src/codegen/codegen.md.
+"Codegen" and docs/codegen.md.
 
 ## Rules
 

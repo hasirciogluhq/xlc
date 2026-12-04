@@ -30,7 +30,7 @@ The tracks of docs/plan.md; only the open parts:
 
 ## Codegen
 
-The open gaps; details in src/codegen/codegen.md:
+The open gaps; details in docs/codegen.md:
 - arm32: floats, 64-bit and narrow integer locals stay in memory (slower, not wrong).
 - Windows: `--crt` (static MSVC CRT, programs only) and imported data (`__imp_` slots,
   test/e2e/win_data.xl) are checked by linking only; nothing of them ran on Windows yet, and
@@ -42,14 +42,6 @@ The open gaps; details in src/codegen/codegen.md:
 ## Cleanup
 
 Any time, in commits of their own.
-- Comments that name deleted files: include/ (src/lang/preprocess/preprocess.xl,
-  src/lang/macro/expand.xl, src/cli/console.xl, src/util/diagnostics.xl, src/util/source.xl,
-  src/sema/types.xl) and docs-notes/ (src/lower/builtins.xl, src/lower/iterate.xl).
-- "twin of X.cpp" headers and "C++ pass" remarks in about 50 files. src/lower/call.xl shows
-  "call it through the C++ pass" to the user as a hint.
-- The header comment of src/lang/compiler.xl names only the lexer, the preprocessor and the
-  macro expander; the file imports much more.
-- COMPILER-TAGS.md explains the tags with C++ examples.
-- src/codegen/codegen.md belongs in docs/ (CLAUDE.md); move it and the comments that name it.
-- .gitignore keeps `/.xmake/`, `compile_commands.json` and `/builtNewXlc`.
-- The e2e programs that check a result the same on every OS and CPU move to test/unit.
+- src/hir/flatten.xl and `xlcMirBuildSession` (src/mir/builder/module.xl) read a C++
+  `hir::Module` through libc++ layouts. Nothing calls them; src/lang/compiler.xl only imports
+  the function. Remove both.
