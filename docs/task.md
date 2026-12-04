@@ -7,7 +7,7 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
 "Done"):
-- test/unit/run.sh: 106 diag programs ok, 28 of 28 test files pass, with the xlc built
+- test/unit/run.sh: 106 diag programs ok, 29 of 29 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 268 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
@@ -85,11 +85,11 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   hasCode() is false for every module but the root. Its cache key (the config key with
   XLC_VERSION, and the source) does not name the compiler build, so an object an older xlc
   of the same version wrote is reused.
-- A lent `case` binding is a bitwise copy of the payload, so a write through its address
-  goes to the copy: `(*(&h)).n = 5` and a method with a pointer `self` (`h.bump()`) lose the
-  write, `*(&h.t) = v` drops the place's value twice, and a `push` on a lent `Vec` can leave
-  the place pointing at freed memory. Decided on 2026-12-04: a lent binding becomes an alias
-  of the payload (a pointer into the place), and stays read-only for direct writes.
+- Changing or moving the switched place inside an arm of a lent switch
+  (`switch *p { case Opt.Some(t) { *p = Opt.None; ... t ... } }`) drops the payload while
+  the bindings still name it: a use after free for a payload that owns memory. A check of
+  the direct case (an assignment to, or a move of, the switched place expression inside the
+  arm) is possible; it cannot see a write through another alias or in a called function.
 - A name with two or more generic overloads is chosen among its plain overloads only
   (E0404 when none fits): instance names such as `f<i32>` would clash.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
@@ -149,6 +149,11 @@ Any time, in commits of their own.
 
 ## Done
 
+- A lent `case` binding names the payload inside the place instead of a bitwise copy
+  (decided on 2026-12-04): a hidden `$view` pointer, read through like a closure capture,
+  and the switch subject is the place's address (sum.xl lowerSumSwitch). A method with a
+  pointer `self`, a `push` on a lent `Vec` and a write through `&x` reach the place, and
+  nothing is dropped twice; direct writes stay E0716 and moves E0720: lent_alias.test.xl.
 - Class and iterator rules decided on 2026-12-04, each with a test that fails without it:
   - A class without an `init` whose nearest base with an `init` has none without arguments
     is E0722 at the class name; it was built zeroed. `T { ... }` and `new T { ... }` of a
