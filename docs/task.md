@@ -188,7 +188,9 @@ Any time, in commits of their own.
     `local (a, b) = make()` never dropped its elements; drop flags were not reset between
     functions: owned_copies.test.xl.
 - test/unit/diag: each program names the diagnostics it expects in `// expect:` comments on
-  the lines that get them (`// expect-file:` for one without a line), and test/unit/run.sh
+  the lines that get them (`// expect-file:` for one without a line; `// expect-maybe:` for
+  one that may be missing, used by syntax_error.xl because the parser stops at the first
+  error on Windows), and test/unit/run.sh
   runs every file there. The row tables are gone; a diagnostic on another line, or one the
   program does not name, now fails the test.
 - Checks of 2026-12-04, each with a program in test/unit/diag that the baseline accepted:
