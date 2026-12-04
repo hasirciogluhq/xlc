@@ -6,8 +6,8 @@ functions) and the rules are in docs/plan.md.
 ## State on 2026-12-04
 
 Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 up to
-the unknown-call check (see "Done"):
-- test/unit/run.sh: 95 diag programs ok, 24 of 24 test files pass, with the xlc built
+the refused forms (see "Done"):
+- test/unit/run.sh: 95 diag programs ok, 26 of 26 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 255 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3.
@@ -84,13 +84,13 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
 - `byPointer` (src/lower/operators.xl) looks at every overload of an operator name with the
   same arity: `fn [](g: *Bag, ...)` next to `fn [](g: Grid, ...)` in one module passes `bag`
   by value, and `bag[i] = v` is E0404. It should decide per chosen overload.
-- `local b = E.B` (a variant without data of a payload enum) and a `switch` on `c ? a : b`
-  with such an untyped `b` fail in the arm64 backend with E0714 "rvalue kind 5, type `void`".
-  Writing the type (`local b: E = E.B`) works.
-- A namespace-qualified variant of a generic enum (`m.Opt.None`, `m.Opt.Some(1)`) is E0706
-  "`m` has no lowered form here", with a target type too.
-- A module-level generic `fn ==<T>` next to non-generic `operator==` overloads makes every
-  `==` on structs E0709.
+- Overloads that mix plain and generic declarations: a name with two or more generic
+  overloads is not chosen among (E0404); an operator whose plain overloads take the first
+  operand by pointer passes it by pointer to a generic overload that takes it by value; such
+  a name used as a value finds nothing. The reference does not describe a generic
+  declaration in an overload set (a plain overload that fits, with a conversion too, wins
+  today): it needs a decision there.
+- `fn <<T>(...)` lexes `<<` and is E0002; `fn < <T>` works.
 - `--dump-layout` with no type name prints and records nothing: collect() in
   src/sema/sema.xl tests `genericParamsOf(...).0` (genericFirst) instead of `.1`
   (genericCount). `--dump-layout=Type` works.
@@ -155,6 +155,23 @@ Any time, in commits of their own.
 
 ## Done
 
+- Refused forms, fixed on 2026-12-04, each with a test that fails without it:
+  - `E.B`, a variant without data of a payload enum that is not generic, has the enum's type
+    (typing.xl fieldType). It was void, so `local b = E.B`, a `?:` branch, a tuple element, a
+    generic argument or a closure result of it failed with E0714 in the code generator, or
+    with E0404 or E0708 earlier: payload_enum_local.test.xl.
+  - A variant of an enum of a namespace import (`m.Opt.None`, `m.Opt.Some(1)`, `m.Color.Red`,
+    `m.Shape.Circle(5)`) works as a value and as a `case` pattern, with and without a target
+    type. Only a plain name was taken as the enum (call.xl typeHeadName), and the constant
+    evaluator now reads `ns.E.Member`. It was E0706 "`m` has no lowered form here" for
+    generic and other enums alike: namespace_variants.test.xl.
+  - A module-level generic `fn ==<T>` next to plain `operator==` overloads made every `==` on
+    structs E0709, and a plain call of a name with plain and generic overloads was E0404:
+    `functionDecls` hides such a set. A plain overload that fits now wins and the one generic
+    overload is instantiated otherwise, for every operator (derived `!=`, `>`, `<=`, `>=`
+    too) and plain calls (typing.xl mixedCall, operators.xl candidates). The instance is made
+    from the generic declaration itself, not the name's first one (instances.xl
+    instantiateItem, envOf): generic_overload_mix.test.xl.
 - A call of a name that no scope knows (`println("x")` without its import) is E0706
   "unknown name" at the name, in `--check` and in a build (call.xl lowerNamedCall); it
   passed `--check` and a build failed late with E0714 "a call of an unknown function":
