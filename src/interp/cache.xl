@@ -1,0 +1,348 @@
+// The result cache of compile-time calls (docs/plan.md track C; docs/units.md "Compile-time
+// results"). A unit build records the value of every call it evaluated in the section `ct`; the
+// next unit build of the same root gets that section with `--previous` and takes a value from it
+// instead of running the interpreter again, while what the value depends on is unchanged.
+//
+// An entry is keyed by the module that wrote the call, the call's expression index in that
+// module and the generic instance it was evaluated in. It holds the modules the evaluation
+// depends on, each with its deep hash (src/cli/incremental.xl): the module of the call, and every
+// module whose function, global or type the interpreter used (the module keys a qualified name
+// names, `m::f`, `m::C<n::T>`). A deep hash covers the module's text and everything it imports,
+// so the value of an entry whose modules all have the same deep hash is the value the
+// interpreter would compute. An entry is used only then; its value is the ConstValue the call
+// had, with its parts.
+//
+// Only successful calls are recorded. A call made while the attribute uses of a module are
+// expanded (before the deep hashes are known) is neither looked up nor recorded.
+//
+//   section `ct`   count u32, then per entry: key, dependencies, value, each a u32 length and
+//                  its bytes
+//   key            `MODULE\nEXPR\nINSTANCE`
+//   dependencies   `MODULE=HASH;` per module, sorted, HASH 16 hex digits
+//   value          kind u8, the HIR spelling of an aggregate, then per kind: an integer as two
+//                  u64 (high, low), a float as the u64 of its bits, a bool as a u8, a string
+//                  as its text; an aggregate its shape u8, its parts and the names of its fields
+from "std" import String, Vec, HashMap, format
+from "../sema/const_value" import ConstValue, CV_INT, CV_FLOAT, CV_BOOL, CV_STRING, CV_AGGREGATE
+from "../sema/int128" import I128
+fn put32(out: *String, v: u32) {
+    for k in 0..4 { out.push(((v >> ((k * 8) as u32)) & 0xff) as u8) }
+}
+
+fn put64(out: *String, v: u64) {
+    for k in 0..8 { out.push(((v >> ((k * 8) as u64)) & 0xff) as u8) }
+}
+
+fn putText(out: *String, s: str) {
+    put32(out, s.len as u32)
+    out.append(s)
+}
+
+/// A reader over bytes that stops at the first record cut short.
+class Bytes {
+    s: str
+    at: usize
+    ok: bool
+
+    fn init(self, s: str) {
+        self.s = s
+        self.at = 0
+        self.ok = true
+    }
+
+    fn take(self, n: usize) -> str {
+        if !self.ok || self.at + n > self.s.len as usize {
+            self.ok = false
+            return ""
+        }
+        local r = self.s[self.at..self.at + n]
+        self.at = self.at + n
+        return r
+    }
+
+    fn u8(self) -> u8 {
+        local b = self.take(1)
+        return self.ok ? b[0] : 0
+    }
+
+    fn u32(self) -> u32 {
+        local b = self.take(4)
+        if !self.ok { return 0 }
+        local v: u32 = 0
+        for k in 0..4 { v = v | ((b[k as usize] as u32) << ((k * 8) as u32)) }
+        return v
+    }
+
+    fn u64(self) -> u64 {
+        local b = self.take(8)
+        if !self.ok { return 0 }
+        local v: u64 = 0
+        for k in 0..8 { v = v | ((b[k as usize] as u64) << ((k * 8) as u64)) }
+        return v
+    }
+
+    fn text(self) -> str {
+        local n = self.u32() as usize
+        return self.take(n)
+    }
+}
+
+/// The bytes of the value `c`.
+export fn encodeValue(c: *ConstValue, out: *String) {
+    out.push(c.kind as u8)
+    putText(out, c.typeName.asStr())
+    if c.kind == CV_INT {
+        put64(out, c.intValue.hi)
+        put64(out, c.intValue.lo)
+    } else if c.kind == CV_FLOAT {
+        local f = c.floatValue
+        put64(out, *((&f) as *u64))
+    } else if c.kind == CV_BOOL {
+        out.push(c.boolValue ? 1 : 0)
+    } else if c.kind == CV_STRING {
+        putText(out, c.text.asStr())
+    } else {
+        out.push(c.shape as u8)
+        put32(out, c.parts.length() as u32)
+        for i in 0..c.parts.length() { encodeValue(*c.parts.get(i), out) }
+        put32(out, c.names.length() as u32)
+        for i in 0..c.names.length() { putText(out, (*c.names.get(i)).asStr()) }
+    }
+}
+
+fn readValue(b: *Bytes, depth: i32) -> *ConstValue {
+    local c = new ConstValue()
+    c.kind = b.u8() as i32
+    c.typeName = String(b.text())
+    if c.kind == CV_INT {
+        local hi = b.u64()
+        local lo = b.u64()
+        c.intValue = I128 { hi: hi, lo: lo }
+    } else if c.kind == CV_FLOAT {
+        local bits = b.u64()
+        c.floatValue = *((&bits) as *f64)
+    } else if c.kind == CV_BOOL {
+        c.boolValue = b.u8() != 0
+    } else if c.kind == CV_STRING {
+        c.text = String(b.text())
+    } else if c.kind == CV_AGGREGATE && depth < 64 {
+        c.shape = b.u8() as i32
+        local n = b.u32() as usize
+        if n > b.s.len as usize { b.ok = false }
+        for i in 0..n {
+            if !b.ok { break }
+            c.parts.push(readValue(b, depth + 1))
+        }
+        local k = b.u32() as usize
+        if k > b.s.len as usize { b.ok = false }
+        for i in 0..k {
+            if !b.ok { break }
+            c.names.push(String(b.text()))
+        }
+    } else {
+        b.ok = false
+    }
+    return c
+}
+
+/// The value the bytes of `encodeValue` hold, or nil when they are cut short or left over.
+export fn decodeValue(s: str) -> *ConstValue {
+    local b = Bytes(s)
+    local c = readValue(&b, 0)
+    if !b.ok || b.at != s.len as usize { return nil }
+    return c
+}
+
+/// The module keys the qualified HIR name `name` names: the part before each `::`, from the
+/// start of the name or of a type argument (`a/b::Vec<c::T>.push` names `a/b` and `c`).
+export fn modulesOf(name: str, out: *Vec<String>) {
+    local start: usize = 0
+    local n = name.len as usize
+    local i: usize = 0
+    while i < n {
+        local ch = name[i]
+        if ch == b'<' || ch == b'>' || ch == b',' || ch == b' ' || ch == b'(' || ch == b')' || ch == b'*' ||
+            ch == b'[' || ch == b']' || ch == b'&' || ch == b';' {
+            start = i + 1
+        } else if ch == b':' && i + 1 < n && name[i + 1] == b':' {
+            if i > start { addOnce(out, name[start..i]) }
+            i = i + 2
+            start = i
+            continue
+        }
+        i++
+    }
+}
+
+fn addOnce(out: *Vec<String>, key: str) {
+    for i in 0..out.length() {
+        if (*out.get(i)).asStr() == key { return }
+    }
+    out.push(String(key))
+}
+
+/// The cache of one compilation: the entries of the previous unit, the deep hash of every module
+/// of this compilation, and the entries recorded for the unit this build writes.
+export class CtCache {
+    ready: bool                  ///< the deep hashes are known: lookups and records are made
+    deep: HashMap<String, u64>   ///< module key -> its deep hash
+    index: HashMap<String, u32>  ///< key -> the previous entry
+    oldDeps: Vec<String>
+    oldValues: Vec<String>
+    keys: Vec<String>            ///< the entries of this build, in the order they were made
+    deps: Vec<String>
+    values: Vec<String>
+    touched: Vec<Vec<String>>    ///< per evaluation in progress: the modules it used so far
+
+    fn init(self) {
+        self.ready = false
+        self.deep = HashMap<String, u64>()
+        self.index = HashMap<String, u32>()
+        self.oldDeps = Vec<String>()
+        self.oldValues = Vec<String>()
+        self.keys = Vec<String>()
+        self.deps = Vec<String>()
+        self.values = Vec<String>()
+        self.touched = Vec<Vec<String>>()
+    }
+
+    /// Reads the section `ct` of the previous unit; false when it is malformed (nothing is used).
+    fn load(self, section: str) -> bool {
+        local b = Bytes(section)
+        local n = b.u32() as usize
+        local keys = Vec<String>()
+        local deps = Vec<String>()
+        local values = Vec<String>()
+        for i in 0..n {
+            if !b.ok { break }
+            keys.push(String(b.text()))
+            deps.push(String(b.text()))
+            values.push(String(b.text()))
+        }
+        if !b.ok || b.at != section.len as usize { return false }
+        for i in 0..keys.length() {
+            self.index.put((*keys.get(i)).clone(), self.oldDeps.length() as u32)
+            self.oldDeps.push((*deps.get(i)).clone())
+            self.oldValues.push((*values.get(i)).clone())
+        }
+        return true
+    }
+
+    /// The bytes of the section `ct` for the entries of this build.
+    fn section(self) -> String {
+        local out = String()
+        put32(&out, self.keys.length() as u32)
+        for i in 0..self.keys.length() {
+            putText(&out, (*self.keys.get(i)).asStr())
+            putText(&out, (*self.deps.get(i)).asStr())
+            putText(&out, (*self.values.get(i)).asStr())
+        }
+        return out
+    }
+
+    /// The deep hash of module `key` is `hash`.
+    fn setDeep(self, key: str, hash: u64) {
+        self.deep.put(String(key), hash)
+    }
+
+    /// The previous value for the call `expr` of module `module` in instance `inst`, when every
+    /// module it depends on has the deep hash it had then; nil else. A value found is recorded
+    /// again for the unit this build writes.
+    fn lookup(self, module: str, expr: i32, inst: str) -> *ConstValue {
+        if !self.ready || self.index.length() == 0 { return nil }
+        local key = format("{}\n{}\n{}", module, expr, inst)
+        local r = self.index.get(key.clone())
+        if r.isNone() { return nil }
+        local i = *r.unwrap() as usize
+        local deps = (*self.oldDeps.get(i)).asStr()
+        if !self.current(deps) { return nil }
+        local value = decodeValue((*self.oldValues.get(i)).asStr())
+        if value == nil { return nil }
+        self.keys.push(key)
+        self.deps.push(String(deps))
+        self.values.push((*self.oldValues.get(i)).clone())
+        // An evaluation in progress that took this value depends on what it depends on.
+        local mods = Vec<String>()
+        local start: usize = 0
+        for k in 0..deps.len as usize {
+            if deps[k] == b'=' { addOnce(&mods, deps[start..k]) }
+            if deps[k] == b';' { start = k + 1 }
+        }
+        for k in 0..mods.length() { self.touch((*mods.get(k)).asStr()) }
+        return value
+    }
+
+    /// True when every `MODULE=HASH;` of `deps` names a module of this compilation with that
+    /// deep hash.
+    fn current(self, deps: str) -> bool {
+        local start: usize = 0
+        local eq: usize = 0
+        for k in 0..deps.len as usize {
+            if deps[k] == b'=' { eq = k }
+            if deps[k] != b';' { continue }
+            local h = self.deep.get(String(deps[start..eq]))
+            if h.isNone() || format("{:016x}", *h.unwrap()).asStr() != deps[eq + 1..k] { return false }
+            start = k + 1
+        }
+        return true
+    }
+
+    /// An evaluation starts: the modules it uses are collected from here.
+    fn begin(self) {
+        self.touched.push(Vec<String>())
+    }
+
+    /// The evaluation that `begin` started ends; with `value` (not nil) its entry is recorded
+    /// for the call `expr` of `module` in instance `inst`, unless a module it used has no deep
+    /// hash. The modules it used count for the evaluations around it too.
+    fn end(self, module: str, expr: i32, inst: str, value: *ConstValue) {
+        local used = self.touched.pop()
+        for i in 0..used.length() { self.touch((*used.get(i)).asStr()) }
+        if !self.ready || value == nil { return }
+        addOnce(&used, module)
+        // Sorted, so the same modules give the same text.
+        for i in 1..used.length() {
+            local k = i
+            while k > 0 && compareText((*used.get(k - 1)).asStr(), (*used.get(k)).asStr()) > 0 {
+                local t = (*used.get(k)).clone()
+                used.set(k, (*used.get(k - 1)).clone())
+                used.set(k - 1, t)
+                k--
+            }
+        }
+        local deps = String()
+        for i in 0..used.length() {
+            local m = (*used.get(i)).asStr()
+            local h = self.deep.get(String(m))
+            if h.isNone() { return }
+            deps.append(format("{}={:016x};", m, *h.unwrap()).asStr())
+        }
+        local bytes = String()
+        encodeValue(value, &bytes)
+        self.keys.push(format("{}\n{}\n{}", module, expr, inst))
+        self.deps.push(deps)
+        self.values.push(bytes)
+    }
+
+    /// The evaluations in progress use the modules the qualified name `name` names.
+    fn touchName(self, name: str) {
+        if self.touched.length() == 0 { return }
+        local mods = Vec<String>()
+        modulesOf(name, &mods)
+        for i in 0..mods.length() { self.touch((*mods.get(i)).asStr()) }
+    }
+
+    fn touch(self, module: str) {
+        for i in 0..self.touched.length() { addOnce(self.touched.get(i), module) }
+    }
+}
+
+/// -1, 0 or 1 as `a` sorts before, with or after `b` (bytes).
+fn compareText(a: str, b: str) -> i32 {
+    local n = a.len < b.len ? a.len : b.len
+    for i in 0..n as usize {
+        if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+    }
+    if a.len == b.len { return 0 }
+    return a.len < b.len ? -1 : 1
+}

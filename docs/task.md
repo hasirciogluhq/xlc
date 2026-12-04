@@ -22,10 +22,9 @@ in xlc names them.
 ## Tracks
 
 The tracks of docs/plan.md; only the open parts:
-- U, units (docs/units.md): MIR sections, a smaller AST section.
+- U, units (docs/units.md): a smaller AST section.
 - L, linker (docs/linker.md): the system tools stay for `--crt`, `--link-arg`, and `@library`
   imports on Linux and on macOS beyond libSystem.
-- C, compile-time calls (src/interp): MIR read from a unit, the result cache.
 - MIR optimizations.
 
 ## Codegen

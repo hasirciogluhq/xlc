@@ -14,7 +14,8 @@ cache; xlc only writes and reads the files it is given.
   `--module-root NAME=DIR` is given too; its relative imports reach the unit's copies, so no
   module is loaded twice. `--unit` may be repeated, one per module root.
 - `--previous OLD.xlu` with `--emit=unit`: the object of a module whose fingerprint is the one
-  OLD stores is copied from OLD instead of generated. OLD lends nothing when its compiler,
+  OLD stores is copied from OLD instead of generated, and so is the result of a compile-time
+  call whose modules are unchanged (see "Compile-time results"). OLD lends nothing when its compiler,
   target, configuration or root differs. The result is the same file as without `--previous`.
   The instance object is always generated. Measured on macOS arm64: the std unit is written in
   1.6 s instead of 2.1 s when nothing changed.
@@ -41,6 +42,14 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
 - `obj:<instances>`: the generic instances and drop glue the unit's modules use, and
   `instances`: their symbols, one per line. A unit built while reading other units leaves out
   what their instance objects define.
+- `mir:KEY`: the MIR of the functions of each module with code (src/mir/store.xl), and
+  `mir:<instances>` that of the drop glue: per body its HIR name and its bytes. A compile-time
+  call of the importer (track C) runs a function from this MIR instead of lowering it from the
+  AST. A body that names a generic instance or a generic type is left out (the importer may not
+  have made that instance); such a function is lowered from the AST as before. For std v1.6.5
+  the sections hold 1856 bodies in 2.7 MB.
+- `ct`: the results of the compile-time calls the unit build evaluated (see "Compile-time
+  results").
 
 A unit whose compiler, target or configuration differs from the compilation is refused with a
 message that says which one. The importer reads the file once; its sections are views of those
@@ -67,6 +76,18 @@ unit's instance object), not the objects of the modules that import it; a change
 declaration regenerates them too. The incremental build (`--incremental`) names its objects by
 the same hashes.
 
+## Compile-time results
+
+A unit build records each compile-time call it evaluated with success (src/interp/cache.xl):
+the module of the call, the call's expression index and the generic instance it ran in, the
+value, and the modules the evaluation used, each with its deep hash. Those are the module of
+the call and every module whose function, global or type the interpreter used. The next unit
+build of the same root, compiler, target and configuration reads the section `ct` of its
+`--previous` unit and takes a recorded value instead of running the call again, while every
+module of the entry has the same deep hash. A deep hash covers a module's text and all it
+imports, so a taken value is the value the call would compute. A call made while the
+attributes of a module are expanded is neither taken nor recorded.
+
 ## What the program skips
 
 The program parses nothing of the unit (it reads the stored AST) and does not run the checks of
@@ -84,10 +105,9 @@ used: the program lowers that unit's bodies and makes its instances itself, so n
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
 Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
-instead of 1.6 s; the std unit is 20 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
+instead of 1.6 s; the std unit is 23 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
 the same executable as one built without it.
 
 ## Not yet
 
 - A smaller AST section (the arenas are stored raw).
-- MIR sections for compile-time functions (track C).

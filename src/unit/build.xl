@@ -8,27 +8,54 @@
 // object per module with code, generated as the incremental build generates it (the module's own
 // functions and globals), and one instance object: the generic instances and drop glue those
 // modules use, with their symbols listed in the section `instances`. Each module's fingerprint
-// (`fp:PATH`) lets a later build with `--previous` copy the objects of unchanged modules.
+// (`fp:PATH`) lets a later build with `--previous` copy the objects of unchanged modules. The MIR
+// of the module's functions (`mir:KEY`, and `mir:<instances>` for the drop glue) is what the
+// importer's compile-time calls run; a body that names a generic instance is left out. The
+// section `ct` keeps the results of the build's own compile-time calls for the next build
+// (src/interp/cache.xl).
 //
-// The importer still parses and checks the modules of a unit and lowers their declarations, but
-// not the bodies of their functions (only generic instances get bodies), and it builds no MIR,
-// runs no flow analysis and generates no code for them: their objects come from the unit. An
+// The importer collects the declarations of the modules of a unit and lowers them, but not the
+// bodies of their functions (only generic instances get bodies), and it runs none of their
+// checks, builds no MIR, runs no flow analysis and generates no code for them: their objects
+// come from the unit. An
 // instance the importer makes that the unit's instance object defines stays out of the
 // importer's root object, so no symbol is defined twice. Those steps are most of the time a
 // program that imports the whole stdlib spends.
-from "std" import String, Vec, format
+from "std" import String, Vec, HashMap, format
 from "std/io/fs" import fsReadAllString, fsWrite
 from "std/io/files" import removeFile
 from "../session/session" import Session
 from "../session/compilation" import normalize
 from "../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirStr, view
 from "../codegen/native" import emitNativeObj
-from "../util/source" import spanNone
+from "../util/source" import spanNone, NO_FILE
 from "../cli/console" import printError
-from "../cli/incremental" import hasCode, moduleHashes
+from "../cli/incremental" import hasCode, moduleHashes, deepHashes
+from "../interp/cache" import CtCache
 from "../lang/ast/store" import encodeAst
+from "../mir/model" import Module as MirModule
+from "../mir/store" import encodeBody, namesInstance
 from "format" import Container, writeUnit, readUnit, metaText, metaValue
-from "set" import compilerId, INSTANCES
+from "set" import compilerId, INSTANCES, mirSection
+
+/// The `mir:KEY` section of the functions of `module` whose module is `key` ("" with `instances`:
+/// the drop glue of the root module, which a unit build has no source for); `file` is the file
+/// id of the module's own spans. Bodies that name a generic instance are left out.
+fn mirOf(module: *XlcHirModule, mir: *MirModule, byName: *HashMap<String, usize>, key: str, file: u32) -> String {
+    local names = Vec<String>()
+    local bodies = Vec<String>()
+    for i in 0..module.functionCount as usize {
+        local f = &module.functions[i]
+        if f.hasBody == 0 || f.declared != 0 || view(f.module) != key { continue }
+        local r = byName.get(String(view(f.name)))
+        if r.isNone() { continue }
+        local b = mir.bodies.get(*r.unwrap())
+        if namesInstance(b) { continue }
+        names.push(String(view(f.name)))
+        bodies.push(encodeBody(b, file))
+    }
+    return mirSection(&names, &bodies)
+}
 
 /// The symbol of function `f` in an object: its symbol, else its name (codegen `fnSymbol`).
 fn symbolOf(f: *XlcHirFunction) -> str {
@@ -38,6 +65,44 @@ fn symbolOf(f: *XlcHirFunction) -> str {
 /// The meta values every unit carries: the compiler, the target, the configuration, the root.
 export fn unitConfig(session: *Session) -> String {
     return session.configKey("unit")
+}
+
+/// The meta keys a previous unit must match to lend anything: its objects or its compile-time
+/// results.
+fn samePrevious(prev: *Container, session: *Session, name: str, id: str) -> bool {
+    local pm = prev.find("meta")
+    if pm == nil { return false }
+    return metaValue(pm.bytes(), "compiler").asStr() == id &&
+        metaValue(pm.bytes(), "target").asStr() == session.config.target.triple.asStr() &&
+        metaValue(pm.bytes(), "config").asStr() == unitConfig(session).asStr() &&
+        metaValue(pm.bytes(), "root").asStr() == name
+}
+
+/// Sets up the result cache of compile-time calls for the unit build of root `name`
+/// (src/interp/cache.xl), once the modules are loaded and before they are checked: the deep hash
+/// of every module, and the results of the section `ct` of `previous` when that unit matches
+/// (`samePrevious`). A previous unit that cannot be read lends nothing here; `emitUnit` reports
+/// it.
+export fn installCtCache(session: *Session, name: str, previous: *String) {
+    local id = compilerId()
+    if id.length() == 0 { return }
+    local cache = new CtCache()
+    local cfg = unitConfig(session)
+    cfg.append("|xlc:")
+    cfg.append(id.asStr())
+    local mods = session.modules()
+    local hashes = deepHashes(&mods, cfg.asStr())
+    for i in 0..mods.length() { cache.setDeep(mods.get(i).key.asStr(), *hashes.get(i)) }
+    if previous.length() > 0 {
+        local prev = Container()
+        if readUnit(previous, &prev).length() == 0 && samePrevious(&prev, session, name, id.asStr()) {
+            local ct = prev.find("ct")
+            if ct != nil { cache.load(ct.bytes()) }
+        }
+    }
+    cache.ready = true
+    session.ctCache = cache
+    session.comp.peers.ctCache = cache as *void
 }
 
 /// The path of module file `path` below the directory `dir` (both normalized), or "" when it is
@@ -66,6 +131,8 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
             "a unit records the compiler that wrote it; its executable must be readable")
         return false
     }
+    local byName = HashMap<String, usize>()
+    for i in 0..mir.bodies.length() { byName.put((*mir.bodies.get(i)).name.clone(), i) }
     local c = Container()
     local keys = Vec<String>()
     local values = Vec<String>()
@@ -133,6 +200,7 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
         local fp = format("{:016x}", *hashes.get(i))
         c.add(format("fp:{}", rel.asStr()).asStr(), fp.asStr())
         if !hasCode(module, m.key.asStr()) { continue }
+        c.add(format("mir:{}", m.key.asStr()).asStr(), mirOf(module, mir, &byName, m.key.asStr(), m.file).asStr())
         if havePrev {
             local was = prev.find(format("fp:{}", rel.asStr()).asStr())
             local obj = prev.find(format("obj:{}", m.key.asStr()).asStr())
@@ -176,6 +244,7 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
             }
         }
         local ok = emitNativeObj(module, mir, &session.config.target, true, INSTANCES, &scratch)
+        c.add(format("mir:{}", INSTANCES).asStr(), mirOf(module, mir, &byName, INSTANCES, NO_FILE).asStr())
         for k in 0..moved.length() { module.functions[*moved.get(k)].module = *saved.get(k) }
         if !ok {
             removeFile(&scratch)
@@ -190,6 +259,8 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
         c.add("instances", list.asStr())
     }
     removeFile(&scratch)
+    // The results of the compile-time calls of this build, for the next one (`--previous`).
+    if session.ctCache != nil { c.add("ct", session.ctCache.section().asStr()) }
     if count == 0 {
         session.diagnose("E0711", spanNone(), format("no module of `{}` was loaded", name).asStr(),
             format("name a module root `--module-root {}=DIR` whose directory holds `index.xl`", name).asStr())

@@ -89,8 +89,9 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      the interface, as it is the template (a second encoding of sema's declarations would have
      to follow every change of sema); the importer collects the declarations from it and skips
      the checks of the unit's modules. Fingerprints per item are the signature hashes of
-     docs/units.md: a change to a plain body does not regenerate the importers' objects. Open:
-     MIR sections.
+     docs/units.md: a change to a plain body does not regenerate the importers' objects. The
+     MIR of the module's functions (`mir:KEY`) is what the importer's compile-time calls run.
+     Open: a smaller AST section.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
@@ -131,7 +132,10 @@ C. Compile-time functions and attributes (libraries extend the language without 
      at compile time from xl-std v1.6.5: they allocate through the registered `alloc`/`free`,
      which the interpreter serves from its own memory, and the program forwards to
      `currentAllocator` (test/unit/ct_std.test.xl). A `HashMap` stays refused: it draws its
-     hash key from OS entropy. Open: MIR read from a unit, the result cache.
+     hash key from OS entropy. A function a unit stores MIR for runs from that MIR (a body that
+     names a generic instance is lowered from the AST, docs/units.md). A unit build keeps the
+     results of its calls in the section `ct` and takes them back with `--previous` while the
+     modules each depends on are unchanged (docs/units.md "Compile-time results").
 
 Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
 build time gain), then L (needed for the native-code sections and instance dedupe across units),

@@ -218,11 +218,13 @@ else
   else ok "unit"; fi
 fi
 # `--previous`: after a change to one module of a copy of unitlib, a unit built with the old unit as
-# `--previous` is the same file as one built without it.
+# `--previous` is the same file as one built without it. The change is to the body of `twice`, so
+# the compile-time result `CUBE2` the old unit holds must not be taken.
 cp -R "$here/unitlib" "$work/unit/lib"
 if ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" -o "$work/unit/old.xlu" 2>"$work/unit.err"; then
   bad "unit-previous" "build"; cat "$work/unit.err"
 else
+  sed -e 's/return x \* 2/return x + x + 1/' "$here/unitlib/part.xl" >"$work/unit/lib/part.xl"
   printf '\nexport fn unitExtra() -> i32 { return 1 }\n' >>"$work/unit/lib/part.xl"
   if ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" -o "$work/unit/fresh.xlu" 2>"$work/unit.err" ||
      ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" --previous "$work/unit/old.xlu" \
