@@ -5,9 +5,9 @@ functions) and the rules are in docs/plan.md.
 
 ## State on 2026-12-04
 
-Verified on macOS arm64 with std v1.6.2, on the tree with the wrong-code fixes of 2026-12-04,
-second round (see "Done"):
-- test/unit/run.sh: 91 diag programs ok, 24 of 24 test files pass, with the xlc built
+Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 up to
+the unknown-call check (see "Done"):
+- test/unit/run.sh: 95 diag programs ok, 24 of 24 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 255 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3.
@@ -71,9 +71,6 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
 - Windows: two xlc objects without an `@entry` in one link both define the weak `_xl_initAll`,
   `_xl_finiAll` and `_DllMainCRTStartup`, and lld-link refuses two weak definitions of one
   name ("duplicate symbol"). Not tried on 2026-12-04; rc.12 wrote the hooks the same way.
-- A call of a name that no scope knows (`println("x")` without importing it) passes
-  `--check`, and a build fails late with E0714 "a call of an unknown function"; rc.12 gave
-  E0706 "unknown name". src/lower/call.xl lowerNamedCall emits the call by its bare name.
 - `--incremental` never emits the boot code: src/cli/incremental.xl always passes
   `hasOnly=true`, and select() (src/codegen/*/isel) runs emitBoot only without it. macOS fails
   to link (no `_main`); on Linux the image has no `_start` and crashes (test/e2e/exit.xl).
@@ -100,6 +97,9 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
 - A diagnostic in a generic function is reported once per instance (W0402, W0601, W0770).
+- Messages: an unknown member of a namespace import (`m.nosuch()`, `m.nosuch`) is E0706
+  "`m` has no lowered form here" at `m`, not "no member `nosuch`" at the member
+  (src/lower/call.xl namespaceCall, namespaceValue return -1 and the call falls through).
 - Messages: an integer literal at or above 2^63 is sign-extended in src/sema/const_eval.xl
   (`arr[18446744073709551615]` says "index -1"); E0723 names a class of another module with
   its module key (`m_init::C`).
@@ -155,6 +155,10 @@ Any time, in commits of their own.
 
 ## Done
 
+- A call of a name that no scope knows (`println("x")` without its import) is E0706
+  "unknown name" at the name, in `--check` and in a build (call.xl lowerNamedCall); it
+  passed `--check` and a build failed late with E0714 "a call of an unknown function":
+  diag/unknown_call.xl.
 - Wrong-code fixes of 2026-12-04, second round, each with a test that fails without it:
   - A derived `init` runs the argument-less `init` of the nearest base class that declares an
     `init`, and a class without an `init` built with `T()` runs it too. Only the direct base
