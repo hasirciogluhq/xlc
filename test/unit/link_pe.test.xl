@@ -1,0 +1,157 @@
+// unit: the PE/COFF linker (src/link/pe.xl) on objects the compiler's own COFF writer makes: an
+// x86-64 program whose call to an import reaches a thunk through the import address table (the
+// import directory names the DLL and the function), and whose pointer to its entry gets a DIR64
+// base relocation; an arm64 object with more than 65535 relocations in one section (the writer's
+// IMAGE_SCN_LNK_NRELOC_OVFL form, every one applied); a name nothing defines or imports is
+// refused.
+from "std" import String, Vec
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
+from "../../src/codegen/obj" import ObjectFile, SEC_TEXT, SEC_DATA, R_BRANCH26, R_X86_CALL32
+from "../../src/codegen/coff" import writeCoff, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64
+from "../../src/link/pe" import PeLinker
+from "../../src/link/bytes" import u8At, le16, le32, le64, cstrAt
+
+/// mainCRTStartup: call ExitProcess; ret. Data: a pointer to mainCRTStartup.
+fn sampleX64() -> String {
+    local o = ObjectFile()
+    local text = o.addSection(SEC_TEXT, 4)
+    local data = o.addSection(SEC_DATA, 3)
+    local entry = o.addDefined("mainCRTStartup", text, 0)
+    local exit = o.addUndefined("ExitProcess")
+    o.addByte(text, 0xe8)
+    o.addWord(text, 0)
+    o.addByte(text, 0xc3)
+    o.addReloc(text, 1, exit, R_X86_CALL32)
+    o.addQuad(data, 0)
+    o.addDataReloc(data, 0, entry)
+    return writeCoff(&o, IMAGE_FILE_MACHINE_AMD64)
+}
+
+/// The optional header of the image `b`.
+fn optional(b: str) -> usize {
+    return le32(b, 0x3c) as usize + 24
+}
+
+/// The file offset of the address `rva` of the image `b`, or 0.
+fn fileOff(b: str, rva: u32) -> usize {
+    local coff = le32(b, 0x3c) as usize + 4
+    local sh = optional(b) + le16(b, coff + 16) as usize
+    for i in 0..le16(b, coff + 2) {
+        local h = sh + (i * 40) as usize
+        local va = le32(b, h + 12)
+        if rva >= va && rva < va + le32(b, h + 16) { return (rva - va + le32(b, h + 20)) as usize }
+    }
+    return 0
+}
+
+fn executable(t: *T) {
+    local l = PeLinker()
+    l.addImport("kernel32", "ExitProcess")
+    expectTrue(t, l.addFile("a.obj", sampleX64()))
+    local exe = l.link("mainCRTStartup")
+    expectEq(t, l.error.length() as i64, 0)
+    local b = exe.asStr()
+    expectEq(t, le16(b, 0) as i64, 0x5a4d)
+    expectEq(t, le32(b, 0x3c + 0) as i64, 0x40)
+    expectEq(t, le32(b, 0x40) as i64, 0x4550)
+    expectEq(t, le16(b, 0x44) as i64, 0x8664)
+    local opt = optional(b)
+    expectEq(t, le16(b, opt) as i64, 0x20b)
+    local entry = le32(b, opt + 16)
+    local base = le64(b, opt + 24)
+    // The call reaches a thunk `jmp [rip + disp32]` whose slot is the first IAT entry.
+    local e = fileOff(b, entry)
+    expectEq(t, u8At(b, e) as i64, 0xe8)
+    local thunk = entry + 5 + le32(b, e + 1)
+    local th = fileOff(b, thunk)
+    expectEq(t, le16(b, th) as i64, 0x25ff)
+    local slot = thunk + 6 + le32(b, th + 2)
+    expectEq(t, slot as i64, le32(b, opt + 112 + 12 * 8) as i64)
+    // The import directory: kernel32.dll, its lookup table naming ExitProcess, its address table
+    // at the slot; then the null entry.
+    local idt = fileOff(b, le32(b, opt + 112 + 8))
+    expectTrue(t, cstrAt(b, fileOff(b, le32(b, idt + 12))) == "kernel32.dll")
+    expectEq(t, le32(b, idt + 16) as i64, slot as i64)
+    local hint = le64(b, fileOff(b, le32(b, idt))) as u32
+    expectTrue(t, cstrAt(b, fileOff(b, hint) + 2) == "ExitProcess")
+    expectEq(t, le32(b, idt + 20 + 12) as i64, 0)
+    // The data pointer holds the entry's address, with a DIR64 base relocation.
+    local coff: usize = 0x44
+    local sh = opt + le16(b, coff + 16) as usize
+    local dataRva: u32 = 0
+    for i in 0..le16(b, coff + 2) {
+        local h = sh + (i * 40) as usize
+        if cstrAt(b, h) == ".data" { dataRva = le32(b, h + 12) }
+    }
+    expectTrue(t, dataRva != 0)
+    expectEq(t, le64(b, fileOff(b, dataRva)) as i64, (base + entry as u64) as i64)
+    local rel = fileOff(b, le32(b, opt + 112 + 5 * 8))
+    local found = false
+    local end = rel + le32(b, opt + 112 + 5 * 8 + 4) as usize
+    while rel < end {
+        local page = le32(b, rel)
+        local size = le32(b, rel + 4) as usize
+        local k: usize = 8
+        while k < size {
+            local w = le16(b, rel + k)
+            if (w >> 12) == 10 && page + (w & 0xfff) == dataRva { found = true }
+            k += 2
+        }
+        rel += size
+    }
+    expectTrue(t, found)
+}
+
+const CALLS: u32 = 70000
+
+/// mainCRTStartup: CALLS times `bl f`, then f: ret.
+fn sampleManyRelocs() -> String {
+    local o = ObjectFile()
+    local text = o.addSection(SEC_TEXT, 2)
+    o.addDefined("mainCRTStartup", text, 0)
+    local f = o.addLocal("f", text, (CALLS * 4) as u64)
+    for i in 0..CALLS {
+        o.addWord(text, 0x94000000)
+        o.addReloc(text, i * 4, f, R_BRANCH26)
+    }
+    o.addWord(text, 0xd65f03c0)
+    return writeCoff(&o, IMAGE_FILE_MACHINE_ARM64)
+}
+
+fn manyRelocs(t: *T) {
+    local obj = sampleManyRelocs()
+    local ob = obj.asStr()
+    // The first section header: count 0xffff, the overflow flag, the real count (plus the entry
+    // that holds it) in the first relocation.
+    expectEq(t, le16(ob, 20 + 32) as i64, 0xffff)
+    expectEq(t, (le32(ob, 20 + 36) & 0x01000000) as i64, 0x01000000)
+    expectEq(t, le32(ob, le32(ob, 20 + 24) as usize) as i64, (CALLS + 1) as i64)
+    local l = PeLinker()
+    expectTrue(t, l.addFile("a.obj", obj))
+    local exe = l.link("mainCRTStartup")
+    expectEq(t, l.error.length() as i64, 0)
+    local b = exe.asStr()
+    expectEq(t, le16(b, 0x44) as i64, 0xaa64)
+    local at = fileOff(b, le32(b, optional(b) + 16))
+    local bad: u32 = 0
+    for i in 0..CALLS {
+        if le32(b, at + (i * 4) as usize) != 0x94000000 + (CALLS - i) { bad += 1 }
+    }
+    expectEq(t, bad as i64, 0)
+}
+
+fn undefinedName(t: *T) {
+    local l = PeLinker()
+    expectTrue(t, l.addFile("a.obj", sampleX64()))
+    local exe = l.link("mainCRTStartup")
+    expectTrue(t, l.error.asStr().len > 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "an x86-64 executable", executable)
+    test(&s, "more than 65535 relocations", manyRelocs)
+    test(&s, "a name nothing defines", undefinedName)
+    return suiteRun(&s)
+}

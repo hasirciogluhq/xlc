@@ -1,0 +1,1173 @@
+// The PE/COFF linker: links COFF objects into a Windows console program (PE32+ for x64 and arm64,
+// PE32 for x86) with its import tables written directly, so no import library and no
+// `llvm-dlltool` is needed. It is what `--emit=exe` runs for Windows without `--crt`
+// (driver/link.xl).
+//
+// Steps:
+// - read the objects; resolve one definition per global name. A COMDAT section is kept once per
+//   leader symbol (an associative one follows its leader section); a weak external takes its
+//   alias when nothing defines the name;
+// - imports: every name still undefined must be an import the program declared (`addImport`,
+//   one DLL and one C name each). A call `X` gets a thunk in `.text` that jumps through the
+//   import address slot; a load of `__imp_X` reads the slot itself. `__imp_X` of a symbol the
+//   image defines is a slot in `.rdata` holding its address (what a COFF object uses for a GOT
+//   access);
+// - lay out `.text`, `.rdata` (with `.xdata`, the import directory, lookup and address tables,
+//   names), `.data` (with the uninitialized data, zero-filled), `.pdata`, `.reloc`. Input sections
+//   merge by the name before `$` and sort by the full name, so `.rdata$xlhka` .. `$xlhkz` (the
+//   hook table) come in order across objects;
+// - apply the relocations and record a base relocation for every absolute address, so the image
+//   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
+// The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
+// bytes. Not done: exports, TLS (refused), resources, debug data, `/safeseh` tables.
+// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+from "std" import String, Vec, HashMap, format
+from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
+from "symbols" import coffName
+
+export const PE_AMD64: u32 = 0x8664
+export const PE_I386: u32 = 0x14c
+export const PE_ARM64: u32 = 0xaa64
+
+const SCN_CNT_CODE: u32 = 0x20
+const SCN_CNT_INIT: u32 = 0x40
+const SCN_CNT_UNINIT: u32 = 0x80
+const SCN_LNK_INFO: u32 = 0x200
+const SCN_LNK_REMOVE: u32 = 0x800
+const SCN_LNK_COMDAT: u32 = 0x1000
+const SCN_NRELOC_OVFL: u32 = 0x01000000
+const SCN_DISCARDABLE: u32 = 0x02000000
+const SCN_EXECUTE: u32 = 0x20000000
+const SCN_READ: u32 = 0x40000000
+const SCN_WRITE: u32 = 0x80000000
+
+const OUT_TEXT: u32 = 0
+const OUT_RDATA: u32 = 1
+const OUT_DATA: u32 = 2
+const OUT_PDATA: u32 = 3
+const OUT_RELOC: u32 = 4
+const NOUT: u32 = 5
+
+const SECTION_ALIGN: u64 = 0x1000
+const FILE_ALIGN: u64 = 0x200
+
+/// A global symbol.
+class PeGlobal {
+    name: String
+    def: i64            // flat symbol of the definition
+    weakAlias: i64      // flat symbol of a weak external's alias
+    common: u64
+    imp: i64            // import index when the name is an import's thunk or slot
+    impSlot: bool       // the name is `__imp_X` (the slot), not `X` (the thunk)
+    slot: i64           // local slot index (`__imp_X` of a symbol the image defines)
+    referenced: bool
+
+    fn init(self, name: String) {
+        self.name = name
+        self.def = -1
+        self.weakAlias = -1
+        self.common = 0
+        self.imp = -1
+        self.impSlot = false
+        self.slot = -1
+        self.referenced = false
+    }
+}
+
+export class PeLinker {
+    machine: u32
+    wide: bool
+    imageBase: u64
+    fileName: Vec<String>
+    fileData: Vec<String>
+    fileSecBase: Vec<usize>
+    fileSecCount: Vec<usize>
+    fileSymBase: Vec<usize>
+    fileStrtab: Vec<usize>
+    secMap: Vec<i64>
+    // Input sections.
+    isFile: Vec<u32>
+    isIdx: Vec<u32>
+    isOut: Vec<u32>
+    isName: Vec<String>
+    isSize: Vec<u64>
+    isAlign: Vec<u64>
+    isRva: Vec<u64>
+    isUninit: Vec<bool>
+    // Flat symbols (aux records included, so a relocation's index maps directly).
+    symValue: Vec<u64>
+    symSection: Vec<u32>
+    symClass: Vec<u32>
+    symFile: Vec<u32>
+    symGlobal: Vec<i64>
+    globals: Vec<PeGlobal>
+    globalIds: HashMap<String, u32>
+    comdats: HashMap<String, u32>
+    // Imports: DLL and C name, in declaration order.
+    impLib: Vec<String>
+    impName: Vec<String>
+    impUsed: Vec<bool>
+    impThunk: Vec<bool>
+    impByName: HashMap<String, u32>
+    localSlots: Vec<i64>        // the flat definition each local slot points at
+    // Output sections.
+    outRva: Vec<u64>
+    outSize: Vec<u64>
+    outRaw: Vec<u64>
+    outFileOff: Vec<u64>
+    // Synthesized parts (RVAs).
+    thunkRva: u64
+    thunkSize: u64
+    idtRva: u64
+    idtSize: u64
+    iatRva: u64
+    iatSize: u64
+    impRva: u64                 // the start of the import area in .rdata
+    impSize: u64
+    localRva: u64
+    baseRelocs: Vec<u64>        // RVA << 4 | type
+    error: String
+
+    fn init(self) {
+        self.machine = 0
+        self.wide = true
+        self.imageBase = 0
+        self.fileName = Vec<String>()
+        self.fileData = Vec<String>()
+        self.fileSecBase = Vec<usize>()
+        self.fileSecCount = Vec<usize>()
+        self.fileSymBase = Vec<usize>()
+        self.fileStrtab = Vec<usize>()
+        self.secMap = Vec<i64>()
+        self.isFile = Vec<u32>()
+        self.isIdx = Vec<u32>()
+        self.isOut = Vec<u32>()
+        self.isName = Vec<String>()
+        self.isSize = Vec<u64>()
+        self.isAlign = Vec<u64>()
+        self.isRva = Vec<u64>()
+        self.isUninit = Vec<bool>()
+        self.symValue = Vec<u64>()
+        self.symSection = Vec<u32>()
+        self.symClass = Vec<u32>()
+        self.symFile = Vec<u32>()
+        self.symGlobal = Vec<i64>()
+        self.globals = Vec<PeGlobal>()
+        self.globalIds = HashMap<String, u32>()
+        self.comdats = HashMap<String, u32>()
+        self.impLib = Vec<String>()
+        self.impName = Vec<String>()
+        self.impUsed = Vec<bool>()
+        self.impThunk = Vec<bool>()
+        self.impByName = HashMap<String, u32>()
+        self.localSlots = Vec<i64>()
+        self.outRva = Vec<u64>()
+        self.outSize = Vec<u64>()
+        self.outRaw = Vec<u64>()
+        self.outFileOff = Vec<u64>()
+        for i in 0..NOUT {
+            self.outRva.push(0)
+            self.outSize.push(0)
+            self.outRaw.push(0)
+            self.outFileOff.push(0)
+        }
+        self.thunkRva = 0
+        self.thunkSize = 0
+        self.idtRva = 0
+        self.idtSize = 0
+        self.iatRva = 0
+        self.iatSize = 0
+        self.impRva = 0
+        self.impSize = 0
+        self.localRva = 0
+        self.baseRelocs = Vec<u64>()
+        self.error = String()
+    }
+
+    fn fail(self, message: String) -> bool {
+        if self.error.length() == 0 { self.error = message }
+        return false
+    }
+
+    /// Declares the import of the C function or data `name` from `dll` (no `.dll`; lowercase).
+    fn addImport(self, dll: str, name: str) {
+        if self.impByName.containsKey(String(name)) { return }
+        self.impByName.put(String(name), self.impName.length() as u32)
+        self.impLib.push(String(dll))
+        self.impName.push(String(name))
+        self.impUsed.push(false)
+        self.impThunk.push(false)
+    }
+
+    fn global(self, name: str) -> u32 {
+        local key = String(name)
+        local found = self.globalIds.get(key.clone())
+        if found.isSome() { return *found.unwrap() }
+        local id: u32 = self.globals.length() as u32
+        self.globals.push(PeGlobal(key.clone()))
+        self.globalIds.put(key, id)
+        return id
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Input.
+
+    fn secHdr(self, f: usize, i: usize) -> usize {
+        local b = self.fileData.get(f).asStr()
+        return 20 + le16(b, 16) as usize + (i - 1) * 40
+    }
+
+    /// The name of section `i` (1-based) of file `f`.
+    fn secName(self, f: usize, i: usize) -> String {
+        local b = self.fileData.get(f).asStr()
+        local h = self.secHdr(f, i)
+        local raw = sliceAt(b, h, 8)
+        local e: usize = 0
+        while e < raw.len && raw.ptr[e] != 0 { e += 1 }
+        local n = sliceAt(raw, 0, e)
+        if n.len > 1 && n.ptr[0] == b'/' {
+            local off: usize = 0
+            for k in 1..n.len { off = off * 10 + (n.ptr[k] - b'0') as usize }
+            local strtab = sliceAt(b, *self.fileStrtab.get(f), b.len)
+            return String(cstrAt(strtab, off))
+        }
+        return String(n)
+    }
+
+    fn addFile(self, name: str, data: String) -> bool {
+        local b = data.asStr()
+        if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
+        local machine: u32 = le16(b, 0)
+        if machine != PE_AMD64 && machine != PE_I386 && machine != PE_ARM64 {
+            return self.fail(format("{}: not a COFF object of a supported machine", name))
+        }
+        if self.machine == 0 {
+            self.machine = machine
+            self.wide = machine != PE_I386
+            self.imageBase = self.wide ? 0x140000000 : 0x400000
+        } else if machine != self.machine {
+            return self.fail(format("{}: machine {} differs from the other objects", name, machine))
+        }
+        local nsec: usize = le16(b, 2) as usize
+        local symptr: usize = le32(b, 8) as usize
+        local nsyms: usize = le32(b, 12) as usize
+        if 20 + le16(b, 16) as usize + nsec * 40 > b.len || symptr + nsyms * 18 > b.len {
+            return self.fail(format("{}: headers outside the file", name))
+        }
+        local f: usize = self.fileName.length()
+        self.fileName.push(String(name))
+        self.fileData.push(data)
+        self.fileStrtab.push(symptr + nsyms * 18)
+        self.fileSecBase.push(self.secMap.length())
+        self.fileSecCount.push(nsec + 1)
+        for i in 0..nsec + 1 { self.secMap.push(-1) }
+        self.fileSymBase.push(self.symValue.length())
+        return self.readFile(f, nsec, symptr, nsyms)
+    }
+
+    fn readFile(self, f: usize, nsec: usize, symptr: usize, nsyms: usize) -> bool {
+        local b = self.fileData.get(f).asStr()
+        local strtab = sliceAt(b, symptr + nsyms * 18, b.len)
+        // COMDAT decisions: the leader of a COMDAT section is the first symbol after its section
+        // symbol with that section number; the selection is in the section symbol's aux record.
+        local keep = Vec<bool>()
+        local assoc = Vec<u32>()
+        for i in 0..nsec + 1 {
+            keep.push(true)
+            assoc.push(0)
+        }
+        local secSym = Vec<i64>()
+        for i in 0..nsec + 1 { secSym.push(-1) }
+        local i: usize = 0
+        while i < nsyms {
+            local s: usize = symptr + i * 18
+            local sec: u32 = le16(b, s + 12)
+            local cls: u32 = u8At(b, s + 16)
+            local naux: usize = u8At(b, s + 17) as usize
+            if sec > 0 && sec as usize <= nsec {
+                local chars: u32 = le32(b, self.secHdr(f, sec as usize) + 36)
+                if (chars & SCN_LNK_COMDAT) != 0 {
+                    if *secSym.get(sec as usize) < 0 && cls == 3 && naux > 0 && le32(b, s + 8) == 0 {
+                        secSym.set(sec as usize, i as i64)
+                        local sel: u32 = u8At(b, s + 18 + 14)
+                        if sel == 5 { assoc.set(sec as usize, le16(b, s + 18 + 12)) }
+                    } else if *secSym.get(sec as usize) >= 0 && *assoc.get(sec as usize) == 0 && *secSym.get(sec as usize) != -2 {
+                        // The leader.
+                        local key = coffName(b, s, strtab)
+                        if self.comdats.containsKey(key.clone()) {
+                            keep.set(sec as usize, false)
+                        } else {
+                            self.comdats.put(key, f as u32)
+                        }
+                        secSym.set(sec as usize, -2)
+                    }
+                }
+            }
+            i += 1 + naux
+        }
+        for k in 1..nsec + 1 {
+            local a: u32 = *assoc.get(k)
+            if a > 0 && a as usize <= nsec && !*keep.get(a as usize) { keep.set(k, false) }
+        }
+        // Sections.
+        local base: usize = *self.fileSecBase.get(f)
+        for k in 1..nsec + 1 {
+            local h = self.secHdr(f, k)
+            local chars: u32 = le32(b, h + 36)
+            if !*keep.get(k) { continue }
+            if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
+            local name = self.secName(f, k)
+            if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
+            if name.startsWith(".tls") {
+                return self.fail(format("{}: thread-local sections are not supported", self.fileName.get(f).asStr()))
+            }
+            local out: u32 = outOf(name.asStr(), chars)
+            local alignBits: u32 = (chars >> 20) & 0xf
+            local align: u64 = alignBits == 0 ? 16 : (1 as u64) << ((alignBits - 1) as u64)
+            local id: i64 = self.isFile.length() as i64
+            self.isFile.push(f as u32)
+            self.isIdx.push(k as u32)
+            self.isOut.push(out)
+            self.isName.push(name)
+            self.isSize.push(le32(b, h + 16) as u64)
+            self.isAlign.push(align)
+            self.isRva.push(0)
+            self.isUninit.push((chars & SCN_CNT_UNINIT) != 0 || le32(b, h + 20) == 0)
+            self.secMap.set(base + k, id)
+        }
+        // Symbols.
+        local j: usize = 0
+        while j < nsyms {
+            local s: usize = symptr + j * 18
+            local sec: u32 = le16(b, s + 12)
+            local cls: u32 = u8At(b, s + 16)
+            local naux: usize = u8At(b, s + 17) as usize
+            local value: u64 = le32(b, s + 8) as u64
+            local flat: usize = self.symValue.length()
+            self.symValue.push(value)
+            self.symSection.push(sec)
+            self.symClass.push(cls)
+            self.symFile.push(f as u32)
+            local gid: i64 = -1
+            if cls == 2 || cls == 105 {
+                local g: u32 = self.global(coffName(b, s, strtab).asStr())
+                gid = g as i64
+                local gl: *PeGlobal = self.globals.get(g as usize)
+                if cls == 105 {
+                    // The alias is a symbol of this file: its flat index.
+                    if naux > 0 && gl.weakAlias < 0 {
+                        gl.weakAlias = (*self.fileSymBase.get(f) + le32(b, s + 18) as usize) as i64
+                    }
+                } else if sec == 0 {
+                    if value > gl.common { gl.common = value }
+                } else if sec == 0xffff || (sec as usize <= nsec && *self.secMap.get(base + sec as usize) >= 0) {
+                    if gl.def < 0 {
+                        gl.def = flat as i64
+                    } else if sec as usize <= nsec && *keep.get(sec as usize) {
+                        local other: u32 = *self.symFile.get(gl.def as usize)
+                        return self.fail(format("duplicate symbol `{}` in {} and {}", gl.name.asStr(),
+                            self.fileName.get(other as usize).asStr(), self.fileName.get(f).asStr()))
+                    }
+                }
+            }
+            self.symGlobal.push(gid)
+            for a in 0..naux {
+                self.symValue.push(0)
+                self.symSection.push(0)
+                self.symClass.push(0)
+                self.symFile.push(f as u32)
+                self.symGlobal.push(-1)
+            }
+            j += 1 + naux
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Resolution.
+
+    /// The C name of a decorated symbol name: i386 drops the leading `_`.
+    fn cName(self, name: str) -> String {
+        if self.machine == PE_I386 && name.len > 0 && name.ptr[0] == b'_' { return String(sliceAt(name, 1, name.len - 1)) }
+        return String(name)
+    }
+
+    fn resolveImports(self) -> bool {
+        local missing = String()
+        local count: usize = 0
+        // Mark the referenced globals: every global some relocation names.
+        for f in 0..self.fileName.length() { self.relocations(f, 0, nil) }
+        local n: usize = self.globals.length()
+        for g in 0..n {
+            local gl: *PeGlobal = self.globals.get(g)
+            if gl.def >= 0 || gl.common > 0 || !gl.referenced { continue }
+            if gl.weakAlias >= 0 { continue }
+            local name = gl.name.clone()
+            local prefix: str = self.machine == PE_I386 ? "__imp__" : "__imp_"
+            if name.startsWith(prefix) {
+                local c = String(sliceAt(name.asStr(), prefix.len, name.length() - prefix.len))
+                local imp = self.impByName.get(c.clone())
+                if imp.isSome() {
+                    local k: u32 = *imp.unwrap()
+                    gl.imp = k as i64
+                    gl.impSlot = true
+                    self.impUsed.set(k as usize, true)
+                    continue
+                }
+                // `__imp_X` of a symbol of the image: a local slot.
+                local decorated = self.machine == PE_I386 ? format("_{}", c.asStr()) : c.clone()
+                local d = self.globalIds.get(decorated)
+                if d.isSome() {
+                    local dg: *PeGlobal = self.globals.get(*d.unwrap() as usize)
+                    local target: i64 = dg.def >= 0 ? dg.def : dg.weakAlias
+                    if target >= 0 {
+                        gl.slot = self.localSlots.length() as i64
+                        self.localSlots.push(target)
+                        continue
+                    }
+                }
+            } else {
+                local imp = self.impByName.get(self.cName(name.asStr()))
+                if imp.isSome() {
+                    local k: u32 = *imp.unwrap()
+                    gl.imp = k as i64
+                    self.impUsed.set(k as usize, true)
+                    self.impThunk.set(k as usize, true)
+                    continue
+                }
+            }
+            if count < 20 {
+                missing.append("\n  ")
+                missing.append(name.asStr())
+            }
+            count += 1
+        }
+        if count > 0 { return self.fail(format("{} undefined symbol(s):{}", count, missing.asStr())) }
+        return true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Layout.
+
+    fn ptrSize(self) -> u64 { return self.wide ? 8 : 4 }
+
+    fn thunkBytes(self) -> u64 { return self.machine == PE_ARM64 ? 12 : 8 }
+
+    /// The DLLs in first-use order and, per DLL, the used imports.
+    fn dlls(self) -> Vec<String> {
+        local v = Vec<String>()
+        for k in 0..self.impName.length() {
+            if !*self.impUsed.get(k) { continue }
+            local seen = false
+            for d in v { if d.equals(self.impLib.get(k)) { seen = true } }
+            if !seen { v.push(self.impLib.get(k).clone()) }
+        }
+        return v
+    }
+
+    fn layout(self) -> bool {
+        // Input sections of each output section in name order (stable).
+        local headers: u64 = 0
+        local nsec: u64 = 0
+        local addr: u64 = SECTION_ALIGN
+        local w: u64 = self.ptrSize()
+        for o in 0..NOUT {
+            if o == OUT_RELOC { continue }
+            local order = self.sorted(o)
+            local size: u64 = 0
+            local rva: u64 = addr
+            for k in order {
+                local is: usize = *k as usize
+                size = alignUp(size, *self.isAlign.get(is))
+                self.isRva.set(is, rva + size)
+                size += *self.isSize.get(is)
+            }
+            if o == OUT_TEXT {
+                size = alignUp(size, 16)
+                self.thunkRva = rva + size
+                local n: u64 = 0
+                for k in 0..self.impName.length() { if *self.impThunk.get(k) { n += 1 } }
+                self.thunkSize = n * self.thunkBytes()
+                size += self.thunkSize
+            }
+            if o == OUT_RDATA {
+                size = alignUp(size, 8)
+                self.impRva = rva + size
+                local dl = self.dlls()
+                local used: u64 = 0
+                for k in 0..self.impName.length() { if *self.impUsed.get(k) { used += 1 } }
+                local nd: u64 = dl.length() as u64
+                // IDT (20 bytes per DLL and a null entry), lookup tables, address tables (one
+                // slot per import and a null slot per DLL), hint/name entries, DLL names.
+                self.idtRva = self.impRva
+                self.idtSize = nd > 0 ? (nd + 1) * 20 : 0
+                local ilt: u64 = alignUp(self.idtRva + self.idtSize, w)
+                local tables: u64 = nd > 0 ? (used + nd) * w : 0
+                self.iatRva = ilt + tables
+                self.iatSize = tables
+                local names: u64 = self.iatRva + tables
+                for k in 0..self.impName.length() {
+                    if !*self.impUsed.get(k) { continue }
+                    names += alignUp(2 + self.impName.get(k).length() as u64 + 1, 2)
+                }
+                for d in dl { names += d.length() as u64 + 5 }   // ".dll" and NUL
+                self.localRva = alignUp(names, w)
+                size = (self.localRva + (self.localSlots.length() as u64) * w) - rva
+                self.impSize = self.localRva - self.impRva
+            }
+            if o == OUT_DATA {
+                for gl in self.globals {
+                    if gl.def >= 0 || gl.common == 0 { continue }
+                    size = alignUp(size, 16)
+                    gl.def = -2 - (rva + size) as i64        // a common symbol: its RVA, encoded
+                    size += gl.common
+                }
+            }
+            self.outRva.set(o as usize, rva)
+            self.outSize.set(o as usize, size)
+            if size > 0 { addr = alignUp(rva + size, SECTION_ALIGN) }
+        }
+        return true
+    }
+
+    /// The input sections of output section `o`, sorted by name (stable).
+    fn sorted(self, o: u32) -> Vec<u32> {
+        local v = Vec<u32>()
+        for is in 0..self.isFile.length() { if *self.isOut.get(is) == o { v.push(is as u32) } }
+        for i in 1..v.length() {
+            local x: u32 = *v.get(i)
+            local j: usize = i
+            while j > 0 && self.isName.get(*v.get(j - 1) as usize).compare(self.isName.get(x as usize).asStr()) > 0 {
+                v.set(j, *v.get(j - 1))
+                j -= 1
+            }
+            v.set(j, x)
+        }
+        return v
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Addresses.
+
+    fn defRva(self, flat: usize) -> u64 {
+        local sec: u32 = *self.symSection.get(flat)
+        local value: u64 = *self.symValue.get(flat)
+        if sec == 0xffff { return value - self.imageBase }   // absolute: an RVA relative to nothing
+        if sec == 0 || sec >= 0xff00 { return 0 }
+        local f: usize = *self.symFile.get(flat) as usize
+        if sec as usize >= *self.fileSecCount.get(f) { return 0 }
+        local is: i64 = *self.secMap.get(*self.fileSecBase.get(f) + sec as usize)
+        if is < 0 { return 0 }
+        return *self.isRva.get(is as usize) + value
+    }
+
+    /// The RVA of the flat symbol `flat`.
+    fn symRva(self, flat: usize) -> u64 {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g < 0 { return self.defRva(flat) }
+        local gl: *PeGlobal = self.globals.get(g as usize)
+        if gl.def >= 0 { return self.defRva(gl.def as usize) }
+        if gl.def <= -2 { return (-2 - gl.def) as u64 }
+        if gl.imp >= 0 { return gl.impSlot ? self.iatSlotRva(gl.imp as usize) : self.thunkOf(gl.imp as usize) }
+        if gl.slot >= 0 { return self.localRva + (gl.slot as u64) * self.ptrSize() }
+        if gl.weakAlias >= 0 { return self.symRva(gl.weakAlias as usize) }
+        return 0
+    }
+
+    fn thunkOf(self, k: usize) -> u64 {
+        local n: u64 = 0
+        for i in 0..k { if *self.impThunk.get(i) { n += 1 } }
+        return self.thunkRva + n * self.thunkBytes()
+    }
+
+    /// The RVA of the address slot of import `k`.
+    fn iatSlotRva(self, k: usize) -> u64 {
+        local w: u64 = self.ptrSize()
+        local at: u64 = self.iatRva
+        for d in self.dlls() {
+            for i in 0..self.impName.length() {
+                if !*self.impUsed.get(i) || !self.impLib.get(i).equals(d) { continue }
+                if i == k { return at }
+                at += w
+            }
+            at += w
+        }
+        return 0
+    }
+
+    /// The output section index (1-based) holding `rva`.
+    fn sectionOf(self, rva: u64) -> u32 {
+        local n: u32 = 0
+        for o in 0..NOUT {
+            if *self.outSize.get(o as usize) == 0 { continue }
+            n += 1
+            local start: u64 = *self.outRva.get(o as usize)
+            if rva >= start && rva < start + *self.outSize.get(o as usize) { return n }
+        }
+        return 0
+    }
+
+    fn fileOff(self, rva: u64) -> usize {
+        for o in 0..NOUT {
+            local start: u64 = *self.outRva.get(o as usize)
+            if *self.outSize.get(o as usize) > 0 && rva >= start && rva < start + alignUp(*self.outSize.get(o as usize), SECTION_ALIGN) {
+                return (*self.outFileOff.get(o as usize) + (rva - start)) as usize
+            }
+        }
+        return 0
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Relocations: mode 0 marks the referenced globals, 1 applies.
+
+    fn relocations(self, f: usize, mode: u32, image: *u8) -> bool {
+        local b = self.fileData.get(f).asStr()
+        local nsec: usize = *self.fileSecCount.get(f) - 1
+        local base: usize = *self.fileSecBase.get(f)
+        local symBase: usize = *self.fileSymBase.get(f)
+        for k in 1..nsec + 1 {
+            local is: i64 = *self.secMap.get(base + k)
+            if is < 0 { continue }
+            local h = self.secHdr(f, k)
+            local relptr: usize = le32(b, h + 24) as usize
+            local nrel: usize = le16(b, h + 32) as usize
+            local first: usize = 0
+            if (le32(b, h + 36) & SCN_NRELOC_OVFL) != 0 && nrel == 0xffff {
+                nrel = le32(b, relptr) as usize
+                first = 1
+            }
+            for r in first..nrel {
+                local e: usize = relptr + r * 10
+                local off: u64 = le32(b, e) as u64
+                local sym: usize = symBase + le32(b, e + 4) as usize
+                local rtype: u32 = le16(b, e + 8)
+                if sym >= self.symValue.length() {
+                    return self.fail(format("{}: relocation symbol out of range", self.fileName.get(f).asStr()))
+                }
+                if mode == 0 {
+                    local g: i64 = *self.symGlobal.get(sym)
+                    if g >= 0 { self.globals.get(g as usize).referenced = true }
+                    continue
+                }
+                local p: u64 = *self.isRva.get(is as usize) + off
+                local field: *u8 = &image[self.fileOff(p)]
+                local err = self.apply(rtype, field, p, self.symRva(sym))
+                if err.length() > 0 {
+                    return self.fail(format("{}: {} (symbol `{}`)", self.fileName.get(f).asStr(), err.asStr(), self.symName(sym).asStr()))
+                }
+            }
+        }
+        return true
+    }
+
+    fn symName(self, flat: usize) -> String {
+        local g: i64 = *self.symGlobal.get(flat)
+        return g >= 0 ? self.globals.get(g as usize).name.clone() : String("<local>")
+    }
+
+    fn reloc(self, rva: u64, kind: u64) {
+        self.baseRelocs.push((rva << 4) | kind)
+    }
+
+    /// Applies relocation `rtype` at the field `f` of RVA `p` against the target RVA `s`.
+    fn apply(self, rtype: u32, f: *u8, p: u64, s: u64) -> String {
+        local va: u64 = self.imageBase + s
+        if self.machine == PE_AMD64 {
+            if rtype == 0 { return String() }
+            if rtype == 1 {                                  // ADDR64
+                wr64(f, va + rd64(f))
+                self.reloc(p, 10)
+                return String()
+            }
+            if rtype == 2 {                                  // ADDR32
+                wr32(f, (va + rd32(f) as u64) as u32)
+                self.reloc(p, 3)
+                return String()
+            }
+            if rtype == 3 { return set32(f, s as i64 + sx32(rd32(f))) }   // ADDR32NB
+            if rtype >= 4 && rtype <= 9 {                    // REL32, REL32_1..5
+                local v: i64 = s as i64 + sx32(rd32(f)) - (p as i64 + 4 + (rtype - 4) as i64)
+                return set32(f, v)
+            }
+            if rtype == 0xa { return self.setSection(f, s) }
+            if rtype == 0xb { return set32(f, self.secrel(s) + sx32(rd32(f))) }
+            return format("relocation type {} is not supported", rtype)
+        }
+        if self.machine == PE_I386 {
+            if rtype == 0 { return String() }
+            if rtype == 6 {                                  // DIR32
+                wr32(f, (va + rd32(f) as u64) as u32)
+                self.reloc(p, 3)
+                return String()
+            }
+            if rtype == 7 { return set32(f, s as i64 + sx32(rd32(f))) }   // DIR32NB
+            if rtype == 0x14 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
+            if rtype == 0xa { return self.setSection(f, s) }
+            if rtype == 0xb { return set32(f, self.secrel(s) + sx32(rd32(f))) }
+            return format("relocation type {} is not supported", rtype)
+        }
+        // ARM64.
+        local w: u32 = rd32(f)
+        if rtype == 0 { return String() }
+        if rtype == 1 {                                      // ADDR32
+            wr32(f, (va + w as u64) as u32)
+            self.reloc(p, 3)
+            return String()
+        }
+        if rtype == 0xe {                                    // ADDR64
+            wr64(f, va + rd64(f))
+            self.reloc(p, 10)
+            return String()
+        }
+        if rtype == 2 { return set32(f, s as i64 + sx32(w)) }   // ADDR32NB
+        if rtype == 0x11 { return set32(f, s as i64 + sx32(w) - p as i64) }   // REL32
+        if rtype == 3 || rtype == 0xf || rtype == 0x10 {     // BRANCH26, BRANCH19, BRANCH14
+            local bits: u32 = rtype == 3 ? 26 : rtype == 0xf ? 19 : 14
+            local shift: u32 = rtype == 3 ? 0 : 5
+            local mask: u32 = ((1 as u32) << bits) - 1
+            local a: i64 = signExtend((((w >> shift) & mask) << 2) as u64, bits + 2)
+            local v: i64 = s as i64 + a - p as i64
+            if !fits(v, bits + 2) { return format("branch out of range: {}", v) }
+            wr32(f, (w & ~(mask << shift)) | ((((v >> 2) as u64 & mask as u64) as u32) << shift))
+            return String()
+        }
+        if rtype == 4 || rtype == 5 {                        // PAGEBASE_REL21, REL21
+            local imm: u64 = (((w >> 29) & 3) | ((w >> 3) & 0x1ffffc)) as u64
+            local target: i64 = s as i64 + signExtend(imm, 21)
+            local v: i64 = rtype == 4 ? ((target as u64 & ~(0xfff as u64)) as i64 - (p & ~(0xfff as u64)) as i64) >> 12
+                : target - p as i64
+            if !fits(v, 21) { return format("adrp out of range: {}", v) }
+            local u: u32 = (v as u64 & 0x1fffff) as u32
+            wr32(f, (w & 0x9f00001f) | ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5))
+            return String()
+        }
+        if rtype == 6 || rtype == 7 {                        // PAGEOFFSET_12A, PAGEOFFSET_12L
+            local size: u32 = 0
+            if rtype == 7 {
+                size = w >> 30
+                if (w & 0x4800000) == 0x4800000 { size += 4 }
+            }
+            local lo: u64 = s & 0xfff
+            if (lo & (((1 as u64) << (size as u64)) - 1)) != 0 { return String("misaligned ldr/str offset") }
+            local imm: u32 = (((lo >> (size as u64)) as u32) + ((w >> 10) & 0xfff)) & 0xfff
+            wr32(f, (w & 0xffc003ff) | (imm << 10))
+            return String()
+        }
+        if rtype == 8 { return set32(f, self.secrel(s) + sx32(w)) }   // SECREL
+        if rtype == 0xd { return self.setSection(f, s) }
+        return format("relocation type {} is not supported", rtype)
+    }
+
+    fn secrel(self, s: u64) -> i64 {
+        for o in 0..NOUT {
+            local start: u64 = *self.outRva.get(o as usize)
+            if *self.outSize.get(o as usize) > 0 && s >= start && s < start + *self.outSize.get(o as usize) {
+                return (s - start) as i64
+            }
+        }
+        return 0
+    }
+
+    fn setSection(self, f: *u8, s: u64) -> String {
+        local n: u32 = self.sectionOf(s)
+        f[0] = (n & 0xff) as u8
+        f[1] = (n >> 8) as u8
+        return String()
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Output.
+
+    /// Links the program; `entry` is the decorated entry symbol. Empty and `error` set on failure.
+    fn link(self, entry: str) -> String {
+        if self.fileName.length() == 0 {
+            self.fail(String("no objects to link"))
+            return String()
+        }
+        if !self.resolveImports() { return String() }
+        if !self.layout() { return String() }
+        local ef = self.globalIds.get(String(entry))
+        if ef.isNone() || self.globals.get(*ef.unwrap() as usize).def < 0 {
+            self.fail(format("the entry symbol `{}` is not defined", entry))
+            return String()
+        }
+        local entryRva: u64 = self.defRva(self.globals.get(*ef.unwrap() as usize).def as usize)
+        // File offsets: headers, then each non-empty section (the reloc section's size is known
+        // only after the relocations, so it is last and sized afterwards).
+        local nout: u64 = 0
+        for o in 0..NOUT { if *self.outSize.get(o as usize) > 0 || o == OUT_RELOC { nout += 1 } }
+        local optSize: u64 = self.wide ? 240 : 224
+        local headerBytes: u64 = 0x40 + 4 + 20 + optSize + nout * 40
+        local fileAt: u64 = alignUp(headerBytes, FILE_ALIGN)
+        local sizeOfHeaders: u64 = fileAt
+        for o in 0..NOUT {
+            if o == OUT_RELOC || *self.outSize.get(o as usize) == 0 { continue }
+            self.outFileOff.set(o as usize, fileAt)
+            local raw: u64 = alignUp(*self.outSize.get(o as usize), FILE_ALIGN)
+            self.outRaw.set(o as usize, raw)
+            fileAt += raw
+        }
+        local image = String()
+        fill(&image, fileAt as usize, 0)
+        local p: *u8 = image.asStr().ptr
+        // x86 code pads with int3.
+        if self.machine != PE_ARM64 {
+            local t: usize = *self.outFileOff.get(OUT_TEXT as usize) as usize
+            for k in 0..*self.outSize.get(OUT_TEXT as usize) as usize { p[t + k] = 0xcc }
+        }
+        // Contents.
+        for is in 0..self.isFile.length() {
+            if *self.isUninit.get(is) { continue }
+            local f: usize = *self.isFile.get(is) as usize
+            local b = self.fileData.get(f).asStr()
+            local h = self.secHdr(f, *self.isIdx.get(is) as usize)
+            local at: usize = le32(b, h + 20) as usize
+            local n: usize = *self.isSize.get(is) as usize
+            if at + n > b.len {
+                self.fail(format("{}: a section runs past the end of the file", self.fileName.get(f).asStr()))
+                return String()
+            }
+            local to: usize = self.fileOff(*self.isRva.get(is))
+            for k in 0..n { p[to + k] = b.ptr[at + k] }
+        }
+        self.writeImports(p)
+        for f in 0..self.fileName.length() {
+            if !self.relocations(f, 1, p) { return String() }
+        }
+        // The base relocation section.
+        local relocs = self.baseRelocTable()
+        local relocRva: u64 = SECTION_ALIGN
+        for o in 0..NOUT {
+            if o == OUT_RELOC || *self.outSize.get(o as usize) == 0 { continue }
+            relocRva = alignUp(*self.outRva.get(o as usize) + *self.outSize.get(o as usize), SECTION_ALIGN)
+        }
+        self.outRva.set(OUT_RELOC as usize, relocRva)
+        self.outSize.set(OUT_RELOC as usize, relocs.length() as u64)
+        self.outFileOff.set(OUT_RELOC as usize, fileAt)
+        local relocRaw: u64 = alignUp(relocs.length() as u64, FILE_ALIGN)
+        self.outRaw.set(OUT_RELOC as usize, relocRaw)
+        image.append(relocs.asStr())
+        fill(&image, (relocRaw - relocs.length() as u64) as usize, 0)
+        local sizeOfImage: u64 = alignUp(relocRva + (relocs.length() as u64 > 0 ? relocs.length() as u64 : 1), SECTION_ALIGN)
+        // Headers.
+        local head = String()
+        self.writeHeaders(&head, entryRva, sizeOfHeaders, sizeOfImage, nout)
+        p = image.asStr().ptr
+        for i in 0..head.length() { p[i] = head.at(i) }
+        // The time stamp: a hash of the image with a zero stamp (as lld-link /Brepro).
+        local hsh: u64 = 14695981039346656037
+        local s = image.asStr()
+        for i in 0..s.len { hsh = (hsh ^ (s.ptr[i] as u64)) * 1099511628211 }
+        local stamp: u32 = ((hsh ^ (hsh >> 32)) & 0xffffffff) as u32
+        wr32(&p[0x40 + 4 + 4], stamp)
+        return image
+    }
+
+    /// Writes the import directory, lookup and address tables, names, the thunks and the local
+    /// slots into the image.
+    fn writeImports(self, p: *u8) {
+        local w: u64 = self.ptrSize()
+        local dl = self.dlls()
+        local nd: u64 = dl.length() as u64
+        local used: u64 = 0
+        for k in 0..self.impName.length() { if *self.impUsed.get(k) { used += 1 } }
+        local ilt: u64 = alignUp(self.idtRva + self.idtSize, w)
+        local names: u64 = self.iatRva + self.iatSize
+        // Hint/name entries first (in table order), then the DLL names.
+        local hint = Vec<u64>()
+        for k in 0..self.impName.length() { hint.push(0) }
+        local at: u64 = names
+        for d in dl {
+            for k in 0..self.impName.length() {
+                if !*self.impUsed.get(k) || !self.impLib.get(k).equals(d) { continue }
+                hint.set(k, at)
+                local o: usize = self.fileOff(at)
+                local nm = self.impName.get(k).asStr()
+                for i in 0..nm.len { p[o + 2 + i] = nm.ptr[i] }
+                at += alignUp(2 + nm.len as u64 + 1, 2)
+            }
+        }
+        local dllName = Vec<u64>()
+        for d in dl {
+            dllName.push(at)
+            local o: usize = self.fileOff(at)
+            local text = format("{}.dll", d.asStr())
+            for i in 0..text.length() { p[o + i] = text.at(i) }
+            at += text.length() as u64 + 1
+        }
+        // The tables: per DLL one IDT entry, its lookup table run and its address table run.
+        local slot: u64 = 0
+        for di in 0..dl.length() {
+            local d = dl.get(di)
+            local runStart: u64 = slot
+            for k in 0..self.impName.length() {
+                if !*self.impUsed.get(k) || !self.impLib.get(k).equals(d) { continue }
+                local v: u64 = *hint.get(k)
+                self.putPtr(p, ilt + slot * w, v)
+                self.putPtr(p, self.iatRva + slot * w, v)
+                slot += 1
+            }
+            slot += 1   // the null slot
+            local e: usize = self.fileOff(self.idtRva + (di as u64) * 20)
+            wr32(&p[e], (ilt + runStart * w) as u32)
+            wr32(&p[e + 12], *dllName.get(di) as u32)
+            wr32(&p[e + 16], (self.iatRva + runStart * w) as u32)
+        }
+        // Thunks.
+        for k in 0..self.impName.length() {
+            if !*self.impThunk.get(k) { continue }
+            local t: u64 = self.thunkOf(k)
+            local o: usize = self.fileOff(t)
+            local slotRva: u64 = self.iatSlotRva(k)
+            if self.machine == PE_AMD64 {
+                p[o] = 0xff
+                p[o + 1] = 0x25
+                wr32(&p[o + 2], ((slotRva as i64) - (t as i64 + 6)) as u32)
+            } else if self.machine == PE_I386 {
+                p[o] = 0xff
+                p[o + 1] = 0x25
+                wr32(&p[o + 2], (self.imageBase + slotRva) as u32)
+                self.reloc(t + 2, 3)
+            } else {
+                // adrp x16, slot; ldr x16, [x16, :lo12:slot]; br x16
+                local pages: i64 = (((slotRva & ~(0xfff as u64)) as i64) - ((t & ~(0xfff as u64)) as i64)) >> 12
+                local u: u32 = (pages as u64 & 0x1fffff) as u32
+                wr32(&p[o], 0x90000010 | ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5))
+                wr32(&p[o + 4], 0xf9400210 | ((((slotRva & 0xfff) >> 3) as u32) << 10))
+                wr32(&p[o + 8], 0xd61f0200)
+            }
+        }
+        // Local slots: the address of a symbol of the image.
+        for i in 0..self.localSlots.length() {
+            local rva: u64 = self.localRva + (i as u64) * w
+            self.putPtr(p, rva, self.imageBase + self.symRva(*self.localSlots.get(i) as usize))
+            self.reloc(rva, self.wide ? 10 : 3)
+        }
+    }
+
+    fn putPtr(self, p: *u8, rva: u64, v: u64) {
+        local o: usize = self.fileOff(rva)
+        if self.wide { wr64(&p[o], v) } else { wr32(&p[o], v as u32) }
+    }
+
+    /// The `.reloc` contents: one block per 4 KiB page, entries sorted, each block padded to 4.
+    fn baseRelocTable(self) -> String {
+        local v = Vec<u64>()
+        for x in self.baseRelocs { v.push(*x) }
+        // Sort (insertion would be slow for big images; a simple merge sort).
+        sortU64(&v)
+        local out = String()
+        local i: usize = 0
+        while i < v.length() {
+            local pageRva: u64 = (*v.get(i) >> 4) & ~(0xfff as u64)
+            local start: usize = out.length()
+            put32(&out, pageRva as u32)
+            put32(&out, 0)
+            local n: usize = 0
+            while i < v.length() && ((*v.get(i) >> 4) & ~(0xfff as u64)) == pageRva {
+                local e: u64 = *v.get(i)
+                put16(&out, (((e & 0xf) << 12) | ((e >> 4) & 0xfff)) as u32)
+                n += 1
+                i += 1
+            }
+            if n % 2 != 0 { put16(&out, 0) }
+            local size: u32 = (out.length() - start) as u32
+            local q: *u8 = out.asStr().ptr
+            wr32(&q[start + 4], size)
+        }
+        return out
+    }
+
+    fn writeHeaders(self, out: *String, entry: u64, sizeOfHeaders: u64, sizeOfImage: u64, nout: u64) {
+        local wide = self.wide
+        // DOS header: `MZ`, e_lfanew at 0x3c.
+        out.append("MZ")
+        fill(out, 0x3a, 0)
+        put32(out, 0x40)
+        out.append("PE\x00\x00")
+        // COFF file header.
+        put16(out, self.machine)
+        put16(out, nout as u32)
+        put32(out, 0)                          // time stamp, set at the end
+        put32(out, 0)
+        put32(out, 0)
+        put16(out, wide ? 240 : 224)
+        put16(out, wide ? 0x22 : 0x102)        // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE, or | 32BIT_MACHINE
+        // Optional header.
+        local code: u64 = *self.outRaw.get(OUT_TEXT as usize)
+        local data: u64 = *self.outRaw.get(OUT_RDATA as usize) + *self.outRaw.get(OUT_DATA as usize) +
+            *self.outRaw.get(OUT_PDATA as usize) + *self.outRaw.get(OUT_RELOC as usize)
+        put16(out, wide ? 0x20b : 0x10b)
+        out.push(14)
+        out.push(0)
+        put32(out, code as u32)
+        put32(out, data as u32)
+        put32(out, 0)
+        put32(out, entry as u32)
+        put32(out, *self.outRva.get(OUT_TEXT as usize) as u32)
+        if wide {
+            put64(out, self.imageBase)
+        } else {
+            put32(out, *self.outRva.get(OUT_RDATA as usize) as u32)
+            put32(out, self.imageBase as u32)
+        }
+        put32(out, SECTION_ALIGN as u32)
+        put32(out, FILE_ALIGN as u32)
+        local arm: bool = self.machine == PE_ARM64
+        put16(out, 6)
+        put16(out, arm ? 2 : 0)                // OS version 6.0 (6.2 on arm64)
+        put16(out, 0)
+        put16(out, 0)
+        put16(out, 6)
+        put16(out, arm ? 2 : 0)                // subsystem version
+        put32(out, 0)
+        put32(out, sizeOfImage as u32)
+        put32(out, sizeOfHeaders as u32)
+        put32(out, 0)                          // checksum
+        put16(out, 3)                          // IMAGE_SUBSYSTEM_WINDOWS_CUI
+        put16(out, wide ? 0x8160 : 0x8140)     // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, TS_AWARE
+        // Stack 8 MiB reserved and committed (no `__chkstk` probes: driver/link.xl), heap 1 MiB/4 KiB.
+        if wide {
+            put64(out, 0x800000)
+            put64(out, 0x800000)
+            put64(out, 0x100000)
+            put64(out, 0x1000)
+        } else {
+            put32(out, 0x800000)
+            put32(out, 0x800000)
+            put32(out, 0x100000)
+            put32(out, 0x1000)
+        }
+        put32(out, 0)
+        put32(out, 16)
+        // Data directories: 1 import, 3 exception, 5 base relocations, 12 IAT.
+        for d in 0..16 {
+            local rva: u64 = 0
+            local size: u64 = 0
+            if d == 1 && self.idtSize > 0 {
+                rva = self.idtRva
+                size = self.idtSize
+            }
+            if d == 3 && *self.outSize.get(OUT_PDATA as usize) > 0 {
+                rva = *self.outRva.get(OUT_PDATA as usize)
+                size = *self.outSize.get(OUT_PDATA as usize)
+            }
+            if d == 5 && *self.outSize.get(OUT_RELOC as usize) > 0 {
+                rva = *self.outRva.get(OUT_RELOC as usize)
+                size = *self.outSize.get(OUT_RELOC as usize)
+            }
+            if d == 12 && self.iatSize > 0 {
+                rva = self.iatRva
+                size = self.iatSize
+            }
+            put32(out, rva as u32)
+            put32(out, size as u32)
+        }
+        // Section headers.
+        local names: [str; 5] = [".text", ".rdata", ".data", ".pdata", ".reloc"]
+        local chars: [u32; 5] = [SCN_CNT_CODE | SCN_EXECUTE | SCN_READ, SCN_CNT_INIT | SCN_READ,
+            SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ, SCN_CNT_INIT | SCN_READ | SCN_DISCARDABLE]
+        for o in 0..NOUT {
+            if *self.outSize.get(o as usize) == 0 && o != OUT_RELOC { continue }
+            putField(out, names[o as usize], 8, 0)
+            put32(out, *self.outSize.get(o as usize) as u32)
+            put32(out, *self.outRva.get(o as usize) as u32)
+            put32(out, *self.outRaw.get(o as usize) as u32)
+            put32(out, *self.outFileOff.get(o as usize) as u32)
+            put32(out, 0)
+            put32(out, 0)
+            put16(out, 0)
+            put16(out, 0)
+            put32(out, chars[o as usize])
+        }
+    }
+}
+
+/// The output section of an input section: by the name before `$`, else by its flags.
+export fn outOf(name: str, chars: u32) -> u32 {
+    local e: usize = 0
+    while e < name.len && name.ptr[e] != b'$' { e += 1 }
+    local base = sliceAt(name, 0, e)
+    if base == ".text" { return OUT_TEXT }
+    if base == ".rdata" || base == ".xdata" || base == ".rodata" { return OUT_RDATA }
+    if base == ".data" || base == ".bss" { return OUT_DATA }
+    if base == ".pdata" { return OUT_PDATA }
+    if (chars & SCN_EXECUTE) != 0 { return OUT_TEXT }
+    if (chars & SCN_WRITE) != 0 { return OUT_DATA }
+    return OUT_RDATA
+}
+
+fn alignUp(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v }
+    return (v + a - 1) & ~(a - 1)
+}
+
+fn rd32(f: *u8) -> u32 {
+    return (f[0] as u32) | ((f[1] as u32) << 8) | ((f[2] as u32) << 16) | ((f[3] as u32) << 24)
+}
+
+fn rd64(f: *u8) -> u64 {
+    return (rd32(f) as u64) | ((rd32(&f[4]) as u64) << 32)
+}
+
+fn wr32(f: *u8, v: u32) {
+    for k in 0..4 { f[k] = ((v >> ((k * 8) as u32)) & 0xff) as u8 }
+}
+
+fn wr64(f: *u8, v: u64) {
+    wr32(f, (v & 0xffffffff) as u32)
+    wr32(&f[4], (v >> 32) as u32)
+}
+
+fn sx32(v: u32) -> i64 {
+    return v as i32 as i64
+}
+
+fn signExtend(v: u64, bits: u32) -> i64 {
+    local shift: u64 = (64 - bits) as u64
+    return ((v << shift) as i64) >> (shift as i64)
+}
+
+fn fits(v: i64, bits: u32) -> bool {
+    local lim: i64 = (1 as i64) << ((bits - 1) as i64)
+    return v >= -lim && v < lim
+}
+
+/// Writes the low 32 bits of `v`; refuses a value that fits neither i32 nor u32.
+fn set32(f: *u8, v: i64) -> String {
+    if v < -0x80000000 || v > 0xffffffff { return format("relocation out of range: {}", v) }
+    wr32(f, (v & 0xffffffff) as u32)
+    return String()
+}
+
+/// Sorts `v` ascending (merge sort).
+fn sortU64(v: *Vec<u64>) {
+    local n: usize = v.length()
+    if n < 2 { return }
+    local tmp = Vec<u64>()
+    for i in 0..n { tmp.push(0) }
+    local width: usize = 1
+    while width < n {
+        local i: usize = 0
+        while i < n {
+            local mid: usize = i + width < n ? i + width : n
+            local hi: usize = i + 2 * width < n ? i + 2 * width : n
+            local a: usize = i
+            local b: usize = mid
+            local k: usize = i
+            while a < mid || b < hi {
+                if b >= hi || (a < mid && *v.get(a) <= *v.get(b)) {
+                    tmp.set(k, *v.get(a))
+                    a += 1
+                } else {
+                    tmp.set(k, *v.get(b))
+                    b += 1
+                }
+                k += 1
+            }
+            i = hi
+        }
+        for j in 0..n { v.set(j, *tmp.get(j)) }
+        width *= 2
+    }
+}

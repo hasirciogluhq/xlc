@@ -319,6 +319,9 @@ codegen change.
   it: the selector reaches them pc-relative (`adrp`), which lld refuses against a preemptible
   symbol (arm64 `-shared` failed to link before). The SONAME keeps a program's DT_NEEDED free of
   the build path.
+- Windows: a program is linked by xlc's own PE linker (src/link/pe.xl, docs/linker.md), which
+  writes the import tables itself, for x86-64, i686 and arm64. lld-link stays for a DLL, for
+  `--crt`, for `--link-arg` and when an input is an archive ("Windows arm64", Link).
 - arm32: the same with `-m armelf_linux_eabi` (GNU `ld` defaults to its host emulation).
 - Docker runs the results here: `docker run --rm --platform linux/arm64 -v DIR:/w busybox /w/prog`
   (`linux/arm/v7` for arm32).
@@ -336,7 +339,10 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   Characteristics 0), 40-byte section headers, raw data, 10-byte relocations (VirtualAddress,
   SymbolTableIndex, Type u16), 18-byte symbol records, then the string table (u32 total size
   including itself, offsets count those 4 bytes). A name over 8 bytes is 4 zero bytes plus its
-  string table offset.
+  string table offset. A section with more than 0xfffe relocations has NumberOfRelocations
+  0xffff, IMAGE_SCN_LNK_NRELOC_OVFL (0x01000000), and the real count (that entry included) in
+  the VirtualAddress of a first, type 0 relocation (the xlc image for arm64 has more than
+  65535 in `.text`).
 - Sections: `.text` CNT_CODE|MEM_EXECUTE|MEM_READ (0x60000020), `.rdata` (literals and SEC_CONST)
   CNT_INITIALIZED_DATA|MEM_READ (0x40000040), `.data` adds MEM_WRITE (0xC0000040); alignment
   IMAGE_SCN_ALIGN_* = (log2 + 1) << 20 (objects only, at most 8192). No `.bss` kind is produced.
@@ -385,7 +391,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `.rdata$*` into `.rdata` sorted by the part after `$`, the objects of one group in link order,
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
-- Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
+- Link: xlc's own PE linker ("Linking"). With an archive input or `--link-arg`, and for a DLL:
+  `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
   /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
   content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus
   every `@library`) generated from a `.def` file by `llvm-dlltool -m arm64`, so no Windows SDK is
