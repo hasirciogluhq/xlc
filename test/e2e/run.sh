@@ -153,6 +153,13 @@ programs=(
   "user_operators2|0||1|"
   "try_drops|0||1|"
   "literal_bitnot|0||1|"
+  "array_params|0||1|"
+  "param_drops|0||1|"
+  "tuple_literals|0||1|"
+  "shifts|0||1|"
+  "str_define|0||1|"
+  "peer_methods|0||1|"
+  "c_names|0||1|"
   "config_values|0||1|-D port=4433 -D tag=xl -D fast"
   "incremental|42||1|--incremental"
 )
@@ -168,6 +175,15 @@ for row in "${programs[@]}"; do
   elif [ -n "$want" ] && ! grep -qF "$want" <<<"$out"; then bad "$name" "stdout lacks '$want'"; echo "$out"
   else ok "$name"; fi
 done
+
+# --- 2e. a lowering error in an executable build ------------------------------------------------------
+# The build prints the diagnostic, exits 1 and writes no executable (lower_error.xl).
+rm -f "$work/lower_error$exe"
+"$xlc" "$here/lower_error.xl" -o "$work/lower_error$exe" >"$work/lower_error.out" 2>&1; got=$?
+if [ "$got" != 1 ]; then bad "lower_error" "exit $got, want 1"; cat "$work/lower_error.out"
+elif ! grep -qF "error[E0709]" "$work/lower_error.out"; then bad "lower_error" "no E0709 diagnostic"; cat "$work/lower_error.out"
+elif [ -e "$work/lower_error$exe" ]; then bad "lower_error" "an executable was written"
+else ok "lower_error"; fi
 
 # --- 2i. --incremental: one object per module, reused while its module and the compiler are the same ---
 # The HIR builder set no module on functions and globals, so the root object held the whole program;

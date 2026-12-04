@@ -477,6 +477,12 @@ Any time, in commits of their own.
   - calls through a namespace import (`files.isDir(&p)`): namespace_calls.xl;
   - closures (closure.xl): closures.xl; the iterator protocol (iterate.xl): iter_protocol.xl;
     methods of `impl<T>` blocks: impl_generic.xl.
+- e2e programs for the self-host fixes that had none (2026-12-04): an array parameter across
+  modules and the index of a pointer to an array: array_params.xl; the order of parameter
+  drop flags: param_drops.xl; tuple literals: tuple_literals.xl; `<<` and `>>`: shifts.xl; a
+  `str` define where `*u8` is wanted and `sizeOf` hidden by a function: str_define.xl;
+  `findInherent` over peer modules: peer_methods.xl; `declare` and `export(c)` under their own
+  name: c_names.xl; a lowering error in an exe build: run.sh section 2e, lower_error.xl.
 - A `?` on a path that may not run (the right side of `&&` and `||`, a `?:` branch, a later
   value or `case` of a subject-less `switch`) runs only on that path: try_paths.xl.
 - A base class of another module is seen: its methods and fields are found (the lowering read
@@ -540,19 +546,13 @@ Any time, in commits of their own.
   instance's), function names typed `fn(..) -> R`, calls through fn values typed.
   test/e2e/generic_methods.xl.
 - Lowering errors no longer crash the prune (emit.xl lowers and checks errors before the
-  prune; lowering is lazy in hirModule). Test still to add: a program with a lowering error
-  built as exe prints the diagnostic, exit 1.
+  prune; lowering is lazy in hirModule): test/e2e/run.sh section 2e, lower_error.xl.
 
 ## Next
 
 1. "Open bugs" as they are found, each fix with a test that fails without it.
 2. "Missing checks": the forms a raised code still misses.
-3. e2e programs for the self-host fixes that have none yet: an array parameter across
-   modules, the index of a pointer to an array, the order of parameter drop flags, tuple
-   literals, `<<` and `>>`, a `str` define where `*u8` is wanted, `sizeOf` hidden by a function,
-   `findInherent` over peer modules, a `declare`d or `export(c)` function linked under its own
-   name, and a lowering error in an exe build that prints the diagnostic and exits 1.
-4. The xl-std suites (https://github.com/hasirciogluhq/xl-std): controlflow, text and the e2e
+3. The xl-std suites (https://github.com/hasirciogluhq/xl-std): controlflow, text and the e2e
    row shared_hook load pass now (see "Done"). What still fails is fixed in xl-std, not here:
    - containers (unit) does not build: std/collections/deque.xl `grow` reads
      `fresh.capacity()` after `self.slots = fresh`, which is E0780 by the reference (rc.12 did
@@ -564,10 +564,10 @@ Any time, in commits of their own.
    - diag/entry_order (e2e) builds with `--emit=ir`, which xlc does not have (cli.xl accepts
      exe|obj|header|static|shared); it fails the same way with the compiler before the fixes
      of 2026-12-04. The row needs another `--emit` in xl-std.
-5. The first CI run of the new workflows: the xl chain on Windows (cygpath, `.exe` names,
+4. The first CI run of the new workflows: the xl chain on Windows (cygpath, `.exe` names,
    7-Zip for the xl tool's test/run.sh, lld-link /Brepro) has not run yet.
-6. The gaps below, then the codegen gaps.
-7. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
+5. The gaps below, then the codegen gaps.
+6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
 ## Gaps
