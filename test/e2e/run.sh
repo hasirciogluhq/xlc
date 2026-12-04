@@ -203,6 +203,19 @@ else
   elif ! grep -qF "another configuration" "$work/unit.err"; then bad "unit" "no configuration error"; cat "$work/unit.err"
   else ok "unit"; fi
 fi
+# `--previous`: after a change to one module of a copy of unitlib, a unit built with the old unit as
+# `--previous` is the same file as one built without it.
+cp -R "$here/unitlib" "$work/unit/lib"
+if ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" -o "$work/unit/old.xlu" 2>"$work/unit.err"; then
+  bad "unit-previous" "build"; cat "$work/unit.err"
+else
+  printf '\nexport fn unitExtra() -> i32 { return 1 }\n' >>"$work/unit/lib/part.xl"
+  if ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" -o "$work/unit/fresh.xlu" 2>"$work/unit.err" ||
+     ! "$xlc" --emit=unit unitlib --module-root unitlib="$work/unit/lib" --previous "$work/unit/old.xlu" \
+         -o "$work/unit/new.xlu" 2>"$work/unit.err"; then bad "unit-previous" "build"; cat "$work/unit.err"
+  elif ! cmp -s "$work/unit/fresh.xlu" "$work/unit/new.xlu"; then bad "unit-previous" "differs from a unit built without --previous"
+  else ok "unit-previous"; fi
+fi
 
 # --- 2i. --incremental: one object per module, reused while its module and the compiler are the same ---
 # The HIR builder set no module on functions and globals, so the root object held the whole program;

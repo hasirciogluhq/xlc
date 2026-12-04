@@ -13,6 +13,11 @@ cache; xlc only writes and reads the files it is given.
   modules of NAME from the unit. A module of NAME the unit does not hold is read from DIR when
   `--module-root NAME=DIR` is given too; its relative imports reach the unit's copies, so no
   module is loaded twice. `--unit` may be repeated, one per module root.
+- `--previous OLD.xlu` with `--emit=unit`: the object of a module whose fingerprint is the one
+  OLD stores is copied from OLD instead of generated. OLD lends nothing when its compiler,
+  target, configuration or root differs. The result is the same file as without `--previous`.
+  The instance object is always generated. Measured on macOS arm64: the std unit is written in
+  1.6 s instead of 2.1 s when nothing changed.
 
 ## Contents
 
@@ -28,6 +33,9 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   of the virtual file. The text stays for the diagnostics that quote it.
 - `obj:KEY`: the native object of each module with code: its own functions and globals, as the
   incremental build generates them.
+- `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
+  the module's object by (src/cli/incremental.xl `moduleHashes`: the module's text, the hashes
+  of what it imports, the configuration, the compiler, and the modules that register names).
 - `obj:<instances>`: the generic instances and drop glue the unit's modules use, and
   `instances`: their symbols, one per line. A unit built while reading other units leaves out
   what their instance objects define.
@@ -60,4 +68,5 @@ the same executable as one built without it.
   their declarations.
 - A smaller AST section (the arenas are stored raw).
 - MIR sections for `@inline` and compile-time functions (track C).
-- Per-item fingerprints and `--previous`.
+- Fingerprints per item instead of per module, so a change to a body would not regenerate the
+  objects of the modules that import it.

@@ -82,8 +82,10 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      container with the sources and one object per module; the importer skips MIR, analysis
      and code generation of the unit's modules. Phase 2: an instance object with its symbol
      list; the importer lowers no body of the unit's functions. Phase 3: the parsed AST of
-     each module (`ast:PATH`); the importer parses nothing of a unit. Open: the interface
-     sections (no sema of a unit), MIR sections, fingerprints, `--previous`.
+     each module (`ast:PATH`); the importer parses nothing of a unit. Phase 4: a fingerprint
+     per module (`fp:PATH`) and `--previous`, which copies the objects of unchanged modules
+     from the last unit. Open: the interface sections (no sema of a unit), MIR sections,
+     fingerprints per item.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
