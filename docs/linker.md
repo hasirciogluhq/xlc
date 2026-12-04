@@ -14,7 +14,8 @@ src/driver/link.xl one output at a time. This document describes what it does to
 - src/link/archive.xl: the `ar` writer and reader.
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
-- src/link/elf.xl: the ELF static linker (`ElfLinker`: `addFile` per input, then `link`).
+- src/link/elf.xl: the ELF linker of static programs and shared libraries (`ElfLinker`:
+  `addFile` per input, then `link`).
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
 - src/link/pe.xl: the PE/COFF linker (`PeLinker`: `addImport` per imported function, `addFile`
   per object, then `link`).
@@ -39,13 +40,13 @@ Every header has date 0, uid 0, gid 0 and mode 644, so the same objects give the
 `readArchive` lists the members of an archive in any of the three flavors, without the index and
 long-name members; the linker will read each member's own symbol table.
 
-## ELF static executables
+## ELF static executables and shared libraries
 
 `--emit=exe` for Linux and the generic OS links a static program with `ElfLinker` (driver/link.xl
-`linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32). `ld.lld` is still run for a
-shared library, for `--crt`, and for a program with `@library` imports or `--link-arg` options:
-the system linker searches the libraries, and the options are written for it. There is no other
-switch back to `ld.lld`.
+`linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32); `--emit=shared` links a shared
+library with it too. `ld.lld` is still run for `--crt`, and for a program or library with
+`@library` imports or `--link-arg` options: the system linker searches the libraries, and the
+options are written for it. There is no other switch back to `ld.lld`.
 
 - Input: ELF relocatable objects (ours and prebuilt ones, REL or RELA) and `ar` archives of them.
   An archive member is read when it defines a symbol that is referenced, not only weakly, and still
@@ -78,8 +79,19 @@ switch back to `ld.lld`.
   pc-relative), THM_CALL, THM_JUMP24, GOT_PREL, GOT_BREL, V4BX. A call between Arm and Thumb code
   becomes `blx`; a plain branch between them would need a veneer and is an error, as is a branch
   out of range. Relaxations are not done (a GOT access stays a GOT access).
+- Shared library (`shared`): what `ld.lld -shared -Bsymbolic` makes of our objects, with no
+  imports. ET_DYN at base 0. The library's own symbols bind inside it, so its only dynamic
+  relocations are RELATIVE ones (R_X86_64_RELATIVE, R_386_RELATIVE, R_AARCH64_RELATIVE,
+  R_ARM_RELATIVE): one per absolute pointer-sized field and one per GOT slot. RELA on x86-64 and
+  aarch64, REL on i386 and arm. A narrower absolute field (a 32-bit address on x86-64) and an
+  absolute pointer into a read-only section are refused, as text relocations. `.dynsym`,
+  `.dynstr`, `.hash` and the relocations go after the read-only data in the R+X segment;
+  `.dynamic` is the last writable section, in PT_DYNAMIC. Exported: every defined global or weak
+  symbol of default visibility. DT_INIT and DT_FINI name `_xl_initAll` and `_xl_finiAll` (the
+  driver sets them), DT_SONAME is the file name, DT_FLAGS is DF_SYMBOLIC. An undefined strong
+  symbol is an error, as in a program.
 - Not done: thread-local sections (refused), string merging, section garbage collection, veneers,
-  dynamic linking.
+  imports from other shared objects.
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 
@@ -186,7 +198,10 @@ options, and when an input is an archive or an import library.
   writer: the headers, a call through a thunk and the import address table, the import
   directory, a DIR64 base relocation; an arm64 object with more than 65535 relocations in one
   section (the NRELOC_OVFL form of the writer, each one applied); an undefined name.
-- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them; so do
+- test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
+  RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME) and an undefined call.
+- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them, and
+  the shared rows load libraries it linked (shared/, two_libs-shared/ on the five targets); so do
   the macOS rows with the Mach-O linker.
 - Checked by hand: xlc linked by the Mach-O linker builds itself to the same bytes (stages 2, 3
   and 4), and `codesign -v` accepts it; `hello.xl` for x86-64 runs under Rosetta.

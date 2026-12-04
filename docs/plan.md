@@ -37,12 +37,12 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      at the end.
    - Status 2026-12-04 (docs/linker.md): `--emit=static` writes the GNU, BSD and COFF archives
      itself; a static ELF program (x86-64, i386, aarch64, arm) is linked by src/link/elf.xl
-     (`ld.lld` only for `@library` imports and `--link-arg`); a macOS program (arm64,
-     x86-64) is linked by src/link/macho.xl with libSystem, chained fixups and the ad-hoc
+     and so is an ELF shared library (`ld.lld` only for `@library` imports and `--link-arg`); a
+     macOS program (arm64, x86-64) is linked by src/link/macho.xl with libSystem, chained fixups and the ad-hoc
      signature, and so is a macOS dylib (`cc` only for `@library` imports and `--link-arg`).
      A Windows program (x86-64, i686, arm64) is linked by src/link/pe.xl with its import
-     tables written directly (`lld-link` only for archives and `--link-arg`). Open: ELF and PE
-     shared libraries.
+     tables written directly (`lld-link` only for archives and `--link-arg`). Open: PE shared
+     libraries.
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,

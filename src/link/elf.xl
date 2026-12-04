@@ -1,6 +1,9 @@
-// The ELF static linker: links relocatable ELF objects and `ar` archives of them into a static
+// The ELF linker: links relocatable ELF objects and `ar` archives of them into a static
 // executable (ET_EXEC, no dynamic loader, no interpreter) for x86-64, i386, aarch64 and arm
 // (A32 and T32). It is what `--emit=exe` runs for Linux and the generic OS (driver/link.xl).
+// With `shared` it writes a shared library instead (ET_DYN at base 0, as `-Bsymbolic` with no
+// imports): `.dynsym`, `.dynstr`, `.hash`, RELATIVE relocations for the absolute pointers and
+// the GOT slots, and `.dynamic` with DT_INIT, DT_FINI and DT_SONAME (`--emit=shared`).
 //
 // Steps:
 // - read the objects; an archive member is read when it defines a symbol still undefined (the
@@ -48,6 +51,27 @@ const SHN_ABS: u32 = 0xfff1
 const SHN_COMMON: u32 = 0xfff2
 const STT_SECTION: u32 = 3
 const STT_FUNC: u32 = 2
+const SHT_HASH: u32 = 5
+const SHT_DYNAMIC: u32 = 6
+const SHT_DYNSYM: u32 = 11
+const PT_DYNAMIC: u32 = 2
+const DT_NULL: u64 = 0
+const DT_HASH: u64 = 4
+const DT_STRTAB: u64 = 5
+const DT_SYMTAB: u64 = 6
+const DT_RELA: u64 = 7
+const DT_RELASZ: u64 = 8
+const DT_RELAENT: u64 = 9
+const DT_STRSZ: u64 = 10
+const DT_SYMENT: u64 = 11
+const DT_INIT: u64 = 12
+const DT_FINI: u64 = 13
+const DT_SONAME: u64 = 14
+const DT_REL: u64 = 17
+const DT_RELSZ: u64 = 18
+const DT_RELENT: u64 = 19
+const DT_FLAGS: u64 = 30
+const DF_SYMBOLIC: u64 = 2
 
 /// A target of the link: the machine and the class of its objects.
 class Arch {
@@ -100,6 +124,10 @@ class OutSec {
     addr: u64
     off: u64
     size: u64
+    fixedSize: u64    // a section the linker makes (shared: the dynamic sections), 0 otherwise
+    linkOut: i64      // sh_link: the output section it names, -1 for none
+    info: u32
+    entsize: u64
 
     fn init(self, name: String, stype: u32, flags: u64) {
         self.name = name
@@ -109,6 +137,10 @@ class OutSec {
         self.addr = 0
         self.off = 0
         self.size = 0
+        self.fixedSize = 0
+        self.linkOut = -1
+        self.info = 0
+        self.entsize = 0
     }
 }
 
@@ -156,8 +188,37 @@ export class ElfLinker {
     gotTargets: Vec<u64>
     gotOut: i64
     error: String
+    // A shared library (`shared`, set before `link`): ET_DYN at 0, every reference bound inside
+    // the library (-Bsymbolic), the visible definitions exported, a RELATIVE relocation per
+    // absolute pointer and GOT slot, `initName`/`finiName` as DT_INIT/DT_FINI.
+    shared: bool
+    soname: String
+    initName: String
+    finiName: String
+    symOther: Vec<u32>
+    dynCount: u64
+    dynAt: Vec<u64>             // the address of each RELATIVE relocation
+    dynValue: Vec<u64>          // the address it holds
+    dynsymOut: i64
+    dynstrOut: i64
+    hashOut: i64
+    relOut: i64
+    dynamicOut: i64
 
     fn init(self) {
+        self.shared = false
+        self.soname = String()
+        self.initName = String()
+        self.finiName = String()
+        self.symOther = Vec<u32>()
+        self.dynCount = 0
+        self.dynAt = Vec<u64>()
+        self.dynValue = Vec<u64>()
+        self.dynsymOut = -1
+        self.dynstrOut = -1
+        self.hashOut = -1
+        self.relOut = -1
+        self.dynamicOut = -1
         self.arch = Arch()
         self.fileName = Vec<String>()
         self.fileData = Vec<String>()
@@ -450,6 +511,7 @@ export class ElfLinker {
             local flat: usize = self.symValue.length()
             self.symValue.push(value)
             self.symInfo.push(info)
+            self.symOther.push(u8At(b, s + (wide ? 5 : 13)))
             self.symShndx.push(shndx)
             self.symFile.push(f as u32)
             local bind: u32 = info >> 4
@@ -596,6 +658,13 @@ export class ElfLinker {
                                 self.gotTargets.push(flat as u64)
                             }
                         }
+                        if self.shared {
+                            if isAbsNarrow(self.arch.machine, rtype) {
+                                return self.fail(format("{}: relocation type {} needs an absolute address, which a shared library cannot hold (symbol `{}`); build the object position-independent",
+                                    self.fileName.get(f).asStr(), rtype, self.flatName(flat).asStr()))
+                            }
+                            if isAbsPtr(self.arch.machine, rtype) && !self.undefinedWeak(flat) { self.dynCount += 1 }
+                        }
                         continue
                     }
                     if off >= *self.isSize.get(is as usize) {
@@ -623,10 +692,28 @@ export class ElfLinker {
                         return self.fail(format("{}: {} (symbol `{}`)", self.fileName.get(f).asStr(), err.asStr(),
                             self.flatName(flat).asStr()))
                     }
+                    if self.shared && isAbsPtr(self.arch.machine, rtype) && !self.undefinedWeak(flat) {
+                        local o: *OutSec = self.outs.get(*self.isOut.get(is as usize) as usize)
+                        if (o.flags & SHF_WRITE) == 0 {
+                            return self.fail(format("{}: an absolute address in the read-only section {} (symbol `{}`) would need a text relocation",
+                                self.fileName.get(f).asStr(), o.name.asStr(), self.flatName(flat).asStr()))
+                        }
+                        local held: u64 = wide ? le64(fromParts(field, 8), 0) : le32(fromParts(field, 4), 0) as u64
+                        self.dynAt.push(site.p)
+                        self.dynValue.push(held)
+                    }
                 }
             }
         }
         return true
+    }
+
+    /// True when `flat` names a weak symbol nothing defines (its address is 0, no relocation).
+    fn undefinedWeak(self, flat: usize) -> bool {
+        local g: i64 = *self.symGlobal.get(flat)
+        if g < 0 { return false }
+        local gl: *Global = self.globals.get(g as usize)
+        return gl.def < 0 && gl.common == 0 && !gl.linker && !self.linkerDefined(gl.name.asStr())
     }
 
     /// The flat index of the symbol that defines `flat`: its global definition, or itself.
@@ -743,10 +830,47 @@ export class ElfLinker {
             bssOut = self.outSection(String(".bss"), SHT_NOBITS, SHF_ALLOC | SHF_WRITE) as i64
         }
         local exidx: i64 = self.outByName(".ARM.exidx")
+        // A shared library: base 0 and the dynamic sections, sized before the layout.
+        local exports = Vec<u32>()
+        local dynstr = String()
+        if self.shared {
+            self.arch.base = 0
+            self.dynCount += self.gotTargets.length() as u64
+            dynstr.push(0)
+            dynstr.append(self.soname.asStr())
+            dynstr.push(0)
+            for gi in 0..self.globals.length() {
+                local gl: *Global = self.globals.get(gi)
+                if gl.def < 0 { continue }
+                local d = gl.def as usize
+                local bind = *self.symInfo.get(d) >> 4
+                if (bind != 1 && bind != 2) || (*self.symOther.get(d) & 3) != 0 { continue }
+                exports.push(gi as u32)
+                dynstr.append(gl.name.asStr())
+                dynstr.push(0)
+            }
+            local nsym: u64 = (exports.length() + 1) as u64
+            local rela = usesRela(self.arch.machine)
+            local relEnt: u64 = rela ? (self.arch.wide ? 24 : 12) : (self.arch.wide ? 16 : 8)
+            local dynEntries: u64 = 13
+            self.dynsymOut = self.synthetic(".dynsym", SHT_DYNSYM, SHF_ALLOC, nsym * (self.arch.wide ? 24 : 16), w, self.arch.wide ? 24 : 16)
+            self.dynstrOut = self.synthetic(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr.length() as u64, 1, 0)
+            self.hashOut = self.synthetic(".hash", SHT_HASH, SHF_ALLOC, (2 + 2 * nsym) * 4, 4, 4)
+            if self.dynCount > 0 {
+                self.relOut = self.synthetic(rela ? ".rela.dyn" : ".rel.dyn", rela ? SHT_RELA : SHT_REL, SHF_ALLOC,
+                    self.dynCount * relEnt, w, relEnt)
+                self.outs.get(self.relOut as usize).linkOut = self.dynsymOut
+            }
+            self.dynamicOut = self.synthetic(".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynEntries * 2 * w, w, 2 * w)
+            self.outs.get(self.dynsymOut as usize).linkOut = self.dynstrOut
+            self.outs.get(self.dynsymOut as usize).info = 1
+            self.outs.get(self.hashOut as usize).linkOut = self.dynsymOut
+            self.outs.get(self.dynamicOut as usize).linkOut = self.dynstrOut
+        }
         // Headers.
         local ehsize: u64 = self.arch.wide ? 64 : 52
         local phent: u64 = self.arch.wide ? 56 : 32
-        local phnum: u64 = exidx >= 0 ? 4 : 3
+        local phnum: u64 = (exidx >= 0 ? 4 : 3) + (self.shared ? 1 : 0)
         local page: u64 = self.arch.page
         local addr: u64 = self.arch.base + ehsize + phnum * phent
         local off: u64 = ehsize + phnum * phent
@@ -781,6 +905,7 @@ export class ElfLinker {
                 size += *self.isSize.get(is)
             }
             if *oi as i64 == self.gotOut { size = (self.gotTargets.length() as u64) * w }
+            if o.fixedSize > 0 { size = o.fixedSize }
             if *oi as i64 == bssOut {
                 for gl in self.globals {
                     if gl.def >= 0 || gl.common == 0 { continue }
@@ -834,7 +959,7 @@ export class ElfLinker {
             local gl: *Global = self.globals.get(*ef.unwrap() as usize)
             if gl.def >= 0 { entryAddr = self.localAddr(gl.def as usize) }
         }
-        if entryAddr == 0 {
+        if entryAddr == 0 && !self.shared {
             self.fail(format("the entry symbol `{}` is not defined", entry))
             return String()
         }
@@ -872,12 +997,29 @@ export class ElfLinker {
             }
         }
         if !self.relocations(1, p, 0) { return String() }
+        if self.shared {
+            // Every GOT slot holds an address of the library.
+            if self.gotOut >= 0 {
+                local got: *OutSec = self.outs.get(self.gotOut as usize)
+                for i in 0..self.gotTargets.length() {
+                    local flat = *self.gotTargets.get(i) as usize
+                    if self.undefinedWeak(flat) { continue }
+                    self.dynAt.push(got.addr + (i as u64) * w)
+                    self.dynValue.push(self.symAddr(flat))
+                }
+            }
+            if !self.writeDynamic(&file, &order, &exports, &dynstr) { return String() }
+        }
         // Headers.
         local head = String()
         self.writeEhdr(&head, entryAddr, phnum)
         local rxSize: u64 = rxEnd
         self.writePhdr(&head, 1, 5, 0, self.arch.base, rxSize, rxSize, page)
         self.writePhdr(&head, 1, 6, rwOff, rwStart, fileEnd - rwOff, addr - rwStart, page)
+        if self.shared {
+            local d: *OutSec = self.outs.get(self.dynamicOut as usize)
+            self.writePhdr(&head, PT_DYNAMIC, 6, d.off, d.addr, d.size, d.size, w)
+        }
         self.writePhdr(&head, 0x6474e551, 6, 0, 0, 0, 0, 16)   // PT_GNU_STACK: no executable stack
         if exidx >= 0 {
             local x: *OutSec = self.outs.get(exidx as usize)
@@ -889,6 +1031,168 @@ export class ElfLinker {
         return file
     }
 
+    /// A section the linker fills itself, of `size` bytes.
+    fn synthetic(self, name: str, stype: u32, flags: u64, size: u64, align: u64, entsize: u64) -> i64 {
+        local o = OutSec(String(name), stype, flags)
+        o.fixedSize = size
+        o.align = align
+        o.entsize = entsize
+        self.outs.push(o)
+        return (self.outs.length() - 1) as i64
+    }
+
+    /// Writes the dynamic sections of a shared library into `file`.
+    fn writeDynamic(self, file: *String, order: *Vec<u32>, exports: *Vec<u32>, dynstr: *String) -> bool {
+        local wide = self.arch.wide
+        local w: u64 = wide ? 8 : 4
+        local secIndex = Vec<u32>()
+        for i in 0..self.outs.length() { secIndex.push(0) }
+        for k in 0..order.length() { secIndex.set(*order.get(k) as usize, (k + 1) as u32) }
+        // .dynstr, then .dynsym: the null symbol, then the exports (names after the soname).
+        local b = String()
+        local strAt: u32 = (self.soname.length() + 2) as u32
+        local syms = String()
+        fill(&syms, wide ? 24 : 16, 0)
+        local names = Vec<u32>()
+        for e in exports {
+            local gl: *Global = self.globals.get(*e as usize)
+            local d = gl.def as usize
+            local value = self.localAddr(d)
+            local shndx: u32 = SHN_ABS
+            local sh = *self.symShndx.get(d)
+            if sh != SHN_ABS {
+                local f = *self.symFile.get(d) as usize
+                local is: i64 = *self.secMap.get(*self.fileSecBase.get(f) + sh as usize)
+                if is >= 0 { shndx = *secIndex.get(*self.isOut.get(is as usize) as usize) }
+            }
+            local info = *self.symInfo.get(d)
+            names.push(strAt)
+            if wide {
+                put32(&syms, strAt)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, shndx)
+                put64(&syms, value)
+                put64(&syms, 0)
+            } else {
+                put32(&syms, strAt)
+                put32(&syms, value as u32)
+                put32(&syms, 0)
+                syms.push(info as u8)
+                syms.push(0)
+                put16(&syms, shndx)
+            }
+            strAt += (gl.name.length() + 1) as u32
+        }
+        // .hash: nbucket = nchain = the symbol count; the chains link symbols of one bucket.
+        local nsym: u32 = (exports.length() + 1) as u32
+        local buckets = Vec<u32>()
+        local chains = Vec<u32>()
+        for i in 0..nsym {
+            buckets.push(0)
+            chains.push(0)
+        }
+        for k in 0..exports.length() {
+            local idx: u32 = (k + 1) as u32
+            local h = elfHash(self.globals.get(*exports.get(k) as usize).name.asStr()) % nsym
+            chains.set(idx as usize, *buckets.get(h as usize))
+            buckets.set(h as usize, idx)
+        }
+        local hash = String()
+        put32(&hash, nsym)
+        put32(&hash, nsym)
+        for v in buckets { put32(&hash, *v) }
+        for v in chains { put32(&hash, *v) }
+        // The relocations, sorted by address as loaders like them.
+        local rel = String()
+        local rela = usesRela(self.arch.machine)
+        local rtype = relativeType(self.arch.machine)
+        local idx = Vec<usize>()
+        for i in 0..self.dynAt.length() { idx.push(i) }
+        for i in 1..idx.length() {
+            local j = i
+            while j > 0 && *self.dynAt.get(*idx.get(j - 1)) > *self.dynAt.get(*idx.get(j)) {
+                local t = *idx.get(j)
+                idx.set(j, *idx.get(j - 1))
+                idx.set(j - 1, t)
+                j -= 1
+            }
+        }
+        if self.dynAt.length() as u64 > self.dynCount {
+            return self.fail(format("internal: {} RELATIVE relocations, {} planned", self.dynAt.length(), self.dynCount))
+        }
+        for i in idx {
+            local at = *self.dynAt.get(*i)
+            if wide {
+                put64(&rel, at)
+                put64(&rel, rtype as u64)
+                if rela { put64(&rel, *self.dynValue.get(*i)) }
+            } else {
+                put32(&rel, at as u32)
+                put32(&rel, rtype)
+                if rela { put32(&rel, *self.dynValue.get(*i) as u32) }
+            }
+        }
+        // Planned but not needed (an undefined weak target): R_*_NONE entries.
+        local relEnt: u64 = rela ? (wide ? 24 : 12) : (wide ? 16 : 8)
+        for k in self.dynAt.length() as u64..self.dynCount { fill(&rel, relEnt as usize, 0) }
+        // .dynamic.
+        local dyn = String()
+        local entries: u64 = 0
+        local o = &self.outs
+        self.putDyn(&dyn, DT_HASH, o.get(self.hashOut as usize).addr, &entries)
+        self.putDyn(&dyn, DT_STRTAB, o.get(self.dynstrOut as usize).addr, &entries)
+        self.putDyn(&dyn, DT_SYMTAB, o.get(self.dynsymOut as usize).addr, &entries)
+        self.putDyn(&dyn, DT_STRSZ, dynstr.length() as u64, &entries)
+        self.putDyn(&dyn, DT_SYMENT, wide ? 24 : 16, &entries)
+        if self.relOut >= 0 {
+            self.putDyn(&dyn, rela ? DT_RELA : DT_REL, o.get(self.relOut as usize).addr, &entries)
+            self.putDyn(&dyn, rela ? DT_RELASZ : DT_RELSZ, rel.length() as u64, &entries)
+            self.putDyn(&dyn, rela ? DT_RELAENT : DT_RELENT, relEnt, &entries)
+        }
+        self.putDyn(&dyn, DT_SONAME, 1, &entries)
+        self.putDyn(&dyn, DT_FLAGS, DF_SYMBOLIC, &entries)
+        local init = self.definedAddr(self.initName.asStr())
+        if init != 0 { self.putDyn(&dyn, DT_INIT, init, &entries) }
+        local fini = self.definedAddr(self.finiName.asStr())
+        if fini != 0 { self.putDyn(&dyn, DT_FINI, fini, &entries) }
+        while entries < 13 { self.putDyn(&dyn, DT_NULL, 0, &entries) }
+        // Copy each into its place.
+        self.place(file, self.dynstrOut, dynstr)
+        self.place(file, self.dynsymOut, &syms)
+        self.place(file, self.hashOut, &hash)
+        if self.relOut >= 0 { self.place(file, self.relOut, &rel) }
+        self.place(file, self.dynamicOut, &dyn)
+        return true
+    }
+
+    fn putDyn(self, out: *String, tag: u64, value: u64, entries: *u64) {
+        if self.arch.wide {
+            put64(out, tag)
+            put64(out, value)
+        } else {
+            put32(out, tag as u32)
+            put32(out, value as u32)
+        }
+        *entries = *entries + 1
+    }
+
+    /// The address of the defined global `name`, or 0.
+    fn definedAddr(self, name: str) -> u64 {
+        if name.len == 0 { return 0 }
+        local found = self.globalIds.get(String(name))
+        if found.isNone() { return 0 }
+        local gl: *Global = self.globals.get(*found.unwrap() as usize)
+        return gl.def >= 0 ? self.localAddr(gl.def as usize) : 0
+    }
+
+    fn place(self, file: *String, out: i64, bytes: *String) {
+        local o: *OutSec = self.outs.get(out as usize)
+        local p: *u8 = file.asStr().ptr
+        local n = bytes.length() < o.size as usize ? bytes.length() : o.size as usize
+        for k in 0..n { p[o.off as usize + k] = bytes.at(k) }
+    }
+
     fn writeEhdr(self, out: *String, entry: u64, phnum: u64) {
         local wide = self.arch.wide
         out.append("\x7fELF")
@@ -896,7 +1200,7 @@ export class ElfLinker {
         out.push(1)
         out.push(1)
         fill(out, 9, 0)
-        put16(out, 2)                          // ET_EXEC
+        put16(out, self.shared ? 3 : 2)        // ET_DYN, ET_EXEC
         put16(out, self.arch.machine)
         put32(out, 1)
         if wide {
@@ -1022,7 +1326,8 @@ export class ElfLinker {
         fill(file, wide ? 64 : 40, 0)
         for k in 0..n {
             local o: *OutSec = self.outs.get(*order.get(k) as usize)
-            self.writeShdr(file, *nameOf.get(k), o.stype, o.flags, o.addr, o.off, o.size, 0, 0, o.align, 0)
+            local link: u32 = o.linkOut >= 0 ? *secIndex.get(o.linkOut as usize) : 0
+            self.writeShdr(file, *nameOf.get(k), o.stype, o.flags, o.addr, o.off, o.size, link, o.info, o.align, o.entsize)
         }
         local symEnt: u64 = wide ? 24 : 16
         self.writeShdr(file, symName, SHT_SYMTAB, 0, 0, symOff, syms.length() as u64, (n + 2) as u32, 1, 8, symEnt)
@@ -1069,6 +1374,48 @@ export class ElfLinker {
             put32(out, entsize as u32)
         }
     }
+}
+
+/// True when relocation `rtype` writes the target's absolute address into a pointer-size field:
+/// in a shared library that becomes a RELATIVE dynamic relocation.
+fn isAbsPtr(machine: u32, rtype: u32) -> bool {
+    if machine == EM_X86_64 { return rtype == 1 }                   // R_X86_64_64
+    if machine == EM_386 { return rtype == 1 }                      // R_386_32
+    if machine == EM_AARCH64 { return rtype == 257 }                // R_AARCH64_ABS64
+    return rtype == 2 || rtype == 38                                // R_ARM_ABS32, R_ARM_TARGET1
+}
+
+/// True when relocation `rtype` puts an absolute address into code or a field narrower than a
+/// pointer, which a library loaded at any address cannot have.
+fn isAbsNarrow(machine: u32, rtype: u32) -> bool {
+    if machine == EM_X86_64 { return rtype == 10 || rtype == 11 }   // R_X86_64_32, 32S
+    if machine == EM_AARCH64 { return rtype == 258 || (rtype >= 263 && rtype <= 270) }   // ABS32, MOVW_UABS_*
+    if machine == EM_ARM { return rtype == 43 || rtype == 44 || rtype == 47 || rtype == 48 }   // MOVW/MOVT_ABS
+    return false
+}
+
+/// The RELATIVE dynamic relocation type of `machine`.
+fn relativeType(machine: u32) -> u32 {
+    if machine == EM_X86_64 || machine == EM_386 { return 8 }       // R_X86_64_RELATIVE, R_386_RELATIVE
+    if machine == EM_AARCH64 { return 1027 }                        // R_AARCH64_RELATIVE
+    return 23                                                       // R_ARM_RELATIVE
+}
+
+/// True when the dynamic relocations of `machine` carry their addend (RELA), not in place (REL).
+fn usesRela(machine: u32) -> bool {
+    return machine == EM_X86_64 || machine == EM_AARCH64
+}
+
+/// The SysV hash of a dynamic symbol name (DT_HASH).
+fn elfHash(name: str) -> u32 {
+    local h: u32 = 0
+    for i in 0..name.len {
+        h = (h << 4) + (name.ptr[i] as u32)
+        local g: u32 = h & 0xf0000000
+        if g != 0 { h = h ^ (g >> 24) }
+        h = h & ~g
+    }
+    return h
 }
 
 /// The output section name of an input section name: the standard prefixes merge (`.text.f`
