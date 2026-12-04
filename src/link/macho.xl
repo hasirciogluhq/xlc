@@ -1,0 +1,1508 @@
+// The Mach-O linker: links 64-bit Mach-O objects (arm64, x86-64) and `ar` archives of them into
+// a position-independent executable for macOS that dyld loads with libSystem. It is what
+// `--emit=exe` runs for macOS (driver/link.xl).
+//
+// Steps:
+// - read the objects; an archive member is read when it defines a symbol still undefined (the
+//   loop runs until nothing more is pulled in, so the order of archives does not matter);
+// - resolve: one definition per external name (a strong one wins over weak ones, two strong ones
+//   are an error, a common symbol takes the largest size); the linker defines
+//   `__mh_execute_header`, `___dso_handle` (both the image's header) and the bounds of an output
+//   section (`section$start$SEG$SECT`, `section$end$SEG$SECT`); every other undefined name is
+//   imported from /usr/lib/libSystem.B.dylib, which holds the C library of macOS;
+// - lay out four segments: `__PAGEZERO` (no access, the first 4 GiB), `__TEXT` (the header and
+//   load commands, code, `__stubs`, the read-only sections), `__DATA` (`__got`, the writable
+//   sections, then the zero-filled ones) and `__LINKEDIT`; each segment starts on a page (16 KiB
+//   for arm64, 4 KiB for x86-64);
+// - a call (BRANCH26, x86-64 BRANCH) to an imported function goes through a stub in `__stubs`,
+//   which jumps through the function's `__got` slot; every target of a GOT relocation gets a
+//   slot;
+// - apply the relocations; an 8-byte pointer in `__DATA` (and every `__got` slot) becomes a
+//   chained fixup: a rebase (the image may load anywhere) or a bind to an import;
+// - write `__LINKEDIT`: the chained fixups (DYLD_CHAINED_PTR_64_OFFSET), the export trie (only
+//   `__mh_execute_header`), the symbol table, and the ad-hoc code signature (a CodeDirectory of
+//   SHA-256 page hashes) arm64 macOS requires before it runs a binary.
+// Not done: debug sections, `__eh_frame` and `__compact_unwind` (dropped: xlang code unwinds
+// with its own tables), thread-local variables (refused), dylibs other than libSystem (the
+// driver keeps `cc` for `@library` imports), section garbage collection, string merging.
+// An undefined name libSystem does not export is found by dyld at load time, not here.
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
+from "std" import String, Vec, HashMap, format
+from "std/str" import fromParts, startsWith
+from "std/mem" import memcpy
+from "std/crypto/hash/sha256" import sha256
+from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, putBe32, fill, putField,
+    patch32, patch64, alignTo
+from "archive" import ArEntry, readArchive, isArchive
+from "symbols" import definedSymbols
+
+const MH_MAGIC_64: u32 = 0xfeedfacf
+const MH_OBJECT: u32 = 1
+const MH_EXECUTE: u32 = 2
+const CPU_ARM64: u32 = 0x0100000c
+const CPU_X86_64: u32 = 0x01000007
+const LC_SEGMENT_64: u32 = 0x19
+const LC_SYMTAB: u32 = 0x2
+const LC_DYSYMTAB: u32 = 0xb
+const LC_LOAD_DYLIB: u32 = 0xc
+const LC_LOAD_DYLINKER: u32 = 0xe
+const LC_UUID: u32 = 0x1b
+const LC_CODE_SIGNATURE: u32 = 0x1d
+const LC_BUILD_VERSION: u32 = 0x32
+const LC_MAIN: u32 = 0x80000028
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
+// MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE.
+const EXE_FLAGS: u32 = 0x00200085
+
+const N_STAB: u32 = 0xe0
+const N_TYPE: u32 = 0x0e
+const N_EXT: u32 = 0x01
+const N_PEXT: u32 = 0x10
+const N_UNDF: u32 = 0x0
+const N_ABS: u32 = 0x2
+const N_SECT: u32 = 0xe
+const N_WEAK_REF: u32 = 0x40
+const N_WEAK_DEF: u32 = 0x80
+
+const S_TYPE_MASK: u32 = 0xff
+const S_ZEROFILL: u32 = 0x1
+const S_GB_ZEROFILL: u32 = 0xc
+const S_THREAD_LOCAL_REGULAR: u32 = 0x11
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12
+const S_THREAD_LOCAL_VARIABLES: u32 = 0x13
+const S_ATTR_DEBUG: u32 = 0x02000000
+const CODE_FLAGS: u32 = 0x80000400
+
+const ARM64_UNSIGNED: u32 = 0
+const ARM64_SUBTRACTOR: u32 = 1
+const ARM64_BRANCH26: u32 = 2
+const ARM64_PAGE21: u32 = 3
+const ARM64_PAGEOFF12: u32 = 4
+const ARM64_GOT_PAGE21: u32 = 5
+const ARM64_GOT_PAGEOFF12: u32 = 6
+const ARM64_ADDEND: u32 = 10
+const X86_UNSIGNED: u32 = 0
+const X86_SIGNED: u32 = 1
+const X86_BRANCH: u32 = 2
+const X86_GOT_LOAD: u32 = 3
+const X86_GOT: u32 = 4
+const X86_SUBTRACTOR: u32 = 5
+const X86_SIGNED_1: u32 = 6
+const X86_SIGNED_2: u32 = 7
+const X86_SIGNED_4: u32 = 8
+
+const BASE: u64 = 0x100000000
+const DYLINKER: str = "/usr/lib/dyld"
+const LIBSYSTEM: str = "/usr/lib/libSystem.B.dylib"
+
+/// One section of an input object.
+class InSec {
+    file: u32
+    segname: String
+    sectname: String
+    flags: u32
+    align: u64
+    dataOff: usize
+    size: u64
+    objAddr: u64
+    relOff: usize
+    nrel: u32
+    out: i64          // output section, -1 when dropped
+    addr: u64
+
+    fn init(self) {
+        self.file = 0
+        self.segname = String()
+        self.sectname = String()
+        self.flags = 0
+        self.align = 1
+        self.dataOff = 0
+        self.size = 0
+        self.objAddr = 0
+        self.relOff = 0
+        self.nrel = 0
+        self.out = -1
+        self.addr = 0
+    }
+}
+
+/// An external name: where it is defined, or the import it becomes.
+class Global {
+    name: String
+    def: i64          // flat symbol index of the definition, -1 when none
+    weakDef: bool
+    strongRef: bool   // some object references it without N_WEAK_REF
+    common: u64       // the size of a common definition (0: none)
+    commonAlign: u64
+    linker: bool      // defined by the linker (value in `value`)
+    value: u64
+    imp: i64          // index into the imports, -1 when it is defined here
+    stub: i64         // index into the stubs, -1 when none
+
+    fn init(self, name: String) {
+        self.name = name
+        self.def = -1
+        self.weakDef = false
+        self.strongRef = false
+        self.common = 0
+        self.commonAlign = 1
+        self.linker = false
+        self.value = 0
+        self.imp = -1
+        self.stub = -1
+    }
+}
+
+/// One output section.
+class OutSec {
+    seg: u32          // 0 __TEXT, 1 __DATA
+    segname: String
+    sectname: String
+    flags: u32
+    align: u64
+    addr: u64
+    off: u64          // file offset, 0 for a zero-filled section
+    size: u64
+    zerofill: bool
+
+    fn init(self, seg: u32, segname: str, sectname: str, flags: u32) {
+        self.seg = seg
+        self.segname = String(segname)
+        self.sectname = String(sectname)
+        self.flags = flags
+        self.align = 1
+        self.addr = 0
+        self.off = 0
+        self.size = 0
+        self.zerofill = (flags & S_TYPE_MASK) == S_ZEROFILL || (flags & S_TYPE_MASK) == S_GB_ZEROFILL
+    }
+
+    fn dup(self) -> OutSec {
+        local o = OutSec(self.seg, self.segname.asStr(), self.sectname.asStr(), self.flags)
+        o.align = self.align
+        o.addr = self.addr
+        o.off = self.off
+        o.size = self.size
+        return o
+    }
+}
+
+/// The value of an unsigned LEB128 number.
+fn uleb(out: *String, v: u64) {
+    local n = v
+    while true {
+        local b: u32 = (n & 0x7f) as u32
+        n = n >> 7
+        if n != 0 {
+            out.push((b | 0x80) as u8)
+        } else {
+            out.push(b as u8)
+            return
+        }
+    }
+}
+
+export fn alignUp(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v }
+    return (v + a - 1) / a * a
+}
+
+fn signExtend(v: u64, bits: u32) -> i64 {
+    local shift: u64 = (64 - bits) as u64
+    return ((v << shift) as i64) >> shift
+}
+
+/// The linker's state over all inputs.
+export class MachoLinker {
+    cpu: u32
+    page: u64
+    // Files.
+    fileName: Vec<String>
+    fileData: Vec<String>
+    fileSecBase: Vec<usize>     // index into `secs` of the file's section 1
+    fileSecCount: Vec<usize>
+    fileSymBase: Vec<usize>     // flat index of the file's symbol 0
+    fileSymCount: Vec<usize>
+    secs: Vec<InSec>
+    // Flat symbols of all files.
+    symName: Vec<String>
+    symType: Vec<u32>
+    symSect: Vec<u32>
+    symDesc: Vec<u32>
+    symValue: Vec<u64>
+    symFile: Vec<u32>
+    symGlobal: Vec<i64>
+    // Externals.
+    globals: Vec<Global>
+    globalIds: HashMap<String, u32>
+    // Archives: members not read yet, and which member defines which name.
+    lazyFile: Vec<u32>
+    lazyAt: Vec<usize>
+    lazySize: Vec<usize>
+    lazyName: Vec<String>
+    lazyDone: Vec<bool>
+    lazyData: Vec<String>
+    lazyByName: HashMap<String, u32>
+    // Output.
+    outs: Vec<OutSec>
+    imports: Vec<u32>           // global of each import
+    stubs: Vec<u32>             // global of each stub
+    gotKeys: HashMap<String, u32>
+    gotGlobal: Vec<i64>         // the global of each slot, or -1
+    gotSym: Vec<i64>            // the local flat symbol of each slot, or -1
+    stubOut: i64
+    gotOut: i64
+    commonOut: i64
+    // Fixups: the address of each 8-byte pointer dyld fixes, and what it gets.
+    fixAddr: Vec<u64>
+    fixImport: Vec<i64>         // the import bound there, -1 for a rebase
+    fixValue: Vec<u64>          // the rebase target address, or the bind addend
+    error: String
+
+    fn init(self) {
+        self.cpu = 0
+        self.page = 0x4000
+        self.fileName = Vec<String>()
+        self.fileData = Vec<String>()
+        self.fileSecBase = Vec<usize>()
+        self.fileSecCount = Vec<usize>()
+        self.fileSymBase = Vec<usize>()
+        self.fileSymCount = Vec<usize>()
+        self.secs = Vec<InSec>()
+        self.symName = Vec<String>()
+        self.symType = Vec<u32>()
+        self.symSect = Vec<u32>()
+        self.symDesc = Vec<u32>()
+        self.symValue = Vec<u64>()
+        self.symFile = Vec<u32>()
+        self.symGlobal = Vec<i64>()
+        self.globals = Vec<Global>()
+        self.globalIds = HashMap<String, u32>()
+        self.lazyFile = Vec<u32>()
+        self.lazyAt = Vec<usize>()
+        self.lazySize = Vec<usize>()
+        self.lazyName = Vec<String>()
+        self.lazyDone = Vec<bool>()
+        self.lazyData = Vec<String>()
+        self.lazyByName = HashMap<String, u32>()
+        self.outs = Vec<OutSec>()
+        self.imports = Vec<u32>()
+        self.stubs = Vec<u32>()
+        self.gotKeys = HashMap<String, u32>()
+        self.gotGlobal = Vec<i64>()
+        self.gotSym = Vec<i64>()
+        self.stubOut = -1
+        self.gotOut = -1
+        self.commonOut = -1
+        self.fixAddr = Vec<u64>()
+        self.fixImport = Vec<i64>()
+        self.fixValue = Vec<u64>()
+        self.error = String()
+    }
+
+    fn fail(self, message: String) -> bool {
+        if self.error.length() == 0 { self.error = message }
+        return false
+    }
+
+    fn arm(self) -> bool {
+        return self.cpu == CPU_ARM64
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Input.
+
+    /// Adds the file `name` with bytes `data`: an object, or an archive whose members are read
+    /// when needed.
+    fn addFile(self, name: str, data: String) -> bool {
+        if isArchive(data.asStr()) {
+            local es = Vec<ArEntry>()
+            if !readArchive(data.asStr(), &es) { return self.fail(format("{}: malformed archive", name)) }
+            local a: u32 = self.lazyData.length() as u32
+            for e in es {
+                local member = sliceAt(data.asStr(), e.at, e.size)
+                local names = Vec<String>()
+                if !definedSymbols(member, &names) { continue }
+                local id: u32 = self.lazyAt.length() as u32
+                self.lazyFile.push(a)
+                self.lazyAt.push(e.at)
+                self.lazySize.push(e.size)
+                self.lazyName.push(format("{}({})", name, e.name.asStr()))
+                self.lazyDone.push(false)
+                for n in names {
+                    if !self.lazyByName.containsKey(n.clone()) { self.lazyByName.put(n.clone(), id) }
+                }
+            }
+            self.lazyData.push(data)
+            return true
+        }
+        return self.addObject(String(name), data)
+    }
+
+    fn global(self, name: str) -> u32 {
+        local key = String(name)
+        local found = self.globalIds.get(key.clone())
+        if found.isSome() { return *found.unwrap() }
+        local id: u32 = self.globals.length() as u32
+        self.globals.push(Global(key.clone()))
+        self.globalIds.put(key, id)
+        return id
+    }
+
+    /// Reads one object: its sections and its symbols, and enters its externals.
+    fn addObject(self, name: String, data: String) -> bool {
+        local b = data.asStr()
+        if b.len < 32 || le32(b, 0) != MH_MAGIC_64 {
+            return self.fail(format("{}: not a 64-bit Mach-O object", name.asStr()))
+        }
+        if le32(b, 12) != MH_OBJECT {
+            return self.fail(format("{}: not a relocatable object (MH_OBJECT)", name.asStr()))
+        }
+        local cpu: u32 = le32(b, 4)
+        if cpu != CPU_ARM64 && cpu != CPU_X86_64 {
+            return self.fail(format("{}: CPU type {} is not supported", name.asStr(), cpu))
+        }
+        if self.cpu == 0 {
+            self.cpu = cpu
+            self.page = cpu == CPU_ARM64 ? 0x4000 : 0x1000
+        } else if cpu != self.cpu {
+            return self.fail(format("{}: built for another CPU than the first object", name.asStr()))
+        }
+        local f: u32 = self.fileName.length() as u32
+        local ncmds: u32 = le32(b, 16)
+        local secBase = self.secs.length()
+        local symBase = self.symName.length()
+        local nsyms: u32 = 0
+        local at: usize = 32
+        local symtabAt: usize = 0
+        for c in 0..ncmds {
+            local cmd: u32 = le32(b, at)
+            local size: u32 = le32(b, at + 4)
+            if size < 8 || at + size as usize > b.len {
+                return self.fail(format("{}: malformed load command", name.asStr()))
+            }
+            if cmd == LC_SEGMENT_64 {
+                local n: u32 = le32(b, at + 64)
+                for k in 0..n {
+                    local s: usize = at + 72 + (k * 80) as usize
+                    local sec = InSec()
+                    sec.file = f
+                    sec.sectname = String(cstrAt(sliceAt(b, s, 16), 0))
+                    sec.segname = String(cstrAt(sliceAt(b, s + 16, 16), 0))
+                    sec.objAddr = le64(b, s + 32)
+                    sec.size = le64(b, s + 40)
+                    sec.dataOff = le32(b, s + 48) as usize
+                    sec.align = (1 << le32(b, s + 52)) as u64
+                    sec.relOff = le32(b, s + 56) as usize
+                    sec.nrel = le32(b, s + 60)
+                    sec.flags = le32(b, s + 64)
+                    local zf = (sec.flags & S_TYPE_MASK) == S_ZEROFILL || (sec.flags & S_TYPE_MASK) == S_GB_ZEROFILL
+                    if (!zf && sec.dataOff as u64 + sec.size > b.len as u64) ||
+                       sec.relOff + (sec.nrel * 8) as usize > b.len {
+                        return self.fail(format("{}: section {} lies outside the file", name.asStr(), sec.sectname.asStr()))
+                    }
+                    self.secs.push(sec)
+                }
+            } else if cmd == LC_SYMTAB {
+                symtabAt = at
+            }
+            at += size as usize
+        }
+        self.fileName.push(name.clone())
+        self.fileSecBase.push(secBase)
+        self.fileSecCount.push(self.secs.length() - secBase)
+        self.fileSymBase.push(symBase)
+        if symtabAt != 0 {
+            local symoff = le32(b, symtabAt + 8) as usize
+            nsyms = le32(b, symtabAt + 12)
+            local stroff = le32(b, symtabAt + 16) as usize
+            local strsize = le32(b, symtabAt + 20) as usize
+            if symoff + (nsyms * 16) as usize > b.len || stroff + strsize > b.len {
+                return self.fail(format("{}: symbol table lies outside the file", name.asStr()))
+            }
+            local strs = sliceAt(b, stroff, strsize)
+            for i in 0..nsyms {
+                local e: usize = symoff + (i * 16) as usize
+                local nm = String(cstrAt(strs, le32(b, e) as usize))
+                local ty: u32 = u8At(b, e + 4)
+                local sect: u32 = u8At(b, e + 5)
+                local desc: u32 = le16(b, e + 6)
+                local value: u64 = le64(b, e + 8)
+                local flat = self.symName.length()
+                self.symName.push(nm.clone())
+                self.symType.push(ty)
+                self.symSect.push(sect)
+                self.symDesc.push(desc)
+                self.symValue.push(value)
+                self.symFile.push(f)
+                self.symGlobal.push(-1)
+                if (ty & N_STAB) != 0 || (ty & N_EXT) == 0 { continue }
+                local g = self.global(nm.asStr())
+                self.symGlobal.set(flat, g as i64)
+                local gl = self.globals.get(g as usize)
+                local kind = ty & N_TYPE
+                if kind == N_SECT || kind == N_ABS {
+                    if sect as usize > *self.fileSecCount.get(f as usize) {
+                        return self.fail(format("{}: symbol {} names a section the file lacks", name.asStr(), nm.asStr()))
+                    }
+                    local weak = (desc & N_WEAK_DEF) != 0
+                    if gl.def < 0 || (gl.weakDef && !weak) {
+                        gl.def = flat as i64
+                        gl.weakDef = weak
+                    } else if !gl.weakDef && !weak {
+                        return self.fail(format("duplicate symbol {} in {} and {}", nm.asStr(),
+                            self.fileName.get(*self.symFile.get(gl.def as usize) as usize).asStr(), name.asStr()))
+                    }
+                } else if kind == N_UNDF && value != 0 {
+                    // A common symbol: the size in n_value, the alignment in bits 8..11 of n_desc.
+                    if value > gl.common { gl.common = value }
+                    local al: u64 = (1 << ((desc >> 8) & 0xf)) as u64
+                    if al > gl.commonAlign { gl.commonAlign = al }
+                } else if kind == N_UNDF && (desc & N_WEAK_REF) == 0 {
+                    gl.strongRef = true
+                }
+            }
+        }
+        self.fileSymCount.push(nsyms as usize)
+        self.fileData.push(data)
+        return true
+    }
+
+    /// Reads the archive members that define a name still undefined, until none is left.
+    fn pullMembers(self) -> bool {
+        local changed = true
+        while changed {
+            changed = false
+            for g in 0..self.globals.length() {
+                local gl = self.globals.get(g)
+                if gl.def >= 0 || gl.common > 0 { continue }
+                local m = self.lazyByName.get(gl.name.clone())
+                if m.isNone() { continue }
+                local id = *m.unwrap() as usize
+                if *self.lazyDone.get(id) { continue }
+                self.lazyDone.set(id, true)
+                local bytes = String(sliceAt(self.lazyData.get(*self.lazyFile.get(id) as usize).asStr(),
+                    *self.lazyAt.get(id), *self.lazySize.get(id)))
+                if !self.addObject(self.lazyName.get(id).clone(), bytes) { return false }
+                changed = true
+            }
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Relocations of one input section.
+
+    fn relWord(self, s: *InSec, i: u32) -> u32 {
+        return le32(self.fileData.get(s.file as usize).asStr(), s.relOff + (i * 8) as usize + 4)
+    }
+
+    fn relAddr(self, s: *InSec, i: u32) -> u32 {
+        return le32(self.fileData.get(s.file as usize).asStr(), s.relOff + (i * 8) as usize)
+    }
+
+    /// The key of the GOT slot for the target of relocation word `w` of a section of file `f`.
+    fn gotKey(self, f: u32, w: u32) -> String {
+        local flat = *self.fileSymBase.get(f as usize) + (w & 0xffffff) as usize
+        local g = *self.symGlobal.get(flat)
+        return g >= 0 ? format("g{}", g) : format("s{}", flat)
+    }
+
+    fn isGotType(self, t: u32) -> bool {
+        return self.arm() ? t == ARM64_GOT_PAGE21 || t == ARM64_GOT_PAGEOFF12 : t == X86_GOT_LOAD || t == X86_GOT
+    }
+
+    fn isBranchType(self, t: u32) -> bool {
+        return self.arm() ? t == ARM64_BRANCH26 : t == X86_BRANCH
+    }
+
+    /// Finds the GOT slots and stubs the relocations need.
+    fn scanRelocs(self) -> bool {
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out < 0 { continue }
+            for i in 0..s.nrel {
+                if (self.relAddr(s, i) & 0x80000000) != 0 {
+                    return self.fail(format("{}: scattered relocations are not supported", self.fileName.get(s.file as usize).asStr()))
+                }
+                local w = self.relWord(s, i)
+                local t = w >> 28
+                local ext = (w >> 27) & 1
+                if ext == 0 { continue }
+                local flat = *self.fileSymBase.get(s.file as usize) + (w & 0xffffff) as usize
+                if flat >= self.symName.length() {
+                    return self.fail(format("{}: relocation names a missing symbol", self.fileName.get(s.file as usize).asStr()))
+                }
+                if self.isGotType(t) {
+                    local key = self.gotKey(s.file, w)
+                    if !self.gotKeys.containsKey(key.clone()) {
+                        self.gotKeys.put(key, self.gotGlobal.length() as u32)
+                        local g = *self.symGlobal.get(flat)
+                        self.gotGlobal.push(g)
+                        self.gotSym.push(g >= 0 ? -1 as i64 : flat as i64)
+                    }
+                } else if self.isBranchType(t) {
+                    local g = *self.symGlobal.get(flat)
+                    if g >= 0 {
+                        local gl = self.globals.get(g as usize)
+                        if gl.imp >= 0 && gl.stub < 0 {
+                            gl.stub = self.stubs.length() as i64
+                            self.stubs.push(g as u32)
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Layout.
+
+    fn outFor(self, seg: u32, segname: str, sectname: str, flags: u32) -> u32 {
+        for i in 0..self.outs.length() {
+            local o = self.outs.get(i)
+            if o.seg == seg && o.sectname.asStr() == sectname && o.segname.asStr() == segname { return i as u32 }
+        }
+        self.outs.push(OutSec(seg, segname, sectname, flags))
+        return (self.outs.length() - 1) as u32
+    }
+
+    /// Maps the input sections to output sections, in the order of the header comment.
+    fn mapSections(self) -> bool {
+        // __TEXT: __text first, then __stubs, then the rest in first-seen order.
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.segname.asStr() == "__TEXT" && s.sectname.asStr() == "__text" {
+                s.out = self.outFor(0, "__TEXT", "__text", CODE_FLAGS) as i64
+            }
+        }
+        local stubsAt = self.outs.length()
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out >= 0 { continue }
+            local ty = s.flags & S_TYPE_MASK
+            local name = s.sectname.asStr()
+            local seg = s.segname.asStr()
+            if (s.flags & S_ATTR_DEBUG) != 0 || seg == "__DWARF" || seg == "__LD" || name == "__eh_frame" ||
+               name == "__compact_unwind" {
+                continue
+            }
+            if ty == S_THREAD_LOCAL_REGULAR || ty == S_THREAD_LOCAL_ZEROFILL || ty == S_THREAD_LOCAL_VARIABLES {
+                return self.fail(format("{}: thread-local section {} is not supported",
+                    self.fileName.get(s.file as usize).asStr(), name))
+            }
+            if seg == "__TEXT" {
+                s.out = self.outFor(0, "__TEXT", name, s.flags) as i64
+            }
+        }
+        // The data sections: __DATA_CONST and any other segment go with __DATA.
+        local dataAt = self.outs.length()
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out >= 0 { continue }
+            local name = s.sectname.asStr()
+            local seg = s.segname.asStr()
+            if (s.flags & S_ATTR_DEBUG) != 0 || seg == "__DWARF" || seg == "__LD" || name == "__eh_frame" ||
+               name == "__compact_unwind" || seg == "__TEXT" {
+                continue
+            }
+            local ty = s.flags & S_TYPE_MASK
+            if ty == S_ZEROFILL || ty == S_GB_ZEROFILL { continue }
+            s.out = self.outFor(1, "__DATA", name, s.flags & 0xffffff00) as i64
+        }
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out >= 0 { continue }
+            local ty = s.flags & S_TYPE_MASK
+            if ty == S_ZEROFILL || ty == S_GB_ZEROFILL {
+                s.out = self.outFor(1, "__DATA", s.sectname.asStr(), S_ZEROFILL) as i64
+            }
+        }
+        // The linker's own sections: __stubs after __text, __got first in __DATA, __common last.
+        local stubs: i64 = -1
+        local got: i64 = -1
+        local common: i64 = -1
+        local order = Vec<OutSec>()
+        local remap = Vec<i64>()
+        for i in 0..self.outs.length() { remap.push(-1) }
+        for i in 0..stubsAt {
+            remap.set(i, order.length() as i64)
+            order.push(self.outs.get(i).dup())
+        }
+        stubs = order.length() as i64
+        order.push(OutSec(0, "__TEXT", "__stubs", CODE_FLAGS))
+        for i in stubsAt..dataAt {
+            remap.set(i, order.length() as i64)
+            order.push(self.outs.get(i).dup())
+        }
+        got = order.length() as i64
+        order.push(OutSec(1, "__DATA", "__got", 0))
+        for i in dataAt..self.outs.length() {
+            remap.set(i, order.length() as i64)
+            order.push(self.outs.get(i).dup())
+        }
+        common = order.length() as i64
+        order.push(OutSec(1, "__DATA", "__common", S_ZEROFILL))
+        self.outs = order
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out >= 0 { s.out = *remap.get(s.out as usize) }
+        }
+        self.stubOut = stubs
+        self.gotOut = got
+        self.commonOut = common
+        return true
+    }
+
+    fn stubSize(self) -> u64 {
+        return self.arm() ? 12 : 6
+    }
+
+    /// The size of the load commands for the output sections as they are now.
+    fn commandsSize(self) -> u64 {
+        local nt: u64 = 0
+        local nd: u64 = 0
+        for o in self.outs {
+            if o.seg == 0 { nt += 1 } else { nd += 1 }
+        }
+        local dylinker = alignUp((12 + DYLINKER.len + 1) as u64, 8)
+        local dylib = alignUp((24 + LIBSYSTEM.len + 1) as u64, 8)
+        return 72 + (72 + 80 * nt) + (72 + 80 * nd) + 72 + 16 + 16 + 24 + 80 + dylinker + 24 + 24 + 24 + dylib + 16
+    }
+
+    // Set by layout.
+    textSize: u64
+    dataVm: u64
+    dataFileOff: u64
+    dataFileSize: u64
+    dataVmSize: u64
+    linkVm: u64
+    linkOff: u64
+
+    /// Drops the empty linker sections, then gives every output and input section its address.
+    fn layout(self) {
+        // Sizes of the linker's own sections.
+        local keep = Vec<OutSec>()
+        local remap = Vec<i64>()
+        local used = Vec<bool>()
+        for i in 0..self.outs.length() { used.push(false) }
+        for s in self.secs {
+            if s.out >= 0 { used.set(s.out as usize, true) }
+        }
+        local commonSize: u64 = 0
+        for g in self.globals {
+            if g.def < 0 && g.common > 0 { commonSize = alignUp(commonSize, g.commonAlign) + g.common }
+        }
+        if self.stubs.length() > 0 { used.set(self.stubOut as usize, true) }
+        if self.gotGlobal.length() > 0 { used.set(self.gotOut as usize, true) }
+        if commonSize > 0 { used.set(self.commonOut as usize, true) }
+        for i in 0..self.outs.length() {
+            if *used.get(i) {
+                remap.push(keep.length() as i64)
+                keep.push(self.outs.get(i).dup())
+            } else {
+                remap.push(-1)
+            }
+        }
+        self.outs = keep
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out >= 0 { s.out = *remap.get(s.out as usize) }
+        }
+        self.stubOut = *remap.get(self.stubOut as usize)
+        self.gotOut = *remap.get(self.gotOut as usize)
+        self.commonOut = *remap.get(self.commonOut as usize)
+
+        // Addresses: __TEXT from the end of the load commands, __DATA from the next page.
+        local cursor: u64 = 32 + self.commandsSize()
+        for oi in 0..self.outs.length() {
+            local o = self.outs.get(oi)
+            if o.seg != 0 { continue }
+            self.placeOut(oi, &cursor, commonSize)
+        }
+        self.textSize = alignUp(cursor, self.page)
+        self.dataVm = BASE + self.textSize
+        self.dataFileOff = self.textSize
+        local dcur: u64 = 0
+        // The file part of __DATA first, then the zero-filled sections.
+        for oi in 0..self.outs.length() {
+            local o = self.outs.get(oi)
+            if o.seg != 1 || o.zerofill { continue }
+            self.placeOut(oi, &dcur, commonSize)
+        }
+        local fileEnd = dcur
+        for oi in 0..self.outs.length() {
+            local o = self.outs.get(oi)
+            if o.seg != 1 || !o.zerofill { continue }
+            self.placeOut(oi, &dcur, commonSize)
+        }
+        self.dataFileSize = alignUp(fileEnd, self.page)
+        self.dataVmSize = alignUp(dcur, self.page)
+        self.linkVm = self.dataVm + self.dataVmSize
+        self.linkOff = self.dataFileOff + self.dataFileSize
+    }
+
+    /// Places output section `oi` at `*cursor` (an offset in its segment) and its inputs in it.
+    fn placeOut(self, oi: usize, cursor: *u64, commonSize: u64) {
+        local o = self.outs.get(oi)
+        local align: u64 = oi as i64 == self.gotOut || oi as i64 == self.commonOut ? 8 : 4
+        for s in self.secs {
+            if s.out == oi as i64 && s.align > align { align = s.align }
+        }
+        o.align = align
+        *cursor = alignUp(*cursor, align)
+        local start = *cursor
+        local segBase: u64 = o.seg == 0 ? BASE : self.dataVm
+        o.addr = segBase + start
+        o.off = o.zerofill ? 0 : (o.seg == 0 ? start : self.dataFileOff + start)
+        local at: u64 = start
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out != oi as i64 { continue }
+            at = alignUp(at, s.align)
+            s.addr = segBase + at
+            at += s.size
+        }
+        if oi as i64 == self.stubOut { at += self.stubSize() * self.stubs.length() as u64 }
+        if oi as i64 == self.gotOut { at += 8 * self.gotGlobal.length() as u64 }
+        if oi as i64 == self.commonOut { at += commonSize }
+        o.size = at - start
+        *cursor = at
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Symbol values.
+
+    /// The address of flat symbol `flat` (defined in a section, or absolute).
+    fn symAddr(self, flat: usize) -> u64 {
+        local ty = *self.symType.get(flat) & N_TYPE
+        if ty == N_ABS { return *self.symValue.get(flat) }
+        local f = *self.symFile.get(flat) as usize
+        local sect = *self.symSect.get(flat)
+        if sect == 0 { return 0 }
+        local s = self.secs.get(*self.fileSecBase.get(f) + (sect - 1) as usize)
+        return s.addr + *self.symValue.get(flat) - s.objAddr
+    }
+
+    /// The address a reference to flat symbol `flat` reaches (an import has none: 0).
+    fn targetAddr(self, flat: usize) -> u64 {
+        local g = *self.symGlobal.get(flat)
+        if g < 0 { return self.symAddr(flat) }
+        local gl = self.globals.get(g as usize)
+        if gl.linker { return gl.value }
+        if gl.def >= 0 { return self.symAddr(gl.def as usize) }
+        return gl.value
+    }
+
+    /// Defines the linker's names and the commons, and makes the rest of the undefined names
+    /// imports.
+    fn defineLinkerSymbols(self) {
+        local commonAt: u64 = self.commonOut >= 0 ? self.outs.get(self.commonOut as usize).addr : 0
+        for gi in 0..self.globals.length() {
+            local g = self.globals.get(gi)
+            if g.def >= 0 { continue }
+            if g.common > 0 {
+                commonAt = alignUp(commonAt, g.commonAlign)
+                g.linker = true
+                g.value = commonAt
+                commonAt += g.common
+                continue
+            }
+            local n = g.name.asStr()
+            if n == "__mh_execute_header" || n == "___dso_handle" {
+                g.linker = true
+                g.value = BASE
+                continue
+            }
+            if startsWith(n, "section$start$") || startsWith(n, "section$end$") {
+                local start = startsWith(n, "section$start$")
+                local rest = n[(start ? 14 : 12) as usize..n.len as usize]
+                g.linker = true
+                g.value = self.dataVm
+                for o in self.outs {
+                    local key = format("{}${}", o.segname.asStr(), o.sectname.asStr())
+                    if key.asStr() == rest {
+                        g.value = start ? o.addr : o.addr + o.size
+                    }
+                }
+                continue
+            }
+        }
+    }
+
+    /// Makes every undefined, not linker-defined name an import from libSystem.
+    fn makeImports(self) {
+        for gi in 0..self.globals.length() {
+            local g = self.globals.get(gi)
+            if g.def >= 0 || g.common > 0 { continue }
+            local n = g.name.asStr()
+            if n == "__mh_execute_header" || n == "___dso_handle" || startsWith(n, "section$start$") ||
+               startsWith(n, "section$end$") {
+                continue
+            }
+            g.imp = self.imports.length() as i64
+            self.imports.push(gi as u32)
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Contents and relocations.
+
+    fn addFixup(self, addr: u64, imp: i64, value: u64) -> bool {
+        if addr < self.dataVm || addr >= self.dataVm + self.dataVmSize {
+            return self.fail(format("a pointer at {:x} outside __DATA needs a fixup (text relocations are not supported)", addr))
+        }
+        if addr % 4 != 0 { return self.fail(format("a pointer at {:x} is not 4-byte aligned", addr)) }
+        self.fixAddr.push(addr)
+        self.fixImport.push(imp)
+        self.fixValue.push(value)
+        return true
+    }
+
+    fn offOf(self, addr: u64) -> u64 {
+        return addr < self.dataVm ? addr - BASE : self.dataFileOff + (addr - self.dataVm)
+    }
+
+    /// The address of the GOT slot for the target of relocation word `w` of file `f`.
+    fn gotAddr(self, f: u32, w: u32) -> u64 {
+        local slot = *self.gotKeys.get(self.gotKey(f, w)).unwrap() as u64
+        return self.outs.get(self.gotOut as usize).addr + 8 * slot
+    }
+
+    /// Copies the contents of input section `s` into `out` and applies its relocations.
+    fn relocate(self, s: *InSec, out: *String) -> bool {
+        local o = self.outs.get(s.out as usize)
+        if o.zerofill { return true }
+        local fb = self.fileData.get(s.file as usize).asStr()
+        local fileOff = self.offOf(s.addr)
+        if s.size > 0 {
+            memcpy((out.asStr().ptr as usize + fileOff as usize) as *void, (fb.ptr as usize + s.dataOff) as *void,
+                s.size as usize)
+        }
+        local name = self.fileName.get(s.file as usize).asStr()
+        local addend: i64 = 0
+        local hasAddend = false
+        local subtract: u64 = 0
+        local hasSub = false
+        for i in 0..s.nrel {
+            local raddr = self.relAddr(s, i) as u64
+            local w = self.relWord(s, i)
+            local t = w >> 28
+            local ext = (w >> 27) & 1
+            local len = (w >> 25) & 3
+            local num = w & 0xffffff
+            if self.arm() && t == ARM64_ADDEND {
+                addend = signExtend(num as u64, 24)
+                hasAddend = true
+                continue
+            }
+            local P = s.addr + raddr
+            local at = (fileOff + raddr) as usize
+            // The target: S of a symbol, or the start of a section for a non-extern entry.
+            local S: u64 = 0
+            local flat: usize = 0
+            local imp: i64 = -1
+            if ext != 0 {
+                flat = *self.fileSymBase.get(s.file as usize) + num as usize
+                local g = *self.symGlobal.get(flat)
+                if g >= 0 { imp = self.globals.get(g as usize).imp }
+                S = self.targetAddr(flat)
+            } else if num == 0 || num as usize > *self.fileSecCount.get(s.file as usize) {
+                return self.fail(format("{}: relocation names a missing section", name))
+            }
+            local isSub = self.arm() ? t == ARM64_SUBTRACTOR : t == X86_SUBTRACTOR
+            if isSub {
+                if ext == 0 || imp >= 0 { return self.fail(format("{}: unsupported SUBTRACTOR relocation", name)) }
+                subtract = S
+                hasSub = true
+                continue
+            }
+            local isUnsigned = self.arm() ? t == ARM64_UNSIGNED : t == X86_UNSIGNED
+            if isUnsigned {
+                local inPlace: u64 = len == 3 ? le64(out.asStr(), at) : le32(out.asStr(), at) as u64
+                local value: u64 = 0
+                if ext == 0 {
+                    // The field holds the target's address in the object.
+                    local ts = self.secs.get(*self.fileSecBase.get(s.file as usize) + (num - 1) as usize)
+                    local sx = len == 3 ? inPlace : signExtend(inPlace, 32) as u64
+                    value = ts.addr + sx - ts.objAddr
+                } else {
+                    value = S + (len == 3 ? inPlace : signExtend(inPlace, 32) as u64)
+                }
+                if hasSub {
+                    hasSub = false
+                    local diff = value - subtract
+                    if len == 3 { patch64(out, at, diff) } else { patch32(out, at, diff as u32) }
+                    continue
+                }
+                if len != 3 { return self.fail(format("{}: a 4-byte absolute address cannot be in a position-independent executable", name)) }
+                if imp >= 0 {
+                    patch64(out, at, 0)
+                    if !self.addFixup(P, imp, inPlace) { return false }
+                } else {
+                    patch64(out, at, value)
+                    if !self.addFixup(P, -1, value) { return false }
+                }
+                continue
+            }
+            if ext == 0 { return self.fail(format("{}: unsupported section-relative relocation type {}", name, t)) }
+            local A: i64 = hasAddend ? addend : 0
+            hasAddend = false
+            if self.arm() {
+                if !self.applyArm(t, w, s.file, P, S, A, imp, flat, out, at, name) { return false }
+            } else {
+                if !self.applyX86(t, w, s.file, P, S, imp, flat, out, at, name) { return false }
+            }
+        }
+        return true
+    }
+
+    fn stubAddr(self, flat: usize) -> u64 {
+        local g = self.globals.get(*self.symGlobal.get(flat) as usize)
+        return self.outs.get(self.stubOut as usize).addr + self.stubSize() * g.stub as u64
+    }
+
+    fn applyArm(self, t: u32, w: u32, f: u32, P: u64, S: u64, A: i64, imp: i64, flat: usize, out: *String,
+                at: usize, name: str) -> bool {
+        local word = le32(out.asStr(), at)
+        if t == ARM64_BRANCH26 {
+            local T = imp >= 0 ? self.stubAddr(flat) : S + A as u64
+            local delta = (T - P) as i64
+            if delta < -134217728 || delta >= 134217728 { return self.fail(format("{}: branch out of range", name)) }
+            patch32(out, at, (word & 0xfc000000) | (((delta >> 2) as u64 as u32) & 0x03ffffff))
+            return true
+        }
+        if t == ARM64_PAGE21 || t == ARM64_GOT_PAGE21 {
+            if t == ARM64_PAGE21 && imp >= 0 { return self.fail(format("{}: adrp of an imported symbol needs the GOT", name)) }
+            local T = t == ARM64_GOT_PAGE21 ? self.gotAddr(f, w) : S + A as u64
+            local pages = (((T & 0xfffffffffffff000) - (P & 0xfffffffffffff000)) as i64) >> 12
+            if pages < -1048576 || pages >= 1048576 { return self.fail(format("{}: adrp out of range", name)) }
+            local imm = pages as u64 as u32
+            patch32(out, at, (word & 0x9f00001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5))
+            return true
+        }
+        if t == ARM64_PAGEOFF12 || t == ARM64_GOT_PAGEOFF12 {
+            if t == ARM64_PAGEOFF12 && imp >= 0 { return self.fail(format("{}: a page offset of an imported symbol needs the GOT", name)) }
+            local T = t == ARM64_GOT_PAGEOFF12 ? self.gotAddr(f, w) : S + A as u64
+            local off: u32 = (T & 0xfff) as u32
+            if (word & 0x3b000000) == 0x39000000 {
+                // A load or store with an unsigned offset: the offset counts units of its size.
+                local size: u32 = word >> 30
+                if (word & 0x04000000) != 0 && (word & 0x00800000) != 0 { size = 4 }
+                if (off & ((1 << size) - 1)) != 0 { return self.fail(format("{}: misaligned page offset", name)) }
+                off = off >> size
+            }
+            patch32(out, at, (word & 0xffc003ff) | ((off & 0xfff) << 10))
+            return true
+        }
+        return self.fail(format("{}: arm64 relocation type {} is not supported", name, t))
+    }
+
+    fn applyX86(self, t: u32, w: u32, f: u32, P: u64, S: u64, imp: i64, flat: usize, out: *String, at: usize,
+                name: str) -> bool {
+        local inPlace = signExtend(le32(out.asStr(), at) as u64, 32)
+        local T: u64 = 0
+        if t == X86_BRANCH {
+            T = imp >= 0 ? self.stubAddr(flat) : S
+        } else if t == X86_SIGNED || t == X86_SIGNED_1 || t == X86_SIGNED_2 || t == X86_SIGNED_4 {
+            if imp >= 0 { return self.fail(format("{}: a pc-relative reference to an imported symbol needs the GOT", name)) }
+            T = S
+        } else if t == X86_GOT_LOAD || t == X86_GOT {
+            T = self.gotAddr(f, w)
+        } else {
+            return self.fail(format("{}: x86-64 relocation type {} is not supported", name, t))
+        }
+        local v = (T as i64) + inPlace - ((P + 4) as i64)
+        if v < -2147483648 || v > 2147483647 { return self.fail(format("{}: pc-relative reference out of range", name)) }
+        patch32(out, at, v as u64 as u32)
+        return true
+    }
+
+    /// Writes the stubs and the GOT slots (and their fixups).
+    fn writeLinkerSections(self, out: *String) -> bool {
+        if self.stubOut >= 0 {
+            local base = self.outs.get(self.stubOut as usize).addr
+            for k in 0..self.stubs.length() {
+                local g = self.globals.get(*self.stubs.get(k) as usize)
+                local key = format("g{}", *self.stubs.get(k))
+                if !self.gotKeys.containsKey(key.clone()) {
+                    self.gotKeys.put(key.clone(), self.gotGlobal.length() as u32)
+                    self.gotGlobal.push(*self.stubs.get(k) as i64)
+                    self.gotSym.push(-1)
+                }
+                local addr = base + self.stubSize() * k as u64
+                local got = self.outs.get(self.gotOut as usize).addr + 8 * (*self.gotKeys.get(key).unwrap() as u64)
+                local at = self.offOf(addr) as usize
+                if self.arm() {
+                    local pages = (((got & 0xfffffffffffff000) - (addr & 0xfffffffffffff000)) as i64) >> 12
+                    local imm = pages as u64 as u32
+                    patch32(out, at, 0x90000010 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5))
+                    patch32(out, at + 4, 0xf9400210 | ((((got & 0xfff) >> 3) as u32) << 10))
+                    patch32(out, at + 8, 0xd61f0200)
+                } else {
+                    local p: *u8 = out.asStr().ptr
+                    p[at] = 0xff
+                    p[at + 1] = 0x25
+                    patch32(out, at + 2, ((got as i64) - ((addr + 6) as i64)) as u64 as u32)
+                }
+                if g.imp < 0 { return self.fail(format("internal: stub for {}, which is no import", g.name.asStr())) }
+            }
+        }
+        if self.gotOut >= 0 {
+            local base = self.outs.get(self.gotOut as usize).addr
+            for k in 0..self.gotGlobal.length() {
+                local addr = base + 8 * k as u64
+                local g = *self.gotGlobal.get(k)
+                local imp: i64 = g >= 0 ? self.globals.get(g as usize).imp : -1
+                if imp >= 0 {
+                    if !self.addFixup(addr, imp, 0) { return false }
+                } else {
+                    local target: u64 = g >= 0 ? (self.globals.get(g as usize).linker ? self.globals.get(g as usize).value
+                        : self.symAddr(self.globals.get(g as usize).def as usize)) : self.symAddr(*self.gotSym.get(k) as usize)
+                    patch64(out, self.offOf(addr) as usize, target)
+                    if !self.addFixup(addr, -1, target) { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // __LINKEDIT.
+
+    /// The LC_DYLD_CHAINED_FIXUPS payload; writes the chains into the pointers of `out`.
+    fn chainedFixups(self, out: *String) -> String {
+        // Sort the fixups by address (insertion sort over an index list: few thousand entries).
+        local idx = Vec<usize>()
+        for i in 0..self.fixAddr.length() { idx.push(i) }
+        self.sortByAddr(&idx)
+        local pageSize = self.page
+        local pageCount: u64 = self.dataVmSize / pageSize
+        local starts = Vec<u32>()
+        for p in 0..pageCount { starts.push(0xffff) }
+        for k in 0..idx.length() {
+            local i = *idx.get(k)
+            local addr = *self.fixAddr.get(i)
+            local off = addr - self.dataVm
+            local page = off / pageSize
+            if *starts.get(page as usize) == 0xffff { starts.set(page as usize, (off % pageSize) as u32) }
+            local next: u64 = 0
+            if k + 1 < idx.length() {
+                local na = *self.fixAddr.get(*idx.get(k + 1))
+                if (na - self.dataVm) / pageSize == page { next = (na - addr) / 4 }
+            }
+            local v: u64 = 0
+            local imp = *self.fixImport.get(i)
+            if imp >= 0 {
+                // bind: ordinal 24, addend 8, reserved 19, next 12, bind 1.
+                v = (imp as u64) | ((*self.fixValue.get(i) & 0xff) << 24) | (next << 51) | (1 << 63)
+            } else {
+                // rebase: target 36 (offset from the header), high8 8, reserved 7, next 12, bind 0.
+                local target = *self.fixValue.get(i) - BASE
+                v = (target & 0xfffffffff) | (((target >> 56) & 0xff) << 36) | (next << 51)
+            }
+            patch64(out, self.offOf(addr) as usize, v)
+        }
+        local b = String()
+        // dyld_chained_fixups_header: version, starts, imports, symbols, imports count, formats.
+        local segCount: u32 = 4
+        local startsOff: u32 = 32
+        local imageSize: u32 = 4 + 4 * segCount
+        local segInfoOff: u32 = (alignUp(imageSize as u64, 8)) as u32
+        local segSize: u32 = 22 + 2 * pageCount as u32
+        local importsOff: u32 = alignUp((startsOff + segInfoOff + segSize) as u64, 4) as u32
+        local symbolsOff: u32 = importsOff + 4 * self.imports.length() as u32
+        put32(&b, 0)
+        put32(&b, startsOff)
+        put32(&b, importsOff)
+        put32(&b, symbolsOff)
+        put32(&b, self.imports.length() as u32)
+        put32(&b, 1)       // DYLD_CHAINED_IMPORT
+        put32(&b, 0)       // uncompressed symbol names
+        fill(&b, (startsOff - 28) as usize, 0)
+        // dyld_chained_starts_in_image: one offset per segment, only __DATA has fixups.
+        put32(&b, segCount)
+        put32(&b, 0)
+        put32(&b, 0)
+        put32(&b, self.fixAddr.length() > 0 ? segInfoOff : 0)
+        put32(&b, 0)
+        fill(&b, (segInfoOff - imageSize) as usize, 0)
+        // dyld_chained_starts_in_segment.
+        put32(&b, segSize)
+        put16(&b, pageSize as u32)
+        put16(&b, 6)       // DYLD_CHAINED_PTR_64_OFFSET
+        put64(&b, self.dataVm - BASE)
+        put32(&b, 0)
+        put16(&b, pageCount as u32)
+        for s in starts { put16(&b, *s) }
+        while b.length() < importsOff as usize { b.push(0) }
+        local names = String()
+        for k in 0..self.imports.length() {
+            local g = self.globals.get(*self.imports.get(k) as usize)
+            local weak: u32 = g.strongRef ? 0 : 1
+            put32(&b, 1 | (weak << 8) | ((names.length() as u32) << 9))
+            names.append(g.name.asStr())
+            names.push(0)
+        }
+        b.append(names.asStr())
+        alignTo(&b, 8)
+        return b
+    }
+
+    fn sortByAddr(self, idx: *Vec<usize>) {
+        // A bottom-up merge sort: the fixups of xlc itself are tens of thousands.
+        local n = idx.length()
+        local tmp = Vec<usize>()
+        for i in 0..n { tmp.push(0) }
+        local width: usize = 1
+        while width < n {
+            local i: usize = 0
+            while i < n {
+                local mid = i + width < n ? i + width : n
+                local hi = i + 2 * width < n ? i + 2 * width : n
+                local a = i
+                local c = mid
+                local k = i
+                while k < hi {
+                    if a < mid && (c >= hi || *self.fixAddr.get(*idx.get(a)) <= *self.fixAddr.get(*idx.get(c))) {
+                        tmp.set(k, *idx.get(a))
+                        a += 1
+                    } else {
+                        tmp.set(k, *idx.get(c))
+                        c += 1
+                    }
+                    k += 1
+                }
+                i += 2 * width
+            }
+            for j in 0..n { idx.set(j, *tmp.get(j)) }
+            width *= 2
+        }
+    }
+
+    /// The export trie: only `__mh_execute_header`, at offset 0.
+    fn exportTrie(self) -> String {
+        local b = String()
+        local edge = "__mh_execute_header"
+        b.push(0)                           // root: not a terminal
+        b.push(1)                           // one child
+        b.append(edge)
+        b.push(0)
+        local child: u64 = (b.length() + 1) as u64
+        uleb(&b, child)
+        b.push(2)                           // terminal size: flags, address
+        b.push(0)                           // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+        b.push(0)                           // address 0 (the header)
+        b.push(0)                           // no children
+        alignTo(&b, 8)
+        return b
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // The whole link.
+
+    /// Links everything added into an executable whose entry is `entry` (`_main`); "" with
+    /// `error` set on failure.
+    fn link(self, entry: str, ident: str) -> String {
+        local none = String()
+        if self.fileName.length() == 0 && self.lazyAt.length() == 0 {
+            self.fail(String("no input files"))
+            return none
+        }
+        local eg = self.global(entry)
+        self.globals.get(eg as usize).strongRef = true
+        if !self.pullMembers() { return none }
+        if self.cpu == 0 {
+            self.fail(String("no object file among the inputs"))
+            return none
+        }
+        if self.globals.get(eg as usize).def < 0 {
+            self.fail(format("undefined entry symbol {}", entry))
+            return none
+        }
+        if !self.mapSections() { return none }
+        self.makeImports()
+        if !self.scanRelocs() { return none }
+        // Every stub needs a GOT slot; reserve them before the layout.
+        for k in 0..self.stubs.length() {
+            local key = format("g{}", *self.stubs.get(k))
+            if !self.gotKeys.containsKey(key.clone()) {
+                self.gotKeys.put(key, self.gotGlobal.length() as u32)
+                self.gotGlobal.push(*self.stubs.get(k) as i64)
+                self.gotSym.push(-1)
+            }
+        }
+        self.layout()
+        self.defineLinkerSymbols()
+
+        local fileSize = self.linkOff
+        local out = String(fileSize as usize, 0)
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.out < 0 { continue }
+            if !self.relocate(s, &out) { return none }
+        }
+        if !self.writeLinkerSections(&out) { return none }
+
+        // __LINKEDIT: fixups, export trie, symbols, strings, then the signature.
+        local fixups = self.chainedFixups(&out)
+        local trie = self.exportTrie()
+        local symtab = String()
+        local strtab = String()
+        strtab.push(0x20)
+        strtab.push(0)
+        local nlocal: u32 = 0
+        local nextdef: u32 = 0
+        local nundef: u32 = 0
+        // Locals: the named symbols of the inputs that are not external (no assembler temporaries).
+        for flat in 0..self.symName.length() {
+            local ty = *self.symType.get(flat)
+            if (ty & N_STAB) != 0 || (ty & N_EXT) != 0 || (ty & N_TYPE) != N_SECT { continue }
+            local nm = self.symName.get(flat).asStr()
+            if nm.len == 0 || nm[0] == b'l' || nm[0] == b'L' { continue }
+            local f = *self.symFile.get(flat) as usize
+            local s = self.secs.get(*self.fileSecBase.get(f) + (*self.symSect.get(flat) - 1) as usize)
+            if s.out < 0 { continue }
+            self.putSym(&symtab, &strtab, nm, N_SECT, (s.out + 1) as u32, 0, self.symAddr(flat))
+            nlocal += 1
+        }
+        // Defined externals, the header first.
+        self.putSym(&symtab, &strtab, "__mh_execute_header", N_SECT | N_EXT, 1, 0x10, BASE)
+        nextdef += 1
+        for gi in 0..self.globals.length() {
+            local g = self.globals.get(gi)
+            if g.def < 0 { continue }
+            local flat = g.def as usize
+            local ty = *self.symType.get(flat)
+            if (ty & N_TYPE) == N_ABS {
+                self.putSym(&symtab, &strtab, g.name.asStr(), N_ABS | N_EXT, 0, 0, *self.symValue.get(flat))
+            } else {
+                local f = *self.symFile.get(flat) as usize
+                local s = self.secs.get(*self.fileSecBase.get(f) + (*self.symSect.get(flat) - 1) as usize)
+                if s.out < 0 { continue }
+                local pext: u32 = (ty & N_PEXT) != 0 ? N_PEXT : 0
+                self.putSym(&symtab, &strtab, g.name.asStr(), N_SECT | N_EXT | pext, (s.out + 1) as u32, 0, self.symAddr(flat))
+            }
+            nextdef += 1
+        }
+        for k in 0..self.imports.length() {
+            local g = self.globals.get(*self.imports.get(k) as usize)
+            // n_desc: library ordinal 1 in the high byte, N_WEAK_REF for a weak import.
+            self.putSym(&symtab, &strtab, g.name.asStr(), N_UNDF | N_EXT, 0, 0x100 | (g.strongRef ? 0 : N_WEAK_REF), 0)
+            nundef += 1
+        }
+        alignTo(&strtab, 8)
+
+        local fixOff = self.linkOff
+        local trieOff = fixOff + fixups.length() as u64
+        local symOff = trieOff + trie.length() as u64
+        local strOff = symOff + symtab.length() as u64
+        local sigOff = alignUp(strOff + strtab.length() as u64, 16)
+        local nslots: u64 = (sigOff + 4095) / 4096
+        local sigSize: u64 = 12 + 8 + 88 + (ident.len + 1) as u64 + 32 * nslots
+        local linkSize = sigOff + sigSize - self.linkOff
+        out.append(fixups.asStr())
+        out.append(trie.asStr())
+        out.append(symtab.asStr())
+        out.append(strtab.asStr())
+        while (out.length() as u64) < sigOff { out.push(0) }
+
+        // The header and the load commands, at the start of __TEXT.
+        local main = self.symAddr(self.globals.get(eg as usize).def as usize)
+        local h = String()
+        local nt: u32 = 0
+        local nd: u32 = 0
+        for o in self.outs {
+            if o.seg == 0 { nt += 1 } else { nd += 1 }
+        }
+        local ncmds: u32 = 14
+        put32(&h, MH_MAGIC_64)
+        put32(&h, self.cpu)
+        put32(&h, self.arm() ? 0 : 3)
+        put32(&h, MH_EXECUTE)
+        put32(&h, ncmds)
+        put32(&h, self.commandsSize() as u32)
+        put32(&h, EXE_FLAGS)
+        put32(&h, 0)
+        self.putSegment(&h, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, 0)
+        self.putSegment(&h, "__TEXT", BASE, self.textSize, 0, self.textSize, 5, 5, 0)
+        self.putSections(&h, 0)
+        self.putSegment(&h, "__DATA", self.dataVm, self.dataVmSize, self.dataFileOff, self.dataFileSize, 3, 3, 1)
+        self.putSections(&h, 1)
+        self.putSegment(&h, "__LINKEDIT", self.linkVm, alignUp(linkSize, self.page), self.linkOff, linkSize, 1, 1, 2)
+        put32(&h, LC_DYLD_CHAINED_FIXUPS)
+        put32(&h, 16)
+        put32(&h, fixOff as u32)
+        put32(&h, fixups.length() as u32)
+        put32(&h, LC_DYLD_EXPORTS_TRIE)
+        put32(&h, 16)
+        put32(&h, trieOff as u32)
+        put32(&h, trie.length() as u32)
+        local nsyms = nlocal + nextdef + nundef
+        put32(&h, LC_SYMTAB)
+        put32(&h, 24)
+        put32(&h, symOff as u32)
+        put32(&h, nsyms)
+        put32(&h, strOff as u32)
+        put32(&h, strtab.length() as u32)
+        put32(&h, LC_DYSYMTAB)
+        put32(&h, 80)
+        put32(&h, 0)
+        put32(&h, nlocal)
+        put32(&h, nlocal)
+        put32(&h, nextdef)
+        put32(&h, nlocal + nextdef)
+        put32(&h, nundef)
+        fill(&h, 48, 0)
+        local dylinker = alignUp((12 + DYLINKER.len + 1) as u64, 8) as u32
+        put32(&h, LC_LOAD_DYLINKER)
+        put32(&h, dylinker)
+        put32(&h, 12)
+        putField(&h, DYLINKER, (dylinker - 12) as usize, 0)
+        local uuidAt = h.length() + 8
+        put32(&h, LC_UUID)
+        put32(&h, 24)
+        fill(&h, 16, 0)
+        // LC_BUILD_VERSION: macOS, minos 12.0, sdk 14.0, no tools.
+        put32(&h, LC_BUILD_VERSION)
+        put32(&h, 24)
+        put32(&h, 1)
+        put32(&h, 0x000c0000)
+        put32(&h, 0x000e0000)
+        put32(&h, 0)
+        put32(&h, LC_MAIN)
+        put32(&h, 24)
+        put64(&h, main - BASE)
+        put64(&h, 0)
+        local dylib = alignUp((24 + LIBSYSTEM.len + 1) as u64, 8) as u32
+        put32(&h, LC_LOAD_DYLIB)
+        put32(&h, dylib)
+        put32(&h, 24)
+        put32(&h, 2)
+        put32(&h, 0x05276403)   // current version 1319.100.3
+        put32(&h, 0x00010000)   // compatibility version 1.0.0
+        putField(&h, LIBSYSTEM, (dylib - 24) as usize, 0)
+        put32(&h, LC_CODE_SIGNATURE)
+        put32(&h, 16)
+        put32(&h, sigOff as u32)
+        put32(&h, sigSize as u32)
+        if h.length() as u64 != 32 + self.commandsSize() {
+            self.fail(format("internal: load commands are {} bytes, {} planned", h.length(), 32 + self.commandsSize()))
+            return none
+        }
+        memcpy(out.asStr().ptr as *void, h.asStr().ptr as *void, h.length())
+
+        // The UUID: the first 16 bytes of the SHA-256 of the file so far.
+        local digest = String(32, 0)
+        sha256(out.asStr().ptr, out.length(), digest.asStr().ptr)
+        local dp: *u8 = digest.asStr().ptr
+        dp[6] = (dp[6] & 0x0f) | 0x40
+        dp[8] = (dp[8] & 0x3f) | 0x80
+        memcpy((out.asStr().ptr as usize + uuidAt) as *void, dp as *void, 16)
+
+        out.append(self.signature(&out, ident, sigOff, nslots).asStr())
+        return out
+    }
+
+    fn putSym(self, symtab: *String, strtab: *String, name: str, ty: u32, sect: u32, desc: u32, value: u64) {
+        put32(symtab, strtab.length() as u32)
+        symtab.push(ty as u8)
+        symtab.push(sect as u8)
+        put16(symtab, desc)
+        put64(symtab, value)
+        strtab.append(name)
+        strtab.push(0)
+    }
+
+    fn putSegment(self, h: *String, name: str, vm: u64, vmsize: u64, off: u64, filesize: u64, maxprot: u32,
+                  initprot: u32, seg: u32) {
+        local n: u32 = 0
+        if seg < 2 {
+            for o in self.outs {
+                if o.seg == seg { n += 1 }
+            }
+        }
+        if name == "__PAGEZERO" || name == "__LINKEDIT" { n = 0 }
+        put32(h, LC_SEGMENT_64)
+        put32(h, 72 + 80 * n)
+        putField(h, name, 16, 0)
+        put64(h, vm)
+        put64(h, vmsize)
+        put64(h, off)
+        put64(h, filesize)
+        put32(h, maxprot)
+        put32(h, initprot)
+        put32(h, n)
+        put32(h, 0)
+    }
+
+    fn putSections(self, h: *String, seg: u32) {
+        for o in self.outs {
+            if o.seg != seg { continue }
+            putField(h, o.sectname.asStr(), 16, 0)
+            putField(h, o.segname.asStr(), 16, 0)
+            put64(h, o.addr)
+            put64(h, o.size)
+            put32(h, o.off as u32)
+            local log2: u32 = 0
+            while ((1 << log2) as u64) < o.align { log2 += 1 }
+            put32(h, log2)
+            put32(h, 0)
+            put32(h, 0)
+            put32(h, o.flags)
+            put32(h, 0)
+            put32(h, 0)
+            put32(h, 0)
+        }
+    }
+
+    /// The ad-hoc signature: a SuperBlob with one CodeDirectory over the first `codeLimit` bytes.
+    fn signature(self, out: *String, ident: str, codeLimit: u64, nslots: u64) -> String {
+        local b = String()
+        local cdSize: u64 = 88 + (ident.len + 1) as u64 + 32 * nslots
+        putBe32(&b, 0xfade0cc0)                 // CSMAGIC_EMBEDDED_SIGNATURE
+        putBe32(&b, (20 + cdSize) as u32)
+        putBe32(&b, 1)
+        putBe32(&b, 0)                          // CSSLOT_CODEDIRECTORY
+        putBe32(&b, 20)
+        putBe32(&b, 0xfade0c02)                 // CSMAGIC_CODEDIRECTORY
+        putBe32(&b, cdSize as u32)
+        putBe32(&b, 0x20400)                    // version with the exec segment fields
+        putBe32(&b, 0x20002)                    // CS_ADHOC | CS_LINKER_SIGNED
+        putBe32(&b, (88 + ident.len + 1) as u32)  // hashOffset
+        putBe32(&b, 88)                         // identOffset
+        putBe32(&b, 0)                          // nSpecialSlots
+        putBe32(&b, nslots as u32)
+        putBe32(&b, codeLimit as u32)
+        b.push(32)                              // hashSize
+        b.push(2)                               // CS_HASHTYPE_SHA256
+        b.push(0)                               // platform
+        b.push(12)                              // pageSize 4096
+        putBe32(&b, 0)                          // spare2
+        putBe32(&b, 0)                          // scatterOffset
+        putBe32(&b, 0)                          // teamOffset
+        putBe32(&b, 0)                          // spare3
+        putBe32(&b, 0)                          // codeLimit64
+        putBe32(&b, 0)
+        putBe32(&b, 0)                          // execSegBase
+        putBe32(&b, 0)
+        putBe32(&b, (self.textSize >> 32) as u32)  // execSegLimit
+        putBe32(&b, self.textSize as u32)
+        putBe32(&b, 0)                          // execSegFlags: CS_EXECSEG_MAIN_BINARY
+        putBe32(&b, 1)
+        b.append(ident)
+        b.push(0)
+        local digest = String(32, 0)
+        for k in 0..nslots {
+            local at = k * 4096
+            local n: u64 = codeLimit - at < 4096 ? codeLimit - at : 4096
+            sha256((out.asStr().ptr as usize + at as usize) as *u8, n as usize, digest.asStr().ptr)
+            b.append(digest.asStr())
+        }
+        return b
+    }
+}

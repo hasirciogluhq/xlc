@@ -262,7 +262,7 @@ src/lang/parser/stmt.xl:506:/// @invariant the end-of-file error, so a raised de
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
 ```
 
-### @spec (28)
+### @spec (32)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -286,6 +286,10 @@ src/codegen/x86_64/isel/index.xl:13:// @spec https://gitlab.com/x86-psABI/x86-64
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
 src/link/elf.xl:23:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+src/link/macho.xl:29:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+src/link/macho.xl:30:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+src/link/macho.xl:31:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
+src/link/pe.xl:23:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 src/link/reloc.xl:6:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
 src/link/reloc.xl:7:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)
 src/link/reloc.xl:8:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (AArch64 relocations)
@@ -303,5 +307,5 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-Total: 145 tag lines.
+Total: 149 tag lines.
 <!-- END COLLECTED TAGS -->

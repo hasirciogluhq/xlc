@@ -305,7 +305,9 @@ codegen change.
 
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,
   docs/linker.md); no archiver is run.
-- macOS: `cc -arch arm64 -o out objs -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
+- macOS: a program is linked by xlc's own Mach-O linker (src/link/macho.xl, docs/linker.md),
+  arm64 and x86-64. With `@library` imports or `--link-arg` it is `cc -arch arm64 -o out objs
+  -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
   `@library("System")` adds no `-lSystem`: `cc` links
   libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
 - Linux and the generic OS: a static program is linked by xlc's own ELF linker (src/link/elf.xl,
@@ -521,7 +523,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
   use the kernel's register sequence (macOS adds the BSD class and negates an errno).
 - **Linking:** Linux `ld.lld -m elf_x86_64` / `-m elf_i386` (static, or `-shared -Bsymbolic`
-  with `-init _xl_initAll -fini _xl_finiAll`); macOS `cc -arch x86_64`; Windows `lld-link
+  with `-init _xl_initAll -fini _xl_finiAll`); macOS the own Mach-O linker (`cc -arch x86_64` for
+  `@library` imports and `--link-arg`); Windows `lld-link
   /machine:x64` or `/machine:x86` with `/entry:mainCRTStartup` (lld-link adds the `_` of an i386
   entry itself), a DLL with `/entry:_DllMainCRTStartup` or, on i386, `/entry:DllMainCRTStartup`,
   and import libraries from `llvm-dlltool -m i386:x86-64` or `-m i386`; i386 adds `/safeseh:no`.

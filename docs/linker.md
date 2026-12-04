@@ -15,6 +15,7 @@ src/driver/link.xl one output at a time. This document describes what it does to
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
 - src/link/elf.xl: the ELF static linker (`ElfLinker`: `addFile` per input, then `link`).
+- src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
 
 ## Static archives
 
@@ -80,13 +81,62 @@ switch back to `ld.lld`.
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 
+## Mach-O executables
+
+`--emit=exe` for macOS links the program with `MachoLinker` (driver/link.xl `linkMachoOwn`) for
+arm64 and x86-64. `cc` is still run for a shared library, for `--crt`, and for a program with
+`@library` imports or `--link-arg` options, as on Linux.
+
+- Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
+  ELF linker reads them. Debug sections, `__eh_frame` and `__compact_unwind` are dropped (xlang
+  code unwinds with its own tables); thread-local sections are refused.
+- Resolution: one definition per external name; a strong one wins over `N_WEAK_DEF` ones, two
+  strong ones are an error, a common symbol goes to `__DATA,__common`. The linker defines
+  `__mh_execute_header` and `___dso_handle` (the image's header) and `section$start$SEG$SECT`
+  and `section$end$SEG$SECT` (the hook table's bounds). Every other undefined name is imported
+  from /usr/lib/libSystem.B.dylib, the only dylib the output loads; a name libSystem does not
+  export is found by dyld when the program starts, not by the linker.
+- Layout: a position-independent executable (MH_PIE) at 0x100000000: `__PAGEZERO` (4 GiB, no
+  access), `__TEXT` (the header and load commands, `__text`, `__stubs`, the other read-only
+  sections), `__DATA` (`__got`, the writable sections, the zero-filled ones last) and
+  `__LINKEDIT`, each on a page (16 KiB for arm64, 4 KiB for x86-64). Input order is kept inside a
+  section; `__cstring` is copied whole, not merged.
+- Imports: a call (ARM64_RELOC_BRANCH26, X86_64_RELOC_BRANCH) of an imported function goes
+  through a stub (arm64 `adrp`/`ldr`/`br x16`, x86-64 `jmp *slot(%rip)`) and the function's
+  `__got` slot; every target of a GOT relocation gets a slot. GOT accesses are not relaxed.
+- Fixups: every `__got` slot and every 8-byte pointer of `__DATA` is a chained fixup
+  (LC_DYLD_CHAINED_FIXUPS, DYLD_CHAINED_PTR_64_OFFSET, DYLD_CHAINED_IMPORT): a rebase to the
+  target's offset from the header, or a bind to an import with an addend under 256. A pointer
+  outside `__DATA` (a text relocation) and a 4-byte absolute address are errors.
+- Relocations: arm64 UNSIGNED, SUBTRACTOR, BRANCH26, PAGE21, PAGEOFF12 (scaled by the load or
+  store size the instruction encodes), GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, ADDEND; x86-64
+  UNSIGNED, SIGNED (and SIGNED_1/2/4), BRANCH, GOT_LOAD, GOT, SUBTRACTOR. A section-relative
+  (non-extern) entry is read for UNSIGNED and SUBTRACTOR pairs only; scattered entries are
+  refused.
+- Load commands: the four segments, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE (only
+  `__mh_execute_header`), LC_SYMTAB and LC_DYSYMTAB (the named local symbols, the defined
+  externals, the imports with library ordinal 1), LC_LOAD_DYLINKER, LC_UUID (from the SHA-256 of
+  the file), LC_BUILD_VERSION (macOS 12.0), LC_MAIN (`_main`), LC_LOAD_DYLIB (libSystem) and
+  LC_CODE_SIGNATURE.
+- Signature: ad-hoc and linker-signed, as ld64 writes it: a SuperBlob with one CodeDirectory
+  (version 0x20400, SHA-256 hashes of each 4 KiB page up to the signature, the identifier is
+  the output's file name, the exec segment is `__TEXT` of the main binary). arm64 macOS runs no
+  unsigned binary; `codesign -v` accepts the result.
+- The same inputs give the same bytes.
+
 ## Tests
 
 - test/unit/link_archive.test.xl: the layout of each flavor, the index offsets, the round trip
   through the reader and the defined symbols of a hand-built ELF64 object.
 - test/unit/link_reloc.test.xl: the fields of the relocation types, implicit addends, Arm/Thumb
   call interworking and range errors.
-- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them.
+- test/unit/link_macho.test.xl: an arm64 executable linked from an object of the compiler's own
+  writer: the header and LC_MAIN, a call through a stub, an `adrp`/`add` pair, a rebase, a bind
+  and the import's name in the chained fixups, the signature's place; a duplicate definition.
+- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them; so do
+  the macOS rows with the Mach-O linker.
+- Checked by hand: xlc linked by the Mach-O linker builds itself to the same bytes (stages 2, 3
+  and 4), and `codesign -v` accepts it; `hello.xl` for x86-64 runs under Rosetta.
 - Checked by hand against `ld.lld -O0 --no-relax` with a linker script that places each output
   section at our address: every allocated section has the same bytes, for every e2e program on
   the five Linux targets, for the xlc image itself on x86-64, aarch64 and i686, and for c_abi.xl
