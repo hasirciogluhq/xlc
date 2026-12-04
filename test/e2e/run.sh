@@ -160,6 +160,7 @@ programs=(
   "str_define|0||1|"
   "peer_methods|0||1|"
   "c_names|0||1|"
+  "asm_clobbers|0||1|"
   "config_values|0||1|-D port=4433 -D tag=xl -D fast"
   "incremental|42||1|--incremental"
 )

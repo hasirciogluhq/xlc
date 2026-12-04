@@ -612,8 +612,8 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
 - x86 `asm`: a clobber of ah..bh, or of a name that is no register of the mode, is ignored
   with no message (the assembler cannot encode ah..bh yet).
-- arm64 `asm`: only x and d register names; `in("w0")` is taken as a `reg` operand, and
-  clobbers are ignored (src/codegen/arm64/isel/asm.xl).
+- arm64 `asm`: the assembler has no w-register (32-bit) instruction forms; a `wN` operand
+  binds xN (src/codegen/arm64/isel/asm.xl).
 - xlc itself does not build for i686, not in `asm` code: E0706 `SYS_WRITE` at
   std/sys/linux.xl:105 for i686-unknown-linux-gnu (needs an xl-std release), E0708 at
   src/util/shuffle.xl:32 for i686-pc-windows-msvc.

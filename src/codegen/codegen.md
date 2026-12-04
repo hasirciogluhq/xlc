@@ -506,6 +506,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   laid out as v1 in the codegen. test/e2e/layout_attrs.xl, header_layout.xl.
 - Global initializers: lower/fold.xl folds arithmetic, casts and unary operators on literals
   into one literal, which the code generators can write (`global h: i16 = -2` was E0714).
-- Open: the arm32 gaps above; the Windows gaps above; the x86 gaps in "x86-64 and i686".
-  arm64 `asm` (arm64/isel/asm.xl) knows only x and d register names: a named operand such as
-  `in("w0")` is taken as a `reg` operand (put in x9..x15), and clobbers are ignored.
+- arm64 `asm` (arm64/isel/asm.xl): a named operand is `xN` or `wN` (the register xN, the value
+  extended by its type); `{k}` expands to `xN`, since the assembler encodes only x and d
+  registers. A clobbered x register takes no `reg` operand; clobbered x19-x28 and d8-d15 are
+  saved around the template; sp, x18 and x29 cannot be operands or clobbers.
+  test/e2e/asm_clobbers.xl.
+- Open: the arm32 gaps above; the Windows gaps above; the x86 gaps in "x86-64 and i686"; the
+  arm64 assembler has no w-register (32-bit) instruction forms.
