@@ -603,8 +603,6 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   xlc built against xl-std v1.6.4 each compile xlc in Docker to the same bytes as the host.
 - Windows: `--crt` is refused; imported data (`__imp_` slots) is not verified, only functions.
 - i686 Windows `syscall` is E0714 by decision (no stable system call numbers there).
-- arm64 `asm`: the assembler has no w-register (32-bit) instruction forms; a `wN` operand
-  binds xN (src/codegen/arm64/isel/asm.xl).
 - xlc builds for i686 Windows and Linux with std v1.6.4 (test/selfhost/run.sh checks the tree
   for i686 Windows). An i686 Linux xlc ran in Docker and wrote the same object as the host.
 - Not verified: argv from the real Windows command line through the stdlib role, `syscall`

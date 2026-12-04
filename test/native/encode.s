@@ -63,3 +63,26 @@ csinc x0, x1, x2, eq
 2:
 tbnz x3, #5, 2b
 tbz x3, #40, 2b
+mov w0, w1
+movz w2, #0x1234
+movz w2, #0x8000, lsl #16
+movn w3, #0
+movn w3, #0x1234, lsl #16
+add w0, w1, #12
+sub wsp, wsp, #16
+and w0, w1, w2
+orr w3, w4, w5
+eor w6, w7, w8
+cmp w1, w2
+cmp w3, #100
+ldr w0, [x1, #8]
+str w2, [sp, #4092]
+ldur w0, [x1, #-4]
+stur w2, [x3, #255]
+ldp w0, w1, [x2, #-8]
+stp w3, w4, [sp, #252]
+ldp w5, w6, [x7], #16
+stp w8, w9, [sp, #-16]!
+3:
+cbz w4, 3b
+cbnz w5, 3b

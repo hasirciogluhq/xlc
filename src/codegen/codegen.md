@@ -538,9 +538,13 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 - Global initializers: lower/fold.xl folds arithmetic, casts and unary operators on literals
   into one literal, which the code generators can write (`global h: i16 = -2` was E0714).
 - arm64 `asm` (arm64/isel/asm.xl): a named operand is `xN` or `wN` (the register xN, the value
-  extended by its type); `{k}` expands to `xN`, since the assembler encodes only x and d
-  registers. A clobbered x register takes no `reg` operand; clobbered x19-x28 and d8-d15 are
-  saved around the template; sp, x18 and x29 cannot be operands or clobbers.
+  extended by its type); any other name is an E0714 error. `{k}` expands to `wN` for an operand
+  named `wN`, else to `xN`; `{k:w}` and `{k:x}` pick the width. The assembler has the 32-bit
+  (w register) form of every instruction with general registers (mov, ldr/str, ldp/stp, add,
+  sub, and, orr, eor, cmp, cbz, cbnz; encoders in arm64/encode, checked by
+  test/native/encode.xl); one instruction takes x or w registers, not a mix, and an address is
+  always an x register or sp. A clobbered x register takes no `reg` operand; clobbered x19-x28
+  and d8-d15 are saved around the template; sp, x18 and x29 cannot be operands or clobbers.
   test/e2e/asm_clobbers.xl.
 - Open: the arm32 gaps above; the Windows gaps above; the x86 assembler gaps in "x86-64 and
-  i686"; the arm64 assembler has no w-register (32-bit) instruction forms.
+  i686".
