@@ -582,8 +582,18 @@ Any time, in commits of their own.
 5. The language gaps of the audit of 2026-11-16 are closed (E0713, E0780 on some paths, E0502
    across modules, the exported overload list of an imported name, a string literal for a
    byte-array parameter; W0401 was already reported). The codegen gaps: "Codegen" below.
-6. The tracks of docs/plan.md: units (U) phase 1 is done (docs/units.md); own linker (L) and
-   compile-time functions (C, starting with the MIR interpreter and `const` calls) are in work.
+6. The tracks of docs/plan.md (status lines there; verified at 365af1d on macOS arm64: e2e
+   347 passed, unit 47 files, stages 2-4 the same bytes):
+   - U: units phases 1 to 4 (docs/units.md). Open: the interface sections (the importer still
+     checks the unit's modules; `hello.xl` with the std unit spends 0.13 s of 0.20 s in the
+     front end), MIR sections, fingerprints per item.
+   - L: xlc links every static program, shared library and archive itself on Linux, macOS
+     and Windows (docs/linker.md). The system tools stay only for `--crt`, `--link-arg`, and
+     `@library` imports on Linux and on macOS beyond libSystem.
+   - C: compile-time calls, impl and generic methods, aggregate results, array lengths with
+     block consts, and library attributes (src/interp). Open: std `String` and `Vec` at
+     compile time (needs xl-std to allocate through the registered `alloc`/`free`), MIR read
+     from a unit, the result cache.
 
 ## Codegen
 
