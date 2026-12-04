@@ -23,10 +23,10 @@ from "../sema/const_eval" import evalConst, arrayLengthOf, configValue
 from "../sema/const_value" import CV_INT, CV_FLOAT, CV_BOOL, CV_STRING
 from "./state" import Lowerer, ScopeEntry, SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT, SE_TYPE
 from "./overload" import ARG_EXPR, ARG_INT, ARG_FLOAT, ARG_STR, ARG_NIL, PICK_NONE, PICK_AMBIGUOUS,
-    pickOverload, declParamTypes, declRetType
+    pickOverload, callCost, declParamTypes, declRetType
 from "./methods" import findMethod, methodsNamed, classLoc, baseLoc, ClassLoc
 from "./generics" import genericInstance, genericInstanceOf, constructType, genericMethodInstance,
-    genericValue
+    genericValue, genericValueOf, genericParamsFor, preType
 from "./builtins" import isBuiltinName, builtinType
 from "./propagate" import tryType
 from "./interface" import interfaceOf, interfaceCallType
@@ -322,6 +322,15 @@ fn nameType(l: *Lowerer, idx: i32) -> i32 {
         // A function used as a value is `fn(params) -> ret`; an overloaded or generic one has no
         // single type (it is picked by the context).
         local decls = functionDecls(l, entry)
+        local generic = mixedGeneric(l, entry)
+        if generic >= 0 && (*l.s.exprAt(idx)).genericArgsCount > 0 {
+            // The generic overload of a mixed name, named with its type arguments.
+            local inst = genericValueOf(l, idx, entry, generic, -1)
+            if inst.sym < 0 { return -1 }
+            local io = inst.owner != nil ? inst.owner : l.s
+            local id = io.declOfItem(io.itemOf(inst.sym))
+            return l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id))
+        }
         if decls.length() != 1 { return -1 }
         local owner = entryOwner(l, entry)
         local d = *decls.get(0)
@@ -424,27 +433,43 @@ export fn isNumeric(l: *Lowerer, t: i32) -> bool {
 export class ArgSpecs {
     kinds: Vec<i32>
     types: Vec<i32>
+    pre: Vec<i32>    ///< the types a generic overload binds with: a literal's default type
 
     fn init(self) {
         self.kinds = Vec<i32>()
         self.types = Vec<i32>()
+        self.pre = Vec<i32>()
     }
 }
 
 /// The argument specs of call `e`: a literal argument keeps its literal kind, any other one gets
 /// its type with no context (C++ `preLowerArgs`).
 export fn argSpecs(l: *Lowerer, e: *XExpr) -> *ArgSpecs {
+    local args = Vec<i32>()
+    for i in 0..(*e).argsCount as usize { args.push(l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)) }
+    return specsOf(l, &args, false)
+}
+
+/// The argument specs of the argument expressions `args`; with `firstByAddress` the first one is
+/// passed as its address (`&a`, an operator operand).
+export fn specsOf(l: *Lowerer, args: *Vec<i32>, firstByAddress: bool) -> *ArgSpecs {
     local out = new ArgSpecs()
-    for i in 0..(*e).argsCount as usize {
-        local a = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
+    for i in 0..(*args).length() {
+        local a = *(*args).get(i)
         local ae = l.s.exprAt(a)
         local k = ARG_EXPR
         if (*ae).kind == XE_INT_LITERAL { k = ARG_INT }
         if (*ae).kind == XE_FLOAT_LITERAL { k = ARG_FLOAT }
         if (*ae).kind == XE_STRING_LITERAL { k = ARG_STR }
         if (*ae).kind == XE_NAME && l.s.exprTextAt(a) == "nil" { k = ARG_NIL }
+        local pre = preType(l, a)
+        if i == 0 && firstByAddress {
+            k = ARG_EXPR
+            pre = pre < 0 ? -1 : l.s.types.makePointer(pre)
+        }
         (*out).kinds.push(k)
-        (*out).types.push(k == ARG_EXPR ? exprType(l, a) : -1)
+        (*out).types.push(k == ARG_EXPR ? (i == 0 && firstByAddress ? pre : exprType(l, a)) : -1)
+        (*out).pre.push(pre)
     }
     return out
 }
@@ -475,10 +500,26 @@ export struct MixedCall {
     pick: i32        ///< PICK_NONE or PICK_AMBIGUOUS when neither is found
 }
 
+/// The one generic declaration of the overloaded function name `entry`, as an item of its
+/// owner; -1 when the name has one declaration, none or several generic ones.
+export fn mixedGeneric(l: *Lowerer, entry: *ScopeEntry) -> i32 {
+    if (*entry).kind != SE_FUNCTION || (*entry).overloads.length() < 2 { return -1 }
+    local owner = entryOwner(l, entry)
+    local generic = -1
+    for i in 0..(*entry).overloads.length() {
+        local item = *(*entry).overloads.get(i)
+        local d = owner.declOfItem(item)
+        if d < 0 { return -1 }
+        if isPackDecl(owner, d) || (*owner.declAt(d as usize)).genericCount == 0 { continue }
+        if generic >= 0 { return -1 }
+        generic = item
+    }
+    return generic
+}
+
 /// Call `e` of function name `entry` whose overloads are plain declarations and one generic
-/// declaration: a plain overload the arguments fit is picked like in any overloaded call, and
-/// the generic one is instantiated only when none fits. A name with several generic
-/// declarations is not chosen among (`applies` false).
+/// declaration (`chooseOverload`). Written type arguments (`f<i32>(x)`) name the generic one. A
+/// name with several generic declarations is not chosen among (`applies` false).
 export fn mixedCall(l: *Lowerer, e: *XExpr, entry: *ScopeEntry) -> MixedCall {
     local out: MixedCall
     out.applies = false
@@ -486,48 +527,122 @@ export fn mixedCall(l: *Lowerer, e: *XExpr, entry: *ScopeEntry) -> MixedCall {
     out.inst.owner = nil
     out.inst.sym = -1
     out.pick = PICK_NONE
-    if (*entry).kind != SE_FUNCTION || (*entry).overloads.length() < 2 { return out }
+    local generic = mixedGeneric(l, entry)
+    if generic < 0 { return out }
+    out.applies = true
+    if (*l.s.exprAt((*e).lhs)).genericArgsCount > 0 {
+        out.inst = genericInstanceOf(l, e, entry, generic)
+        return out
+    }
+    local c = chooseOverload(l, entry, argSpecs(l, e), nil)
+    if c.decl >= 0 {
+        out.decl = c.decl
+        return out
+    }
+    out.pick = c.pick
+    if c.item >= 0 || c.pick == PICK_NONE {
+        // With no overload that fits, the generic one still reports why it does not (E0724).
+        out.inst = genericInstanceOf(l, e, entry, generic)
+    }
+    return out
+}
+
+/// The overload a call takes (`chooseOverload`).
+export struct Choice {
+    decl: i32     ///< a plain overload, an SDecl index of the owner; -1 = none
+    item: i32     ///< else the generic overload, an item of the owner; -1 = none
+    pick: i32     ///< PICK_NONE or PICK_AMBIGUOUS when neither is chosen
+    byPtr: bool   ///< the chosen overload is weighed with the `byPtr` arguments
+}
+
+/// The overload of function name `entry` that the arguments `args` pick (the C++ rule). Each
+/// plain overload, and the instance the one generic overload would make, costs what passing the
+/// arguments to its parameters costs (overload.xl); the lowest cost wins. A plain overload wins
+/// a tie with the generic one; a tie among plain overloads is PICK_AMBIGUOUS. A name with
+/// several generic overloads is chosen among its plain ones only. Nothing is instantiated.
+/// `byPtr`, when not nil, is the arguments with the first one passed by address: an overload
+/// whose first parameter is a pointer is weighed with it (an operator operand, operators.xl).
+export fn chooseOverload(l: *Lowerer, entry: *ScopeEntry, args: *ArgSpecs, byPtr: *ArgSpecs) -> Choice {
+    local out = Choice { decl: -1, item: -1, pick: PICK_NONE, byPtr: false }
+    if (*entry).kind != SE_FUNCTION { return out }
     local owner = entryOwner(l, entry)
-    local plain = Vec<i32>()
+    local generics = 0
     local generic = -1
+    local genericPtr = false
+    local best = -1
+    local bestCost = -1
+    local bestPtr = false
+    local ties = 0
     for i in 0..(*entry).overloads.length() {
         local item = *(*entry).overloads.get(i)
         local d = owner.declOfItem(item)
-        if d < 0 { return out }
-        if isPackDecl(owner, d) { continue }
-        if (*owner.declAt(d as usize)).genericCount == 0 {
-            plain.push(d)
-        } else if generic >= 0 {
-            return out
-        } else {
+        if d < 0 || isPackDecl(owner, d) { continue }
+        local decl = owner.declAt(d as usize)
+        if (*decl).genericCount > 0 {
+            generics = generics + 1
             generic = item
+            genericPtr = byPtr != nil && firstWrittenPointer(owner, decl)
+            continue
+        }
+        local params = declParamsIn(l, owner, d)
+        local ptr = byPtr != nil && params.length() > 0 &&
+            l.s.types.get(*params.get(0)).kind == T_POINTER
+        local specs = ptr ? byPtr : args
+        local cost = callCost(l.s, &params, &((*specs).kinds), &((*specs).types))
+        if cost < 0 { continue }
+        if best < 0 || cost < bestCost {
+            best = d
+            bestCost = cost
+            bestPtr = ptr
+            ties = 1
+        } else if cost == bestCost {
+            ties = ties + 1
         }
     }
-    if generic < 0 { return out }
-    out.applies = true
-    if plain.length() > 0 {
-        local pick = chooseDecl(l, owner, &plain, argSpecs(l, e))
-        if pick >= 0 {
-            out.decl = *plain.get(pick as usize)
-            return out
+    if generics == 1 {
+        local specs = genericPtr ? byPtr : args
+        local params = Vec<i32>()
+        if genericParamsFor(l, owner, generic, &((*specs).pre), &params) {
+            local cost = callCost(l.s, &params, &((*specs).kinds), &((*specs).types))
+            if cost >= 0 && (best < 0 || cost < bestCost) {
+                out.item = generic
+                out.byPtr = genericPtr
+                return out
+            }
         }
-        out.pick = pick
-        if pick == PICK_AMBIGUOUS { return out }
     }
-    out.inst = genericInstanceOf(l, e, entry, generic)
+    if best < 0 { return out }
+    if ties > 1 {
+        out.pick = PICK_AMBIGUOUS
+        return out
+    }
+    out.decl = best
+    out.byPtr = bestPtr
     return out
+}
+
+/// True when the first parameter of `d` (`self` excluded) is written as a pointer: a generic
+/// declaration's parameter is not resolved without its arguments.
+fn firstWrittenPointer(owner: *Sema, d: *SDecl) -> bool {
+    for i in 0..(*d).paramsCount as usize {
+        local p = owner.paramAt((*d).paramsFirst as usize + i)
+        if (*p).isSelf != 0 { continue }
+        return (*p).ty >= 0 && owner.types.get((*p).ty).kind == T_POINTER
+    }
+    return false
 }
 
 /// The overload of function name `entry` whose `fn(params) -> ret` type is `want` (a function
 /// pointer type of this module), as an SDecl index of its owner; -1 when none or several match.
 /// An overloaded name used as a value (`apply(twice, 2)`) is picked by the type it must have.
+/// Generic overloads are not looked at here (function.xl lowerName).
 export fn overloadByType(l: *Lowerer, entry: *ScopeEntry, want: i32) -> i32 {
     if want < 0 || l.s.types.get(want).kind != T_FN_PTR { return -1 }
-    local decls = functionDecls(l, entry)
     local owner = entryOwner(l, entry)
     local found = -1
-    for i in 0..decls.length() {
-        local d = *decls.get(i)
+    for i in 0..(*entry).overloads.length() {
+        local d = owner.declOfItem(*(*entry).overloads.get(i))
+        if d < 0 || isPackDecl(owner, d) { continue }
         if (*owner.declAt(d as usize)).genericCount > 0 { continue }
         local t = l.s.types.makeFnPtr(declParamsIn(l, owner, d), declRetIn(l, owner, d))
         if l.s.types.same(t, want) {
