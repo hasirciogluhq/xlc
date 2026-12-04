@@ -289,7 +289,7 @@ src/link/elf.xl:26:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/cont
 src/link/macho.xl:31:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:32:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:33:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
-src/link/pe.xl:23:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+src/link/pe.xl:27:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 src/link/reloc.xl:6:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
 src/link/reloc.xl:7:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)
 src/link/reloc.xl:8:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (AArch64 relocations)

@@ -1,12 +1,15 @@
-// The PE/COFF linker: links COFF objects into a Windows console program (PE32+ for x64 and arm64,
-// PE32 for x86) with its import tables written directly, so no import library and no
-// `llvm-dlltool` is needed. It is what `--emit=exe` runs for Windows without `--crt`
-// (driver/link.xl).
+// The PE/COFF linker: links COFF objects into a Windows console program or a DLL (PE32+ for x64
+// and arm64, PE32 for x86) with its import tables written directly, so no import library and no
+// `llvm-dlltool` is needed; a DLL's own import library is written here too (`importLibrary`). It
+// is what `--emit=exe` and `--emit=shared` run for Windows without `--crt` (driver/link.xl).
 //
 // Steps:
 // - read the objects; resolve one definition per global name. A COMDAT section is kept once per
 //   leader symbol (an associative one follows its leader section); a weak external takes its
-//   alias when nothing defines the name;
+//   alias when nothing defines the name. An import library among the inputs declares one import
+//   per short import member;
+// - exports: the `/EXPORT` directives of the objects' `.drectve` sections, sorted by name, in an
+//   export directory in `.rdata` (a program has one too when an object names exports);
 // - imports: every name still undefined must be an import the program declared (`addImport`,
 //   one DLL and one C name each). A call `X` gets a thunk in `.text` that jumps through the
 //   import address slot; a load of `__imp_X` reads the slot itself. `__imp_X` of a symbol the
@@ -19,11 +22,14 @@
 // - apply the relocations and record a base relocation for every absolute address, so the image
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
-// bytes. Not done: exports, TLS (refused), resources, debug data, `/safeseh` tables.
+// bytes. Not done: archives of objects, exports by ordinal or under another name, TLS
+// (refused), resources, debug data, `/safeseh` tables.
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
+from "std/str" import toLowerAscii
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
 from "symbols" import coffName
+from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
 export const PE_I386: u32 = 0x14c
@@ -126,6 +132,16 @@ export class PeLinker {
     impSize: u64
     localRva: u64
     baseRelocs: Vec<u64>        // RVA << 4 | type
+    // Exports: the `/EXPORT` directives of the objects, then sorted by export name.
+    exportSyms: Vec<String>     // the symbol, as the object spells it
+    exportData: Vec<bool>
+    expNames: Vec<String>       // sorted export names
+    expSym: Vec<String>         // their symbols
+    expIsData: Vec<bool>
+    expRva: u64
+    expSize: u64
+    outName: String             // the image's file name (the DLL name of its exports)
+    isDll: bool
     error: String
 
     fn init(self) {
@@ -181,7 +197,22 @@ export class PeLinker {
         self.impSize = 0
         self.localRva = 0
         self.baseRelocs = Vec<u64>()
+        self.exportSyms = Vec<String>()
+        self.exportData = Vec<bool>()
+        self.expNames = Vec<String>()
+        self.expSym = Vec<String>()
+        self.expIsData = Vec<bool>()
+        self.expRva = 0
+        self.expSize = 0
+        self.outName = String("a.exe")
+        self.isDll = false
         self.error = String()
+    }
+
+    /// The output's file name (no directory) and whether it is a DLL. Call before `link`.
+    fn setOutput(self, name: str, dll: bool) {
+        self.outName = String(name)
+        self.isDll = dll
     }
 
     fn fail(self, message: String) -> bool {
@@ -191,6 +222,11 @@ export class PeLinker {
 
     /// Declares the import of the C function or data `name` from `dll` (no `.dll`; lowercase).
     fn addImport(self, dll: str, name: str) {
+        self.addImportFrom(format("{}.dll", dll).asStr(), name)
+    }
+
+    /// The same with the DLL's full file name (an import library's member names it).
+    fn addImportFrom(self, dll: str, name: str) {
         if self.impByName.containsKey(String(name)) { return }
         self.impByName.put(String(name), self.impName.length() as u32)
         self.impLib.push(String(dll))
@@ -234,20 +270,44 @@ export class PeLinker {
         return String(n)
     }
 
-    fn addFile(self, name: str, data: String) -> bool {
-        local b = data.asStr()
-        if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
-        local machine: u32 = le16(b, 0)
+    fn setMachine(self, name: str, machine: u32) -> bool {
         if machine != PE_AMD64 && machine != PE_I386 && machine != PE_ARM64 {
             return self.fail(format("{}: not a COFF object of a supported machine", name))
         }
         if self.machine == 0 {
             self.machine = machine
             self.wide = machine != PE_I386
-            self.imageBase = self.wide ? 0x140000000 : 0x400000
         } else if machine != self.machine {
             return self.fail(format("{}: machine {} differs from the other objects", name, machine))
         }
+        return true
+    }
+
+    /// Adds an object, or an import library (see `isImportLibrary`): each short import member
+    /// declares one import; the descriptor objects are not needed, the tables are written here.
+    fn addFile(self, name: str, data: String) -> bool {
+        local b = data.asStr()
+        if isArchive(b) {
+            local members = Vec<ArEntry>()
+            if !readArchive(b, &members) { return self.fail(format("{}: malformed archive", name)) }
+            for e in members {
+                local m = memberBytes(b, e)
+                if isShortImport(m) {
+                    if !self.setMachine(name, le16(m, 6)) { return false }
+                    local imp = shortImportName(m)
+                    if imp.length() == 0 {
+                        return self.fail(format("{}: an import by ordinal is not supported", name))
+                    }
+                    local sym = cstrAt(m, 20)
+                    self.addImportFrom(cstrAt(m, 20 + sym.len + 1), imp.asStr())
+                } else if !isImportDescriptor(m) {
+                    return self.fail(format("{}: only import libraries are supported, not archives of objects", name))
+                }
+            }
+            return true
+        }
+        if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
+        if !self.setMachine(name, le16(b, 0)) { return false }
         local nsec: usize = le16(b, 2) as usize
         local symptr: usize = le32(b, 8) as usize
         local nsyms: usize = le32(b, 12) as usize
@@ -315,6 +375,10 @@ export class PeLinker {
             local h = self.secHdr(f, k)
             local chars: u32 = le32(b, h + 36)
             if !*keep.get(k) { continue }
+            if (chars & SCN_LNK_INFO) != 0 && self.secName(f, k).equals(".drectve") {
+                if !self.directives(f, sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize)) { return false }
+                continue
+            }
             if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             local name = self.secName(f, k)
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
@@ -390,6 +454,64 @@ export class PeLinker {
     fn cName(self, name: str) -> String {
         if self.machine == PE_I386 && name.len > 0 && name.ptr[0] == b'_' { return String(sliceAt(name, 1, name.len - 1)) }
         return String(name)
+    }
+
+    /// The linker directives of file `f` (`.drectve`, space-separated options). `/EXPORT:sym` and
+    /// `/EXPORT:sym,DATA` are kept; every other option is ignored (codegen/coff writes only these).
+    fn directives(self, f: usize, text: str) -> bool {
+        local i: usize = 0
+        while i < text.len {
+            while i < text.len && (text.ptr[i] == b' ' || text.ptr[i] == 0) { i += 1 }
+            local start = i
+            while i < text.len && text.ptr[i] != b' ' && text.ptr[i] != 0 { i += 1 }
+            local opt = String(sliceAt(text, start, i - start))
+            if opt.length() < 8 { continue }
+            local head = toLowerAscii(opt.slice(0, 8).asStr())
+            if !head.equals("/export:") && !head.equals("-export:") { continue }
+            local rest = opt.slice(8, opt.length() - 8)
+            local data = false
+            local cut = rest.find(",")
+            if cut >= 0 {
+                local tail = toLowerAscii(rest.slice(cut as usize + 1, rest.length() - cut as usize - 1).asStr())
+                if !tail.equals("data") {
+                    return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
+                }
+                data = true
+                rest = rest.slice(0, cut as usize)
+            }
+            if rest.find("=") >= 0 {
+                return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
+            }
+            local seen = false
+            for s in self.exportSyms { if s.equals(&rest) { seen = true } }
+            if !seen {
+                self.exportSyms.push(rest)
+                self.exportData.push(data)
+            }
+        }
+        return true
+    }
+
+    /// Checks that every export is defined and sorts the exports by name (the export name drops
+    /// the leading `_` of an i386 symbol, as lld-link does for a directive).
+    fn resolveExports(self) -> bool {
+        for k in 0..self.exportSyms.length() {
+            local s = self.exportSyms.get(k)
+            local g = self.globalIds.get(s.clone())
+            local ok = false
+            if g.isSome() {
+                local gl: *PeGlobal = self.globals.get(*g.unwrap() as usize)
+                ok = gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0
+            }
+            if !ok { return self.fail(format("the exported symbol `{}` is not defined", s.asStr())) }
+            local name = self.cName(s.asStr())
+            local at: usize = self.expNames.length()
+            while at > 0 && lessThan(name.asStr(), self.expNames.get(at - 1).asStr()) { at -= 1 }
+            self.expNames.insert(at, name)
+            self.expSym.insert(at, s.clone())
+            self.expIsData.insert(at, *self.exportData.get(k))
+        }
+        return true
     }
 
     fn resolveImports(self) -> bool {
@@ -483,10 +605,10 @@ export class PeLinker {
                 size += *self.isSize.get(is)
             }
             if o == OUT_TEXT {
-                size = alignUp(size, 16)
-                self.thunkRva = rva + size
                 local n: u64 = 0
                 for k in 0..self.impName.length() { if *self.impThunk.get(k) { n += 1 } }
+                if n > 0 { size = alignUp(size, 16) }
+                self.thunkRva = rva + size
                 self.thunkSize = n * self.thunkBytes()
                 size += self.thunkSize
             }
@@ -510,10 +632,20 @@ export class PeLinker {
                     if !*self.impUsed.get(k) { continue }
                     names += alignUp(2 + self.impName.get(k).length() as u64 + 1, 2)
                 }
-                for d in dl { names += d.length() as u64 + 5 }   // ".dll" and NUL
+                for d in dl { names += d.length() as u64 + 1 }
                 self.localRva = alignUp(names, w)
                 size = (self.localRva + (self.localSlots.length() as u64) * w) - rva
                 self.impSize = self.localRva - self.impRva
+                // The export directory (40 bytes), the image name, the address, name pointer and
+                // ordinal tables, the names; packed, as lld-link lays them out.
+                local ne: u64 = self.expNames.length() as u64
+                if ne > 0 {
+                    self.expRva = alignUp(rva + size, 4)
+                    local e: u64 = 40 + self.outName.length() as u64 + 1 + ne * 10
+                    for s in self.expNames { e += s.length() as u64 + 1 }
+                    self.expSize = e
+                    size = self.expRva + e - rva
+                }
             }
             if o == OUT_DATA {
                 for gl in self.globals {
@@ -778,20 +910,26 @@ export class PeLinker {
     // -------------------------------------------------------------------------------------------
     // Output.
 
-    /// Links the program; `entry` is the decorated entry symbol. Empty and `error` set on failure.
+    /// Links the program or DLL (`setOutput`); `entry` is the decorated entry symbol. Empty and
+    /// `error` set on failure.
     fn link(self, entry: str) -> String {
         if self.fileName.length() == 0 {
             self.fail(String("no objects to link"))
             return String()
         }
+        // lld-link's default bases.
+        self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
         if !self.resolveImports() { return String() }
+        if !self.resolveExports() { return String() }
         if !self.layout() { return String() }
         local ef = self.globalIds.get(String(entry))
-        if ef.isNone() || self.globals.get(*ef.unwrap() as usize).def < 0 {
+        // The entry may be a weak external (the DLL entry is one) that takes its alias.
+        if ef.isNone() || (self.globals.get(*ef.unwrap() as usize).def < 0 && self.globals.get(*ef.unwrap() as usize).weakAlias < 0) {
             self.fail(format("the entry symbol `{}` is not defined", entry))
             return String()
         }
-        local entryRva: u64 = self.defRva(self.globals.get(*ef.unwrap() as usize).def as usize)
+        local eg: *PeGlobal = self.globals.get(*ef.unwrap() as usize)
+        local entryRva: u64 = eg.def >= 0 ? self.defRva(eg.def as usize) : self.symRva(eg.weakAlias as usize)
         // File offsets: headers, then each non-empty section (the reloc section's size is known
         // only after the relocations, so it is last and sized afterwards).
         local nout: u64 = 0
@@ -831,6 +969,7 @@ export class PeLinker {
             for k in 0..n { p[to + k] = b.ptr[at + k] }
         }
         self.writeImports(p)
+        self.writeExports(p)
         for f in 0..self.fileName.length() {
             if !self.relocations(f, 1, p) { return String() }
         }
@@ -891,9 +1030,8 @@ export class PeLinker {
         for d in dl {
             dllName.push(at)
             local o: usize = self.fileOff(at)
-            local text = format("{}.dll", d.asStr())
-            for i in 0..text.length() { p[o + i] = text.at(i) }
-            at += text.length() as u64 + 1
+            for i in 0..d.length() { p[o + i] = d.at(i) }
+            at += d.length() as u64 + 1
         }
         // The tables: per DLL one IDT entry, its lookup table run and its address table run.
         local slot: u64 = 0
@@ -945,6 +1083,86 @@ export class PeLinker {
         }
     }
 
+    /// Writes the export directory and its tables. Ordinals are 1-based in name order.
+    fn writeExports(self, p: *u8) {
+        local n: u64 = self.expNames.length() as u64
+        if n == 0 { return }
+        local d: usize = self.fileOff(self.expRva)
+        local nameRva: u64 = self.expRva + 40
+        local eat: u64 = nameRva + self.outName.length() as u64 + 1
+        local npt: u64 = eat + n * 4
+        local ords: u64 = npt + n * 4
+        wr32(&p[d + 12], nameRva as u32)
+        wr32(&p[d + 16], 1)
+        wr32(&p[d + 20], n as u32)
+        wr32(&p[d + 24], n as u32)
+        wr32(&p[d + 28], eat as u32)
+        wr32(&p[d + 32], npt as u32)
+        wr32(&p[d + 36], ords as u32)
+        local o: usize = self.fileOff(nameRva)
+        for i in 0..self.outName.length() { p[o + i] = self.outName.at(i) }
+        local names: u64 = ords + n * 2
+        for k in 0..n as usize {
+            local gl: *PeGlobal = self.globals.get(*self.globalIds.get(self.expSym.get(k).clone()).unwrap() as usize)
+            local rva: u64 = gl.def >= 0 ? self.defRva(gl.def as usize)
+                : gl.def <= -2 ? (-2 - gl.def) as u64 : self.symRva(gl.weakAlias as usize)
+            wr32(&p[self.fileOff(eat + (k as u64) * 4)], rva as u32)
+            wr32(&p[self.fileOff(npt + (k as u64) * 4)], names as u32)
+            local q: usize = self.fileOff(ords + (k as u64) * 2)
+            p[q] = (k & 0xff) as u8
+            p[q + 1] = ((k >> 8) & 0xff) as u8
+            local nm = self.expNames.get(k)
+            local s: usize = self.fileOff(names)
+            for i in 0..nm.length() { p[s + i] = nm.at(i) }
+            names += nm.length() as u64 + 1
+        }
+    }
+
+    /// The import library of the DLL just linked: for each export a short import member (the
+    /// symbol and `__imp_` symbol, or only `__imp_` for data), and the three objects an import
+    /// directory is built from (`__IMPORT_DESCRIPTOR_<dll>`, `__NULL_IMPORT_DESCRIPTOR`,
+    /// `<dll>_NULL_THUNK_DATA`), as llvm-dlltool and lld-link write them. The member names are
+    /// the DLL's file name.
+    fn importLibrary(self) -> String {
+        local dll = self.outName.asStr()
+        local dot = self.outName.findLast(".")
+        local base = dot > 0 ? self.outName.slice(0, dot as usize) : self.outName.clone()
+        local members = Vec<ArMember>()
+        local desc = ArMember(String(dll), importDescriptor(self.machine, dll, base.asStr()))
+        desc.symbols.push(format("__IMPORT_DESCRIPTOR_{}", base.asStr()))
+        members.push(desc)
+        local nul = ArMember(String(dll), nullDescriptor(self.machine))
+        nul.symbols.push(String("__NULL_IMPORT_DESCRIPTOR"))
+        members.push(nul)
+        local thunk = ArMember(String(dll), nullThunk(self.machine, base.asStr()))
+        thunk.symbols.push(format("\x7f{}_NULL_THUNK_DATA", base.asStr()))
+        members.push(thunk)
+        for k in 0..self.expNames.length() {
+            local sym = self.expSym.get(k)
+            local data = *self.expIsData.get(k)
+            local m = String()
+            put16(&m, 0)
+            put16(&m, 0xffff)
+            put16(&m, 0)
+            put16(&m, self.machine)
+            put32(&m, 0)
+            put32(&m, (sym.length() + 1 + self.outName.length() + 1) as u32)
+            put16(&m, 0)
+            // Type: code 0 or data 1; name type NAME (1), or NOPREFIX (2) for an i386 `_name`.
+            local nameType: u32 = self.machine == PE_I386 ? 2 : 1
+            put16(&m, (data ? 1 : 0) | (nameType << 2))
+            m.append(sym.asStr())
+            m.push(0)
+            m.append(dll)
+            m.push(0)
+            local member = ArMember(String(dll), m)
+            member.symbols.push(format("__imp_{}", sym.asStr()))
+            if !data { member.symbols.push(sym.clone()) }
+            members.push(member)
+        }
+        return writeArchive(&members, AR_COFF)
+    }
+
     fn putPtr(self, p: *u8, rva: u64, v: u64) {
         local o: usize = self.fileOff(rva)
         if self.wide { wr64(&p[o], v) } else { wr32(&p[o], v as u32) }
@@ -992,7 +1210,8 @@ export class PeLinker {
         put32(out, 0)
         put32(out, 0)
         put16(out, wide ? 240 : 224)
-        put16(out, wide ? 0x22 : 0x102)        // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE, or | 32BIT_MACHINE
+        // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE, or | 32BIT_MACHINE; | DLL.
+        put16(out, (wide ? 0x22 : 0x102) | (self.isDll ? 0x2000 : 0))
         // Optional header.
         local code: u64 = *self.outRaw.get(OUT_TEXT as usize)
         local data: u64 = *self.outRaw.get(OUT_RDATA as usize) + *self.outRaw.get(OUT_DATA as usize) +
@@ -1024,8 +1243,11 @@ export class PeLinker {
         put32(out, sizeOfImage as u32)
         put32(out, sizeOfHeaders as u32)
         put32(out, 0)                          // checksum
-        put16(out, 3)                          // IMAGE_SUBSYSTEM_WINDOWS_CUI
-        put16(out, wide ? 0x8160 : 0x8140)     // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, TS_AWARE
+        // A program: IMAGE_SUBSYSTEM_WINDOWS_CUI. A DLL: WINDOWS_GUI, what lld-link writes when no
+        // subsystem is given (the loader does not read it for a DLL).
+        put16(out, self.isDll ? 2 : 3)
+        // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, and TERMINAL_SERVER_AWARE for a program.
+        put16(out, (wide ? 0x160 : 0x140) | (self.isDll ? 0 : 0x8000))
         // Stack 8 MiB reserved and committed (no `__chkstk` probes: driver/link.xl), heap 1 MiB/4 KiB.
         if wide {
             put64(out, 0x800000)
@@ -1040,10 +1262,14 @@ export class PeLinker {
         }
         put32(out, 0)
         put32(out, 16)
-        // Data directories: 1 import, 3 exception, 5 base relocations, 12 IAT.
+        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 12 IAT.
         for d in 0..16 {
             local rva: u64 = 0
             local size: u64 = 0
+            if d == 0 && self.expSize > 0 {
+                rva = self.expRva
+                size = self.expSize
+            }
             if d == 1 && self.idtSize > 0 {
                 rva = self.idtRva
                 size = self.idtSize
@@ -1170,4 +1396,189 @@ fn sortU64(v: *Vec<u64>) {
         for j in 0..n { v.set(j, *tmp.get(j)) }
         width *= 2
     }
+}
+
+/// Byte order of two names (the order of an export name table).
+fn lessThan(a: str, b: str) -> bool {
+    local n: usize = a.len < b.len ? a.len : b.len
+    for i in 0..n {
+        if a.ptr[i] != b.ptr[i] { return a.ptr[i] < b.ptr[i] }
+    }
+    return a.len < b.len
+}
+
+/// True for a short import member of an import library (Sig1 0, Sig2 0xffff).
+fn isShortImport(m: str) -> bool {
+    return m.len >= 20 && le16(m, 0) == 0 && le16(m, 2) == 0xffff
+}
+
+/// The name a short import member imports by, from its name type; empty for an import by
+/// ordinal. https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-name-type
+fn shortImportName(m: str) -> String {
+    local sym = cstrAt(m, 20)
+    local nameType: u32 = (le16(m, 18) >> 2) & 7
+    if nameType == 0 { return String() }
+    if nameType == 1 { return String(sym) }
+    if nameType == 4 {
+        // NAME_EXPORTAS: the name follows the DLL name.
+        local dll = cstrAt(m, 20 + sym.len + 1)
+        return String(cstrAt(m, 20 + sym.len + 1 + dll.len + 1))
+    }
+    // NOPREFIX drops a leading `?`, `@` or `_`; UNDECORATE also cuts at the first `@`.
+    local s: usize = 0
+    if sym.len > 0 && (sym.ptr[0] == b'?' || sym.ptr[0] == b'@' || sym.ptr[0] == b'_') { s = 1 }
+    local e: usize = sym.len
+    if nameType == 3 {
+        local k: usize = s
+        while k < sym.len && sym.ptr[k] != b'@' { k += 1 }
+        e = k
+    }
+    return String(sliceAt(sym, s, e - s))
+}
+
+/// True for an object of an import library that holds only `.idata$` sections (the import
+/// descriptor, the null descriptor, the null thunk).
+fn isImportDescriptor(m: str) -> bool {
+    if m.len < 20 { return false }
+    local nsec: usize = le16(m, 2) as usize
+    if nsec == 0 || 20 + le16(m, 16) as usize + nsec * 40 > m.len { return false }
+    for i in 0..nsec {
+        local h: usize = 20 + le16(m, 16) as usize + i * 40
+        if sliceAt(m, h, 7) != ".idata$" { return false }
+    }
+    return true
+}
+
+/// True when the archive `b` is an import library the PE linker reads: every member a short
+/// import or an import descriptor object.
+export fn isImportLibrary(b: str) -> bool {
+    local members = Vec<ArEntry>()
+    if !readArchive(b, &members) { return false }
+    for e in members {
+        local m = memberBytes(b, e)
+        if !isShortImport(m) && !isImportDescriptor(m) { return false }
+    }
+    return true
+}
+
+/// The 32-bit image-relative relocation type of `machine` (ADDR32NB, DIR32NB).
+fn rvaReloc(machine: u32) -> u32 {
+    return machine == PE_AMD64 ? 3 : machine == PE_I386 ? 7 : 2
+}
+
+/// A COFF file header.
+fn coffHeader(out: *String, machine: u32, nsec: u32, symptr: u32, nsyms: u32) {
+    put16(out, machine)
+    put16(out, nsec)
+    put32(out, 0)
+    put32(out, symptr)
+    put32(out, nsyms)
+    put16(out, 0)
+    put16(out, machine == PE_I386 ? 0x100 : 0)   // IMAGE_FILE_32BIT_MACHINE
+}
+
+/// A COFF section header of an object.
+fn coffSection(out: *String, name: str, size: u32, raw: u32, rel: u32, nrel: u32, chars: u32) {
+    putField(out, name, 8, 0)
+    put32(out, 0)
+    put32(out, 0)
+    put32(out, size)
+    put32(out, raw)
+    put32(out, rel)
+    put32(out, 0)
+    put16(out, nrel)
+    put16(out, 0)
+    put32(out, chars)
+}
+
+/// A symbol record with no aux record: `name` short (up to 8 bytes) or, with `name` empty, the
+/// string table offset `off`.
+fn coffSym(out: *String, name: str, off: u32, sec: u32, cls: u32) {
+    if name.len > 0 {
+        putField(out, name, 8, 0)
+    } else {
+        put32(out, 0)
+        put32(out, off)
+    }
+    put32(out, 0)
+    put16(out, sec)
+    put16(out, 0)
+    out.push(cls as u8)
+    out.push(0)
+}
+
+/// The import descriptor object of an import library: `.idata$2` (the directory entry, its
+/// lookup table, name and address table fields relocated) and `.idata$6` (the DLL name).
+fn importDescriptor(machine: u32, dll: str, base: str) -> String {
+    local nameSize: u32 = (dll.len + 1) as u32
+    local raw2: u32 = 20 + 2 * 40
+    local rel: u32 = raw2 + 20
+    local raw6: u32 = rel + 3 * 10
+    local symptr: u32 = raw6 + nameSize
+    local out = String()
+    coffHeader(&out, machine, 2, symptr, 7)
+    coffSection(&out, ".idata$2", 20, raw2, rel, 3, 0xc0300040)
+    coffSection(&out, ".idata$6", nameSize, raw6, 0, 0, 0xc0200040)
+    fill(&out, 20, 0)
+    local t = rvaReloc(machine)
+    put32(&out, 12)                 // Name -> .idata$6
+    put32(&out, 2)
+    put16(&out, t)
+    put32(&out, 0)                  // ImportLookupTable -> .idata$4
+    put32(&out, 3)
+    put16(&out, t)
+    put32(&out, 16)                 // ImportAddressTable -> .idata$5
+    put32(&out, 4)
+    put16(&out, t)
+    out.append(dll)
+    fill(&out, nameSize as usize - dll.len, 0)
+    local strtab = String()
+    local descName = format("__IMPORT_DESCRIPTOR_{}", base)
+    local thunkName = format("\x7f{}_NULL_THUNK_DATA", base)
+    coffSym(&out, "", 4, 1, 2)
+    coffSym(&out, ".idata$2", 0, 1, 0x68)
+    coffSym(&out, ".idata$6", 0, 2, 3)
+    coffSym(&out, ".idata$4", 0, 0, 0x68)
+    coffSym(&out, ".idata$5", 0, 0, 0x68)
+    coffSym(&out, "", (4 + descName.length() + 1) as u32, 0, 2)
+    coffSym(&out, "", (4 + descName.length() + 1 + 25) as u32, 0, 2)
+    strtab.append(descName.asStr())
+    strtab.push(0)
+    strtab.append("__NULL_IMPORT_DESCRIPTOR")
+    strtab.push(0)
+    strtab.append(thunkName.asStr())
+    strtab.push(0)
+    put32(&out, (strtab.length() + 4) as u32)
+    out.append(strtab.asStr())
+    return out
+}
+
+/// The null import descriptor object: the 20 zero bytes that end the import directory.
+fn nullDescriptor(machine: u32) -> String {
+    local out = String()
+    coffHeader(&out, machine, 1, 20 + 40 + 20, 1)
+    coffSection(&out, ".idata$3", 20, 20 + 40, 0, 0, 0xc0300040)
+    fill(&out, 20, 0)
+    coffSym(&out, "", 4, 1, 2)
+    put32(&out, 4 + 25)
+    out.append("__NULL_IMPORT_DESCRIPTOR")
+    out.push(0)
+    return out
+}
+
+/// The null thunk object: the null slots that end the DLL's lookup and address tables.
+fn nullThunk(machine: u32, base: str) -> String {
+    local w: u32 = machine == PE_I386 ? 4 : 8
+    local chars: u32 = machine == PE_I386 ? 0xc0300040 : 0xc0400040
+    local out = String()
+    coffHeader(&out, machine, 2, 20 + 80 + 2 * w, 1)
+    coffSection(&out, ".idata$5", w, 20 + 80, 0, 0, chars)
+    coffSection(&out, ".idata$4", w, 20 + 80 + w, 0, 0, chars)
+    fill(&out, (2 * w) as usize, 0)
+    coffSym(&out, "", 4, 1, 2)
+    local name = format("\x7f{}_NULL_THUNK_DATA", base)
+    put32(&out, (4 + name.length() + 1) as u32)
+    out.append(name.asStr())
+    out.push(0)
+    return out
 }

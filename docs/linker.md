@@ -17,8 +17,8 @@ src/driver/link.xl one output at a time. This document describes what it does to
 - src/link/elf.xl: the ELF linker of static programs and shared libraries (`ElfLinker`:
   `addFile` per input, then `link`).
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
-- src/link/pe.xl: the PE/COFF linker (`PeLinker`: `addImport` per imported function, `addFile`
-  per object, then `link`).
+- src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
+  function, `addFile` per object or import library, then `link`; `importLibrary` after a DLL).
 
 ## Static archives
 
@@ -34,6 +34,8 @@ flavor follows the target OS:
 - COFF (Windows): the first linker member as GNU's index, the second linker member
   (little-endian member offsets, symbol count, 1-based member index per symbol, names sorted),
   then `//` with NUL-terminated names.
+
+A long name is stored once in `//`; members with the same name share its offset.
 
 Every header has date 0, uid 0, gid 0 and mode 644, so the same objects give the same bytes.
 
@@ -144,32 +146,44 @@ and for a program or dylib with `@library` imports of a library that is not part
   dylib (the `-init` of `ld64`), and the signature's exec segment is not the main binary's.
 - The same inputs give the same bytes.
 
-## PE executables
+## PE executables and DLLs
 
-`--emit=exe` for Windows links with `PeLinker` (driver/link.xl `linkPeOwn`) for x86-64 (PE32+),
-i686 (PE32) and arm64 (PE32+). It writes the import tables itself, so no import library and no
-`llvm-dlltool` is needed. `lld-link` is still run for a DLL, for `--crt`, for `--link-arg`
-options, and when an input is an archive or an import library.
+`--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link.xl `linkPeOwn`)
+for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables itself, so no
+import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
+`lld-link` is still run for `--crt`, for `--link-arg` options, and when an input is an archive
+of objects.
 
-- Input: COFF objects (ours and prebuilt ones). Sections with IMAGE_SCN_LNK_REMOVE or
-  IMAGE_SCN_LNK_INFO (`.drectve`) and the `.debug*` and `.llvm*` sections are dropped;
-  thread-local sections are refused; a section with IMAGE_SCN_LNK_NRELOC_OVFL has its relocation
-  count in the first relocation entry.
+- Input: COFF objects (ours and prebuilt ones) and import libraries. Sections with
+  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO and the `.debug*` and `.llvm*` sections are
+  dropped; thread-local sections are refused; a section with IMAGE_SCN_LNK_NRELOC_OVFL has its
+  relocation count in the first relocation entry. Of `.drectve` only `/EXPORT:sym` and
+  `/EXPORT:sym,DATA` are read (what codegen/coff writes); other export forms are refused, other
+  options ignored. An import library (an `ar` archive whose members are all short import members
+  or `.idata$` objects) declares one import per short import member, by the name its name type
+  gives (NAME, NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$`
+  objects are not read, the linker writes the tables.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
   takes the largest size and goes to the zero-filled end of `.data`.
-- Imports: kernel32 `ExitProcess` (the object's `mainCRTStartup` ends with it) and every
-  `@library` function, from `<library>.dll` with the library name in lowercase. Every other
-  undefined name is an error. A call of an import goes to a thunk at the end of `.text` that
+- Imports: kernel32 `ExitProcess` (the object's `mainCRTStartup` ends with it), every
+  `@library` function, from `<library>.dll` with the library name in lowercase, and the imports
+  of the import libraries among the inputs. Every other undefined name is an error. A call of an import goes to a thunk at the end of `.text` that
   jumps through its address slot (x86-64 `jmp [rip+slot]`, i686 `jmp [slot]` with a base
   relocation, arm64 `adrp`/`ldr`/`br x16`); `__imp_X` is the slot itself. `__imp_X` of a name
   the image defines is a slot in `.rdata` holding its address (a GOT access of the object).
+- Exports: the `/EXPORT` symbols of all objects, each defined (a weak external through its
+  alias), sorted by export name (an i386 `_name` exports as `name`), ordinals 1.. in that order.
+  The export directory, the image's file name, the address, name pointer and ordinal tables and
+  the names follow the import area in `.rdata`, packed as lld-link lays them out. A program has
+  one too when its objects name exports (lld-link does the same).
 - Layout: the headers (DOS header with e_lfanew 0x40, the PE header, the optional header with
   16 data directories), then `.text`, `.rdata` (with `.xdata`, the import directory, the lookup
-  and address tables, the hint/name entries and DLL names), `.data` (zero-filled data last),
-  `.pdata` and `.reloc`, each on a 4 KiB page, the file aligned to 512 bytes. The image base is
-  0x140000000 (0x400000 for i686). Input sections merge by the name before `$` and sort by the
+  and address tables, the hint/name entries and DLL names, the export area), `.data`
+  (zero-filled data last), `.pdata` and `.reloc`, each on a 4 KiB page, the file aligned to 512
+  bytes. The image base is lld-link's default: 0x140000000 for a program (0x400000 for i686),
+  0x180000000 for a DLL (0x10000000 for i686). Input sections merge by the name before `$` and sort by the
   full name, so `.rdata$xlhka` .. `$xlhkz` (the hook table) come in order across objects. x86
   code is padded with `int3`.
 - Relocations: x86-64 ADDR64, ADDR32, ADDR32NB, REL32 (and REL32_1..5), SECTION, SECREL; i386
@@ -178,10 +192,18 @@ options, and when an input is an archive or an import library.
   absolute address gets a base relocation (DIR64, or HIGHLOW for i386), one block per page.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
   (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
-  probes), OS version 6.0 (6.2 for arm64). The time stamp is a hash of the image, as
-  `lld-link /Brepro` writes it.
-- Not done: exports and DLLs, thread-local storage, resources, debug data, `/safeseh`
-  tables, archives.
+  probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
+  TERMINAL_SERVER_AWARE (what lld-link writes without `/subsystem`); its entry is
+  `_DllMainCRTStartup`. The time stamp is a hash of the image, as `lld-link /Brepro` writes it.
+- Import library of a DLL (`importLibrary`, written by the driver as `out.lib`): a COFF archive
+  whose members all carry the DLL's file name: the import descriptor object (`.idata$2` with
+  three ADDR32NB/DIR32NB relocations, `.idata$6` with the name, `__IMPORT_DESCRIPTOR_<dll>`), the
+  null import descriptor (`.idata$3`), the null thunk (`.idata$5` and `.idata$4`,
+  `\x7f<dll>_NULL_THUNK_DATA`), then one short import member per export (code or data, name type
+  NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
+  bytes lld-link writes.
+- Not done: archives of objects, exports by ordinal, under another name or PRIVATE,
+  thread-local storage, resources, debug data, `/safeseh` tables.
 - The same inputs give the same bytes.
 
 ## Tests
@@ -197,7 +219,9 @@ options, and when an input is an archive or an import library.
 - test/unit/link_pe.test.xl: an x86-64 executable linked from an object of the compiler's own
   writer: the headers, a call through a thunk and the import address table, the import
   directory, a DIR64 base relocation; an arm64 object with more than 65535 relocations in one
-  section (the NRELOC_OVFL form of the writer, each one applied); an undefined name.
+  section (the NRELOC_OVFL form of the writer, each one applied); an undefined name; a DLL with
+  a code and a DATA export (the export directory), and its import library read back to link a
+  program against it.
 - test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
   RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME) and an undefined call.
 - The Linux rows of test/e2e/run.sh link their programs with the own linker and run them, and
@@ -213,7 +237,10 @@ options, and when an input is an archive or an import library.
 - Checked by hand against `lld-link`: win_api.xl for x86-64, i686 and arm64, and the xlc image
   for x86-64 and arm64. The disassembly is the same once import thunks and slots are named,
   except the thunk area (lld-link's order and padding); the input bytes of `.rdata` and `.data`,
-  the base relocations and the imports are the same. lld-link adds a debug directory on arm64.
+  the base relocations and the imports are the same. lld-link adds a debug directory. The DLL
+  win_data_lib.xl on the three machines: the same exports, `.text`, `.data`, base relocations
+  and unwind data; the import library has lld-link's member bytes; a program links against
+  either linker's import library with either linker.
 - Checked by hand: a C program linked by `cc` against an xlc static library on macOS; `ld.lld`
   pulls a member out of the GNU archive for x86-64, i686, arm64 and armv7; `lld-link` does the
   same with the `.lib` for x64 and arm64; `llvm-nm --print-armap` reads every flavor.
