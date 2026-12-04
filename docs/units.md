@@ -23,6 +23,9 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   stdlib; a module found through any of them has one key, the longest name, and the importer
   keys it the same way).
 - `src:PATH`: the source text of each module, PATH relative to DIR.
+- `ast:PATH`: the parsed AST of that module, its arenas copied verbatim (src/lang/ast/store.xl).
+  The importer reads it instead of lexing and parsing the text, and gives its spans the file id
+  of the virtual file. The text stays for the diagnostics that quote it.
 - `obj:KEY`: the native object of each module with code: its own functions and globals, as the
   incremental build generates them.
 - `obj:<instances>`: the generic instances and drop glue the unit's modules use, and
@@ -34,7 +37,8 @@ message that says which one.
 
 ## What the program skips
 
-The program still parses and checks the unit's modules and lowers their declarations. It lowers
+The program parses nothing of the unit (it reads the stored AST), still checks the unit's
+modules and lowers their declarations. It lowers
 no body of their functions (a generic instance still gets one, from the template), builds no MIR
 for them, runs no flow analysis on them and generates no code for them; their objects come from
 the unit. The rest of the program goes into one object (the root's); an instance or drop glue
@@ -46,13 +50,14 @@ When two units' instance objects define one symbol, the later unit's instance ob
 used: the program lowers that unit's bodies and makes its instances itself, so no symbol is
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
-Measured on macOS arm64 with std v1.6.4: `hello.xl` with `--import std` builds in 0.6 s instead
-of 2.0 s; xlc itself in 12.6 s instead of 13.7 s. An xlc built with the std unit compiles xlc to
+Measured on macOS arm64 with std v1.6.4: `hello.xl` with `--import std` builds in 0.18 s
+instead of 1.8 s; the std unit is 20 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
 the same executable as one built without it.
 
 ## Not yet
 
-- The interface and template sections of the plan: the importer still needs the source text,
-  parses and checks it, and lowers the declarations.
+- The interface sections of the plan: the importer still checks the unit's modules and lowers
+  their declarations.
+- A smaller AST section (the arenas are stored raw).
 - MIR sections for `@inline` and compile-time functions (track C).
 - Per-item fingerprints and `--previous`.

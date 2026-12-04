@@ -75,8 +75,9 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
    - Status 2026-12-04: phase 1 is in xlc (docs/units.md): `--emit=unit`, `--unit`, the
      container with the sources and one object per module; the importer skips MIR, analysis
      and code generation of the unit's modules. Phase 2: an instance object with its symbol
-     list; the importer lowers no body of the unit's functions. Open: the interface and
-     template sections (no source parse), MIR sections, fingerprints, `--previous`.
+     list; the importer lowers no body of the unit's functions. Phase 3: the parsed AST of
+     each module (`ast:PATH`); the importer parses nothing of a unit. Open: the interface
+     sections (no sema of a unit), MIR sections, fingerprints, `--previous`.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
@@ -99,6 +100,12 @@ C. Compile-time functions and attributes (libraries extend the language without 
      declaration hash).
    - Needs: the MIR interpreter (also gives `const` evaluation of calls), a stable `Decl`
      description in the stdlib (`std/meta`), and track U for sharing across packages.
+   - Status 2026-12-04: phase 1 is in xlc (src/interp): a call in a `const`, a global
+     initializer or an array length runs in a MIR interpreter (a sandbox: E0782 refuses what
+     it forbids, E0783 reports a panic, a fault or a limit). Functions are lowered on demand
+     from the AST into a compile-time HIR builder. Open: calls with arguments, aggregate
+     results, the `Decl` value, inherent `impl` methods and methods of generic class
+     instances, MIR read from a unit, the result cache.
 
 Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
 build time gain), then L (needed for the native-code sections and instance dedupe across units),
