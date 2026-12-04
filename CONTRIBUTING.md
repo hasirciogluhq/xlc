@@ -20,11 +20,14 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    test/e2e/run.sh build/xlc               # programs built, linked and run on the host
    test/native/run.sh                      # the encoders against the system assembler
    test/selfhost/run.sh build/xlc          # xlc builds itself to the same bytes, then unit and e2e
-   test/selfhost/run.sh --xl ../xlang build/xlc   # also through the xl tool, and its tests
+   test/selfhost/run.sh --stage1 --xl ../xlang build/xlc   # what CI runs on each host
    ```
    With `--xl <xlang checkout>` (or `XL_SOURCE`) the self-built xlc builds the `xl` tool, that
-   `xl` builds xlc to the same bytes again and must pass the xl tool's own tests. `-o <file>`
-   keeps stage 3; the release ships it.
+   `xl` builds xlc to the same bytes again and must pass the xl tool's own tests. `--stage1`
+   says the compiler under test was built from this tree: it passes the unit and e2e tests too,
+   and `test/selfhost/diff.sh` runs it and stage 3 on every test input, which must give the same
+   exit, messages and bytes. `-o <file>` keeps stage 3; the release ships it. CI also compares
+   the objects every host's stage 3 makes of the tree for every target (`--digests`).
    `test/e2e/run.sh` also cross-builds Linux programs and runs them in Docker when `docker` and
    `ld.lld` are present, and links Windows executables when `lld-link` is present.
    On a Mac, `test/selfhost/cross.sh build/xlc` runs the self-host chain for the other targets:

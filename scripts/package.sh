@@ -5,7 +5,7 @@
 #   version  release version without the leading "v" (1.0.0 or 1.0.0-rc.1)
 #   os       darwin | linux | windows
 #   arch     amd64 | arm64
-#   binary   path to the compiler to ship (xlc, or xlc.exe on windows); release.yml passes stage 3
+#   binary   path to the compiler to ship (xlc, or xlc.exe on windows); _chain.yml passes stage 3
 #            of test/selfhost/run.sh
 #
 # Output:

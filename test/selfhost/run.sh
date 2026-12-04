@@ -1,8 +1,17 @@
 #!/bin/bash
 # Self-host check: the compiler under test builds xlc from this tree (stage 2), stage 2 builds it
 # again (stage 3), and stage 3 once more (stage 4). Stage 2 already runs code this tree generated,
-# so stages 2, 3 and 4 must be the same bytes, and stage 3 must pass the unit and e2e tests and
-# check the tree for i686, a 32-bit target.
+# so stages 2, 3 and 4 must be the same bytes (the fixpoint), and stage 3 must pass the unit and e2e
+# tests and check the tree for i686, a 32-bit target.
+#
+# The fixpoint proves the compiler consistent, not correct: a miscompile that reproduces itself in
+# the compiler it builds leaves stages 2, 3 and 4 equal. --stage1 adds the checks against it. The
+# compiler under test must then be stage 1, built from this tree by another compiler (the released
+# xlc). Stage 1 passes the unit and e2e tests too, while the chain is built, and
+# test/selfhost/diff.sh runs stage 1 and stage 3 on every test input: two compilers of the same
+# source made by different code generators must exit, print and write the same bytes. --digests
+# writes the digests of stage 3's objects of the tree for every target (diff.sh); CI compares them
+# across runners.
 #
 # With the source of the `xl` tool (a checkout of github.com/hasirciogluhq/xlang) the chain is
 # closed through it: stage 3 builds `xl` (`xl build` of its src/main.xl), that `xl` builds xlc from
@@ -10,10 +19,15 @@
 # `xl` must pass the xl tool's own tests (test/run.sh of the checkout: no network, no secrets).
 # Without the source these steps print a "skip" line.
 #
-#   test/selfhost/run.sh [-o <file>] [--xl <dir>] [path/to/xlc]
-#     path/to/xlc  the compiler under test (default: $XLC, else `xlc` on PATH)
-#     -o <file>    copy stage 3 to <file> when every check passed (release.yml ships it)
-#     --xl <dir>   the xlang checkout (default: $XL_SOURCE; none: the xl steps are skipped)
+# The checks after the fixpoint run at the same time; the output of each is printed when it ends.
+#
+#   test/selfhost/run.sh [-o <file>] [--xl <dir>] [--stage1] [--digests <file>] [-j N] [path/to/xlc]
+#     path/to/xlc      the compiler under test (default: $XLC, else `xlc` on PATH)
+#     -o <file>        copy stage 3 to <file> when every check passed (CI ships it)
+#     --xl <dir>       the xlang checkout (default: $XL_SOURCE; none: the xl steps are skipped)
+#     --stage1         the compiler under test is stage 1 of this tree: test it and diff it
+#     --digests <file> with --stage1: the digests of stage 3's objects of the tree (diff.sh)
+#     -j N             the parallelism of the unit tests and diff.sh (default: one per CPU)
 #
 # The stdlib and module flags are the ones `xl build` passes for this project (`xl env --json`).
 # CI runs it on every runner that has the `xl` tool. The byte comparison needs a linker that does
@@ -24,21 +38,31 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+usage() { echo "usage: $0 [-o <file>] [--xl <dir>] [--stage1] [--digests <file>] [-j N] [path/to/xlc]" >&2; exit 2; }
 keep=
 xlsrc=${XL_SOURCE:-}
 xlc=
+stage1=no
+digests=
+jobs=${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o) [ $# -ge 2 ] || { echo "usage: $0 [-o <file>] [--xl <dir>] [path/to/xlc]" >&2; exit 2; }
-        keep=$2; shift 2 ;;
-    --xl) [ $# -ge 2 ] || { echo "usage: $0 [-o <file>] [--xl <dir>] [path/to/xlc]" >&2; exit 2; }
-        xlsrc=$2; shift 2 ;;
-    -*) echo "usage: $0 [-o <file>] [--xl <dir>] [path/to/xlc]" >&2; exit 2 ;;
+    -o) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
+    --xl) [ $# -ge 2 ] || usage; xlsrc=$2; shift 2 ;;
+    --stage1) stage1=yes; shift ;;
+    --digests) [ $# -ge 2 ] || usage; digests=$2; shift 2 ;;
+    -j) [ $# -ge 2 ] || usage; jobs=$2; shift 2 ;;
+    -*) usage ;;
     *) xlc=$1; shift ;;
   esac
 done
+[ -z "$digests" ] || [ "$stage1" = yes ] || { echo "error: --digests needs --stage1" >&2; exit 2; }
 xlc=${xlc:-${XLC:-xlc}}
 case "$xlc" in */*) xlc="$(cd "$(dirname "$xlc")" && pwd)/$(basename "$xlc")" ;; esac
+if [ -n "$digests" ]; then
+  mkdir -p "$(dirname "$digests")"
+  digests="$(cd "$(dirname "$digests")" && pwd)/$(basename "$digests")"
+fi
 if [ -n "$xlsrc" ]; then
   [ -f "$xlsrc/src/main.xl" ] || { echo "FAIL [selfhost/xl] no src/main.xl in '$xlsrc'"; exit 1; }
   xlsrc=$(cd "$xlsrc" && pwd)
@@ -50,6 +74,32 @@ case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac
 # A path as a native program reads it from the environment: `C:/x/y` in Git Bash, unchanged elsewhere.
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 fail=0
+
+# Checks in the background: `start NAME CMD...` runs CMD with its output in a log; `finish` waits
+# for every started check in the order they were started, prints each log and records a failure.
+names=()
+pids=()
+start() {
+  local name=$1
+  shift
+  ("$@") >"$work/log-${#names[@]}" 2>&1 &
+  pids+=($!)
+  names+=("$name")
+}
+finish() {
+  local i
+  for i in "${!pids[@]}"; do
+    if wait "${pids[$i]}"; then
+      cat "$work/log-$i"
+    else
+      cat "$work/log-$i"
+      echo "FAIL [selfhost] ${names[$i]}"
+      fail=1
+    fi
+  done
+  names=()
+  pids=()
+}
 
 # A JSON string with `\\` unescaped (`xl env` escapes nothing else in a path).
 unescape() { printf '%s' "${1//\\\\/\\}"; }
@@ -72,6 +122,12 @@ done
 std=${json#*\"std\":\"}
 std=$(unescape "${std%%\"*}")
 
+# Stage 1 is tested while the chain is built.
+if [ "$stage1" = yes ]; then
+  start "stage 1 unit tests" "$root/test/unit/run.sh" "$xlc" -j "$jobs"
+  start "stage 1 e2e tests" "$root/test/e2e/run.sh" "$xlc"
+fi
+
 prev=$xlc
 for s in 2 3 4; do
   mkdir -p "$work/stage$s"
@@ -79,6 +135,7 @@ for s in 2 3 4; do
   if ! (cd "$root" && "$prev" src/main.xl "${args[@]}" -o "$out") >"$work/stage$s.log" 2>&1; then
     echo "FAIL [selfhost/stage$s] build"
     sed -n 1,40p "$work/stage$s.log"
+    finish
     exit 1
   fi
   echo "ok   [selfhost/stage$s]"
@@ -90,59 +147,74 @@ if cmp -s "$work/stage2/xlc$exe" "$stage3" && cmp -s "$stage3" "$work/stage4/xlc
   echo "ok   [selfhost/fixpoint]"
 else
   echo "FAIL [selfhost/fixpoint] stages 2, 3 and 4 differ"
+  finish
   exit 1
 fi
 
 # The tree must also compile for a 32-bit target, where `usize` is not `u64`: stage 3 checks it
 # for i686 Windows (no code generation, no linker).
-if (cd "$root" && "$stage3" src/main.xl "${args[@]}" --target i686-pc-windows-msvc --check) \
-     >"$work/i686.log" 2>&1; then
-  echo "ok   [selfhost/i686] the tree compiles for i686"
-else
-  echo "FAIL [selfhost/i686] the tree does not compile for i686"
-  sed -n 1,40p "$work/i686.log"
-  fail=1
-fi
+i686() {
+  if (cd "$root" && "$stage3" src/main.xl "${args[@]}" --target i686-pc-windows-msvc --check) \
+       >"$work/i686.log" 2>&1; then
+    echo "ok   [selfhost/i686] the tree compiles for i686"
+  else
+    echo "FAIL [selfhost/i686] the tree does not compile for i686"
+    sed -n 1,40p "$work/i686.log"
+    return 1
+  fi
+}
 
-"$root/test/unit/run.sh" "$stage3" || fail=1
-"$root/test/e2e/run.sh" "$stage3" || fail=1
-
-if [ -z "$xlsrc" ]; then
-  echo "skip [selfhost/xl] no xl source (--xl <dir> or XL_SOURCE)"
-else
+# The chain closed through the xl tool.
+xlchain() {
   # `xl` takes the nearest xlang.toml upward as the project, so a checkout inside this tree (CI puts
   # it in build/xlang) would be built as part of xlc. A copy in the work directory is not.
-  mkdir -p "$work/xl" "$work/xlang"
-  cp -R "$xlsrc/src" "$xlsrc/test" "$work/xlang/" || { echo "FAIL [selfhost/xl] cannot copy $xlsrc"; exit 1; }
-  for f in xlang.toml xlang.lock; do [ ! -f "$xlsrc/$f" ] || cp "$xlsrc/$f" "$work/xlang/"; done
-  xlsrc=$work/xlang
-  xl=$work/xl/xl$exe
-  if ! (cd "$xlsrc/src" && XLC=$(native "$stage3") xl build main.xl -o "$(native "$xl")") >"$work/xl.log" 2>&1; then
+  local src=$work/xlang xl=$work/xl/xl$exe
+  mkdir -p "$work/xl" "$src"
+  cp -R "$xlsrc/src" "$xlsrc/test" "$src/" || { echo "FAIL [selfhost/xl] cannot copy $xlsrc"; return 1; }
+  for f in xlang.toml xlang.lock; do [ ! -f "$xlsrc/$f" ] || cp "$xlsrc/$f" "$src/"; done
+  if ! (cd "$src/src" && XLC=$(native "$stage3") xl build main.xl -o "$(native "$xl")") >"$work/xl.log" 2>&1; then
     echo "FAIL [selfhost/xl] stage 3 does not build xl"
     sed -n 1,40p "$work/xl.log"
-    exit 1
+    return 1
   fi
   echo "ok   [selfhost/xl] stage 3 builds xl"
   if ! (cd "$root" && XLC=$(native "$stage3") "$xl" build src/main.xl -o "$(native "$work/xl/xlc$exe")") \
        >"$work/xl-xlc.log" 2>&1; then
     echo "FAIL [selfhost/xl-build] the new xl does not build xlc"
     sed -n 1,40p "$work/xl-xlc.log"
-    exit 1
+    return 1
   fi
   if cmp -s "$work/xl/xlc$exe" "$stage3"; then
     echo "ok   [selfhost/xl-build] the new xl builds stage 3"
   else
     echo "FAIL [selfhost/xl-build] the xlc the new xl builds differs from stage 3"
-    exit 1
+    return 1
   fi
-  if bash "$xlsrc/test/run.sh" "$xl" "$stage3" "$std" >"$work/xl-test.log" 2>&1; then
+  if bash "$src/test/run.sh" "$xl" "$stage3" "$std" >"$work/xl-test.log" 2>&1; then
     echo "ok   [selfhost/xl-test] $(tail -n 1 "$work/xl-test.log")"
   else
     grep -v '^ok ' "$work/xl-test.log"
     echo "FAIL [selfhost/xl-test] the new xl fails its tests"
-    fail=1
+    return 1
+  fi
+}
+
+start "i686" i686
+start "stage 3 unit tests" "$root/test/unit/run.sh" "$stage3" -j "$jobs"
+start "stage 3 e2e tests" "$root/test/e2e/run.sh" "$stage3"
+if [ "$stage1" = yes ]; then
+  if [ -n "$digests" ]; then
+    start "stage 1 and stage 3 differ" "$here/diff.sh" -j "$jobs" --digests "$digests" "$xlc" "$stage3"
+  else
+    start "stage 1 and stage 3 differ" "$here/diff.sh" -j "$jobs" "$xlc" "$stage3"
   fi
 fi
+if [ -n "$xlsrc" ]; then
+  start "xl chain" xlchain
+else
+  echo "skip [selfhost/xl] no xl source (--xl <dir> or XL_SOURCE)"
+fi
+finish
 
 [ "$fail" = 0 ] || exit 1
 if [ -n "$keep" ]; then
@@ -150,3 +222,4 @@ if [ -n "$keep" ]; then
   cp "$stage3" "$keep" || { echo "FAIL [selfhost] cannot copy stage 3 to $keep"; exit 1; }
   echo "ok   [selfhost] stage 3 copied to $keep"
 fi
+echo "ok   [selfhost] every check passed"

@@ -395,10 +395,11 @@ Any time, in commits of their own.
   - Warnings (the program is accepted, exit 0): W0402 register_shadow, W0770
     next_by_value, W0771 iter_and_next, W0201 layout/unknown, W0202 layout/record_fields,
     W0203 layout/record_scheme.
-- The release ships stage 3, the compiler built by itself (release.yml,
-  `test/selfhost/run.sh -o`). With `--xl <xlang checkout>` the self-host check builds the `xl`
-  tool with stage 3, builds stage 3 again through it, and runs the xl tool's test/run.sh; CI
-  and release check out xlang `development` into build/xlang for it.
+- The release ships stage 3, the compiler built by itself (the release job of ci.yml publishes
+  the archives the chains of the same run packaged, `test/selfhost/run.sh -o`). With
+  `--xl <xlang checkout>` the self-host check builds the `xl` tool with stage 3, builds stage 3
+  again through it, and runs the xl tool's test/run.sh; CI checks out xlang `development` into
+  build/xlang for it.
 - test/selfhost/cross.sh runs the self-host chain on a Mac for macOS x86-64 (Rosetta), Linux
   x86-64 and arm64 (Docker) and Windows x86-64 (CrossOver, with Windows lld-link.exe and
   llvm-dlltool.exe in XLC_WIN_LLVM). By hand, not in CI.
@@ -521,9 +522,11 @@ Any time, in commits of their own.
   dropped at the end of its block and one moved is dropped by its new owner; a hidden local
   receiver is not copied into a second temporary: try_drops.xl.
 - test/selfhost/run.sh: stages 2 to 4 built from the tree, compared, and stage 3 run through
-  test/unit/run.sh and test/e2e/run.sh. CI runs it after the unit tests of stage 1, and e2e
-  runs only there, on stage 3 (ci.yml). The Windows link passes `/Brepro`
-  to lld-link (src/driver/link.xl), so the time of the link is not in the image.
+  test/unit/run.sh and test/e2e/run.sh. CI runs it with --stage1: stage 1 passes the unit and
+  e2e tests too, test/selfhost/diff.sh runs stage 1 and stage 3 on every test input, and the
+  consensus job of ci.yml compares the digests of every host's objects of the tree (_chain.yml).
+  The Windows link passes `/Brepro` to lld-link (src/driver/link.xl), so the time of the link
+  is not in the image.
 - The first CI run of the self-host check failed on every x86-64 runner: stage 2 panicked with
   "String: out of memory" on any program with an import. A value held in memory that came on
   the stack (the seventh argument and later) is one address word, but the x86-64 prologue
