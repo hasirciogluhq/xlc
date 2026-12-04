@@ -32,8 +32,10 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    (its header says what each needs). CI does not run it.
 3. Every fixed bug gets a test that fails without the fix. A result that is the same on every
    OS and CPU is a unit test in `test/unit/`: a `*.test.xl` program on std/testing, or a
-   program in `test/unit/diag/` with a row in `test/unit/run.sh` (a refused program and its
-   error code, or an accepted one and its warning code). What depends on the OS, the CPU or a
+   program in `test/unit/diag/` the compiler must refuse or warn about. Such a program names
+   each diagnostic it expects in a comment on the line that gets it (`// expect: error[E0716]`,
+   `// expect: warning[W0770]`); `test/unit/run.sh` runs every file there, so a new test is one
+   new file. What depends on the OS, the CPU or a
    real toolchain is a small program in `test/e2e/` with a row in `run.sh` (its exit code names
    the failed check). Both scripts use the compiler you pass, not the installed one.
 4. Language behavior is also exercised by the tests of

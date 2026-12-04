@@ -2,9 +2,14 @@
 # Unit tests of the compiler: results that are the same on every OS and CPU.
 #   test/unit/run.sh [path/to/xlc] [xl test flags...]   (default: build/xlc)
 #
-# 1. diag/: programs the compiler must reject. `xlc --check` (no code generation, no linker) exits
-#    1, names the error code of the row, and does not crash. The `warnings` rows are programs the
-#    compiler must accept: `xlc --check` exits 0 and names the warning code of the row.
+# 1. diag/: programs the compiler must refuse or warn about. Each program says what it expects
+#    in comments, so a new test is one new file:
+#      N = 6    // expect: error[E0716]         a diagnostic of this code on this line
+#      // expect-file: warning[W0301]           one of this code on any line, or on none
+#    Several codes may follow one `expect:`. `xlc --check` (no code generation, no linker) must
+#    report every expected diagnostic and no other error or warning, and exit 1 when an error is
+#    expected, else 0. Every `.xl` file under diag/ is run, except `*_helper.xl` (a module other
+#    programs import). A diagnostic reported in another file is matched by `expect-file` only.
 # 2. *.test.xl: xlang programs on std/testing. `xl test` builds each with the given xlc and the
 #    stdlib of xlang.toml and runs it.
 set -u
@@ -16,114 +21,75 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
 
-# file in diag/ | the error code
-diagnostics=(
-  "memory_order|E0401"
-  "syntax_error|E0002"
-  "static_drop|E0766"
-  "bad_override|E0712"
-  "byte_array_long|E0717"
-  "two_entries|E0753"
-  "entry_params|E0752"
-  "entry_generic|E0752"
-  "init_params|E0729"
-  "fini_result|E0729"
-  "init_method|E0729"
-  "slice_readonly|E0716"
-  "const_assign|E0716"
-  "const_index_compound|E0716"
-  "str_write|E0716"
-  "iface_stack|E0760"
-  "impl_param|E0732"
-  "impl_no_fit|E0709"
-  "impl_ambiguous|E0403"
-  "float_too_large|E0001"
-  "float_too_small|E0001"
-  "lent_return|E0720"
-  "lent_argument|E0720"
-  "lent_nested|E0720"
-  "select_field|E0720"
-  "select_receiver|E0720"
-  "tuple_field|E0720"
-  "tuple_apart_place|E0720"
-  "try_place|E0720"
-  "init_literal|E0723"
-  "init_new_literal|E0723"
-  "init_literal_generic|E0723"
-  "index_const|E0701"
-  "index_const_expr|E0701"
-  "index_const_ptr|E0701"
-  "index_const_negative|E0701"
-  "slice_const_end|E0701"
-  "defer_try|E0761"
-  "defer_try_arg|E0761"
-  "struct_drop_field|E0721"
-  "struct_drop_tuple|E0721"
-  "struct_drop_generic|E0721"
-  "global_drop|E0721"
-  "array_drop_local|E0721"
-  "array_drop_param|E0721"
-  "array_drop_field|E0721"
-  "array_drop_global|E0721"
-  "array_drop_payload|E0721"
-  "array_drop_generic|E0721"
-  "array_drop_tuple_local|E0721"
-  "array_drop_closure_param|E0721"
-  "iface_no_impl|E0504"
-  "iface_no_impl_inst|E0504"
-  "iface_no_impl_generic|E0504"
-  "iface_no_impl_cross|E0504"
-  "impl_twice|E0731"
-  "impl_twice_generic|E0731"
-  "impl_twice_cross|E0731"
-  "init_ret|E0722"
-  "init_ret_generic|E0722"
-  "drop_params|E0722"
-  "drop_ret|E0722"
-  "drop_virtual|E0722"
-  "base_init|E0722"
-  "base_init_cross|E0722"
-  "enum_field|E0758"
-  "enum_field_generic|E0758"
-  "enum_field_cross|E0758"
-  "enum_global|E0758"
-  "hook_call|E0727"
-  "entry_call|E0727"
-  "hook_value|E0727"
-  "variant_no_target|E0756"
-  "variant_bare_no_target|E0756"
-  "compare_by_value|E0779"
-  "compare_impl_self|E0779"
-  "compare_class|E0779"
-  "compare_generic|E0779"
-  "self_value_pointer|E0781"
-  "self_value_deref|E0781"
-  "enum_drop_array|E0759"
-  "c_struct_value|E0778"
-)
-for row in "${diagnostics[@]}"; do
-  IFS='|' read -r name code <<<"$row"
-  "$xlc" "$here/diag/$name.xl" --check >"$work/diag.err" 2>&1; got=$?
-  if [ "$got" != 1 ]; then echo "FAIL [unit/diag/$name] exit $got, want 1"; cat "$work/diag.err"; fail=1
-  elif ! grep -qF "error[$code]" "$work/diag.err"; then echo "FAIL [unit/diag/$name] no $code"; cat "$work/diag.err"; fail=1
-  else echo "ok   [unit/diag/$name]"; fi
-done
+# The expectations of a program: "L error[E0716] 6" for a line, "F warning[W0301]" for the file.
+expected() {
+  awk '{
+    kind = ""
+    at = index($0, "// expect-file:")
+    if (at > 0) { kind = "F"; rest = substr($0, at + 15) }
+    else { at = index($0, "// expect:"); if (at > 0) { kind = "L"; rest = substr($0, at + 10) } }
+    if (kind == "") next
+    while (match(rest, /(error|warning)\[[EW][0-9]+\]/)) {
+      code = substr(rest, RSTART, RLENGTH)
+      if (kind == "L") print "L " code " " NR; else print "F " code
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }' "$1"
+}
 
-# file in diag/ | the warning code (the program is accepted: exit 0)
-warnings=(
-  "next_by_value|W0770"
-  "iter_and_next|W0771"
-  "register_shadow|W0402"
-  "layout/unknown|W0201"
-  "layout/record_fields|W0202"
-  "layout/record_scheme|W0203"
-)
-for row in "${warnings[@]}"; do
-  IFS='|' read -r name code <<<"$row"
-  "$xlc" "$here/diag/$name.xl" --check >"$work/diag.err" 2>&1; got=$?
-  if [ "$got" != 0 ]; then echo "FAIL [unit/diag/$name] exit $got, want 0"; cat "$work/diag.err"; fail=1
-  elif ! grep -qF "warning[$code]" "$work/diag.err"; then echo "FAIL [unit/diag/$name] no $code"; cat "$work/diag.err"; fail=1
-  else echo "ok   [unit/diag/$name]"; fi
+# The diagnostics of one `xlc --check` run: "A error[E0716] 6". The line is 0 when the diagnostic
+# has none or is in another file than `base`.
+reported() {
+  awk -v base="$1" '/^(error|warning)\[[EW][0-9]+\]/ {
+    code = substr($0, 1, index($0, "]"))
+    line = 0
+    if ((getline nx) > 0 && match(nx, /:[0-9]+:[0-9]+[ \t\r]*$/)) {
+      loc = substr(nx, RSTART + 1, RLENGTH - 1)
+      split(loc, p, ":")
+      if (index(nx, base ":" p[1] ":") > 0) line = p[1]
+    }
+    print "A " code " " line
+  }' "$2"
+}
+
+# Compares the two lists. Prints what is missing or not expected; the last line is "want 0" or
+# "want 1" (the exit status), or "bad" after a mismatch.
+compare() {
+  awk '
+    $1 == "L" { wantLine[$2 " " $3] = 1; if ($2 ~ /^error/) err = 1; n++ }
+    $1 == "F" { wantFile[$2] = 1; if ($2 ~ /^error/) err = 1; n++ }
+    $1 == "A" { got[m++] = $2 " " $3 }
+    END {
+      bad = 0
+      if (n == 0) { print "  no `// expect:` comment in the program"; bad = 1 }
+      for (i = 0; i < m; i++) {
+        split(got[i], g, " ")
+        if (got[i] in wantLine) seenLine[got[i]] = 1
+        else if (g[1] in wantFile) seenFile[g[1]] = 1
+        else { print "  not expected: " g[1] " on line " g[2]; bad = 1 }
+      }
+      for (k in wantLine) if (!(k in seenLine)) { split(k, g, " "); print "  missing: " g[1] " on line " g[2]; bad = 1 }
+      for (k in wantFile) if (!(k in seenFile)) { print "  missing: " k; bad = 1 }
+      if (bad) print "bad"; else print "want " (err ? 1 : 0)
+    }' "$1" "$2"
+}
+
+for file in "$here"/diag/*.xl "$here"/diag/*/*.xl; do
+  [ -f "$file" ] || continue
+  case "$file" in *_helper.xl) continue ;; esac
+  name=${file#"$here/diag/"}; name=${name%.xl}
+  "$xlc" "$file" --check >"$work/diag.err" 2>&1; got=$?
+  expected "$file" >"$work/want"
+  reported "$(basename "$file")" "$work/diag.err" >"$work/got"
+  compare "$work/want" "$work/got" >"$work/cmp"
+  verdict=$(tail -n 1 "$work/cmp")
+  if [ "$verdict" = bad ]; then
+    echo "FAIL [unit/diag/$name]"; sed '$d' "$work/cmp"; cat "$work/diag.err"; fail=1
+  elif [ "$verdict" != "want $got" ]; then
+    echo "FAIL [unit/diag/$name] exit $got, $verdict"; cat "$work/diag.err"; fail=1
+  else
+    echo "ok   [unit/diag/$name]"
+  fi
 done
 
 cd "$here/../.." || exit 1

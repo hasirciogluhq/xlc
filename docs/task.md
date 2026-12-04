@@ -7,7 +7,7 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with the fixes of 2026-12-04 (see
 "Done"), before they were committed:
-- test/unit/run.sh: 88 diag and warning rows ok, 22 of 22 test files pass, with the xlc built
+- test/unit/run.sh: 88 diag programs ok, 22 of 22 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 252 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with the xlc built by `xl build` and with stage 3.
@@ -182,13 +182,16 @@ Any time, in commits of their own.
   - A derived class with an `init` over a base with an `init` crashed the compiler
     (function.xl baseInitOf): derived_init.test.xl.
   - xl.layout records written by `--layout-record` are read back (sema/layout.xl): the reader
-    looked for `type=` keys: the rows of diag/layout/.
+    looked for `type=` keys: the programs of diag/layout/.
   - Drops: a `?:` of locals used as a receiver, switch subject, discarded value or iterated
     value was dropped twice; tuple literals copied their droppable locals;
     `local (a, b) = make()` never dropped its elements; drop flags were not reset between
     functions: owned_copies.test.xl.
-- Checks of 2026-12-04, each with a program in test/unit/diag (a row of test/unit/run.sh)
-  that the baseline accepted:
+- test/unit/diag: each program names the diagnostics it expects in `// expect:` comments on
+  the lines that get them (`// expect-file:` for one without a line), and test/unit/run.sh
+  runs every file there. The row tables are gone; a diagnostic on another line, or one the
+  program does not name, now fails the test.
+- Checks of 2026-12-04, each with a program in test/unit/diag that the baseline accepted:
   - E0720, a move out of a lent `case` binding, a `?:` branch that is a place, `?` on a
     droppable place, a droppable field in a tuple literal, `local (a, b) = <place>` (own.xl):
     lent_return, lent_argument, lent_nested, select_field, select_receiver, try_place,
@@ -224,7 +227,7 @@ Any time, in commits of their own.
     self_value_deref.
   - E0778, an `export(c)` or `declare` function with a struct by value used as a `fn` value:
     c_struct_value.
-  - Warnings, rows of `warnings` (exit 0 and the code): W0402 register_shadow, W0770
+  - Warnings (the program is accepted, exit 0): W0402 register_shadow, W0770
     next_by_value, W0771 iter_and_next, W0201 layout/unknown, W0202 layout/record_fields,
     W0203 layout/record_scheme.
 - The release ships stage 3, the compiler built by itself (release.yml,
@@ -235,8 +238,7 @@ Any time, in commits of their own.
   x86-64 and arm64 (Docker) and Windows x86-64 (CrossOver, with Windows lld-link.exe and
   llvm-dlltool.exe in XLC_WIN_LLVM). By hand, not in CI.
 - Diagnostics the reference describes, each with a program in test/unit/diag that must be
-  refused (a row of `diagnostics` in test/unit/run.sh, run with `--check`; the rows moved there
-  from test/e2e):
+  refused (run with `--check` by test/unit/run.sh; the programs moved there from test/e2e):
   - E0753, a second `@entry` (session/program.xl checkOneEntry): two_entries.xl.
   - E0752, an `@entry` with other parameters than `()` or `(i32, **u8)`, generic or a method;
     E0729, an `@init` or `@fini` with parameters, a return type, generic, a method or no
