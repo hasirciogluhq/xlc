@@ -59,7 +59,7 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 ## Open bugs
 
 Decided on 2026-12-04 and not started: `--incremental` (one object per module, a cache key
-that names the compiler build), the spurious E0703, the `m.nosuch()` message, and bringing
+that names the compiler build), and bringing
 the reference (xlang-docs in the xlang repository) in line with the compiler: the rules of
 the "Done" entries of 2026-12-04 (E0716 on lent bindings, E0722, E0723, E0780 on iterators,
 E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines 18 and 61
@@ -67,12 +67,6 @@ E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines
 
 Wrong code, a crash, or a form the language reference describes that is refused. Found by the
 tracks of 2026-12-04 with probe programs; none has a test yet.
-- A spurious E0703 "`Derived` contains itself by value": a root-module class with an `init`
-  that derives from an imported class with no `init` whose own base has `init(self, v: i32)`.
-  It depends on the length of the imported module's key (`init_chain_helper.xl` triggers it,
-  `chain_helper.xl` does not), so a string offset of one module is probably read in another
-  module's pool (src/sema/layout_calc.xl layoutOf). diag/base_init_chain_cross.xl names its
-  helper to stay clear of it.
 - `--incremental` writes one object with the whole program: the HIR builder never sets
   `XlcHirFunction.module` or `XlcHirGlobal.module` (src/lower/builder.xl materialize), so
   hasCode() is false for every module but the root. Its cache key (the config key with
@@ -88,9 +82,8 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
 - A diagnostic in a generic function is reported once per instance (W0601, W0770).
-- Messages: an unknown member of a namespace import (`m.nosuch()`, `m.nosuch`) is E0706
-  "`m` has no lowered form here" at `m`, not "no member `nosuch`" at the member
-  (src/lower/call.xl namespaceCall, namespaceValue return -1 and the call falls through).
+- An exported `const` or `global` read through a namespace import (`m.K`, `m.G`) is E0706
+  "`m` has no lowered form here": namespaceValue (src/lower/call.xl) rewrites only functions.
 - Messages: an integer literal at or above 2^63 is sign-extended in src/sema/const_eval.xl
   (`arr[18446744073709551615]` says "index -1"); E0723 names a class of another module with
   its module key (`m_init::C`).
@@ -142,6 +135,17 @@ Any time, in commits of their own.
 
 ## Done
 
+- A spurious E0703 "`Derived` contains itself by value" that depended on the length of an
+  imported module's key: layoutOfName took its name as a view into the module's string pool,
+  the pool moved while the layout was computed, and the in-progress mark was cleared under
+  the moved bytes, so the next layout of the class saw it still in progress. The name is now
+  an owned copy; the `define` and `enum` in-progress marks intern their key once for the same
+  reason (sema/layout_calc.xl, const_eval.xl, enums.xl): diag/base_init_chain_cross.xl, whose
+  helper is now init_chain_helper.xl, the name that triggered it.
+- A member that the module of a namespace import does not export (`m.nosuch()`, `m.nosuch`)
+  is E0706 "`m` has no member `nosuch`" at the member; it was "`m` has no lowered form here"
+  at `m` (call.xl namespaceMissing). An `// expect:` code in test/unit/diag may name a column
+  (`error[E0706]@17`): diag/namespace_member.xl.
 - ELF and Mach-O ran only the `@init` and `@fini` hooks of the object whose `_xl_initAll`
   the linker kept (a macOS program with two library objects exited 245 instead of 0). Every
   object now adds a pointer to its (init, fini) pair to a hook table: ELF `xl_hooks` with the
