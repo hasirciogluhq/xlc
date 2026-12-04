@@ -305,8 +305,8 @@ codegen change.
 
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,
   docs/linker.md); no archiver is run.
-- macOS: a program is linked by xlc's own Mach-O linker (src/link/macho.xl, docs/linker.md),
-  arm64 and x86-64. With `@library` imports or `--link-arg` it is `cc -arch arm64 -o out objs
+- macOS: a program and a dylib are linked by xlc's own Mach-O linker (src/link/macho.xl,
+  docs/linker.md), arm64 and x86-64. With `@library` imports or `--link-arg` it is `cc -arch arm64 -o out objs
   -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
   `@library("System")` adds no `-lSystem`: `cc` links
   libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".

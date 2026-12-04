@@ -81,11 +81,11 @@ switch back to `ld.lld`.
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 
-## Mach-O executables
+## Mach-O executables and dylibs
 
-`--emit=exe` for macOS links the program with `MachoLinker` (driver/link.xl `linkMachoOwn`) for
-arm64 and x86-64. `cc` is still run for a shared library, for `--crt`, and for a program with
-`@library` imports or `--link-arg` options, as on Linux.
+`--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link.xl
+`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt` and for a program or dylib
+with `@library` imports or `--link-arg` options, as on Linux.
 
 - Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
   ELF linker reads them. Debug sections, `__eh_frame` and `__compact_unwind` are dropped (xlang
@@ -122,6 +122,11 @@ arm64 and x86-64. `cc` is still run for a shared library, for `--crt`, and for a
   (version 0x20400, SHA-256 hashes of each 4 KiB page up to the signature, the identifier is
   the output's file name, the exec segment is `__TEXT` of the main binary). arm64 macOS runs no
   unsigned binary; `codesign -v` accepts the result.
+- A dylib (`--emit=shared`, MH_DYLIB): based at 0, no `__PAGEZERO`, no LC_MAIN and no
+  dylinker; LC_ID_DYLIB names it by the output path as given (what `ld64` does); the export trie
+  holds every defined external that is not a private external (N_PEXT); `__DATA,__mod_init_func`
+  holds a pointer to `_xl_dylibInit` (arm64/isel/data.xl), which dyld runs when it loads the
+  dylib (the `-init` of `ld64`), and the signature's exec segment is not the main binary's.
 - The same inputs give the same bytes.
 
 ## Tests
@@ -132,7 +137,8 @@ arm64 and x86-64. `cc` is still run for a shared library, for `--crt`, and for a
   call interworking and range errors.
 - test/unit/link_macho.test.xl: an arm64 executable linked from an object of the compiler's own
   writer: the header and LC_MAIN, a call through a stub, an `adrp`/`add` pair, a rebase, a bind
-  and the import's name in the chained fixups, the signature's place; a duplicate definition.
+  and the import's name in the chained fixups, the signature's place; the export trie of several
+  names that share prefixes; a dylib (its id, its exports); a duplicate definition.
 - The Linux rows of test/e2e/run.sh link their programs with the own linker and run them; so do
   the macOS rows with the Mach-O linker.
 - Checked by hand: xlc linked by the Mach-O linker builds itself to the same bytes (stages 2, 3

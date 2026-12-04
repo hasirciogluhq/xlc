@@ -1,6 +1,8 @@
 // The Mach-O linker: links 64-bit Mach-O objects (arm64, x86-64) and `ar` archives of them into
-// a position-independent executable for macOS that dyld loads with libSystem. It is what
-// `--emit=exe` runs for macOS (driver/link.xl).
+// a position-independent executable or a dylib for macOS that dyld loads with libSystem. It is
+// what `--emit=exe` and `--emit=shared` run for macOS (driver/link.xl). A dylib differs from an
+// executable as docs/linker.md says: based at 0, LC_ID_DYLIB, every visible external exported,
+// its init function in `__mod_init_func`.
 //
 // Steps:
 // - read the objects; an archive member is read when it defines a symbol still undefined (the
@@ -19,8 +21,8 @@
 //   slot;
 // - apply the relocations; an 8-byte pointer in `__DATA` (and every `__got` slot) becomes a
 //   chained fixup: a rebase (the image may load anywhere) or a bind to an import;
-// - write `__LINKEDIT`: the chained fixups (DYLD_CHAINED_PTR_64_OFFSET), the export trie (only
-//   `__mh_execute_header`), the symbol table, and the ad-hoc code signature (a CodeDirectory of
+// - write `__LINKEDIT`: the chained fixups (DYLD_CHAINED_PTR_64_OFFSET), the export trie (an
+//   executable's `__mh_execute_header`, a dylib's externals), the symbol table, and the ad-hoc code signature (a CodeDirectory of
 //   SHA-256 page hashes) arm64 macOS requires before it runs a binary.
 // Not done: debug sections, `__eh_frame` and `__compact_unwind` (dropped: xlang code unwinds
 // with its own tables), thread-local variables (refused), dylibs other than libSystem (the
@@ -54,8 +56,13 @@ const LC_BUILD_VERSION: u32 = 0x32
 const LC_MAIN: u32 = 0x80000028
 const LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
+const LC_ID_DYLIB: u32 = 0xd
+const MH_DYLIB: u32 = 6
 // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE.
 const EXE_FLAGS: u32 = 0x00200085
+// MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS.
+const DYLIB_FLAGS: u32 = 0x00100085
+const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9
 
 const N_STAB: u32 = 0xe0
 const N_TYPE: u32 = 0x0e
@@ -215,10 +222,144 @@ fn signExtend(v: u64, bits: u32) -> i64 {
     return ((v << shift) as i64) >> shift
 }
 
+fn ulebSize(v: u64) -> u64 {
+    local n: u64 = 1
+    local x = v >> 7
+    while x != 0 {
+        n += 1
+        x = x >> 7
+    }
+    return n
+}
+
+/// One node of an export trie: its edges (label, child) and, for a terminal, the exported
+/// address.
+class TrieNode {
+    labels: Vec<String>
+    children: Vec<usize>
+    terminal: bool
+    value: u64
+
+    fn init(self) {
+        self.labels = Vec<String>()
+        self.children = Vec<usize>()
+        self.terminal = false
+        self.value = 0
+    }
+}
+
+/// The export trie of LC_DYLD_EXPORTS_TRIE: the names `names` at the offsets from the header
+/// `values`, each a regular export (flags 0).
+export fn exportTrie(names: *Vec<String>, values: *Vec<u64>) -> String {
+    local nodes = Vec<TrieNode>()
+    nodes.push(TrieNode())
+    for k in 0..names.length() {
+        local rest = String(names.get(k).asStr())
+        local node: usize = 0
+        local done = false
+        while !done {
+            if rest.length() == 0 {
+                nodes.get(node).terminal = true
+                nodes.get(node).value = *values.get(k)
+                break
+            }
+            local moved = false
+            for e in 0..nodes.get(node).labels.length() {
+                local label = nodes.get(node).labels.get(e).clone()
+                local cp: usize = 0
+                while cp < label.length() && cp < rest.length() && label.at(cp) == rest.at(cp) { cp += 1 }
+                if cp == 0 { continue }
+                local child = *nodes.get(node).children.get(e)
+                if cp < label.length() {
+                    // Split the edge at cp: node -label[..cp]-> mid -label[cp..]-> child.
+                    local mid = nodes.length()
+                    nodes.push(TrieNode())
+                    nodes.get(mid).labels.push(label.slice(cp, label.length() - cp))
+                    nodes.get(mid).children.push(child)
+                    nodes.get(node).labels.set(e, label.slice(0, cp))
+                    nodes.get(node).children.set(e, mid)
+                    child = mid
+                }
+                node = child
+                rest = rest.slice(cp, rest.length() - cp)
+                moved = true
+                break
+            }
+            if !moved {
+                local leaf = nodes.length()
+                nodes.push(TrieNode())
+                nodes.get(leaf).terminal = true
+                nodes.get(leaf).value = *values.get(k)
+                nodes.get(node).labels.push(rest.clone())
+                nodes.get(node).children.push(leaf)
+                done = true
+            }
+        }
+    }
+    // The nodes in preorder, then their offsets until the ULEB sizes settle.
+    local order = Vec<usize>()
+    local stack = Vec<usize>()
+    stack.push(0)
+    while stack.length() > 0 {
+        local n = *stack.get(stack.length() - 1)
+        stack.pop()
+        order.push(n)
+        local c = nodes.get(n).children.length()
+        for j in 0..c { stack.push(*nodes.get(n).children.get(c - 1 - j)) }
+    }
+    local offset = Vec<u64>()
+    for i in 0..nodes.length() { offset.push(0) }
+    local changed = true
+    while changed {
+        changed = false
+        local at: u64 = 0
+        for n in order {
+            if *offset.get(*n) != at {
+                offset.set(*n, at)
+                changed = true
+            }
+            local node = nodes.get(*n)
+            local size: u64 = node.terminal ? 1 + (1 + ulebSize(node.value)) : 1
+            size += 1
+            for j in 0..node.labels.length() {
+                size += node.labels.get(j).length() as u64 + 1 + ulebSize(*offset.get(*node.children.get(j)))
+            }
+            at += size
+        }
+    }
+    local b = String()
+    for n in order {
+        local node = nodes.get(*n)
+        if node.terminal {
+            uleb(&b, 1 + ulebSize(node.value))
+            b.push(0)
+            uleb(&b, node.value)
+        } else {
+            b.push(0)
+        }
+        b.push(node.labels.length() as u8)
+        for j in 0..node.labels.length() {
+            b.append(node.labels.get(j).asStr())
+            b.push(0)
+            uleb(&b, *offset.get(*node.children.get(j)))
+        }
+    }
+    alignTo(&b, 8)
+    return b
+}
+
 /// The linker's state over all inputs.
 export class MachoLinker {
     cpu: u32
     page: u64
+    // The output: an executable at 0x100000000, or a dylib at 0 (`dylib`, set before `link`)
+    // named `installName` whose `initName` function dyld runs when it loads it.
+    dylib: bool
+    installName: String
+    initName: String
+    base: u64
+    initOut: i64
+    initGlobal: i64
     // Files.
     fileName: Vec<String>
     fileData: Vec<String>
@@ -265,6 +406,12 @@ export class MachoLinker {
     fn init(self) {
         self.cpu = 0
         self.page = 0x4000
+        self.dylib = false
+        self.installName = String()
+        self.initName = String()
+        self.base = BASE
+        self.initOut = -1
+        self.initGlobal = -1
         self.fileName = Vec<String>()
         self.fileData = Vec<String>()
         self.fileSecBase = Vec<usize>()
@@ -612,7 +759,10 @@ export class MachoLinker {
             }
             local ty = s.flags & S_TYPE_MASK
             if ty == S_ZEROFILL || ty == S_GB_ZEROFILL { continue }
-            s.out = self.outFor(1, "__DATA", name, s.flags & 0xffffff00) as i64
+            // Initializer and terminator lists keep their type (dyld runs them); other types
+            // (literal and symbol pointer lists) would need tables this linker does not write.
+            local keepType = ty == S_MOD_INIT_FUNC_POINTERS || ty == 0xa
+            s.out = self.outFor(1, "__DATA", name, keepType ? s.flags : s.flags & 0xffffff00) as i64
         }
         for si in 0..self.secs.length() {
             local s = self.secs.get(si)
@@ -641,6 +791,8 @@ export class MachoLinker {
         }
         got = order.length() as i64
         order.push(OutSec(1, "__DATA", "__got", 0))
+        local init = order.length() as i64
+        order.push(OutSec(1, "__DATA", "__mod_init_func", S_MOD_INIT_FUNC_POINTERS))
         for i in dataAt..self.outs.length() {
             remap.set(i, order.length() as i64)
             order.push(self.outs.get(i).dup())
@@ -654,6 +806,7 @@ export class MachoLinker {
         }
         self.stubOut = stubs
         self.gotOut = got
+        self.initOut = init
         self.commonOut = common
         return true
     }
@@ -671,7 +824,11 @@ export class MachoLinker {
         }
         local dylinker = alignUp((12 + DYLINKER.len + 1) as u64, 8)
         local dylib = alignUp((24 + LIBSYSTEM.len + 1) as u64, 8)
-        return 72 + (72 + 80 * nt) + (72 + 80 * nd) + 72 + 16 + 16 + 24 + 80 + dylinker + 24 + 24 + 24 + dylib + 16
+        // Both: __TEXT, __DATA, __LINKEDIT, fixups, trie, symtab, dysymtab, uuid, build version,
+        // libSystem, signature. An executable: __PAGEZERO, the dylinker, LC_MAIN; a dylib: its id.
+        local common = (72 + 80 * nt) + (72 + 80 * nd) + 72 + 16 + 16 + 24 + 80 + 24 + 24 + dylib + 16
+        if self.dylib { return common + alignUp((24 + self.installName.length() + 1) as u64, 8) }
+        return common + 72 + dylinker + 24
     }
 
     // Set by layout.
@@ -700,6 +857,7 @@ export class MachoLinker {
         if self.stubs.length() > 0 { used.set(self.stubOut as usize, true) }
         if self.gotGlobal.length() > 0 { used.set(self.gotOut as usize, true) }
         if commonSize > 0 { used.set(self.commonOut as usize, true) }
+        if self.initGlobal >= 0 { used.set(self.initOut as usize, true) }
         for i in 0..self.outs.length() {
             if *used.get(i) {
                 remap.push(keep.length() as i64)
@@ -716,6 +874,7 @@ export class MachoLinker {
         self.stubOut = *remap.get(self.stubOut as usize)
         self.gotOut = *remap.get(self.gotOut as usize)
         self.commonOut = *remap.get(self.commonOut as usize)
+        self.initOut = *remap.get(self.initOut as usize)
 
         // Addresses: __TEXT from the end of the load commands, __DATA from the next page.
         local cursor: u64 = 32 + self.commandsSize()
@@ -725,7 +884,7 @@ export class MachoLinker {
             self.placeOut(oi, &cursor, commonSize)
         }
         self.textSize = alignUp(cursor, self.page)
-        self.dataVm = BASE + self.textSize
+        self.dataVm = self.base + self.textSize
         self.dataFileOff = self.textSize
         local dcur: u64 = 0
         // The file part of __DATA first, then the zero-filled sections.
@@ -749,14 +908,14 @@ export class MachoLinker {
     /// Places output section `oi` at `*cursor` (an offset in its segment) and its inputs in it.
     fn placeOut(self, oi: usize, cursor: *u64, commonSize: u64) {
         local o = self.outs.get(oi)
-        local align: u64 = oi as i64 == self.gotOut || oi as i64 == self.commonOut ? 8 : 4
+        local align: u64 = oi as i64 == self.gotOut || oi as i64 == self.commonOut || oi as i64 == self.initOut ? 8 : 4
         for s in self.secs {
             if s.out == oi as i64 && s.align > align { align = s.align }
         }
         o.align = align
         *cursor = alignUp(*cursor, align)
         local start = *cursor
-        local segBase: u64 = o.seg == 0 ? BASE : self.dataVm
+        local segBase: u64 = o.seg == 0 ? self.base : self.dataVm
         o.addr = segBase + start
         o.off = o.zerofill ? 0 : (o.seg == 0 ? start : self.dataFileOff + start)
         local at: u64 = start
@@ -770,6 +929,7 @@ export class MachoLinker {
         if oi as i64 == self.stubOut { at += self.stubSize() * self.stubs.length() as u64 }
         if oi as i64 == self.gotOut { at += 8 * self.gotGlobal.length() as u64 }
         if oi as i64 == self.commonOut { at += commonSize }
+        if oi as i64 == self.initOut { at += 8 }
         o.size = at - start
         *cursor = at
     }
@@ -815,7 +975,7 @@ export class MachoLinker {
             local n = g.name.asStr()
             if n == "__mh_execute_header" || n == "___dso_handle" {
                 g.linker = true
-                g.value = BASE
+                g.value = self.base
                 continue
             }
             if startsWith(n, "section$start$") || startsWith(n, "section$end$") {
@@ -864,7 +1024,7 @@ export class MachoLinker {
     }
 
     fn offOf(self, addr: u64) -> u64 {
-        return addr < self.dataVm ? addr - BASE : self.dataFileOff + (addr - self.dataVm)
+        return addr < self.dataVm ? addr - self.base : self.dataFileOff + (addr - self.dataVm)
     }
 
     /// The address of the GOT slot for the target of relocation word `w` of file `f`.
@@ -1052,6 +1212,13 @@ export class MachoLinker {
                 if g.imp < 0 { return self.fail(format("internal: stub for {}, which is no import", g.name.asStr())) }
             }
         }
+        if self.initOut >= 0 && self.initGlobal >= 0 {
+            // The dylib's `-init` function, first of the initializers dyld runs.
+            local addr = self.outs.get(self.initOut as usize).addr
+            local target = self.symAddr(self.globals.get(self.initGlobal as usize).def as usize)
+            patch64(out, self.offOf(addr) as usize, target)
+            if !self.addFixup(addr, -1, target) { return false }
+        }
         if self.gotOut >= 0 {
             local base = self.outs.get(self.gotOut as usize).addr
             for k in 0..self.gotGlobal.length() {
@@ -1102,14 +1269,14 @@ export class MachoLinker {
                 v = (imp as u64) | ((*self.fixValue.get(i) & 0xff) << 24) | (next << 51) | (1 << 63)
             } else {
                 // rebase: target 36 (offset from the header), high8 8, reserved 7, next 12, bind 0.
-                local target = *self.fixValue.get(i) - BASE
+                local target = *self.fixValue.get(i) - self.base
                 v = (target & 0xfffffffff) | (((target >> 56) & 0xff) << 36) | (next << 51)
             }
             patch64(out, self.offOf(addr) as usize, v)
         }
         local b = String()
         // dyld_chained_fixups_header: version, starts, imports, symbols, imports count, formats.
-        local segCount: u32 = 4
+        local segCount: u32 = self.dylib ? 3 : 4
         local startsOff: u32 = 32
         local imageSize: u32 = 4 + 4 * segCount
         local segInfoOff: u32 = (alignUp(imageSize as u64, 8)) as u32
@@ -1126,7 +1293,7 @@ export class MachoLinker {
         fill(&b, (startsOff - 28) as usize, 0)
         // dyld_chained_starts_in_image: one offset per segment, only __DATA has fixups.
         put32(&b, segCount)
-        put32(&b, 0)
+        if !self.dylib { put32(&b, 0) }
         put32(&b, 0)
         put32(&b, self.fixAddr.length() > 0 ? segInfoOff : 0)
         put32(&b, 0)
@@ -1135,7 +1302,7 @@ export class MachoLinker {
         put32(&b, segSize)
         put16(&b, pageSize as u32)
         put16(&b, 6)       // DYLD_CHAINED_PTR_64_OFFSET
-        put64(&b, self.dataVm - BASE)
+        put64(&b, self.dataVm - self.base)
         put32(&b, 0)
         put16(&b, pageCount as u32)
         for s in starts { put16(&b, *s) }
@@ -1184,24 +1351,6 @@ export class MachoLinker {
         }
     }
 
-    /// The export trie: only `__mh_execute_header`, at offset 0.
-    fn exportTrie(self) -> String {
-        local b = String()
-        local edge = "__mh_execute_header"
-        b.push(0)                           // root: not a terminal
-        b.push(1)                           // one child
-        b.append(edge)
-        b.push(0)
-        local child: u64 = (b.length() + 1) as u64
-        uleb(&b, child)
-        b.push(2)                           // terminal size: flags, address
-        b.push(0)                           // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
-        b.push(0)                           // address 0 (the header)
-        b.push(0)                           // no children
-        alignTo(&b, 8)
-        return b
-    }
-
     // -------------------------------------------------------------------------------------------
     // The whole link.
 
@@ -1213,16 +1362,28 @@ export class MachoLinker {
             self.fail(String("no input files"))
             return none
         }
-        local eg = self.global(entry)
-        self.globals.get(eg as usize).strongRef = true
+        // An executable starts at `entry`; a dylib has none, dyld runs its `initName` function.
+        local first = self.dylib ? self.initName.asStr() : entry
+        local eg: i64 = -1
+        if first.len > 0 {
+            eg = self.global(first) as i64
+            self.globals.get(eg as usize).strongRef = true
+        }
         if !self.pullMembers() { return none }
         if self.cpu == 0 {
             self.fail(String("no object file among the inputs"))
             return none
         }
-        if self.globals.get(eg as usize).def < 0 {
-            self.fail(format("undefined entry symbol {}", entry))
-            return none
+        if eg >= 0 && self.globals.get(eg as usize).def < 0 {
+            if !self.dylib {
+                self.fail(format("undefined entry symbol {}", entry))
+                return none
+            }
+            eg = -1
+        }
+        if self.dylib {
+            self.base = 0
+            self.initGlobal = eg
         }
         if !self.mapSections() { return none }
         self.makeImports()
@@ -1250,7 +1411,24 @@ export class MachoLinker {
 
         // __LINKEDIT: fixups, export trie, symbols, strings, then the signature.
         local fixups = self.chainedFixups(&out)
-        local trie = self.exportTrie()
+        local enames = Vec<String>()
+        local evalues = Vec<u64>()
+        if self.dylib {
+            for g in self.globals {
+                if g.def < 0 { continue }
+                local flat = g.def as usize
+                local ty = *self.symType.get(flat)
+                if (ty & N_PEXT) != 0 || (ty & N_TYPE) != N_SECT { continue }
+                local f = *self.symFile.get(flat) as usize
+                if self.secs.get(*self.fileSecBase.get(f) + (*self.symSect.get(flat) - 1) as usize).out < 0 { continue }
+                enames.push(g.name.clone())
+                evalues.push(self.symAddr(flat) - self.base)
+            }
+        } else {
+            enames.push(String("__mh_execute_header"))
+            evalues.push(0)
+        }
+        local trie = exportTrie(&enames, &evalues)
         local symtab = String()
         local strtab = String()
         strtab.push(0x20)
@@ -1271,8 +1449,10 @@ export class MachoLinker {
             nlocal += 1
         }
         // Defined externals, the header first.
-        self.putSym(&symtab, &strtab, "__mh_execute_header", N_SECT | N_EXT, 1, 0x10, BASE)
-        nextdef += 1
+        if !self.dylib {
+            self.putSym(&symtab, &strtab, "__mh_execute_header", N_SECT | N_EXT, 1, 0x10, self.base)
+            nextdef += 1
+        }
         for gi in 0..self.globals.length() {
             local g = self.globals.get(gi)
             if g.def < 0 { continue }
@@ -1312,24 +1492,24 @@ export class MachoLinker {
         while (out.length() as u64) < sigOff { out.push(0) }
 
         // The header and the load commands, at the start of __TEXT.
-        local main = self.symAddr(self.globals.get(eg as usize).def as usize)
+        local main: u64 = !self.dylib ? self.symAddr(self.globals.get(eg as usize).def as usize) : 0
         local h = String()
         local nt: u32 = 0
         local nd: u32 = 0
         for o in self.outs {
             if o.seg == 0 { nt += 1 } else { nd += 1 }
         }
-        local ncmds: u32 = 14
+        local ncmds: u32 = self.dylib ? 12 : 14
         put32(&h, MH_MAGIC_64)
         put32(&h, self.cpu)
         put32(&h, self.arm() ? 0 : 3)
-        put32(&h, MH_EXECUTE)
+        put32(&h, self.dylib ? MH_DYLIB : MH_EXECUTE)
         put32(&h, ncmds)
         put32(&h, self.commandsSize() as u32)
-        put32(&h, EXE_FLAGS)
+        put32(&h, self.dylib ? DYLIB_FLAGS : EXE_FLAGS)
         put32(&h, 0)
-        self.putSegment(&h, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, 0)
-        self.putSegment(&h, "__TEXT", BASE, self.textSize, 0, self.textSize, 5, 5, 0)
+        if !self.dylib { self.putSegment(&h, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, 0) }
+        self.putSegment(&h, "__TEXT", self.base, self.textSize, 0, self.textSize, 5, 5, 0)
         self.putSections(&h, 0)
         self.putSegment(&h, "__DATA", self.dataVm, self.dataVmSize, self.dataFileOff, self.dataFileSize, 3, 3, 1)
         self.putSections(&h, 1)
@@ -1358,11 +1538,23 @@ export class MachoLinker {
         put32(&h, nlocal + nextdef)
         put32(&h, nundef)
         fill(&h, 48, 0)
-        local dylinker = alignUp((12 + DYLINKER.len + 1) as u64, 8) as u32
-        put32(&h, LC_LOAD_DYLINKER)
-        put32(&h, dylinker)
-        put32(&h, 12)
-        putField(&h, DYLINKER, (dylinker - 12) as usize, 0)
+        if self.dylib {
+            // LC_ID_DYLIB: the install name, timestamp 2, versions 1.0.0.
+            local id = alignUp((24 + self.installName.length() + 1) as u64, 8) as u32
+            put32(&h, LC_ID_DYLIB)
+            put32(&h, id)
+            put32(&h, 24)
+            put32(&h, 2)
+            put32(&h, 0x00010000)
+            put32(&h, 0x00010000)
+            putField(&h, self.installName.asStr(), (id - 24) as usize, 0)
+        } else {
+            local dylinker = alignUp((12 + DYLINKER.len + 1) as u64, 8) as u32
+            put32(&h, LC_LOAD_DYLINKER)
+            put32(&h, dylinker)
+            put32(&h, 12)
+            putField(&h, DYLINKER, (dylinker - 12) as usize, 0)
+        }
         local uuidAt = h.length() + 8
         put32(&h, LC_UUID)
         put32(&h, 24)
@@ -1374,10 +1566,12 @@ export class MachoLinker {
         put32(&h, 0x000c0000)
         put32(&h, 0x000e0000)
         put32(&h, 0)
-        put32(&h, LC_MAIN)
-        put32(&h, 24)
-        put64(&h, main - BASE)
-        put64(&h, 0)
+        if !self.dylib {
+            put32(&h, LC_MAIN)
+            put32(&h, 24)
+            put64(&h, main - self.base)
+            put64(&h, 0)
+        }
         local dylib = alignUp((24 + LIBSYSTEM.len + 1) as u64, 8) as u32
         put32(&h, LC_LOAD_DYLIB)
         put32(&h, dylib)
@@ -1493,7 +1687,7 @@ export class MachoLinker {
         putBe32(&b, (self.textSize >> 32) as u32)  // execSegLimit
         putBe32(&b, self.textSize as u32)
         putBe32(&b, 0)                          // execSegFlags: CS_EXECSEG_MAIN_BINARY
-        putBe32(&b, 1)
+        putBe32(&b, self.dylib ? 0 : 1)
         b.append(ident)
         b.push(0)
         local digest = String(32, 0)
