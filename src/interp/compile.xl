@@ -16,8 +16,11 @@
 //     resolve exactly as in the program.
 //   - A function is lowered when the interpreter first calls it, found by its HIR name: a module
 //     function or an overload of one (`m::f`, `m::f$i32`), a method of a non-generic class
-//     (`m::C.f`, lowered with every method of `C`), or an instance of a generic function
-//     (`m::f<i32>`, lowered with the instance's type environment). A struct, class or enum is
+//     (`m::C.f`, lowered with every method of `C`), an instance of a generic function
+//     (`m::f<i32>`, lowered with the instance's type environment), a method of a class instance
+//     (`m::C<i32>.f`: it waits as in the program lowering and is lowered when called), or a method
+//     of an `impl` (`m::T.f`, `m::T.I.f`: every impl of the module that has one for `T`, or
+//     the copies of its generic impls for the instances made so far). A struct, class or enum is
 //     lowered when a value of it is laid out. A `const` global is lowered when it is read. Each
 //     item is lowered once per compilation.
 //   - After each batch the builder is materialized again into `hir`, and `lay` is rebuilt over
@@ -36,12 +39,15 @@ from "../sema/sema" import Sema, Peers
 from "../sema/item" import SDecl, SItem
 from "../sema/packs" import isPackDecl
 from "../sema/enums" import isGenericEnumPart
-from "../lang/ast/ast" import XD_FN, XD_GLOBAL, XD_STRUCT, XD_CLASS, XD_ENUM, XD_INTERFACE
+from "../sema/resolve" import resolve
+from "../lang/ast/ast" import XD_FN, XD_GLOBAL, XD_STRUCT, XD_CLASS, XD_ENUM, XD_INTERFACE, XD_IMPL
 from "../lower/builder" import HirBuilder, HirKeep
-from "../lower/state" import Lowerer, ScopeEntry, SE_CONSTANT
+from "../lower/state" import Lowerer, LazyMethod, ScopeEntry, SE_CONSTANT
 from "../lower/items" import lowerTopFn, lowerMethods, lowerAggregate, lowerEnum, lowerGlobal,
     lowerInterface
-from "../lower/function" import beginFunction, endFunction, lowerExprAs
+from "../lower/impls" import lowerImpls, lowerGenericImpls
+from "../lower/impl_copies" import implTargetGeneric
+from "../lower/function" import beginFunction, endFunction, lowerExprAs, lowerFunctionDecl
 from "../lower/typing" import exprType, typeNameOf
 from "../lower/instances" import envOf
 from "../mir/model" import Body
@@ -56,6 +62,15 @@ export const FN_PANIC: i32 = 3    ///< the `register(panic)` function
 export const FN_ALLOC: i32 = 4    ///< the `register(alloc)` function
 export const FN_FREE: i32 = 5     ///< the `register(free)` function
 export const FN_BROKEN: i32 = 6   ///< the code has errors, already reported: no MIR is built
+
+/// What `CtContext.lowerIn` lowers.
+const HOW_FN: i32 = 0            ///< a module function
+const HOW_METHODS: i32 = 1       ///< the methods of a class (of an instance: they wait, HOW_LAZY)
+const HOW_TYPE: i32 = 2          ///< a struct, class, enum or interface
+const HOW_GLOBAL: i32 = 3        ///< a global
+const HOW_IMPLS: i32 = 4         ///< the non-generic impls of a module
+const HOW_GENERIC_IMPLS: i32 = 5 ///< the copies of the generic impls of a module, for its instances
+const HOW_LAZY: i32 = 6          ///< one waiting method of a class instance
 
 /// The Sema state a function's lowering must not inherit from the code that asked for a value.
 struct Saved {
@@ -191,12 +206,19 @@ export class CtContext {
         return true
     }
 
-    /// Lowers item `item` of `s` with `how` (0 a function, 1 the methods of a class, 2 a type,
-    /// 3 a global), in a clean Sema state; `inst` is the instance index (-1 for a plain item).
+    /// Lowers item `item` of `s` with `how` (HOW_FN, HOW_METHODS, HOW_TYPE or HOW_GLOBAL) once;
+    /// `inst` is the instance index (-1 for a plain item).
     fn lowerItem(self, s: *Sema, item: i32, inst: i32, how: i32) {
         if !self.firstTime(s, item, inst, how) { return }
-        local declIdx = s.declOfItem(item)
-        if declIdx < 0 { return }
+        if s.declOfItem(item) < 0 { return }
+        self.lowerIn(s, item, inst, how, nil)
+    }
+
+    /// The lowering of `lowerItem` in a clean Sema state. With HOW_IMPLS and HOW_GENERIC_IMPLS
+    /// it lowers the impls of the module (`item` is not used); with HOW_LAZY the waiting method
+    /// `lazy` of a class instance, in the instance's type environment.
+    fn lowerIn(self, s: *Sema, item: i32, inst: i32, how: i32, lazy: *LazyMethod) {
+        local declIdx = item >= 0 ? s.declOfItem(item) : -1
         local names = s.blockConstNames.clone()
         local values = s.blockConstValues.clone()
         local current = s.currentInstance.clone()
@@ -208,6 +230,10 @@ export class CtContext {
             s.instEnv = envOf(s, inst as usize) as *void
             s.currentInstance = String(s.text(*s.instanceNames.get(inst as usize)))
         }
+        if lazy != nil {
+            s.instEnv = (*lazy).env
+            s.currentInstance = (*lazy).instance.clone()
+        }
         // The diagnostics of a function are its own, whoever asked for a value: a trial typing
         // that is quiet must not hide them (and must not leave a body lowered with holes).
         local quiet = s.diag.quiet
@@ -215,12 +241,12 @@ export class CtContext {
         local errors = s.diag.errorCount()
         local fnsBefore = self.builder.fns.length()
         local l = self.take(s)
-        local d = s.declOf(item)
-        if how == 0 {
+        if how == HOW_FN {
             lowerTopFn(l, item, declIdx)
-        } else if how == 1 {
+        } else if how == HOW_METHODS {
             lowerMethods(l, item, declIdx)
-        } else if how == 2 {
+        } else if how == HOW_TYPE {
+            local d = s.declOf(item)
             if (*d).kind == XD_ENUM {
                 lowerEnum(l, item, declIdx)
             } else if (*d).kind == XD_INTERFACE {
@@ -228,8 +254,28 @@ export class CtContext {
             } else {
                 lowerAggregate(l, item, declIdx)
             }
-        } else {
+        } else if how == HOW_GLOBAL {
             lowerGlobal(l, item, declIdx)
+        } else if how == HOW_IMPLS {
+            lowerImpls(l)
+        } else if how == HOW_GENERIC_IMPLS {
+            // A copy another Lowerer of the module made is not made again.
+            for i in 0..self.lowerers.length() {
+                local o = *self.lowerers.get(i)
+                if o == l || o.s != s { continue }
+                for k in 0..o.implInstances.length() {
+                    local c = *o.implInstances.get(k)
+                    local seen = false
+                    for j in 0..l.implInstances.length() {
+                        if *l.implInstances.get(j) == c { seen = true }
+                    }
+                    if !seen { l.implInstances.push(c) }
+                }
+            }
+            lowerGenericImpls(l)
+        } else {
+            lowerFunctionDecl(l, (*lazy).item, (*lazy).method, (*lazy).key.asStr(), (*lazy).localName.asStr(),
+                (*lazy).cq.asStr())
         }
         self.give(l)
         if s.diag.errorCount() > errors {
@@ -293,7 +339,7 @@ export class CtContext {
                 if !self.plainItem(m, item) { continue }
                 local d = m.declOf(item)
                 if (*d).kind == XD_GLOBAL && m.text((*d).name) == rest {
-                    self.lowerItem(m, item, -1, 3)
+                    self.lowerItem(m, item, -1, HOW_GLOBAL)
                 }
             }
         }
@@ -362,22 +408,73 @@ export class CtContext {
                 if !self.plainItem(m, item) { continue }
                 local n = m.text((*d).name)
                 if (*d).kind == XD_FN && (rest == n || startsWith(rest, n, b'$')) {
-                    self.lowerItem(m, item, -1, 0)
+                    self.lowerItem(m, item, -1, HOW_FN)
                 } else if (*d).kind != XD_FN && startsWith(rest, n, b'.') {
-                    self.lowerItem(m, item, -1, 1)
+                    self.lowerItem(m, item, -1, HOW_METHODS)
                 }
             }
-            // An instance of a generic function: `m::f<i32>`.
+            // An instance of a generic function (`m::f<i32>`), the methods of a class instance
+            // (`m::C<i32>.get`: they wait for a call, below).
             for k in 0..m.instanceItems.length() {
                 local item = *m.instanceItems.get(k)
                 local d = m.declOf(item)
-                if (*d).kind != XD_FN { continue }
                 local n = m.text(*m.instanceNames.get(k))
-                if rest == n || startsWith(rest, n, b'$') {
-                    self.lowerItem(m, item, k as i32, 0)
+                if (*d).kind == XD_FN && (rest == n || startsWith(rest, n, b'$')) {
+                    self.lowerItem(m, item, k as i32, HOW_FN)
+                } else if (*d).kind == XD_CLASS && startsWith(rest, n, b'.') {
+                    self.lowerItem(m, item, k as i32, HOW_METHODS)
                 }
             }
         }
+        if self.hirFunction(name) != nil { return }
+        if self.lowerLazy(name) { return }
+        // A method of an impl: `T.name`, `T.I.name`, in any module that has an impl for `T`.
+        local typeName = typeOfMethod(name)
+        if typeName.len == 0 { return }
+        for i in 0..self.semas.length() {
+            local m = *self.semas.get(i)
+            local plain = false
+            local generic = false
+            for k in 0..m.items.length() {
+                local declIdx = m.declOfItem(k as i32)
+                if declIdx < 0 { continue }
+                local d = m.declAt(declIdx as usize)
+                if (*d).kind != XD_IMPL || (*d).implTarget < 0 { continue }
+                if (*d).genericCount == 0 {
+                    local t = resolve(m, (*d).implTarget)
+                    if t >= 0 && m.types.pathOf(m.types.get(t)).asStr() == typeName { plain = true }
+                } else {
+                    local ref = implTargetGeneric(m, d)
+                    if ref.sym < 0 { continue }
+                    local owner = ref.owner != nil ? ref.owner : m
+                    local g = owner.qualify(owner.text(ref.name))
+                    if startsWith(typeName, g.asStr(), b'<') { generic = true }
+                }
+            }
+            if plain && self.firstTime(m, -1, -1, HOW_IMPLS) { self.lowerIn(m, -1, -1, HOW_IMPLS, nil) }
+            if generic { self.lowerIn(m, -1, -1, HOW_GENERIC_IMPLS, nil) }
+        }
+    }
+
+    /// Lowers the waiting method of a class instance whose symbol is `name` (lowerMethods made it
+    /// wait in a Lowerer of this context); false when none waits.
+    fn lowerLazy(self, name: str) -> bool {
+        for i in 0..self.lowerers.length() {
+            local l = *self.lowerers.get(i)
+            for k in 0..l.lazy.length() {
+                local w = l.lazy.get(k)
+                if (*w).done || (*w).key.asStr() != name { continue }
+                (*w).done = true
+                // Copied out: the lowering can push to `l.lazy` and move its storage.
+                local copy = LazyMethod {
+                    key: (*w).key.clone(), localName: (*w).localName.clone(), cq: (*w).cq.clone(),
+                    item: (*w).item, method: (*w).method, instance: (*w).instance.clone(),
+                    env: (*w).env, done: true }
+                self.lowerIn(l.s, -1, -1, HOW_LAZY, &copy)
+                return true
+            }
+        }
+        return false
     }
 
     // ---------------------------------------------------------------- types
@@ -440,13 +537,13 @@ export class CtContext {
                 if (*d).kind != XD_STRUCT && (*d).kind != XD_CLASS && (*d).kind != XD_ENUM &&
                     (*d).kind != XD_INTERFACE { continue }
                 if !self.plainItem(m, item) { continue }
-                if m.text((*d).name) == rest { self.lowerItem(m, item, -1, 2) }
+                if m.text((*d).name) == rest { self.lowerItem(m, item, -1, HOW_TYPE) }
             }
             for k in 0..m.instanceItems.length() {
                 local item = *m.instanceItems.get(k)
                 local d = m.declOf(item)
                 if (*d).kind != XD_STRUCT && (*d).kind != XD_CLASS && (*d).kind != XD_ENUM { continue }
-                if m.text(*m.instanceNames.get(k)) == rest { self.lowerItem(m, item, k as i32, 2) }
+                if m.text(*m.instanceNames.get(k)) == rest { self.lowerItem(m, item, k as i32, HOW_TYPE) }
             }
         }
     }
@@ -507,6 +604,19 @@ fn restOf(m: *Sema, name: str) -> str {
         return ""
     }
     return name[key.len + 2..name.len]
+}
+
+/// The type of the method symbol `name` (`m::T` of `m::T.get`, `m::C<a::B>` of
+/// `m::C<a::B>.I.get`): the part before its first `.` outside `<>`, "" when it has none.
+fn typeOfMethod(name: str) -> str {
+    local depth = 0
+    for i in 0..name.len as usize {
+        local c = name[i]
+        if c == b'<' { depth++ }
+        if c == b'>' { depth-- }
+        if c == b'.' && depth == 0 { return name[0..i] }
+    }
+    return ""
 }
 
 /// True when `s` is `prefix` followed by `sep` and more.
