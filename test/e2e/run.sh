@@ -398,6 +398,22 @@ else
   # Two library objects of xlc, neither with an `@entry`, in a program and in a DLL: both define
   # the weak `_xl_initAll`, `_xl_finiAll` and `_DllMainCRTStartup`, and the `@init` hooks of every
   # object must run (two_libs.xl, two_libs_host.xl).
+  # The arm64 DLL is also checked on every host: its entry is the COMDAT thunk of the weak
+  # `_DllMainCRTStartup` (coff/index.xl), one `b` that must reach the body, whose third
+  # instruction compares the reason with 1. lld-link ORs a BRANCH26 distance into the field, and
+  # a thunk that carried the offset there jumped into the middle of a hook walker.
+  armDllEntryOk() {
+    local hdr ep base at target
+    hdr=$(llvm-readobj --file-headers "$1")
+    ep=$(awk '/AddressOfEntryPoint:/ { print $2 }' <<<"$hdr")
+    base=$(awk '/ImageBase:/ { print $2 }' <<<"$hdr")
+    at=$((base + ep))
+    target=$(llvm-objdump -d --start-address=$at --stop-address=$((at + 4)) "$1" |
+      sed -n 's/.*[[:space:]]b[[:space:]]*0x\([0-9a-f]*\).*/\1/p' | head -1)
+    [ -n "$target" ] || return 1
+    at=$((16#$target))
+    llvm-objdump -d --start-address=$at --stop-address=$((at + 16)) "$1" | grep -q "cmp[[:space:]]*x1, #0x1"
+  }
   for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
     dir="$work/two-libs-$target"; mkdir -p "$dir"
     if ! "$xlc" "$here/two_libs_a.xl" --emit=obj --allow W0301 --target "$target" -o "$dir/a.obj" 2>"$work/w.err" ||
@@ -408,6 +424,10 @@ else
            -o "$dir/two_libs.dll" 2>"$work/w.err" ||
        ! "$xlc" "$here/two_libs_host.xl" --target "$target" -o "$dir/host.exe" 2>"$work/w.err"; then
       bad "$target/two_libs" "build"; cat "$work/w.err"; continue
+    fi
+    if [ "$target" = aarch64-pc-windows-msvc ] && command -v llvm-readobj >/dev/null 2>&1 &&
+       command -v llvm-objdump >/dev/null 2>&1 && ! armDllEntryOk "$dir/two_libs.dll"; then
+      bad "$target/two_libs" "the DLL entry does not reach _DllMainCRTStartup"; continue
     fi
     runs=no
     case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac

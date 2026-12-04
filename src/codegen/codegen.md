@@ -285,15 +285,17 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   boot hooks, so the default of a code definition is the same `.weak.x.default` in every object:
   the COMDAT symbol of a section `.text$mn` of its own (IMAGE_SCN_LNK_COMDAT 0x1000, Selection
   IMAGE_COMDAT_SELECT_ANY = 2) that holds one jump to the definition (x86 `jmp rel32` REL32,
-  arm64 `b` BRANCH26, against the section symbol of `.text` with the offset in place). The linker
-  keeps one copy. A data definition (none is emitted) keeps the LLVM form
+  arm64 `b` BRANCH26, against the STATIC `.weak.x.body` at the definition, no addend: lld-link
+  ORs the BRANCH26 distance into the field instead of adding it, so an offset in place against the
+  `.text` section symbol jumped to the wrong place). The linker keeps one copy. A data definition (none is emitted) keeps the LLVM form
   `.weak.x.default.<g>`, `g` the first strong global of the object, at the definition.
 - A section name over 8 bytes is `/` and the decimal string table offset (`.rdata$xlhka`).
 - Relocations: ADDR64 0x0E (8 data bytes, addend in place), BRANCH26 0x03 (`b` and `bl`),
   PAGEBASE_REL21 0x04 (`adrp`), PAGEOFFSET_12A 0x06 (`add`), PAGEOFFSET_12L 0x07 (`ldr`/`str`,
   scale from the instruction). Others in the spec: ADDR32 0x01, ADDR32NB 0x02, REL21 0x05,
   SECREL 0x08, SECREL_LOW12A/HIGH12A/LOW12L 0x09-0x0B, TOKEN 0x0C, SECTION 0x0D, BRANCH19 0x0F,
-  BRANCH14 0x10, REL32 0x11. Addends are carried in the patched instruction or data, as Mach-O.
+  BRANCH14 0x10, REL32 0x11. Addends are carried in the patched instruction or data, as Mach-O,
+  except BRANCH26: its field must hold 0 (lld-link ORs the distance in).
 - No GOT: an R_GOT_* access of `x` (a declared global or the address of a declared function) is
   written against `__imp_x`, the import address slot; `adrp` + `ldr` of it loads the address.
 - ABI vs AAPCS64: x18 is the TEB pointer in user mode and must never be written (the selector
