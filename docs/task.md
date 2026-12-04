@@ -58,8 +58,7 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
 
-Decided on 2026-12-04 and not started: `--incremental` (one object per module, a cache key
-that names the compiler build), and bringing
+Decided on 2026-12-04 and not started: bringing
 the reference (xlang-docs in the xlang repository) in line with the compiler: the rules of
 the "Done" entries of 2026-12-04 (E0716 on lent bindings, E0722, E0723, E0780 on iterators,
 E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines 18 and 61
@@ -67,11 +66,6 @@ E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines
 
 Wrong code, a crash, or a form the language reference describes that is refused. Found by the
 tracks of 2026-12-04 with probe programs; none has a test yet.
-- `--incremental` writes one object with the whole program: the HIR builder never sets
-  `XlcHirFunction.module` or `XlcHirGlobal.module` (src/lower/builder.xl materialize), so
-  hasCode() is false for every module but the root. Its cache key (the config key with
-  XLC_VERSION, and the source) does not name the compiler build, so an object an older xlc
-  of the same version wrote is reused.
 - Changing or moving the switched place inside an arm of a lent switch
   (`switch *p { case Opt.Some(t) { *p = Opt.None; ... t ... } }`) drops the payload while
   the bindings still name it: a use after free for a payload that owns memory. A check of
@@ -135,6 +129,18 @@ Any time, in commits of their own.
 
 ## Done
 
+- `--incremental` writes one object per module. The HIR builder never set
+  `XlcHirFunction.module` or `XlcHirGlobal.module`, so the root object held the whole
+  program. Now a function or global names the module it is lowered for; a generic instance,
+  its closures and hidden consts, and drop glue go to the root object, whose hash takes in
+  every module, because whichever module asks first makes them (lower/state.xl objectModule).
+  The prune keeps every function and global outside the root module (hir/prune.xl), so an
+  object does not depend on what other modules call, and a module's object defines only the
+  vtables and itables its code names (*/isel/data.xl emitTables). The cache key takes in the
+  hash of the compiler's executable, so an object another build of the same version wrote is
+  not reused (cli/incremental.xl compilerId). xlc built with `--incremental` builds xlc byte
+  for byte as the whole-program build does: test/e2e/run.sh section 2i (one object per
+  module, reuse, a root change, another compiler build).
 - A spurious E0703 "`Derived` contains itself by value" that depended on the length of an
   imported module's key: layoutOfName took its name as a view into the module's string pool,
   the pool moved while the layout was computed, and the in-progress mark was cleared under

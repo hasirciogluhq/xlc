@@ -169,6 +169,43 @@ for row in "${programs[@]}"; do
   else ok "$name"; fi
 done
 
+# --- 2i. --incremental: one object per module, reused while its module and the compiler are the same ---
+# The HIR builder set no module on functions and globals, so the root object held the whole program;
+# and the cache key did not name the compiler build, so an object another build wrote was reused. A
+# copy of the compiler with one more byte is another build.
+inc="$work/inc"
+mkdir -p "$inc/src/lib" "$inc/cache"
+cp "$here/incremental.xl" "$inc/src/" && cp "$here/lib/counter.xl" "$inc/src/lib/"
+incBuild() { # compiler, then the object count the cache must hold afterwards
+  if ! "$1" "$inc/src/incremental.xl" --incremental --cache-dir "$inc/cache" -o "$inc/p$exe" 2>"$work/inc.err"; then
+    bad "incremental/$3" "build"; cat "$work/inc.err"; return 1
+  fi
+  out=$("$inc/p$exe" 2>&1); got=$?
+  if [ "$got" != 42 ]; then bad "incremental/$3" "exit $got, want 42"; echo "$out"; return 1; fi
+  count=$(find "$inc/cache" -type f | wc -l | tr -d ' ')
+  if [ "$count" != "$2" ]; then bad "incremental/$3" "$count objects in the cache, want $2"; ls "$inc/cache"; return 1; fi
+  return 0
+}
+if incBuild "$xlc" 2 modules; then
+  ok "incremental/modules"
+  # Unchanged: nothing is written again (the objects keep the old time stamp).
+  find "$inc/cache" -type f -exec touch -t 200001010000 {} +
+  if incBuild "$xlc" 2 reuse; then
+    if [ -n "$(find "$inc/cache" -type f -newermt 2001-01-01)" ]; then bad "incremental/reuse" "an object was written again"
+    else ok "incremental/reuse"; fi
+  fi
+  # The root changed: its object is new, the library's object is reused.
+  echo "// changed" >>"$inc/src/incremental.xl"
+  if incBuild "$xlc" 3 root-change; then
+    if [ -n "$(find "$inc/cache" -type f -name 'lib.counter-*' -newermt 2001-01-01)" ]; then
+      bad "incremental/root-change" "the library object was written again"
+    else ok "incremental/root-change"; fi
+  fi
+  # Another build of the compiler writes its own objects.
+  cp "$xlc" "$inc/xlc-other$exe" && printf 'x' >>"$inc/xlc-other$exe"
+  incBuild "$inc/xlc-other$exe" 5 other-compiler && ok "incremental/other-compiler"
+fi
+
 # --- 2m. macOS x86-64 under Rosetta ---------------------------------------------------------------------
 # On an Intel Mac section 2 already runs the host target natively; on an arm64 Mac the x86-64 programs run
 # under Rosetta (`arch -x86_64`).
