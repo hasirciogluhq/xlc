@@ -7,9 +7,9 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
 "Done"):
-- test/unit/run.sh: 106 diag programs ok, 29 of 29 test files pass, with the xlc built
+- test/unit/run.sh: 107 diag programs ok, 29 of 29 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
-- e2e: 282 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
+- e2e: 286 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
   only, were built for x86-64, i686 and arm64 and the first two run under CrossOver.
 - Self-host: xlc built by `xl build` (stage 1) builds xlc (stage 2), which builds it again
@@ -21,7 +21,8 @@ Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-
 - test/selfhost/cross.sh (by hand, on the same tree): the chains for macOS x86-64, Linux
   x86-64 and arm64, and Windows x86-64 (with XLC_WIN_LLVM) reach the fixpoint (24 passed,
   0 failed).
-- `--check` of every module of std v1.6.2 gives the same diagnostics as before the fixes.
+- `--check` of every module of std v1.6.2 gives the same diagnostics as before the fixes
+  (236 modules with `-DfeatureDefaultAllocator=true`, 215 of them clean).
 - xl-std (copy of its main branch, on the tree before the second round of fixes; not run
   again): unit 55 passed, 1 failed (containers, see "Next"); e2e
   117 passed, 1 failed (diag/entry_order, see "Next"), 1 skipped (packages: no xlang CLI).
@@ -57,12 +58,6 @@ landing pads (codegen.md "try" under the arm32 selector), and the stdlib (xl-std
 armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
-
-Decided on 2026-12-04 and not started: bringing
-the reference (xlang-docs in the xlang repository) in line with the compiler: the rules of
-the "Done" entries of 2026-12-04 (E0716 on lent bindings, E0722, E0723, E0780 on iterators,
-E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines 18 and 61
-(a DLL has an entry, the hooks of every object run on Windows).
 
 Wrong code, a crash, or a form the language reference describes that is refused. Found by the
 tracks of 2026-12-04 with probe programs; none has a test yet.
@@ -129,6 +124,15 @@ Any time, in commits of their own.
 
 ## Done
 
+- The reference (xlang-docs, commit 2a34f8c of its main branch) says what the compiler does:
+  lent `case` bindings (views of the place, E0716 on direct writes), the `init` of the
+  nearest base and E0722 at a class without one, E0723 through a base's `init` and on
+  `new T { ... }`, W0770, E0780 and E0781 on a by-value `next`, user operators (the names,
+  `fn <<T>`, E0781 on an impl operator), compound targets evaluated once and through
+  `fn []`/`fn []=`, a plain overload against one generic overload, the load hooks of a
+  shared library on every OS and the hook table of an image. known-limitations.md lost
+  "No `DllMain`", "macOS dylib `@fini` needs an unload" and "One init table per
+  executable". The @grammar tag of parseOperatorName lists the compound operators.
 - `--incremental` writes one object per module. The HIR builder never set
   `XlcHirFunction.module` or `XlcHirGlobal.module`, so the root object held the whole
   program. Now a function or global names the module it is lowered for; a generic instance,
