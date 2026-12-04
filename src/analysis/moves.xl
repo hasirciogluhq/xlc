@@ -4,36 +4,58 @@
 // moved on some paths only. A `move` operand of a whole local moves it; an assignment to the whole
 // local owns it again; a `Drop` ends it without reading it (the drop flag guards it). Any other
 // read of a moved or maybe-moved local (a copy, a move, `&x`, a field, a write into a part of it)
-// is reported.
+// is reported: after `if c { take(x) }` as after a plain move, and on the next iteration of a
+// loop that moves it.
 //
 // Only the user's own locals and parameters are reported: a hidden local of lowering is moved
 // exactly where lowering decided, so a finding on one would be a compiler bug, not a user error.
 //
-// Only a definite move (moved on every reaching path) is reported. A maybe-moved local is tracked
-// but not reported: the released stdlib writes loops in the `done`-flag style, where the paths
-// that move a local also set the flag that exits the loop, so the merge at the loop header sees a
-// move that no continuing iteration can reach. Revisit maybe-moved reporting together with a
-// stdlib release that exits such loops with `break`.
+// The paths are told apart by `bool` locals, so a loop in the `done`-flag style is not refused:
+//
+//     while !done { if end { fields.push(field); done = true } else { use(field) } }
+//
+// Each `bool` user local or parameter whose address is never taken is a flag (at most 64). The
+// flow knows the value of a flag where a constant was stored in it or a branch tested it. When
+// a merge joins a path that moved `x` with one that did not, each flag known on both with
+// different values is a witness: `x` is moved exactly when the flag holds its value on the moving
+// path. A branch that tests a witness (directly, or through `!` and copies in its block) makes
+// `x` owned or moved on each edge; a store into the flag ends it as a witness. A branch on a
+// constant takes only its live edge, so the run-once loop of an unrolled `for a in pack` moves
+// each element once.
 from "std" import String, Vec, format
 from "../util/source" import Span
 from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
-    LK_PARAM, LK_USER, PK_INDEX, OK_MOVE, OK_CONSTANT, RK_ADDRESS_OF, RK_SLICE, TK_BRANCH,
-    TK_RETURN, TK_CALL, TK_DROP, CL_INDIRECT, CL_INTERFACE
+    LK_PARAM, LK_USER, PK_INDEX, OK_MOVE, OK_CONSTANT, CK_BOOL, RK_USE, RK_UNARY, RK_ADDRESS_OF,
+    RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, CL_INDIRECT, CL_INTERFACE
 from "findings" import Finding, Findings
 
 const OWNED: u8 = 0
 const MOVED: u8 = 1
 const MAYBE: u8 = 2 ///< moved on some paths only
 
+const MAX_FLAGS: i32 = 64
+
+fn bit(f: i32) -> u64 {
+    return (1 as u64) << (f as u64)
+}
+
 /// The facts at every program point, as `slots` rows of `nl` locals: the status of each local and
-/// where it was last seen moved. Row `b` is the state on entry to block `b`; the last row is the
-/// working copy a block's effect is applied to. A row nothing reached yet is `bottom`.
+/// where it was last seen moved, the witnesses of a maybe-moved local (`guard`, with the value
+/// each flag holds on the moving path in `gval`), and the flags whose value is known (`known`,
+/// the values in `bval`). Row `b` is the state on entry to block `b`; the last two rows are the
+/// working copy a block's effect is applied to and the copy an edge refines. A row nothing reached
+/// yet is `bottom`.
 class Flow {
     nl: usize
     reached: Vec<u8>
     status: Vec<u8>
     hasAt: Vec<u8>
     at: Vec<Span>
+    guard: Vec<u64>
+    gval: Vec<u64>
+    known: Vec<u64>
+    bval: Vec<u64>
+    flagOf: Vec<i32> ///< per local: its flag number, or -1
 
     fn init(self, slots: usize, nl: usize) {
         self.nl = nl
@@ -41,28 +63,47 @@ class Flow {
         self.status = Vec<u8>()
         self.hasAt = Vec<u8>()
         self.at = Vec<Span>()
+        self.guard = Vec<u64>()
+        self.gval = Vec<u64>()
+        self.known = Vec<u64>()
+        self.bval = Vec<u64>()
+        self.flagOf = Vec<i32>()
         local none: Span
         for s in 0..slots {
             self.reached.push(0)
+            self.known.push(0)
+            self.bval.push(0)
         }
         for i in 0..slots * nl {
             self.status.push(OWNED)
             self.hasAt.push(0)
             self.at.push(none)
+            self.guard.push(0)
+            self.gval.push(0)
+        }
+        for i in 0..nl {
+            self.flagOf.push(-1)
         }
     }
 
     fn copy(self, dst: usize, src: usize) {
         self.reached.set(dst, *self.reached.get(src))
+        self.known.set(dst, *self.known.get(src))
+        self.bval.set(dst, *self.bval.get(src))
         for i in 0..self.nl {
-            self.status.set(dst * self.nl + i, *self.status.get(src * self.nl + i))
-            self.hasAt.set(dst * self.nl + i, *self.hasAt.get(src * self.nl + i))
-            self.at.set(dst * self.nl + i, *self.at.get(src * self.nl + i))
+            local d = dst * self.nl + i
+            local s = src * self.nl + i
+            self.status.set(d, *self.status.get(s))
+            self.hasAt.set(d, *self.hasAt.get(s))
+            self.at.set(d, *self.at.get(s))
+            self.guard.set(d, *self.guard.get(s))
+            self.gval.set(d, *self.gval.get(s))
         }
     }
 
-    /// Merges an incoming edge: a local moved on one edge and owned on the other is maybe moved.
-    /// True when row `dst` changed.
+    /// Merges an incoming edge: a local moved on one edge and owned on the other is maybe moved,
+    /// witnessed by the flags whose known values tell the two edges apart. True when row `dst`
+    /// changed.
     fn join(self, dst: usize, src: usize) -> bool {
         if *self.reached.get(src) == 0 {
             return false
@@ -71,25 +112,163 @@ class Flow {
             self.copy(dst, src)
             return true
         }
+        local kd = *self.known.get(dst)
+        local ks = *self.known.get(src)
+        local vd = *self.bval.get(dst)
+        local vs = *self.bval.get(src)
         local changed = false
         for i in 0..self.nl {
             local d = dst * self.nl + i
             local s = src * self.nl + i
-            if *self.status.get(d) != *self.status.get(s) && *self.status.get(d) != MAYBE {
-                self.status.set(d, MAYBE)
+            local sd = *self.status.get(d)
+            local ss = *self.status.get(s)
+            local md = *self.guard.get(d)
+            local gd = *self.gval.get(d)
+            local ms = *self.guard.get(s)
+            local gs = *self.gval.get(s)
+            local status = sd
+            local mask: u64 = md
+            switch {
+                case sd == ss && sd != MAYBE {
+                    mask = 0
+                }
+                case sd == MAYBE && ss == MAYBE {
+                    mask = md & ms & ~(gd ^ gs)
+                }
+                case sd == MOVED && ss == OWNED {
+                    status = MAYBE
+                    mask = kd & ks & (vd ^ vs)
+                    gd = vd
+                }
+                case sd == OWNED && ss == MOVED {
+                    status = MAYBE
+                    mask = kd & ks & (vd ^ vs)
+                    gd = vs
+                }
+                case sd == MAYBE && ss == OWNED {
+                    mask = md & ks & (vs ^ gd)
+                }
+                case sd == MAYBE && ss == MOVED {
+                    mask = md & ks & ~(vs ^ gd)
+                }
+                case sd == OWNED && ss == MAYBE {
+                    status = MAYBE
+                    mask = ms & kd & (vd ^ gs)
+                    gd = gs
+                }
+                default { // sd == MOVED && ss == MAYBE
+                    status = MAYBE
+                    mask = ms & kd & ~(vd ^ gs)
+                    gd = gs
+                }
+            }
+            gd = gd & mask
+            if status != sd || mask != md || gd != *self.gval.get(d) {
                 changed = true
             }
+            self.status.set(d, status)
+            self.guard.set(d, mask)
+            self.gval.set(d, gd)
             if *self.hasAt.get(d) == 0 {
                 self.hasAt.set(d, *self.hasAt.get(s))
                 self.at.set(d, *self.at.get(s))
             }
         }
+        local k = kd & ks & ~(vd ^ vs)
+        if k != kd {
+            changed = true
+        }
+        self.known.set(dst, k)
+        self.bval.set(dst, vd & k)
         return changed
+    }
+
+    /// Row `row` learns that flag `f` holds `v`: each local it witnesses is now owned or moved.
+    fn learn(self, row: usize, f: i32, v: bool) {
+        local b = bit(f)
+        self.known.set(row, *self.known.get(row) | b)
+        if v {
+            self.bval.set(row, *self.bval.get(row) | b)
+        } else {
+            self.bval.set(row, *self.bval.get(row) & ~b)
+        }
+        for i in 0..self.nl {
+            local k = row * self.nl + i
+            if *self.status.get(k) == MAYBE && (*self.guard.get(k) & b) != 0 {
+                local movedValue = (*self.gval.get(k) & b) != 0
+                self.status.set(k, movedValue == v ? MOVED : OWNED)
+                self.guard.set(k, 0)
+                self.gval.set(k, 0)
+            }
+        }
+    }
+
+    /// A store into flag `f`: its value is `value` when `isKnown`, and it witnesses nothing now.
+    fn store(self, row: usize, f: i32, isKnown: bool, value: bool) {
+        local b = bit(f)
+        for i in 0..self.nl {
+            local k = row * self.nl + i
+            self.guard.set(k, *self.guard.get(k) & ~b)
+            self.gval.set(k, *self.gval.get(k) & ~b)
+        }
+        if isKnown {
+            self.known.set(row, *self.known.get(row) | b)
+            if value {
+                self.bval.set(row, *self.bval.get(row) | b)
+            } else {
+                self.bval.set(row, *self.bval.get(row) & ~b)
+            }
+        } else {
+            self.known.set(row, *self.known.get(row) & ~b)
+            self.bval.set(row, *self.bval.get(row) & ~b)
+        }
+    }
+
+    fn isKnown(self, row: usize, f: i32) -> bool {
+        return (*self.known.get(row) & bit(f)) != 0
+    }
+
+    fn valueOf(self, row: usize, f: i32) -> bool {
+        return (*self.bval.get(row) & bit(f)) != 0
     }
 }
 
 fn sameSpan(a: *Span, b: *Span) -> bool {
     return a.file == b.file && a.line == b.line && a.column == b.column
+}
+
+/// The local an operand reads as a whole, or -1.
+fn wholeLocal(o: *Operand) -> i64 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() {
+        return -1
+    }
+    return o.place.localId as i64
+}
+
+/// Numbers the flags of `b`: its `bool` user locals and parameters whose address is never taken.
+fn findFlags(b: *Body, flow: *Flow) {
+    local taken = Vec<u8>()
+    for i in 0..b.locals.length() {
+        taken.push(0)
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE {
+                taken.set(s.value.place.localId as usize, 1)
+            }
+        }
+    }
+    local next: i32 = 0
+    for i in 0..b.locals.length() {
+        local l = b.locals.get(i)
+        if next < MAX_FLAGS && *taken.get(i) == 0 && (l.kind == LK_USER || l.kind == LK_PARAM) &&
+            l.typeName.asStr() == "bool" {
+            flow.flagOf.set(i, next)
+            next++
+        }
+    }
 }
 
 /// Applies the effect of statements and terminators to one row of a `Flow`; with `findings` set
@@ -122,6 +301,34 @@ class Walker {
             self.read(&s.value.place, &s.span)
         }
         self.write(&s.place, &s.span)
+        if s.place.isLocal() {
+            local f = *self.flow.flagOf.get(s.place.localId as usize)
+            if f >= 0 {
+                self.storeFlag(f, &s.value)
+            }
+        }
+    }
+
+    /// A store of `v` into flag `f`: a constant, a copy of a known flag or its `!` stays known.
+    fn storeFlag(self, f: i32, v: *Rvalue) {
+        if (v.kind == RK_USE || (v.kind == RK_UNARY && v.op.asStr() == "!")) &&
+            v.operands.length() == 1 {
+            local negate = v.kind == RK_UNARY
+            local o = v.operands.get(0)
+            if o.kind == OK_CONSTANT && o.constant.kind == CK_BOOL {
+                self.flow.store(self.row, f, true, o.constant.boolValue != negate)
+                return
+            }
+            local id = wholeLocal(o)
+            if id >= 0 {
+                local g = *self.flow.flagOf.get(id as usize)
+                if g >= 0 && self.flow.isKnown(self.row, g) {
+                    self.flow.store(self.row, f, true, self.flow.valueOf(self.row, g) != negate)
+                    return
+                }
+            }
+        }
+        self.flow.store(self.row, f, false, false)
     }
 
     fn terminator(self, t: *Terminator) {
@@ -138,6 +345,12 @@ class Walker {
                 }
                 if t.hasDestination {
                     self.write(&t.destination, &t.span)
+                    if t.destination.isLocal() {
+                        local f = *self.flow.flagOf.get(t.destination.localId as usize)
+                        if f >= 0 {
+                            self.flow.store(self.row, f, false, false)
+                        }
+                    }
                 }
             }
             case t.kind == TK_DROP {
@@ -162,7 +375,10 @@ class Walker {
     /// A store owns a whole local again; a store into a part of one reads the rest of it.
     fn write(self, p: *Place, at: *Span) {
         if p.isLocal() {
-            self.flow.status.set(self.row * self.flow.nl + p.localId as usize, OWNED)
+            local k = self.row * self.flow.nl + p.localId as usize
+            self.flow.status.set(k, OWNED)
+            self.flow.guard.set(k, 0)
+            self.flow.gval.set(k, 0)
             return
         }
         self.read(p, at)
@@ -181,6 +397,8 @@ class Walker {
     fn moved(self, id: u32, at: *Span) {
         local k = self.row * self.flow.nl + id as usize
         self.flow.status.set(k, MOVED)
+        self.flow.guard.set(k, 0)
+        self.flow.gval.set(k, 0)
         self.flow.hasAt.set(k, 1)
         self.flow.at.set(k, *at)
     }
@@ -188,8 +406,8 @@ class Walker {
     fn check(self, id: u32, at: *Span) {
         local k = self.row * self.flow.nl + id as usize
         local l = self.b.locals.get(id as usize)
-        if self.findings == nil || *self.flow.status.get(k) != MOVED ||
-            (l.kind != LK_USER && l.kind != LK_PARAM) {
+        local status = *self.flow.status.get(k)
+        if self.findings == nil || status == OWNED || (l.kind != LK_USER && l.kind != LK_PARAM) {
             return
         }
         local name = l.name.asStr()
@@ -199,17 +417,67 @@ class Walker {
         if has && sameSpan(origin, at) {
             f.label(*at, "moved here in an earlier iteration of the loop")
         } else {
-            f.label(*at, "used here after the move")
+            f.label(*at, status == MAYBE ? "used here after a move on some path" : "used here after the move")
             if has {
                 f.label(*origin, "moved here")
             }
         }
-        f.detail = format("`{}` was moved and not assigned again", name)
+        if status == MAYBE {
+            f.detail = format("`{}` is moved on a path that reaches this use and not assigned again", name)
+        } else {
+            f.detail = format("`{}` was moved and not assigned again", name)
+        }
         f.reason = String("a moved value belongs to its new owner, which may already have dropped it")
         f.fix = format("pass `&{}` to borrow it, move a copy (`{}.clone()`), or assign `{}` a new value before this use",
             name, name, name)
         self.findings.add(f)
     }
+}
+
+/// The flag a branch at the end of `blk` tests, through copies and `!` stored in the block, as
+/// `flag * 2 + negated`; -1 when it tests none. A flag stored again after the test was computed
+/// is not the one tested.
+fn testedFlag(flow: *Flow, blk: *BasicBlock) -> i32 {
+    local id = wholeLocal(&blk.terminator.operand)
+    local negated: i32 = 0
+    // The statements from `end` on do not change what `id` held when the next one read it.
+    local end = blk.statements.length()
+    while id >= 0 {
+        local f = *flow.flagOf.get(id as usize)
+        if f >= 0 {
+            for i in end..blk.statements.length() {
+                local s = blk.statements.get(i)
+                if s.place.isLocal() && s.place.localId as i64 == id {
+                    return -1
+                }
+            }
+            return f * 2 + negated
+        }
+        local found = false
+        local i = end
+        while i > 0 && !found {
+            i--
+            local s = blk.statements.get(i)
+            if s.place.isLocal() && s.place.localId as i64 == id {
+                found = true
+                end = i
+                local v = &s.value
+                if v.operands.length() != 1 {
+                    return -1
+                }
+                if v.kind == RK_UNARY && v.op.asStr() == "!" {
+                    negated = 1 - negated
+                } else if v.kind != RK_USE {
+                    return -1
+                }
+                id = wholeLocal(v.operands.get(0))
+            }
+        }
+        if !found {
+            return -1
+        }
+    }
+    return -1
 }
 
 /// Solves the move states (FIFO worklist from block 0, so the result depends only on the body),
@@ -219,7 +487,10 @@ export fn checkMoves(b: *Body, findings: *Findings) {
     if n == 0 {
         return
     }
-    local flow = Flow(n + 1, b.locals.length())
+    local workRow = n
+    local edgeRow = n + 1
+    local flow = Flow(n + 2, b.locals.length())
+    findFlags(b, &flow)
     local work = Vec<u32>()
     local queued = Vec<u8>()
     for i in 0..n {
@@ -233,13 +504,35 @@ export fn checkMoves(b: *Body, findings: *Findings) {
         local id = *work.get(head) as usize
         head++
         queued.set(id, 0)
-        flow.copy(n, id)
-        local w = Walker(b, &flow, n, nil)
-        w.block(b.blocks.get(id))
-        local succ = b.blocks.get(id).terminator.successors()
+        flow.copy(workRow, id)
+        local blk = b.blocks.get(id)
+        local w = Walker(b, &flow, workRow, nil)
+        w.block(blk)
+        local t = &blk.terminator
+        local succ = t.successors()
+        local tested: i32 = -1
+        local constant: i32 = -1 // a branch on a constant: the index of its live target
+        if t.kind == TK_BRANCH {
+            if t.operand.kind == OK_CONSTANT && t.operand.constant.kind == CK_BOOL {
+                constant = t.operand.constant.boolValue ? 0 : 1
+            } else {
+                tested = testedFlag(&flow, blk)
+            }
+        }
         for k in 0..succ.length() {
             local next = *succ.get(k) as usize
-            if flow.join(next, n) && *queued.get(next) == 0 {
+            local src = workRow
+            if constant >= 0 && k as i32 != constant {
+                continue
+            }
+            if tested >= 0 && k < 2 {
+                flow.copy(edgeRow, workRow)
+                // targets[0] is taken when the operand is true.
+                local operandTrue = k == 0
+                flow.learn(edgeRow, tested / 2, operandTrue != (tested % 2 == 1))
+                src = edgeRow
+            }
+            if flow.join(next, src) && *queued.get(next) == 0 {
                 queued.set(next, 1)
                 work.push(next as u32)
             }
@@ -247,8 +540,8 @@ export fn checkMoves(b: *Body, findings: *Findings) {
     }
     for id in 0..n {
         if *flow.reached.get(id) != 0 {
-            flow.copy(n, id)
-            local w = Walker(b, &flow, n, findings)
+            flow.copy(workRow, id)
+            local w = Walker(b, &flow, workRow, findings)
             w.block(b.blocks.get(id))
         }
     }

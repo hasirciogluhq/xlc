@@ -588,7 +588,6 @@ Any time, in commits of their own.
 From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
 checks" now hold. Check each in the source before starting.
 
-- Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
 - Overloads: a byte-array parameter and a string literal.
