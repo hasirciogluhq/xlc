@@ -138,7 +138,7 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (93)
+### @grammar (94)
 
 ```
 src/lang/lexer/lexer.xl:52:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
@@ -213,27 +213,28 @@ src/lang/parser/parser.xl:2608:    /// @grammar `export`, `export(c)`, `@library
 src/lang/parser/parser.xl:2696:    /// @grammar the parameters and the body of a function: `(a: T, b: U) -> R { body }`
 src/lang/parser/parser.xl:2697:    /// @grammar `(self)`, `(self: *T)`, a trailing `,` before `)` allowed
 src/lang/parser/parser.xl:2770:    /// @grammar `+ - * / % & | ^ << >> == != < <= > >= ! ~ ++ -- [ ] [ ]= ( )`, as a function name
-src/lang/parser/parser.xl:2915:    /// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
-src/lang/parser/parser.xl:2951:    /// @grammar `fn name = fnType`
-src/lang/parser/parser.xl:2977:    /// @grammar `global name: T = expr`
-src/lang/parser/parser.xl:3001:    /// @grammar `const name: T = expr`
-src/lang/parser/parser.xl:3028:    /// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
-src/lang/parser/parser.xl:3055:    /// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
-src/lang/parser/parser.xl:3108:    /// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
-src/lang/parser/parser.xl:3180:    /// @grammar `[virtual|override] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
-src/lang/parser/parser.xl:3212:    /// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
-src/lang/parser/parser.xl:3265:    /// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
-src/lang/parser/parser.xl:3381:    /// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
-src/lang/parser/parser.xl:3710:    /// @grammar `type Name = T`, `type Name<T, U> = T`
-src/lang/parser/parser.xl:3739:    /// @grammar `define name: T = value`, `define name = value` (the compiler's `-D` constants)
-src/lang/parser/parser.xl:3740:    /// @grammar `define name(a: expr, b: stmt) { body }`, used as `name!(...)`
-src/lang/parser/parser.xl:3741:    /// @grammar `define name = value`
-src/lang/parser/parser.xl:3831:    /// @grammar `name`, `name as alias`, separated by `,` while the line continues
-src/lang/parser/parser.xl:3870:    /// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
-src/lang/parser/parser.xl:3871:    /// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
-src/lang/parser/parser.xl:3934:    /// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
-src/lang/parser/parser.xl:3935:    /// @grammar `export { a, b as c } from "m"`
-src/lang/parser/parser.xl:4013:    /// @grammar a module-level `name!(...)` call, or a plain call, as an item
+src/lang/parser/parser.xl:2771:    /// @grammar `fn <<T>(params)`, `fn <<>(params)`: the name `<` and its type parameters
+src/lang/parser/parser.xl:2926:    /// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
+src/lang/parser/parser.xl:2962:    /// @grammar `fn name = fnType`
+src/lang/parser/parser.xl:2988:    /// @grammar `global name: T = expr`
+src/lang/parser/parser.xl:3012:    /// @grammar `const name: T = expr`
+src/lang/parser/parser.xl:3039:    /// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
+src/lang/parser/parser.xl:3066:    /// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
+src/lang/parser/parser.xl:3119:    /// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
+src/lang/parser/parser.xl:3191:    /// @grammar `[virtual|override] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
+src/lang/parser/parser.xl:3223:    /// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
+src/lang/parser/parser.xl:3276:    /// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
+src/lang/parser/parser.xl:3392:    /// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
+src/lang/parser/parser.xl:3721:    /// @grammar `type Name = T`, `type Name<T, U> = T`
+src/lang/parser/parser.xl:3750:    /// @grammar `define name: T = value`, `define name = value` (the compiler's `-D` constants)
+src/lang/parser/parser.xl:3751:    /// @grammar `define name(a: expr, b: stmt) { body }`, used as `name!(...)`
+src/lang/parser/parser.xl:3752:    /// @grammar `define name = value`
+src/lang/parser/parser.xl:3842:    /// @grammar `name`, `name as alias`, separated by `,` while the line continues
+src/lang/parser/parser.xl:3881:    /// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
+src/lang/parser/parser.xl:3882:    /// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
+src/lang/parser/parser.xl:3945:    /// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
+src/lang/parser/parser.xl:3946:    /// @grammar `export { a, b as c } from "m"`
+src/lang/parser/parser.xl:4024:    /// @grammar a module-level `name!(...)` call, or a plain call, as an item
 ```
 
 ### @invariant (20)
@@ -292,5 +293,5 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-Total: 134 tag lines.
+Total: 135 tag lines.
 <!-- END COLLECTED TAGS -->
