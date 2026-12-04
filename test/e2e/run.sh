@@ -286,6 +286,7 @@ if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && comm
    docker info >/dev/null 2>&1; then
   for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|" \
       "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm" \
+      "thumbv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm" \
       "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|" \
       "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|"; do
     IFS='|' read -r target triple platform cflags <<<"$row"
@@ -326,7 +327,7 @@ fi
 
 # --- 3. every target ------------------------------------------------------------------------------------
 for target in aarch64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown armv7-unknown-linux-gnueabihf armv7-unknown \
-    aarch64-pc-windows-msvc aarch64-windows \
+    thumbv7-unknown-linux-gnueabihf aarch64-pc-windows-msvc aarch64-windows \
     x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown x86_64-pc-windows-msvc \
     i686-unknown-linux-gnu i686-unknown i686-pc-windows-msvc; do
   if "$xlc" "$here/object.xl" --emit=obj --target "$target" -o "$work/t-$target.o" 2>"$work/t.err" && [ -s "$work/t-$target.o" ]; then
@@ -573,6 +574,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
   # (.ARM.attributes), or the armhf loader skips it.
   for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|/lib/ld-linux-aarch64.so.1|" \
       "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|/lib/ld-linux-armhf.so.3|-mfloat-abi=hard -marm" \
+      "thumbv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|/lib/ld-linux-armhf.so.3|-mfloat-abi=hard -marm" \
       "x86_64-unknown-linux-gnu|x86_64-linux-gnu|linux/amd64|/lib64/ld-linux-x86-64.so.2|" \
       "i686-unknown-linux-gnu|i686-linux-gnu|linux/386|/lib/ld-linux.so.2|"; do
     IFS='|' read -r target triple platform loader cflags <<<"$row"
@@ -605,7 +607,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
     # without a C library: its own `_start`, the platform's loader, non-PIE (the i686 code keeps no GOT
     # pointer in ebx for a PIC PLT).
     tl="$work/tl-$target"; mkdir -p "$tl"
-    emu=; case "$target" in armv7*) emu="-m armelf_linux_eabi" ;; i686*) emu="-m elf_i386" ;; x86_64*) emu="-m elf_x86_64" ;; esac
+    emu=; case "$target" in armv7* | thumbv7*) emu="-m armelf_linux_eabi" ;; i686*) emu="-m elf_i386" ;; x86_64*) emu="-m elf_x86_64" ;; esac
     # shellcheck disable=SC2086 # emu is empty or two words
     if ! "$xlc" "$here/two_libs_b.xl" --emit=obj --target "$target" -o "$tl/b.o" 2>"$work/s.err" ||
        ! "$xlc" "$here/two_libs_a.xl" "$tl/b.o" --emit=shared --allow W0301 --target "$target" -o "$tl/libtwo_libs.so" \
@@ -616,6 +618,19 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
     fi
     docker run --rm --platform "$platform" -v "$tl":/w "$image" /w/host; got=$?
     if [ "$got" = 0 ]; then ok "two_libs-shared/$target"; else bad "two_libs-shared/$target" "exit $got, want 0"; fi
+    # got_lib.xl: libgot.so takes the address of `twoLibsB` of libtwo_libs.so, so it must load it from
+    # its GOT slot (pc-relative, ld.lld refuses the library); got_host.xl calls it through the address.
+    # i686 has no GOT access.
+    case "$target" in i686*) continue ;; esac
+    # shellcheck disable=SC2086 # emu is empty or two words
+    if ! "$xlc" "$here/got_lib.xl" --emit=shared --target "$target" --link-arg -L"$tl" -o "$tl/libgot.so" 2>"$work/s.err" ||
+       ! "$xlc" "$here/got_host.xl" --emit=obj --target "$target" -o "$tl/got_host.o" 2>"$work/s.err" ||
+       ! ld.lld $emu -dynamic-linker "$loader" -rpath /w -o "$tl/got_host" "$tl/got_host.o" "$tl/libgot.so" \
+           "$tl/libtwo_libs.so" 2>"$work/s.err"; then
+      bad "got-shared/$target" "build"; cat "$work/s.err"; continue
+    fi
+    docker run --rm --platform "$platform" -v "$tl":/w "$image" /w/got_host; got=$?
+    if [ "$got" = 0 ]; then ok "got-shared/$target"; else bad "got-shared/$target" "exit $got, want 0"; fi
   done
 else
   echo "skip [e2e/shared/linux] needs docker, clang and ld.lld"
@@ -694,9 +709,9 @@ elif ! command -v ld.lld >/dev/null 2>&1; then
   echo "skip [e2e/linux-arm64] no ld.lld"
 else
   for target in aarch64-unknown-linux-gnu aarch64-unknown armv7-unknown-linux-gnueabihf armv7-unknown \
-      x86_64-unknown-linux-gnu x86_64-unknown i686-unknown-linux-gnu i686-unknown; do
+      thumbv7-unknown-linux-gnueabihf x86_64-unknown-linux-gnu x86_64-unknown i686-unknown-linux-gnu i686-unknown; do
     platform=linux/arm64
-    case "$target" in armv7*) platform=linux/arm/v7 ;; x86_64*) platform=linux/amd64 ;; i686*) platform=linux/386 ;; esac
+    case "$target" in armv7* | thumbv7*) platform=linux/arm/v7 ;; x86_64*) platform=linux/amd64 ;; i686*) platform=linux/386 ;; esac
     dockerRuns "$platform" || continue
     for row in "${linux_programs[@]}"; do
       IFS='|' read -r name code want flags <<<"$row"

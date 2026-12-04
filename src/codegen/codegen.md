@@ -16,7 +16,8 @@ codegen change.
 - **macho/** The Mach-O writer (macOS). Owns the `_` symbol prefix, section and segment names,
   ARM64_RELOC_* numbers and the nlist order.
 - **elf/** The ELF writer, `writeElf(o, machine)`: ELF64 with RELA for EM_AARCH64, ELF32 with
-  REL for EM_ARM (addends stay in the section bytes, `$a`/`$d` mapping symbols per section).
+  REL for EM_ARM (addends stay in the section bytes, `$a` or `$t` and `$d` mapping symbols per
+  section).
   Owns the R_AARCH64_* and R_ARM_* numbers and the locals-first symbol order.
 - **coff/** The COFF writer, `writeCoff(o)`: IMAGE_FILE_MACHINE_ARM64 objects for Windows. Owns
   the IMAGE_REL_ARM64_* numbers, section symbols, weak externals and the `__imp_` rewrite of
@@ -41,8 +42,9 @@ codegen change.
   code (data.xl), the C convention's stack arguments (conv.xl) and the Windows unwind data
   (winunwind.xl), all switched on `g.target.os`.
 - **arm32/encode/** The A32 (ARM state) encoders: index.xl integer, memory, branches, ldrex/strex;
-  vfp.xl the VFPv3 arithmetic, compare, conversions and core<->VFP moves.
-- **arm32/isel/** The A32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux only): gen.xl
+  vfp.xl the VFPv3 arithmetic, compare, conversions and core<->VFP moves; thumb.xl rewrites one
+  A32 word into one 32-bit T32 word (see "T32" under "arm32 selector").
+- **arm32/isel/** The arm32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux only): gen.xl
   state and value model, conv.xl the convention, expr.xl, call.xl, stmt.xl, func.xl, data.xl
   (data, boot, runtime routines), asm.xl `__builtin_asm`, index.xl `select`.
 - **native/** The driver: target -> selector -> writer -> file. Rejects targets without a backend
@@ -90,9 +92,9 @@ codegen change.
   own `_start`, static link without a C library. The sources see `os == "linux"`;
   `Target.generic` records that it was not named. Rationale: the only OS xlc can target without a
   C library and with a stable syscall ABI is Linux, so "unknown" picks the one that works.
-- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux only. Code is always A32
-  (ARM state) for armv7-a with VFPv3-D16 and the hard-float ABI, whatever the triple's
-  sub-architecture word says.
+- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux only. Code is for armv7-a
+  with VFPv3-D16 and the hard-float ABI: T32 (Thumb-2) when the triple starts with `thumb`, A32
+  (ARM state) otherwise.
 
 ## arm64 calling convention and registers
 
@@ -151,8 +153,9 @@ codegen change.
 - ELF32 (arm): ELFCLASS32, EM_ARM 40, REL (RELA is also allowed; REL keeps the addend in the
   instruction or data word), e_flags 0x05000000 (EABI v5) | 0x400 (EF_ARM_ABI_FLOAT_HARD).
   R_ARM_ABS32 2, CALL 28 (`bl`, encoded 0xebfffffe so the REL addend is -8), JUMP24 29,
-  MOVW_ABS_NC 43, MOVT_ABS 44, MOVW_PREL_NC 45, MOVT_PREL 46. Mapping symbols `$a` (code) and
-  `$d` (data) at offset 0 of each section. https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst
+  MOVW_ABS_NC 43, MOVT_ABS 44, MOVW_PREL_NC 45, MOVT_PREL 46, GOT_PREL 96 (the T32 kinds are
+  under "T32"). Mapping symbols `$a` (code, `$t` for T32) and `$d` (data) at offset 0 of each
+  section. https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst
 - `.ARM.attributes` (SHT_ARM_ATTRIBUTES 0x70000003): format 'A', an "aeabi" subsection with
   Tag_CPU_arch v7, profile 'A', ARM ISA, Tag_FP_arch VFPv3-D16 and Tag_ABI_VFP_args 1. lld sets
   the output's float ABI flag from Tag_ABI_VFP_args, not from e_flags: without it a shared
@@ -191,8 +194,23 @@ codegen change.
 - Every address is pc-relative (gen.xl `symAddr`): `movw`/`movt` of the distance with
   MOVW_PREL_NC/MOVT_PREL (addends -16 and -12 in the immediates), then `add rd, pc, rd`. The same
   code links into a static program and a `-shared` library (`-Bsymbolic`, no text relocations);
-  test/e2e/run.sh 3d loads one with glibc's loader. There is no GOT: the address of a symbol of
-  another shared object fails to link in a `-shared` library.
+  test/e2e/run.sh 3d loads one with glibc's loader. The address of a symbol that may live in
+  another shared object (a declared function without a body, a declared global of another
+  module) is loaded from its GOT slot: `ldr rd, [pc, #0]; b +0; .word A; add rd, pc, rd;
+  ldr rd, [rd]`, the word R_ARM_GOT_PREL (A = -12, -8 in T32). test/e2e/got_lib.xl.
+- **T32** (a `thumbv7` triple): the selector writes A32 words, and index.xl `toThumb` rewrites
+  each into exactly one 32-bit T32 word after the labels are patched, so labels, fixups and
+  relocation offsets keep their places (encode/thumb.xl `thumbWord`). An instruction with only a
+  16-bit form (`bx`, `blx`, `svc`, `add rd, pc`, `mov pc, rm`) is followed by a 16-bit `nop`; a
+  conditional data operation becomes `it <cond>` and its 16-bit form. Branches get their T32
+  distance (from the branch + 4); pc-relative `movw`/`movt` addends grow by 4, and the GOT word
+  above too. The selector stays inside what T32 can encode: sp is written only by `mov` or by
+  an add/subtract from sp, no `rsc` (encode `negate64`), no register-shifted operand outside a
+  move (encode `orrShifted`), a negative load/store offset reaches 255, and `modImm` refuses a
+  value T32 cannot encode. The object gets `$t`, odd STT_FUNC values, Tag_THUMB_ISA_use 2 and
+  R_ARM_THM_CALL 10, THM_JUMP24 30, THM_MOVW_PREL_NC 49, THM_MOVT_PREL 50.
+  test/native/thumb.xl checks the words against llvm; test/e2e/run.sh runs the arm32 programs
+  as thumbv7 in Docker.
 - Atomics: `ldrex`/`strex` loops for 4 bytes, the `b`/`h` forms for 1 and 2 bytes (a narrow
   CAS compares the zero-extended value), `ldrexd`/`strexd` on r0:r1 for 8 bytes (call.xl
   genAtomic64); `dmb ish` around each, `clrex` when a CAS fails.
@@ -220,8 +238,7 @@ codegen change.
   its own, and runs on arm32 in Docker.
 - 64-bit integer to float: no VFP instruction, so hi * 2^32 + lo, each half converted exactly
   (lo through s4: s2 lies under d1, which holds hi; test/e2e/int64_to_float.xl).
-- **Gaps (E0714 or wrong):** T32 (Thumb-2) encoding: only A32 is emitted; GOT accesses for
-  symbols of other shared objects; floats, 64-bit and narrow integers never get a register.
+- **Gaps:** floats, 64-bit and narrow integers never get a register (slower, not wrong).
 
 ## Entry and boot
 
@@ -429,7 +446,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   carries its own i686 unwinder.
 - **Relocations** (obj/index.xl): R_X86_PC32 (4-byte pc-relative field, value S + A - (P + 4),
   A the 4 bytes in place), R_X86_CALL32 (call/jmp rel32 to a function), R_X86_GOTPC32 (x86-64
-  `mov r64, [rip + GOT]`), R_ABS32 (4-byte absolute address), R_ABS64 (8-byte pointer).
+  `mov r64, [rip + GOT]`: x86_64/isel gen.xl `gotAddr`, the address of a declared function
+  without a body or a declared global of another module; test/e2e/got_lib.xl), R_ABS32 (4-byte absolute address), R_ABS64 (8-byte pointer).
   - ELF64 RELA: R_X86_64_PC32 2 (addend A - 4), PLT32 4 for calls, REX_GOTPCRELX 42 for GOT
     loads, 64 1, 32 10. Verified: test/e2e objects link with ld.lld and the call reaches its
     target.

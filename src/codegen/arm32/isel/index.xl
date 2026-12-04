@@ -11,10 +11,13 @@
 // The facts about a body every backend shares (folded temporaries, address-taken locals) come from
 // src/codegen/common/mirinfo.xl.
 // @spec https://developer.arm.com/documentation/ddi0406/latest
-from "std" import Vec
+from "std" import Vec, format
 from "../../../hir/abi" import XlcHirModule, XlcHirFunction, view
 from "../../../mir/model" import Module as MirModule
-from "../../obj" import ObjectFile
+from "../../obj" import ObjectFile, R_ARM_CALL, R_ARM_JUMP24, R_MOVW_PREL, R_MOVT_PREL, R_THM_CALL, R_THM_JUMP24,
+    R_THM_MOVW_PREL, R_THM_MOVT_PREL, R_GOT_PREL
+from "../encode" import setThumb
+from "../encode/thumb" import thumbWord, thumbBranch, thumbBranchCond
 from "../../target" import Target
 from "../../common/syms" import flushSyms
 from "data" import emitGlobals, emitTables, emitPadTable, emitBoot, emitRuntime
@@ -31,9 +34,11 @@ fn patchAll(g: *Gen) {
     }
     // A label address (gen.xl `labelAddrTo`): the distance from the `add`'s pc (two words past
     // the `movt`, plus 8) into the imm4:imm12 fields of the `movw` (low half) and `movt` (high).
+    // T32 reads pc as the `add` plus 4, and the address of T32 code has bit 0 set, so a `bx` to
+    // it stays in Thumb state.
     for i in 0..g.addrFixups.length() {
         local f: *Fixup = g.addrFixups.get(i)
-        local dist: u32 = (*g.labelPos.get(f.label as usize) * 4) - ((f.at + 2) * 4 + 8)
+        local dist: u32 = (*g.labelPos.get(f.label as usize) * 4) - ((f.at + 2) * 4 + (g.thumb ? 3 : 8))
         setHalf(g, f.at as usize, dist & 0xffff)
         setHalf(g, f.at as usize + 1, dist >> 16)
     }
@@ -45,11 +50,80 @@ fn setHalf(g: *Gen, at: usize, v: u32) {
     g.code.set(at, w | ((v >> 12) << 16) | (v & 0xfff))
 }
 
+/// Rewrites the patched A32 code into T32 for a thumbv7 target, one word for one word
+/// (encode/thumb.xl). A branch to a label gets its T32 distance (from the branch + 4); a
+/// relocated `bl` holds -4 (P + 4) and its relocation becomes R_ARM_THM_CALL; the pc-relative
+/// `movw`/`movt` addends grow by 4, since their `add rd, pc` reads pc as P + 12, not P + 16.
+fn toThumb(g: *Gen) {
+    local n: usize = g.code.length()
+    local kind = Vec<u32>()
+    for i in 0..n { kind.push(0xffffffff) }
+    for i in 0..g.rels.length() {
+        local r: *Rel = g.rels.get(i)
+        kind.set((r.addr / 4) as usize, r.kind)
+        if r.kind == R_ARM_CALL { r.kind = R_THM_CALL }
+        else if r.kind == R_ARM_JUMP24 { r.kind = R_THM_JUMP24 }
+        else if r.kind == R_MOVW_PREL { r.kind = R_THM_MOVW_PREL }
+        else if r.kind == R_MOVT_PREL { r.kind = R_THM_MOVT_PREL }
+    }
+    for i in 0..n {
+        local w: u32 = *g.code.get(i)
+        local k: u32 = *kind.get(i)
+        if k == R_GOT_PREL {
+            // The data word of gen.xl `symAddr`: the `add` after it reads pc 4 bytes nearer.
+            g.code.set(i, w + 4)
+            continue
+        }
+        if i + 2 < n && *kind.get(i + 2) == R_GOT_PREL {
+            // Its `ldr d, [pc, #0]`: T32 reads pc as the `ldr` + 4, the word is at + 8.
+            w = w + 4
+        }
+        local cond: u32 = w >> 28
+        if (w & 0x0e000000) == 0x0a000000 && cond != 0xf {
+            local link: bool = (w & 0x01000000) != 0
+            if k == R_ARM_CALL || k == R_ARM_JUMP24 {
+                if cond != 0xe {
+                    g.fail("a conditional branch to a symbol in T32 code")
+                    return
+                }
+                g.code.set(i, thumbBranch(-4, link))
+                continue
+            }
+            // The A32 target: the branch + 8 + imm24 words.
+            local imm: i32 = ((w << 8) as i32) >> 8
+            local off: i32 = (imm + 2) * 4 - 4
+            if cond == 0xe {
+                g.code.set(i, thumbBranch(off, link))
+            } else if off >= -1048576 && off < 1048576 && !link {
+                g.code.set(i, thumbBranchCond(cond, off))
+            } else {
+                g.fail("a conditional branch past 1 MiB in T32 code")
+                return
+            }
+            continue
+        }
+        if k == R_MOVW_PREL || k == R_MOVT_PREL {
+            // imm4:imm12 + 4.
+            local v: u32 = ((((w >> 16) & 0xf) << 12) | (w & 0xfff)) + 4
+            w = (w & 0xfff0f000) | (((v >> 12) & 0xf) << 16) | (v & 0xfff)
+        }
+        local ok: bool = true
+        local t: u32 = thumbWord(w, &ok)
+        if !ok {
+            g.fail(format("an A32 instruction with no T32 form (word {} of `.text`: {})", i, w).asStr())
+            return
+        }
+        g.code.set(i, t)
+    }
+}
+
 /// Selects the module into `o`. With `hasOnly`, only the functions and globals of module `only`
 /// are defined, and the root module's object (`only` empty) carries the boot code; otherwise the
 /// whole program, boot code included. False (reported) on a failure.
 export fn select(m: *XlcHirModule, mir: *MirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) -> bool {
     local g: Gen = Gen(m, mir, o, target, hasOnly, only)
+    setThumb(g.thumb)
+    o.thumb = g.thumb
     for fi in 0..m.functionCount as usize {
         local f: *XlcHirFunction = &m.functions[fi]
         if f.hasBody != 0 && g.definedHere(view(f.module)) {
@@ -63,6 +137,7 @@ export fn select(m: *XlcHirModule, mir: *MirModule, o: *ObjectFile, target: *Tar
     emitTables(&g)
     emitPadTable(&g)
     patchAll(&g)
+    if g.thumb { toThumb(&g) }
     for i in 0..g.code.length() { o.addWord(g.text, *g.code.get(i)) }
     local mapped = flushSyms(&g.syms, o)
     for i in 0..g.rels.length() {
