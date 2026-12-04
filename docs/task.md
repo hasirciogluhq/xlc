@@ -27,8 +27,7 @@ The tracks of docs/plan.md; only the open parts:
   sections, fingerprints per item.
 - L, linker (docs/linker.md): the system tools stay for `--crt`, `--link-arg`, and `@library`
   imports on Linux and on macOS beyond libSystem.
-- C, compile-time calls (src/interp): std `String` and `Vec` at compile time (needs xl-std to
-  allocate through the registered `alloc`/`free`), MIR read from a unit, the result cache.
+- C, compile-time calls (src/interp): MIR read from a unit, the result cache.
 - MIR optimizations.
 
 ## Codegen

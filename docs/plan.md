@@ -123,10 +123,11 @@ C. Compile-time functions and attributes (libraries extend the language without 
      array or tuple result becomes a literal (a class result stays E0715, a pointer, payload
      enum or union inside is E0782); attributes as above; an array length reads module
      `const`s and the block `const`s before it (`[u8; A]`, `[u8; f(A)]`, per instance in a
-     generic body; a `local` of the same name hides one). Open: std `String` and `Vec` at
-     compile time (they allocate through the `currentAllocator` interface global, which the
-     sandbox refuses; going through the registered `alloc`/`free` would fix it in std), MIR
-     read from a unit, the result cache.
+     generic body; a `local` of the same name hides one). std `String`, `Vec` and `Box` run
+     at compile time from xl-std v1.6.5: they allocate through the registered `alloc`/`free`,
+     which the interpreter serves from its own memory, and the program forwards to
+     `currentAllocator` (test/unit/ct_std.test.xl). A `HashMap` stays refused: it draws its
+     hash key from OS entropy. Open: MIR read from a unit, the result cache.
 
 Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
 build time gain), then L (needed for the native-code sections and instance dedupe across units),
