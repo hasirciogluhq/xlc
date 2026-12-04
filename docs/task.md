@@ -169,7 +169,10 @@ Any time, in commits of their own.
   - Windows: two xlc objects without an `@entry` in one link (two library objects in a DLL or
     a program) no longer give lld-link "duplicate symbol" for `_xl_initAll`, `_xl_finiAll`
     and `_DllMainCRTStartup`. The default of a weak code definition is one
-    `.weak.<name>.default` in every object, a COMDAT select-any jump thunk (coff/index.xl).
+    `.weak.<name>.default` in every object, a COMDAT select-any jump thunk (coff/index.xl). The
+    thunk is relocated against a symbol at the body with a zero field: lld-link ORs an arm64
+    BRANCH26 distance into the field, so an addend there sent the arm64 DLL entry to a wrong
+    address.
     `_xl_initAll` and `_xl_finiAll` walk a per-link hook table in `.rdata$xlhk*`
     (*/isel/data.xl emitHookTable, emitWalker), so the `@init` and `@fini` hooks of every
     object run, those of linked objects before the program's; only one object's hooks ran
