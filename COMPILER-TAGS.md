@@ -212,7 +212,7 @@ src/lang/parser/parser.xl:2509:    /// @grammar `@attribute` before any of them,
 src/lang/parser/parser.xl:2608:    /// @grammar `export`, `export(c)`, `@library` and the other item modifiers before the keyword
 src/lang/parser/parser.xl:2696:    /// @grammar the parameters and the body of a function: `(a: T, b: U) -> R { body }`
 src/lang/parser/parser.xl:2697:    /// @grammar `(self)`, `(self: *T)`, a trailing `,` before `)` allowed
-src/lang/parser/parser.xl:2770:    /// @grammar `+ - * / % & | ^ << >> == != < <= > >= ! ~ ++ -- [ ] [ ]= ( )`, as a function name
+src/lang/parser/parser.xl:2770:    /// @grammar `+ - * / % & | ^ << >> == != < <= > >= ! ~ += -= *= /= %= &= |= ^= <<= >>= ++ -- [ ] [ ]= ( )`, as a function name
 src/lang/parser/parser.xl:2771:    /// @grammar `fn <<T>(params)`, `fn <<>(params)`: the name `<` and its type parameters
 src/lang/parser/parser.xl:2926:    /// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
 src/lang/parser/parser.xl:2962:    /// @grammar `fn name = fnType`
