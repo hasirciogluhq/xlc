@@ -7,7 +7,7 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
 "Done"):
-- test/unit/run.sh: 103 diag programs ok, 28 of 28 test files pass, with the xlc built
+- test/unit/run.sh: 106 diag programs ok, 28 of 28 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 268 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
@@ -58,6 +58,13 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
 
+Decided on 2026-12-04 and not started: `--incremental` (one object per module, a cache key
+that names the compiler build), the spurious E0703, the `m.nosuch()` message, and bringing
+the reference (xlang-docs in the xlang repository) in line with the compiler: the rules of
+the "Done" entries of 2026-12-04 (E0716 on lent bindings, E0722, E0723, E0780 on iterators,
+E0781 on operators, the overload rule, `fn <<T>`) and known-limitations.md lines 18 and 61
+(a DLL has an entry, the hooks of every object run on Windows).
+
 Wrong code, a crash, or a form the language reference describes that is refused. Found by the
 tracks of 2026-12-04 with probe programs; none has a test yet.
 - A spurious E0703 "`Derived` contains itself by value": a root-module class with an `init`
@@ -66,10 +73,6 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   `chain_helper.xl` does not), so a string offset of one module is probably read in another
   module's pool (src/sema/layout_calc.xl layoutOf). diag/base_init_chain_cross.xl names its
   helper to stay clear of it.
-- `B()` where `B` has no `init` and the nearest base with an `init` has none without
-  arguments builds a zeroed `B` with no diagnostic, and `B { ... }` is accepted when only a
-  base has an `init`, which skips it. The reference names E0722 and E0723 only for a class
-  with an `init` of its own: it needs a decision there.
 - ELF and Mach-O: when a link has more than one xlc object, only the `@init` and `@fini`
   hooks of the object whose `_xl_initAll` the linker keeps run; a macOS program with two
   library objects exits 100 where 111 is expected. Windows walks a per-link hook table since
@@ -110,20 +113,16 @@ nothing in xlc names them. Forms a raised code still misses:
   std v1.6.2 collections/btreemap.xl:15 keeps `Entry<K, V>` in a Vec, and BTreeMap<String, V>
   must keep compiling. Such fields are dropped. A field whose written type needs drop is
   reported in every instance.
-- E0727: a hook that shares its name with an overload is refused only when a call or a value
-  use picks the hook. That is what the reference says: an `@entry` function can be
-  overloaded, and E0727 is defined for a call or a value use of a hook only. Refusing an
-  overload of an `@init` or `@fini` function at its definition would be a new rule: it needs
-  a decision there.
 - E0779: plain and inherent-impl methods of a generic instance are lowered only when called,
   so a by-value operand there is seen only in the forms lowered per instance (generic
   interface impls, virtual methods of generic classes).
 - E0701: a `const` declared in a block is not a constant index; its scope entry does not
   carry the initializer.
-- An iterator that needs drop, that `iter` returns by value and whose `next` takes `self` by
-  value: each `next` call moves the hidden iterator and drops it again (six calls gave six
-  drops of one state). It gets W0770 only, since no E0780 is raised for a hidden local.
-  Whether that is an error needs a decision.
+
+E0727 is complete: a hook that shares its name with an overload is refused only when a call
+or a value use picks the hook, as the reference says (an `@entry` function can be
+overloaded). No rule forbids an overload of an `@init` or `@fini` function (decided on
+2026-12-04).
 
 E0716 covers a `const`, a `str`, a read-only slice and a lent `case` binding that needs drop;
 a field of a `str` (`s.len = n`) goes through the same check. E0760 covers `return` only, as
@@ -150,6 +149,15 @@ Any time, in commits of their own.
 
 ## Done
 
+- Class and iterator rules decided on 2026-12-04, each with a test that fails without it:
+  - A class without an `init` whose nearest base with an `init` has none without arguments
+    is E0722 at the class name; it was built zeroed. `T { ... }` and `new T { ... }` of a
+    class whose base declares an `init` are E0723 (items.xl checkInitDrop, diagnose.xl
+    checkNoInit): diag/base_init_no_init.xl, diag/init_literal_base.xl.
+  - A `for` over an iterator that needs drop, returned by `iter` by value, whose `next`
+    takes `self` by value, is E0780 at the iterable. It was W0770, and every call moved and
+    dropped the iterator (iterate.xl lowerIterate): diag/next_by_value_drop.xl,
+    diag/next_by_value_class.xl.
 - A name with plain overloads and one generic overload is chosen by conversion cost over all
   of them (decided on 2026-12-04, the C++ rule): the generic instance wins only when it is
   strictly cheaper, so a plain overload wins a tie. Operators and derived comparisons follow
