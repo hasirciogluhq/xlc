@@ -72,12 +72,13 @@ arms of the stdlib.
 Every code of the diagnostic table (src/util/diagnostics.xl) is now raised by some check
 (grep on 2026-12-04), except E0740 to E0746. Those (manifest, lock, packages, native files)
 are the `xl` tool's checks, not xlc's (CLAUDE.md, "Scope"); their table entries can go when
-nothing in xlc names them. Forms a raised code still misses:
-- E0721: a field of a generic instance that needs drop only through a type argument
-  (`struct Entry<K, V> { key: K }` with `K = String`). Needs an xl-std release first:
-  std v1.6.2 collections/btreemap.xl:15 keeps `Entry<K, V>` in a Vec, and BTreeMap<String, V>
-  must keep compiling. Such fields are dropped. A field whose written type needs drop is
-  reported in every instance.
+nothing in xlc names them. No form a raised code misses is known.
+
+E0721 covers a field of a generic struct instance that needs drop only through a type
+argument (`key: K` of `Entry<String, V>`). std v1.6.2 still declares the `Entry<K, V>` of
+collections/btreemap.xl as a struct, so a program that names `BTreeMap<String, V>` with std
+v1.6.2 is refused; xl-std main (0421c42) makes it a class, and the next xl-std release carries
+it. Nothing in xlc, the xl tool or the xl-std tests names such a map.
 
 E0727 is complete: a hook that shares its name with an overload is refused only when a call
 or a value use picks the hook, as the reference says (an `@entry` function can be
@@ -366,7 +367,7 @@ Any time, in commits of their own.
     index_const_block, slice_const_end.
   - E0761, `?` in a `defer` body: defer_try, defer_try_arg.
   - E0721, a struct field or global that needs drop, an array of a droppable type:
-    struct_drop_field, struct_drop_tuple, struct_drop_generic, global_drop, array_drop_local,
+    struct_drop_field, struct_drop_tuple, struct_drop_generic, struct_drop_type_arg, global_drop, array_drop_local,
     array_drop_param, array_drop_field, array_drop_global, array_drop_payload,
     array_drop_generic, array_drop_tuple_local, array_drop_closure_param. Forms still
     accepted: static_checks_accept.test.xl.
@@ -477,6 +478,16 @@ Any time, in commits of their own.
   - calls through a namespace import (`files.isDir(&p)`): namespace_calls.xl;
   - closures (closure.xl): closures.xl; the iterator protocol (iterate.xl): iter_protocol.xl;
     methods of `impl<T>` blocks: impl_generic.xl.
+- E0721 on a field of a generic struct instance that needs drop only through a type argument,
+  reported at the field with the instance named (items.xl checkFieldDrop):
+  diag/struct_drop_type_arg.xl. static_checks_accept.test.xl holds the droppable argument in a
+  generic class now.
+- `switch` on a float, a string or a pointer is E0709 at the subject ("cannot `switch` on
+  `f64`"), not E0500 "not lowered yet": the reference allows integers, bools and enums
+  (function.xl lowerSwitch): diag/switch_subject.xl.
+- The statement walk of sema/checks.xl reaches the init and step of a C-style `for`, the
+  statement of a `defer`, the bound of a range `for` and the values and bodies of `switch`
+  cases (checkStatement): diag/check_nested_statements.xl.
 - e2e programs for the self-host fixes that had none (2026-12-04): an array parameter across
   modules and the index of a pointer to an array: array_params.xl; the order of parameter
   drop flags: param_drops.xl; tuple literals: tuple_literals.xl; `<<` and `>>`: shifts.xl; a
@@ -576,13 +587,9 @@ From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and 
 checks" now hold. Check each in the source before starting.
 
 - The interface method signature check (E0713): src/lower/impls.xl.
-- `switch` on a float, a string or a pointer is E0500 "not lowered yet". The reference allows
-  only integers, bools and enums, so it needs a real diagnostic, not a lowering.
 - Ownership: E0780 (src/analysis/moves.xl) is reported in some cases; check the rest.
 - Across modules: a role registered twice (E0502), W0401, the overload list of an imported
   name.
-- Sema: `checkStatements` (src/sema/checks.xl) skips the init and step of a C-style `for`,
-  `defer` and the cases of a `switch`.
 - Overloads: a byte-array parameter and a string literal; conversions to an interface
   (src/lower/overload.xl `convertible` does not decide them; the C++ used findImpl, so
   `use(w: Writer)` next to `use(r: Reader)` is E0404 for a struct with only a Reader impl).
