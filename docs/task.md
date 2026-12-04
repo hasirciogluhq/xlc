@@ -61,12 +61,11 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 ## Open bugs
 
 Wrong code, a crash, or a form the language reference describes that is refused. None is
-known; the bugs of 2026-12-04 are fixed (see "Done"). Known limits of those fixes:
-- The lent `switch` check sees a direct assignment of the place, or a move of the local it is
-  a field of, in the arm. A write through another pointer, in a called function or in a
-  closure, and a use in a loop before the write, are not seen.
-- Two generic overloads whose instances fit a call equally well are E0403; no overload is
-  more specialized than another.
+known; the bugs of 2026-12-04 are fixed (see "Done"). Known limit: the lent `switch` check
+sees a change of the place in the arm's own code. A write through another pointer to the same
+place, or in a called function (`reset(p)`), is not seen: that needs an alias analysis, and a
+rule that took every call with `p` or `self` as a change would refuse `self.method()` in the
+arms of the stdlib.
 
 ## Missing checks
 
@@ -115,6 +114,15 @@ Any time, in commits of their own.
 
 ## Done
 
+- Generic overloads follow C++ partial ordering: of generic overloads of one cost the most
+  specialized wins (`f<T>(x: *T)` over `f<T>(x: T)`), typing.xl mostSpecialized over
+  generics.xl atLeastAsSpecialized; neither more specialized is E0403. A plain overload still
+  wins a tie (test/unit/generic_overloads.test.xl, test/unit/diag/generic_overloads_ambiguous.xl).
+- The lent `switch` check covers a closure that captures a binding after the change, and a
+  use earlier in a loop that goes round again after the change. A change followed by
+  `return`, `break` or `continue` no longer makes the code after its block stale; after a
+  `break` the bindings are stale past the loop. The state is a LentTrack per function body,
+  loops enter through Lowerer.enterLoop (test/unit/diag/lent_switch_place_write.xl).
 - A use of a lent `case` binding after its arm assigned the switched place, or moved the
   local the place is a field of, is E0780: the assignment dropped the payload the binding
   views (a use after free). sum.xl tracks the arms that bind a droppable payload,
