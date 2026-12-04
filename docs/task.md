@@ -75,10 +75,9 @@ are the `xl` tool's checks, not xlc's (CLAUDE.md, "Scope"); their table entries 
 nothing in xlc names them. No form a raised code misses is known.
 
 E0721 covers a field of a generic struct instance that needs drop only through a type
-argument (`key: K` of `Entry<String, V>`). std v1.6.2 still declares the `Entry<K, V>` of
-collections/btreemap.xl as a struct, so a program that names `BTreeMap<String, V>` with std
-v1.6.2 is refused; xl-std main (0421c42) makes it a class, and the next xl-std release carries
-it. Nothing in xlc, the xl tool or the xl-std tests names such a map.
+argument (`key: K` of `Entry<String, V>`). std v1.6.4 declares the `Entry<K, V>` of
+collections/btreemap.xl as a class, so `BTreeMap<String, V>` builds with it; with std v1.6.2,
+where it is a struct, such a map is refused. xlc uses std v1.6.4 (xlang.toml).
 
 E0727 is complete: a hook that shares its name with an overload is refused only when a call
 or a value use picks the hook, as the reference says (an `@entry` function can be
@@ -616,9 +615,7 @@ form the stdlib and the reference use is handled. The open gaps are in src/codeg
   with no message (the assembler cannot encode ah..bh yet).
 - arm64 `asm`: the assembler has no w-register (32-bit) instruction forms; a `wN` operand
   binds xN (src/codegen/arm64/isel/asm.xl).
-- xlc builds for i686 (test/selfhost/run.sh checks the tree for i686 Windows). For i686 Linux
-  std v1.6.2 still fails with E0706 `SYS_WRITE` at std/sys/linux.xl:105; xl-std main has the
-  fix, so it needs an xl-std release. Built against xl-std main, an i686 Linux xlc ran in
-  Docker and wrote the same object as the host.
+- xlc builds for i686 Windows and Linux with std v1.6.4 (test/selfhost/run.sh checks the tree
+  for i686 Windows). An i686 Linux xlc ran in Docker and wrote the same object as the host.
 - Not verified: argv from the real Windows command line through the stdlib role, `syscall`
   arguments 5 to 8 on Windows, and test/e2e/asm_widths.xl run on Windows (only linked here).
