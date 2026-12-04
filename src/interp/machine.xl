@@ -40,14 +40,21 @@ export const MAX_DEPTH: i32 = 512
 export const CODE_REFUSED: str = "E0782"
 export const CODE_FAILED: str = "E0783"
 
-/// One call of an interpreted function: its MIR and the address of every local.
+/// One call of an interpreted function: its MIR, the address of every local, the block it runs,
+/// and the call or drop terminator that waits for the callee above it. The frames are a stack of
+/// the machine's own (`Machine.run`), not host calls: the depth of an interpreted recursion does
+/// not depend on the host stack.
 class Frame {
     body: *Body
     addrs: Vec<u64>
+    bb: u32
+    pending: *Terminator
 
     fn init(self, body: *Body) {
         self.body = body
         self.addrs = Vec<u64>()
+        self.bb = 0
+        self.pending = nil
     }
 }
 
@@ -77,7 +84,6 @@ export class Machine {
     mem: Memory
     ptr: u64
     steps: u64
-    depth: i32
     failed: bool
     code: String
     message: String
@@ -96,7 +102,6 @@ export class Machine {
         self.ptr = ctx.ptrBytes
         self.mem = Memory(ctx.ptrBytes)
         self.steps = 0
-        self.depth = 0
         self.failed = false
         self.code = String()
         self.message = String()
@@ -783,8 +788,10 @@ export class Machine {
         self.store(addr, &bytes, self.sizeOf(ty.asStr()))
     }
 
-    /// Runs the call terminator `t`; its result goes to the destination.
-    fn callTerm(self, f: *Frame, t: *Terminator) {
+    /// Runs the call terminator `t` of the frame on top of `frames`. A call of an interpreted
+    /// body pushes its frame (the result comes back in `finishCall`); any other call is done
+    /// here and its result stored. True when a frame was pushed.
+    fn callTerm(self, frames: *Vec<*Frame>, f: *Frame, t: *Terminator) -> bool {
         local args = Vec<Vec<u8>>()
         local types = Vec<String>()
         for i in 0..t.args.length() {
@@ -793,23 +800,23 @@ export class Machine {
             args.push(b)
             types.push(self.operandType(f, t.args.get(i)))
         }
-        if self.failed { return }
+        if self.failed { return false }
         local out = Vec<u8>()
         local c = &t.callee
+        local name = String()
         switch {
-            case c.kind == CL_DIRECT { self.invoke(c.name.asStr(), &args, &out) }
+            case c.kind == CL_DIRECT { name = c.name.clone() }
             case c.kind == CL_INDIRECT {
                 local v = Vec<u8>()
                 self.operand(f, &c.value, &v)
-                if self.failed { return }
+                if self.failed { return false }
                 local a = getLE(&v, 0, self.ptr)
                 local i = self.mem.find(a)
                 if i < 0 || self.mem.at(i).kind != BK_FUNCTION || self.mem.at(i).base != a {
                     self.fail(CODE_FAILED, String("it calls through a pointer that is no function"))
-                    return
+                    return false
                 }
-                local name = self.mem.at(i).name.clone()
-                self.invoke(name.asStr(), &args, &out)
+                name = self.mem.at(i).name.clone()
             }
             case c.kind == CL_VIRTUAL || c.kind == CL_INTERFACE {
                 self.refuse(format("it makes a virtual or interface call (`{}`)", &c.name))
@@ -818,14 +825,41 @@ export class Machine {
             case c.kind == CL_BUILTIN { self.builtin(c.builtin, c.typeName.asStr(), &args, &types, &out) }
             default { self.refuse(String("a call of an unknown kind")) }
         }
-        if self.failed { return }
+        if self.failed { return false }
+        if name.length() > 0 {
+            local body: *Body = nil
+            local how = self.ctx.function(name.asStr(), &body)
+            if how == FN_BODY {
+                f.pending = t
+                if self.enter(frames, body, &args) { return true }
+                if self.failed { return false }
+                // A body without blocks returns nothing at once.
+                f.pending = nil
+            } else {
+                self.invokeOther(how, name.asStr(), &args, &out)
+                if self.failed { return false }
+            }
+        }
+        self.finishCall(f, t, &out)
+        return false
+    }
+
+    /// Ends the call or drop terminator `t` of frame `f` with the callee's result `out`: stores
+    /// it and moves `f` to the block after the call.
+    fn finishCall(self, f: *Frame, t: *Terminator, out: *Vec<u8>) {
         self.here = t.span
-        if t.hasDestination {
+        if t.kind == TK_CALL && t.hasDestination {
             local ty = String()
             local addr = self.placeAddr(f, &t.destination, &ty)
             if self.failed { return }
-            self.store(addr, &out, self.sizeOf(ty.asStr()))
+            self.store(addr, out, self.sizeOf(ty.asStr()))
+            if self.failed { return }
         }
+        if t.targets.length() == 0 {
+            self.fail(CODE_FAILED, String("a call that never returns returned"))
+            return
+        }
+        f.bb = *t.targets.get(0)
     }
 
     fn builtin(self, b: u8, ty: str, args: *Vec<Vec<u8>>, types: *Vec<String>, out: *Vec<u8>) {
@@ -867,12 +901,22 @@ export class Machine {
         }
     }
 
-    /// Calls the function `name` with the argument bytes `args`; the result goes to `out`.
+    /// Calls the function `name` with the argument bytes `args`; the result goes to `out`. The
+    /// entry of an evaluation.
     fn invoke(self, name: str, args: *Vec<Vec<u8>>, out: *Vec<u8>) {
         local body: *Body = nil
         local how = self.ctx.function(name, &body)
+        if how == FN_BODY {
+            self.run(body, args, out)
+            return
+        }
+        self.invokeOther(how, name, args, out)
+    }
+
+    /// A call of the function `name` that is not an interpreted body (`how`, see
+    /// `CtContext.function`): a role the machine serves, or a refusal.
+    fn invokeOther(self, how: i32, name: str, args: *Vec<Vec<u8>>, out: *Vec<u8>) {
         switch {
-            case how == FN_BODY { self.run(body, args, out) }
             case how == FN_PANIC {
                 local msg = args.length() > 0 ? self.cString(getLE(args.get(0), 0, self.ptr)) : String()
                 self.panic(msg)
@@ -899,33 +943,56 @@ export class Machine {
         }
     }
 
-    /// Runs `body` with the argument bytes `args`; the result goes to `out`.
+    /// Runs `body` with the argument bytes `args`; the result goes to `out`. The calls it makes
+    /// push frames on a stack of the machine's own, so the host stack stays flat whatever the
+    /// depth of the interpreted recursion (MAX_DEPTH).
     fn run(self, body: *Body, args: *Vec<Vec<u8>>, out: *Vec<u8>) {
-        if self.depth >= MAX_DEPTH {
-            self.fail(CODE_FAILED, format("it recurses deeper than {} calls", MAX_DEPTH))
-            return
+        local frames = Vec<*Frame>()
+        if !self.enter(&frames, body, args) { return }
+        while !self.failed && frames.length() > 0 {
+            self.execute(&frames, out)
         }
-        self.depth = self.depth + 1
-        local f = Frame(body)
+        while frames.length() > 0 { self.leave(&frames) }
+    }
+
+    /// Pushes a frame for `body` with the argument bytes `args`. False when none was pushed: a
+    /// failure, or a body without blocks (it returns nothing at once).
+    fn enter(self, frames: *Vec<*Frame>, body: *Body, args: *Vec<Vec<u8>>) -> bool {
+        if frames.length() as i32 >= MAX_DEPTH {
+            self.fail(CODE_FAILED, format("it recurses deeper than {} calls", MAX_DEPTH))
+            return false
+        }
+        if body.blocks.length() == 0 { return false }
+        local f = new Frame(body)
+        frames.push(f)
         for i in 0..body.locals.length() {
             local ty = body.locals.get(i).typeName.clone()
             local size = self.sizeOf(ty.asStr())
-            if self.failed { break }
+            if self.failed { return false }
             local a = self.newBlock(size, BK_DATA)
             f.addrs.push(a)
             if i < body.paramCount as usize && i < args.length() {
                 self.store(a, args.get(i), size)
             }
         }
-        if !self.failed && body.blocks.length() > 0 { self.execute(&f, out) }
-        for i in 0..f.addrs.length() { self.mem.release(*f.addrs.get(i)) }
-        self.depth = self.depth - 1
+        return !self.failed
     }
 
-    fn execute(self, f: *Frame, out: *Vec<u8>) {
-        local bb: u32 = 0
+    /// Pops the top frame and frees its locals.
+    fn leave(self, frames: *Vec<*Frame>) {
+        local f = *frames.get(frames.length() - 1)
+        frames.pop()
+        for i in 0..f.addrs.length() { self.mem.release(*f.addrs.get(i)) }
+        delete f
+    }
+
+    /// Runs the frame on top of `frames` until it calls an interpreted body (a frame is pushed)
+    /// or returns (its frame is popped and the caller gets the result; the result of the last
+    /// frame goes to `out`).
+    fn execute(self, frames: *Vec<*Frame>, out: *Vec<u8>) {
+        local f = *frames.get(frames.length() - 1)
         while !self.failed {
-            local blk = f.body.blocks.get(bb as usize)
+            local blk = f.body.blocks.get(f.bb as usize)
             for i in 0..blk.statements.length() {
                 if !self.step() { return }
                 self.statement(f, blk.statements.get(i))
@@ -935,21 +1002,16 @@ export class Machine {
             local t = &blk.terminator
             self.here = t.span
             switch {
-                case t.kind == TK_GOTO { bb = *t.targets.get(0) }
+                case t.kind == TK_GOTO { f.bb = *t.targets.get(0) }
                 case t.kind == TK_BRANCH {
                     local b = Vec<u8>()
                     self.operand(f, &t.operand, &b)
                     if self.failed { return }
-                    bb = getLE(&b, 0, 1) != 0 ? *t.targets.get(0) : *t.targets.get(1)
+                    f.bb = getLE(&b, 0, 1) != 0 ? *t.targets.get(0) : *t.targets.get(1)
                 }
                 case t.kind == TK_CALL {
-                    self.callTerm(f, t)
+                    if self.callTerm(frames, f, t) { return }
                     if self.failed { return }
-                    if t.targets.length() == 0 {
-                        self.fail(CODE_FAILED, String("a call that never returns returned"))
-                        return
-                    }
-                    bb = *t.targets.get(0)
                 }
                 case t.kind == TK_DROP {
                     local ty = String()
@@ -958,12 +1020,32 @@ export class Machine {
                     local args = Vec<Vec<u8>>()
                     args.push(self.word(a))
                     local none = Vec<u8>()
-                    self.invoke(t.glue.asStr(), &args, &none)
-                    if self.failed { return }
-                    bb = *t.targets.get(0)
+                    local body: *Body = nil
+                    local how = self.ctx.function(t.glue.asStr(), &body)
+                    if how == FN_BODY {
+                        f.pending = t
+                        if self.enter(frames, body, &args) { return }
+                        if self.failed { return }
+                        f.pending = nil
+                    } else {
+                        self.invokeOther(how, t.glue.asStr(), &args, &none)
+                        if self.failed { return }
+                    }
+                    f.bb = *t.targets.get(0)
                 }
                 case t.kind == TK_RETURN {
-                    self.operand(f, &t.operand, out)
+                    local result = Vec<u8>()
+                    self.operand(f, &t.operand, &result)
+                    if self.failed { return }
+                    self.leave(frames)
+                    if frames.length() == 0 {
+                        for i in 0..result.length() { out.push(*result.get(i)) }
+                        return
+                    }
+                    local caller = *frames.get(frames.length() - 1)
+                    local call = caller.pending
+                    caller.pending = nil
+                    self.finishCall(caller, call, &result)
                     return
                 }
                 case t.kind == TK_TRY {
