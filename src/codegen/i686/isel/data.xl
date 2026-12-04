@@ -7,8 +7,9 @@
 //   itables        `itable.<type>|<interface>`
 //   unwind table   `xl$unwindTable`: (function, 0) pairs, `xl$unwindPads`, `xl$unwindPadCount`
 //   boot           Linux/generic: `_xl_initAll`, `_xl_finiAll`, the C `main(argc, argv)`, the weak
-//                  `_start`. Windows: `_xl_initAll`, `_xl_finiAll`, `mainCRTStartup` (no arguments,
-//                  ExitProcess), `DllMainCRTStartup` (stdcall, ret 12)
+//                  `_start`. Windows: `_xl_initAll`, `_xl_finiAll` (they walk the hook table of the
+//                  link, emitHookTable), `mainCRTStartup` (no arguments, ExitProcess),
+//                  `DllMainCRTStartup` (stdcall, ret 12)
 //   runtime        the file-local helpers expr.xl calls (gen.xl RT_*), emitted when used
 // Every function of the object follows the stack convention (conv.xl); the boot code is written by hand.
 from "std" import String, Vec, format
@@ -17,7 +18,9 @@ from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, XlcHirGlobal, view, 
     E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE, E_CAST
 from "../../x86/encode" import EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, mem, movRR, movRM, movMR, movMI, movRI, lea,
     aluRR, aluRM, aluRI, testRR, push, pop, ret, retN, callRel, callR, jccRel, shiftI, shldI, decR, incR, movzxRM,
-    CC_E, CC_NE, CC_B, CC_A, SH_SHL, ALU_ADD, ALU_ADC, ALU_SUB, ALU_SBB, ALU_CMP, ALU_AND, ALU_OR, ALU_XOR, patch32
+    CC_E, CC_NE, CC_B, CC_A, CC_AE, CC_BE, SH_SHL, ALU_ADD, ALU_ADC, ALU_SUB, ALU_SBB, ALU_CMP, ALU_AND, ALU_OR,
+    ALU_XOR, patch32
+from "../../obj" import SEC_HOOKS_START, SEC_HOOKS, SEC_HOOKS_ENTRY, SEC_HOOKS_END
 from "../../common/types" import Scalar, KIND_BOOL, KIND_FLOAT, canonical
 from "gen" import Gen, PadRec, RT_UDIVMOD64, RT_STREQ, RT_COUNT, rtName, loadSized
 from "expr" import storeVptr
@@ -233,7 +236,7 @@ fn hasEntry(g: *Gen) -> bool {
 
 /// A boot hook: calls the functions named by `m.strings[first .. first + count]` (reversed when
 /// asked); weak when this object has no entry (a library part). Keeps esp 16-aligned for its calls.
-fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) {
+fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) -> u32 {
     local id: u32 = defineHere(g, name)
     push(&g.code, EBP)
     movRR(&g.code, 4, EBP, ESP)
@@ -243,6 +246,73 @@ fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) {
         local fi: i32 = g.findFunction(view(g.m.strings[first as usize + at]))
         if fi >= 0 { g.callSym(g.syms.id(g.fnSymbol(fi as u32))) }
     }
+    movRR(&g.code, 4, ESP, EBP)
+    pop(&g.code, EBP)
+    ret(&g.code)
+    g.syms.weak.set(id as usize, !hasEntry(g))
+    return id
+}
+
+/// A file-local 4-byte word in a new section of `kind` that holds a pointer to `sym` (0 for none).
+fn hookWord(g: *Gen, kind: u32, name: str, sym: u32, hasSym: bool) {
+    local sec: u32 = g.o.addSection(kind, 2)
+    local id: u32 = g.syms.id(name)
+    g.syms.fileLocal.set(id as usize, true)
+    g.syms.define(id, sec, 0)
+    g.o.addWord(sec, 0)
+    if hasSym { pointer(g, sec, 0, sym, 0) }
+}
+
+/// Windows: the hooks of this object join the hook table of the link (obj SEC_HOOKS), as on
+/// x86-64 (x86_64/isel/data.xl emitHookTable) with 4-byte words.
+fn emitHookTable(g: *Gen) {
+    local init: u32 = emitHook(g, "xl$initHooks", g.m.initFirst, g.m.initCount, false)
+    local fini: u32 = emitHook(g, "xl$finiHooks", g.m.finiFirst, g.m.finiCount, true)
+    g.syms.fileLocal.set(init as usize, true)
+    g.syms.fileLocal.set(fini as usize, true)
+    g.o.padTo(g.dconst, 4)
+    local at: u64 = g.o.size(g.dconst)
+    local pair: u32 = g.syms.id("xl$hookPair")
+    g.syms.fileLocal.set(pair as usize, true)
+    g.syms.define(pair, g.dconst, at)
+    g.o.addWord(g.dconst, 0)
+    g.o.addWord(g.dconst, 0)
+    pointer(g, g.dconst, at, init, 0)
+    pointer(g, g.dconst, at + 4, fini, 0)
+    hookWord(g, SEC_HOOKS_START, "xl$hooksStart", 0, false)
+    hookWord(g, hasEntry(g) ? SEC_HOOKS_ENTRY : SEC_HOOKS, "xl$hookEntry", pair, true)
+    hookWord(g, SEC_HOOKS_END, "xl$hooksEnd", 0, false)
+}
+
+/// Windows: `_xl_initAll` (forward) or `_xl_finiAll` (`reversed`) over the hook table, as on
+/// x86-64 (emitWalker there). The cursor lives at [ebp - 4]; esp stays 16-aligned for the calls.
+fn emitWalker(g: *Gen, name: str, reversed: bool) {
+    local id: u32 = defineHere(g, name)
+    local begin: u32 = g.syms.id(reversed ? "xl$hooksEnd" : "xl$hooksStart")
+    local limit: u32 = g.syms.id(reversed ? "xl$hooksStart" : "xl$hooksEnd")
+    push(&g.code, EBP)
+    movRR(&g.code, 4, EBP, ESP)
+    aluRI(&g.code, 4, ALU_SUB, ESP, 8)
+    g.symAddr(EAX, begin)
+    movMR(&g.code, 4, mem(EBP, -4), EAX)
+    local top: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    g.bind(top)
+    movRM(&g.code, 4, EAX, mem(EBP, -4))
+    g.symAddr(ECX, limit)
+    aluRR(&g.code, 4, ALU_CMP, EAX, ECX)
+    g.branch(reversed ? CC_BE : CC_AE, done)
+    aluRI(&g.code, 4, reversed ? ALU_SUB : ALU_ADD, EAX, 4)
+    movMR(&g.code, 4, mem(EBP, -4), EAX)
+    movRM(&g.code, 4, EAX, mem(EAX, reversed ? 0 : -4))
+    testRR(&g.code, 4, EAX, EAX)
+    g.branch(CC_E, top)
+    movRM(&g.code, 4, EAX, mem(EAX, reversed ? 4 : 0))
+    testRR(&g.code, 4, EAX, EAX)
+    g.branch(CC_E, top)
+    callR(&g.code, EAX)
+    g.jump(top)
+    g.bind(done)
     movRR(&g.code, 4, ESP, EBP)
     pop(&g.code, EBP)
     ret(&g.code)
@@ -346,8 +416,14 @@ fn emitDllMain(g: *Gen) {
 
 /// The boot code of a whole-program object: the hooks, `main` (or `mainCRTStartup`) and `_start`.
 export fn emitBoot(g: *Gen) {
-    emitHook(g, "_xl_initAll", g.m.initFirst, g.m.initCount, false)
-    emitHook(g, "_xl_finiAll", g.m.finiFirst, g.m.finiCount, true)
+    if g.windows {
+        emitHookTable(g)
+        emitWalker(g, "_xl_initAll", false)
+        emitWalker(g, "_xl_finiAll", true)
+    } else {
+        emitHook(g, "_xl_initAll", g.m.initFirst, g.m.initCount, false)
+        emitHook(g, "_xl_finiAll", g.m.finiFirst, g.m.finiCount, true)
+    }
     for fi in 0..g.m.functionCount as usize {
         local f = &g.m.functions[fi]
         if f.isEntry == 0 || f.hasBody == 0 { continue }

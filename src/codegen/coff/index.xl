@@ -12,10 +12,15 @@
 // - names are written as in the source (no prefix on arm64); a name over 8 bytes goes into the
 //   string table, whose offsets count its own 4-byte size field;
 // - each section gets a STATIC section symbol with a section-definition aux record (format 5);
-// - a weak definition `name` becomes the defined EXTERNAL `.weak.<name>.default.<g>` (`g` is the
-//   first strong global of the object, so two objects never define the same default) plus the
-//   WEAK_EXTERNAL `name` with a format-3 aux record pointing at it, IMAGE_WEAK_EXTERN_SEARCH_ALIAS
-//   (3, winnt.h); this is the form LLVM writes and lld-link reads;
+// - a weak definition `name` becomes the WEAK_EXTERNAL `name` with a format-3 aux record,
+//   IMAGE_WEAK_EXTERN_SEARCH_ALIAS (3, winnt.h), pointing at a defined EXTERNAL default. lld-link
+//   and link.exe refuse two weak externals of one name whose defaults differ, so the default of a
+//   code definition is `.weak.<name>.default` in a COMDAT section of its own (`.text$mn`,
+//   IMAGE_COMDAT_SELECT_ANY) that holds only a jump to the definition: every object names the
+//   same default, and the linker keeps one copy. A data definition (none yet) keeps the LLVM form,
+//   `.weak.<name>.default.<g>` at the definition, `g` the first strong global of the object;
+//   only one object of a link may hold it;
+// - a section name over 8 bytes is `/` and its decimal offset in the string table;
 // - addends live in the patched bytes (BRANCH26 in imm26, PAGEBASE_REL21 in immhi:immlo,
 //   PAGEOFFSET_12A/12L in imm12, ADDR64 in the 8 data bytes, ADDR32NB in the 4 data bytes), as
 //   in Mach-O;
@@ -26,7 +31,7 @@
 //   the image itself) defines. `adrp` + `ldr` of that slot yields the address, as the GOT does.
 from "std" import String, Vec, format
 from "../obj" import ObjectFile, Section, Sym, Reloc, readWord, SEC_TEXT, SEC_CSTRING, SEC_CONST,
-    SEC_XDATA, SEC_PDATA, R_ABS64, R_ABS32, R_BRANCH26, R_PAGE21, R_PAGEOFF12, R_GOT_PAGE21, R_GOT_PAGEOFF12,
+    SEC_XDATA, SEC_PDATA, SEC_HOOKS_START, SEC_HOOKS, SEC_HOOKS_ENTRY, SEC_HOOKS_END, R_ABS64, R_ABS32, R_BRANCH26, R_PAGE21, R_PAGEOFF12, R_GOT_PAGE21, R_GOT_PAGEOFF12,
     R_RVA32, R_X86_PC32, R_X86_CALL32, R_X86_GOTPC32, BIND_LOCAL, BIND_WEAK
 
 export const IMAGE_FILE_MACHINE_ARM64: u32 = 0xaa64
@@ -56,6 +61,8 @@ const SCN_CNT_INITIALIZED_DATA: u32 = 0x40
 const SCN_MEM_EXECUTE: u32 = 0x20000000
 const SCN_MEM_READ: u32 = 0x40000000
 const SCN_MEM_WRITE: u32 = 0x80000000
+const SCN_LNK_COMDAT: u32 = 0x1000
+const COMDAT_SELECT_ANY: u32 = 2
 
 // Symbol storage classes and the function type (IMAGE_SYM_DTYPE_FUNCTION << 4).
 const CLASS_EXTERNAL: u32 = 2
@@ -67,12 +74,18 @@ const WEAK_SEARCH_ALIAS: u32 = 3
 fn secName(kind: u32) -> str {
     if kind == SEC_XDATA { return ".xdata" }
     if kind == SEC_PDATA { return ".pdata" }
+    // Grouped sections: the linker merges them into `.rdata` in the order of the part after `$`.
+    if kind == SEC_HOOKS_START { return ".rdata$xlhka" }
+    if kind == SEC_HOOKS { return ".rdata$xlhkm" }
+    if kind == SEC_HOOKS_ENTRY { return ".rdata$xlhkp" }
+    if kind == SEC_HOOKS_END { return ".rdata$xlhkz" }
     return kind == SEC_TEXT ? ".text" : kind == SEC_CSTRING || kind == SEC_CONST ? ".rdata" : ".data"
 }
 
 fn secFlags(kind: u32, alignLog2: u32) -> u32 {
     local a: u32 = (alignLog2 > 13 ? 13 : alignLog2) + 1
-    local readOnly = kind == SEC_CSTRING || kind == SEC_CONST || kind == SEC_XDATA || kind == SEC_PDATA
+    local readOnly = kind == SEC_CSTRING || kind == SEC_CONST || kind == SEC_XDATA || kind == SEC_PDATA ||
+        kind == SEC_HOOKS_START || kind == SEC_HOOKS || kind == SEC_HOOKS_ENTRY || kind == SEC_HOOKS_END
     local base: u32 = kind == SEC_TEXT ? SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ
                     : readOnly ? SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ
                     : SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE
@@ -149,6 +162,31 @@ fn putName(out: *String, name: str, strtab: *String) {
     strtab.push(0)
 }
 
+/// The 8-byte name field of a section header: a long name is `/` and the decimal offset of the
+/// name in `strtab` ("Section Table", Name).
+fn putSecName(out: *String, name: str, strtab: *String) {
+    if name.len <= 8 {
+        putName(out, name, strtab)
+        return
+    }
+    local ref = format("/{}", strtab.length() + 4)
+    out.append(&ref)
+    zeros(out, 8 - ref.length())
+    strtab.append(name)
+    strtab.push(0)
+}
+
+/// The COMDAT thunk of a weak code definition at byte `at` of the section whose symbol the
+/// relocation names: x86 `jmp rel32` (E9), arm64 `b`, the distance as the addend in place.
+fn putThunk(out: *String, machine: u32, at: u32) {
+    if machine == IMAGE_FILE_MACHINE_ARM64 {
+        put32(out, 0x14000000 | ((at >> 2) & 0x3ffffff))
+        return
+    }
+    out.push(0xe9)
+    put32(out, at)
+}
+
 /// The symbol name as the object spells it: an i386 object puts `_` in front of every symbol (the
 /// cdecl decoration); the other machines take the name as written.
 fn decorate(machine: u32, name: str) -> String {
@@ -163,6 +201,13 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
     local index = Vec<u32>()      // object symbol -> record index
     local imp = Vec<u32>()        // object symbol -> record index of `__imp_<name>`, or 0
     local count: u32 = 0
+    local thunkSize: u32 = machine == IMAGE_FILE_MACHINE_ARM64 ? 4 : 5
+    // The weak code definitions, each with a COMDAT thunk section after the object's sections.
+    local thunks = Vec<u32>()
+    for i in 0..o.syms.length() {
+        local s: *Sym = o.syms.get(i)
+        if s.defined && s.bind == BIND_WEAK && o.sections.get(s.section).kind == SEC_TEXT { thunks.push(i as u32) }
+    }
 
     // Section symbols: `.text` etc., STATIC, value 0, one format-5 aux record.
     for i in 0..nsect {
@@ -178,9 +223,26 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
         syms.push(rec)
         count += 2
     }
-    // The default of a weak definition is EXTERNAL, so two objects that define the same weak name
-    // would both define `.weak.<name>.default`. As LLVM does, the name ends in a global this
-    // object alone defines: its first strong definition.
+    // A thunk section: one jump and its relocation, selected once per link (IMAGE_COMDAT_SELECT_ANY;
+    // the CheckSum is compared only for EXACT_MATCH).
+    for k in 0..thunks.length() {
+        local rec = OutSym(".text$mn", 0, (nsect + k + 1) as u32, 0, CLASS_STATIC)
+        rec.naux = 1
+        put32(&rec.aux, thunkSize)
+        put16(&rec.aux, 1)
+        put16(&rec.aux, 0)
+        put32(&rec.aux, 0)
+        put16(&rec.aux, 0)
+        rec.aux.push(COMDAT_SELECT_ANY as u8)
+        zeros(&rec.aux, 3)
+        syms.push(rec)
+        count += 2
+    }
+    // The default of a weak data definition is EXTERNAL, so two objects that define the same weak
+    // name would both define `.weak.<name>.default`. As LLVM does, the name ends in a global this
+    // object alone defines: its first strong definition. A code definition needs no such name:
+    // its default is the COMDAT symbol of its thunk, one name in every object, which the linker
+    // keeps once.
     local unique = String("")
     for i in 0..o.syms.length() {
         local s: *Sym = o.syms.get(i)
@@ -189,6 +251,7 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
             break
         }
     }
+    local thunkNo: usize = 0
     for i in 0..o.syms.length() {
         local s: *Sym = o.syms.get(i)
         imp.push(0)
@@ -196,7 +259,15 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
         local dn = decorate(machine, s.name.asStr())
         if s.defined && s.bind == BIND_WEAK {
             local def = format(".weak.{}.default{}", dn.asStr(), unique.asStr())
-            syms.push(OutSym(def.asStr(), s.value as u32, s.section + 1, fnType, CLASS_EXTERNAL))
+            local defAt: u32 = s.value as u32
+            local defSec: u32 = s.section + 1
+            if fnType == TYPE_FUNCTION {
+                def = format(".weak.{}.default", dn.asStr())
+                defAt = 0
+                defSec = (nsect + thunkNo + 1) as u32
+                thunkNo += 1
+            }
+            syms.push(OutSym(def.asStr(), defAt, defSec, fnType, CLASS_EXTERNAL))
             local rec = OutSym(dn.asStr(), 0, 0, fnType, CLASS_WEAK_EXTERNAL)
             rec.naux = 1
             put32(&rec.aux, count)
@@ -228,7 +299,7 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
     // Offsets: header, section headers, then per section its bytes and its relocations.
     local out = String()
     local body = String()
-    local base: u32 = (20 + 40 * nsect) as u32
+    local base: u32 = (20 + 40 * (nsect + thunks.length())) as u32
     local strtab = String()
     local heads = String()
     for i in 0..nsect {
@@ -243,7 +314,7 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
             put32(&body, got ? *imp.get(r.sym as usize) : *index.get(r.sym as usize))
             put16(&body, coffReloc(machine, r.kind, r.kind == R_ABS64 ? 0 : readWord(&s.code, r.addr as usize)))
         }
-        putName(&heads, secName(s.kind), &strtab)
+        putSecName(&heads, secName(s.kind), &strtab)
         put32(&heads, 0)                              // VirtualSize: 0 in an object
         put32(&heads, 0)                              // VirtualAddress
         put32(&heads, s.code.length() as u32)
@@ -253,6 +324,29 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
         put16(&heads, s.relocs.length() as u32)       // under 65535 (no IMAGE_SCN_LNK_NRELOC_OVFL)
         put16(&heads, 0)
         put32(&heads, secFlags(s.kind, s.alignLog2))
+    }
+    // The thunks: a jump to the weak definition, relocated against its section's symbol (record
+    // 2 * section: every section symbol has one aux record).
+    for k in 0..thunks.length() {
+        local s: *Sym = o.syms.get(*thunks.get(k) as usize)
+        while body.length() % 4 != 0 { body.push(0) }
+        local dataAt: u32 = base + body.length() as u32
+        putThunk(&body, machine, s.value as u32)
+        local relAt: u32 = base + body.length() as u32
+        put32(&body, machine == IMAGE_FILE_MACHINE_ARM64 ? 0 : 1)
+        put32(&body, s.section * 2)
+        put16(&body, machine == IMAGE_FILE_MACHINE_ARM64 ? REL_BRANCH26
+                   : machine == IMAGE_FILE_MACHINE_AMD64 ? REL_AMD64_REL32 : REL_I386_REL32)
+        putName(&heads, ".text$mn", &strtab)
+        put32(&heads, 0)
+        put32(&heads, 0)
+        put32(&heads, thunkSize)
+        put32(&heads, dataAt)
+        put32(&heads, relAt)
+        put32(&heads, 0)
+        put16(&heads, 1)
+        put16(&heads, 0)
+        put32(&heads, secFlags(SEC_TEXT, 2) | SCN_LNK_COMDAT)
     }
     while body.length() % 4 != 0 { body.push(0) }
     local symAt: u32 = base + body.length() as u32
@@ -272,7 +366,7 @@ export fn writeCoff(o: *ObjectFile, machine: u32) -> String {
     // PointerToSymbolTable, NumberOfSymbols (aux records included), SizeOfOptionalHeader 0,
     // Characteristics 0.
     put16(&out, machine)
-    put16(&out, nsect as u32)
+    put16(&out, (nsect + thunks.length()) as u32)
     put32(&out, 0)
     put32(&out, symAt)
     put32(&out, count)

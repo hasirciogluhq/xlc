@@ -219,6 +219,10 @@ codegen change.
 
 - Every whole-program object defines `_xl_initAll`, `_xl_finiAll` and the C `main(argc, argv)`
   stub that runs init, the `@entry` function (symbol `xl$entry`), fini, and returns the result.
+- Windows: the two hooks walk the hook table of the link ("Windows arm64", Hook table), so the
+  hooks of every xlc object of a link run. On ELF and Mach-O each hook calls the hooks of its own
+  object, and a link keeps one copy (the strong one of the program, else the first weak one), so
+  the hooks of the other objects do not run.
 - macOS: `ld` (through `cc`) adds crt and libSystem; dyld calls `main` through LC_MAIN. The
   kernel refuses static arm64 executables, so there is no `_start` on macOS.
 - Linux and the generic OS: the object also defines a **weak** `_start`: the kernel enters with
@@ -274,11 +278,17 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Symbols: storage class EXTERNAL 2, STATIC 3 (locals and section symbols), WEAK_EXTERNAL 105;
   Type 0x20 for functions. Each section has a STATIC section symbol with a format-5 aux record
   (Length, NumberOfRelocations, NumberOfLinenumbers, CheckSum, Number, Selection). A weak
-  definition `x` is written as the defined EXTERNAL `.weak.x.default.<g>` (`g` is the first
-  strong global of the object, so two objects never define the same default; the LLVM
-  spelling) plus the WEAK_EXTERNAL `x`
-  with a format-3 aux record (TagIndex, Characteristics IMAGE_WEAK_EXTERN_SEARCH_ALIAS = 3 from
-  winnt.h), the LLVM form; checked with lld-link against a strong definition.
+  definition `x` is written as the WEAK_EXTERNAL `x` with a format-3 aux record (TagIndex,
+  Characteristics IMAGE_WEAK_EXTERN_SEARCH_ALIAS = 3 from winnt.h) that names a defined EXTERNAL
+  default; a strong definition elsewhere wins. lld-link (and link.exe, LNK1227) refuse two weak
+  externals of one name whose defaults differ, and any number of objects of a link may hold the
+  boot hooks, so the default of a code definition is the same `.weak.x.default` in every object:
+  the COMDAT symbol of a section `.text$mn` of its own (IMAGE_SCN_LNK_COMDAT 0x1000, Selection
+  IMAGE_COMDAT_SELECT_ANY = 2) that holds one jump to the definition (x86 `jmp rel32` REL32,
+  arm64 `b` BRANCH26, against the section symbol of `.text` with the offset in place). The linker
+  keeps one copy. A data definition (none is emitted) keeps the LLVM form
+  `.weak.x.default.<g>`, `g` the first strong global of the object, at the definition.
+- A section name over 8 bytes is `/` and the decimal string table offset (`.rdata$xlhka`).
 - Relocations: ADDR64 0x0E (8 data bytes, addend in place), BRANCH26 0x03 (`b` and `bl`),
   PAGEBASE_REL21 0x04 (`adrp`), PAGEOFFSET_12A 0x06 (`add`), PAGEOFFSET_12L 0x07 (`ldr`/`str`,
   scale from the instruction). Others in the spec: ADDR32 0x01, ADDR32NB 0x02, REL21 0x05,
@@ -299,11 +309,19 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   function when present, else 0/NULL; calls `main` (init, entry, fini) and passes the result to
   kernel32 `ExitProcess`, called through the import thunk.
 - DLL entry: the weak `_DllMainCRTStartup(hinst, reason, reserved)` (data.xl `emitDllMain`),
-  only in an object without an `@entry` (a program is never a DLL, and lld-link refuses two
-  weak definitions of one name, so a program linked with a second xlc object must not carry
-  one), runs
+  only in an object without an `@entry` (a program is never a DLL), runs
   `_xl_initAll` on DLL_PROCESS_ATTACH (1), `_xl_finiAll` on DLL_PROCESS_DETACH (0) and returns
   TRUE. https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain
+- Hook table (all Windows targets, data.xl `emitHookTable`): one link may hold several xlc
+  objects, and only one copy of the weak `_xl_initAll` and `_xl_finiAll` is kept, so they do not
+  call the hooks of their own object. Each object has the file-local `xl$initHooks` and
+  `xl$finiHooks`, a pair of their addresses, and one pointer to the pair in the grouped section
+  `.rdata$xlhkm` (`$xlhkp` for the object with the `@entry`), with a 0 word in `.rdata$xlhka`
+  and one in `.rdata$xlhkz`. The linker merges `.rdata$*` into `.rdata` sorted by the part after
+  `$`, the objects of one group in link order, so from its own `$xlhka` word to its own `$xlhkz`
+  word every object sees the entries of all. `_xl_initAll` calls the init function of each
+  non-zero entry forward, `_xl_finiAll` the fini function backward: the hooks of the objects a
+  program links run before its own, and their fini hooks after. test/e2e/two_libs.xl.
 - Link: `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
   /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
   content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus
@@ -397,7 +415,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   I386 writer adds the `_` of every symbol, so the object holds `_mainCRTStartup` and
   `_DllMainCRTStartup` (no @N: the writer adds no decoration). ExitProcess is called by plain name
   (`_ExitProcess` on i386): the kernel32 import library names kernel32 exports undecorated
-  (llvm-dlltool -m i386 gives `_ExitProcess` and `__imp__ExitProcess`).
+  (llvm-dlltool -m i386 gives `_ExitProcess` and `__imp__ExitProcess`). `_xl_initAll` and
+  `_xl_finiAll` walk the hook table as on arm64 ("Windows arm64", Hook table), with 4-byte words
+  on i686.
 - **Win64 boot (x86-64):** `mainCRTStartup` runs `_xl_initAll`; when the program has a
   `register(args)` role, it calls that role with the address of argc (`[rbp - 16]`), which writes
   argc there and returns argv; then it calls the entry with argc and argv, `_xl_finiAll`, and

@@ -395,6 +395,31 @@ else
       ok "$target/two_objects (linked; run skipped: needs Windows)"
     fi
   done
+  # Two library objects of xlc, neither with an `@entry`, in a program and in a DLL: both define
+  # the weak `_xl_initAll`, `_xl_finiAll` and `_DllMainCRTStartup`, and the `@init` hooks of every
+  # object must run (two_libs.xl, two_libs_host.xl).
+  for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+    dir="$work/two-libs-$target"; mkdir -p "$dir"
+    if ! "$xlc" "$here/two_libs_a.xl" --emit=obj --allow W0301 --target "$target" -o "$dir/a.obj" 2>"$work/w.err" ||
+       ! "$xlc" "$here/two_libs_b.xl" --emit=obj --target "$target" -o "$dir/b.obj" 2>"$work/w.err" ||
+       ! "$xlc" "$here/two_libs.xl" "$dir/a.obj" "$dir/b.obj" --allow W0301 --target "$target" \
+           -o "$dir/two_libs.exe" 2>"$work/w.err" ||
+       ! "$xlc" "$here/two_libs_a.xl" "$dir/b.obj" --emit=shared --allow W0301 --target "$target" \
+           -o "$dir/two_libs.dll" 2>"$work/w.err" ||
+       ! "$xlc" "$here/two_libs_host.xl" --target "$target" -o "$dir/host.exe" 2>"$work/w.err"; then
+      bad "$target/two_libs" "build"; cat "$work/w.err"; continue
+    fi
+    runs=no
+    case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
+    if [ "$runs" = yes ]; then
+      "$dir/two_libs.exe"; got=$?
+      "$dir/host.exe"; got2=$?
+      if [ "$got" = 0 ] && [ "$got2" = 0 ]; then ok "$target/two_libs"
+      else bad "$target/two_libs" "exit $got (program), $got2 (DLL host), want 0 and 0"; fi
+    else
+      ok "$target/two_libs (linked; run skipped: needs Windows)"
+    fi
+  done
 fi
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------
@@ -500,11 +525,16 @@ fi
 # The x86-64 DLL entry is called by the loader under Win64, where rdi and rsi are callee-saved; the
 # hooks it calls use them as xlang argument registers, so it must save both before its first call.
 entryHead() {
-  local hdr ep base
+  local hdr ep base at first
   hdr=$(llvm-readobj --file-headers "$1")
   ep=$(awk '/AddressOfEntryPoint:/ { print $2 }' <<<"$hdr")
   base=$(awk '/ImageBase:/ { print $2 }' <<<"$hdr")
-  llvm-objdump -d --x86-asm-syntax=intel --start-address=$((base + ep)) --stop-address=$((base + ep + 64)) "$1" |
+  at=$((base + ep))
+  # The entry is weak: its address is the COMDAT thunk (coff/index.xl), one `jmp` to the body.
+  first=$(llvm-objdump -d --x86-asm-syntax=intel --start-address=$at --stop-address=$((at + 16)) "$1" |
+    awk '/^ *[0-9a-f]+:/ { print; exit }')
+  if [[ "$first" =~ jmp[[:space:]]+0x([0-9a-f]+) ]]; then at=$((16#${BASH_REMATCH[1]})); fi
+  llvm-objdump -d --x86-asm-syntax=intel --start-address=$at --stop-address=$((at + 64)) "$1" |
     awk '/^ *[0-9a-f]+:/ { print } /\tcall\t/ { exit }'
 }
 if command -v lld-link >/dev/null 2>&1 && command -v llvm-readobj >/dev/null 2>&1 &&

@@ -6,7 +6,8 @@
 //   itables        `itable.<type>|<interface>`
 //   unwind table   `xl$unwindTable`: (function, pad or 0) pairs, `xl$unwindPads`, `xl$unwindPadCount`
 //   boot           `_xl_initAll`, `_xl_finiAll`, the C `main(argc, argv)`, the weak `_start` (Linux
-//                  and the generic OS), `_xl_dylibInit` (macOS)
+//                  and the generic OS), `_xl_dylibInit` (macOS); on Windows the two hooks walk the
+//                  hook table of the link (emitHookTable)
 //   runtime        leaf routines expr.xl calls (gen.xl RT_*), emitted when used
 from "std" import String, Vec, format
 from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, XlcHirGlobal, view, E_INT_CONST, E_FLOAT_CONST,
@@ -14,7 +15,8 @@ from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, XlcHirGlobal, view, 
     E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE, E_CAST
 from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R8, R10, R11, mem, movRR, movRM, movMR,
     movRI, movqToXmm, movzxRM, aluRR, aluRI, aluMI, testRR, push, pop, ret, syscall, lea, sseOp, ucomis, cvtts2si,
-    CC_NE, CC_E, CC_P, CC_BE, CC_AE, ALU_ADD, ALU_SUB, ALU_XOR, ALU_CMP, ALU_AND, ALU_OR, SSE_SUB, int3
+    callR, CC_NE, CC_E, CC_P, CC_BE, CC_AE, ALU_ADD, ALU_SUB, ALU_XOR, ALU_CMP, ALU_AND, ALU_OR, SSE_SUB, int3
+from "../../obj" import SEC_HOOKS_START, SEC_HOOKS, SEC_HOOKS_ENTRY, SEC_HOOKS_END
 from "../../common/types" import Scalar, KIND_BOOL, KIND_FLOAT, canonical
 from "../../common/layout" import K_STRUCT, K_TUPLE, K_ARRAY
 from "gen" import Gen, RT_F2L, RT_F2UL, RT_STREQ, RT_CHKSTK, RT_COUNT, rtName
@@ -231,7 +233,7 @@ fn hasEntry(g: *Gen) -> bool {
 /// A boot hook: calls the functions named by `m.strings[first .. first + count]` (reversed when
 /// asked); weak when this object has no entry (a library part). Hidden: a dylib that exported its
 /// weak hooks would have its `_xl_dylibInit` call bound by dyld to the host's strong `_xl_initAll`.
-fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) {
+fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) -> u32 {
     local id: u32 = defineHere(g, name)
     push(&g.code, RBP)
     movRR(&g.code, 8, RBP, RSP)
@@ -244,6 +246,79 @@ fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool) {
     ret(&g.code)
     g.syms.weak.set(id as usize, !hasEntry(g))
     g.syms.hidden.set(id as usize, true)
+    return id
+}
+
+/// A file-local 8-byte word in a new section of `kind` that holds a pointer to `sym` (0 for none).
+fn hookWord(g: *Gen, kind: u32, name: str, sym: u32, hasSym: bool) -> u32 {
+    local sec: u32 = g.o.addSection(kind, 3)
+    local id: u32 = g.syms.id(name)
+    g.syms.fileLocal.set(id as usize, true)
+    g.syms.define(id, sec, 0)
+    g.o.addQuad(sec, 0)
+    if hasSym { pointer(g, sec, 0, sym, 0) }
+    return id
+}
+
+/// Windows: the hooks of this object join the hook table of the link (obj SEC_HOOKS): the
+/// file-local `xl$initHooks` and `xl$finiHooks` run this object's `@init` and `@fini` functions,
+/// `xl$hookPair` holds their addresses, and the table entry points at the pair. `_xl_initAll` walks
+/// the table forward and `_xl_finiAll` backward (emitWalker), so whichever object's copy the
+/// linker keeps runs the hooks of every object.
+fn emitHookTable(g: *Gen) {
+    local init: u32 = emitHook(g, "xl$initHooks", g.m.initFirst, g.m.initCount, false)
+    local fini: u32 = emitHook(g, "xl$finiHooks", g.m.finiFirst, g.m.finiCount, true)
+    g.syms.fileLocal.set(init as usize, true)
+    g.syms.fileLocal.set(fini as usize, true)
+    g.o.padTo(g.dconst, 8)
+    local at: u64 = g.o.size(g.dconst)
+    local pair: u32 = g.syms.id("xl$hookPair")
+    g.syms.fileLocal.set(pair as usize, true)
+    g.syms.define(pair, g.dconst, at)
+    g.o.addQuad(g.dconst, 0)
+    g.o.addQuad(g.dconst, 0)
+    pointer(g, g.dconst, at, init, 0)
+    pointer(g, g.dconst, at + 8, fini, 0)
+    hookWord(g, SEC_HOOKS_START, "xl$hooksStart", 0, false)
+    // A program's hooks run after those of the objects it links, as a module's run after its imports.
+    hookWord(g, hasEntry(g) ? SEC_HOOKS_ENTRY : SEC_HOOKS, "xl$hookEntry", pair, true)
+    hookWord(g, SEC_HOOKS_END, "xl$hooksEnd", 0, false)
+}
+
+/// Windows: `_xl_initAll` (forward) or `_xl_finiAll` (`reversed`): from this object's start marker
+/// to its end marker, it calls the init (pair word 0) or fini (word 1) function of every non-zero
+/// entry. The markers of other objects and any padding are 0. The cursor lives at [rbp - 8].
+fn emitWalker(g: *Gen, name: str, reversed: bool) {
+    local id: u32 = defineHere(g, name)
+    local begin: u32 = g.syms.id(reversed ? "xl$hooksEnd" : "xl$hooksStart")
+    local limit: u32 = g.syms.id(reversed ? "xl$hooksStart" : "xl$hooksEnd")
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    aluRI(&g.code, 8, ALU_SUB, RSP, 16)
+    g.symAddr(RAX, begin)
+    movMR(&g.code, 8, mem(RBP, -8), RAX)
+    local top: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    g.bind(top)
+    movRM(&g.code, 8, RAX, mem(RBP, -8))
+    g.symAddr(RCX, limit)
+    aluRR(&g.code, 8, ALU_CMP, RAX, RCX)
+    g.branch(reversed ? CC_BE : CC_AE, done)
+    aluRI(&g.code, 8, reversed ? ALU_SUB : ALU_ADD, RAX, 8)
+    movMR(&g.code, 8, mem(RBP, -8), RAX)
+    movRM(&g.code, 8, RAX, mem(RAX, reversed ? 0 : -8))
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(CC_E, top)
+    movRM(&g.code, 8, RAX, mem(RAX, reversed ? 8 : 0))
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(CC_E, top)
+    callR(&g.code, RAX)
+    g.jump(top)
+    g.bind(done)
+    movRR(&g.code, 8, RSP, RBP)
+    pop(&g.code, RBP)
+    ret(&g.code)
+    g.syms.weak.set(id as usize, !hasEntry(g))
 }
 
 /// The C `main(argc, argv)`: `_xl_initAll`, the `@entry` function (xlang convention: argc, argv in
@@ -398,9 +473,15 @@ fn chkstk(g: *Gen) {
 }
 
 export fn emitBoot(g: *Gen) {
-    emitHook(g, "_xl_initAll", g.m.initFirst, g.m.initCount, false)
-    emitHook(g, "_xl_finiAll", g.m.finiFirst, g.m.finiCount, true)
     local windows: bool = g.target.os.asStr() == "windows"
+    if windows {
+        emitHookTable(g)
+        emitWalker(g, "_xl_initAll", false)
+        emitWalker(g, "_xl_finiAll", true)
+    } else {
+        emitHook(g, "_xl_initAll", g.m.initFirst, g.m.initCount, false)
+        emitHook(g, "_xl_finiAll", g.m.finiFirst, g.m.finiCount, true)
+    }
     if g.target.os.asStr() == "macos" { emitDylibInit(g) }
     // A program is never a DLL, so only an object without an entry carries the DLL entry: a
     // program linked with such an object would otherwise define it twice (lld-link refuses two
