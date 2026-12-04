@@ -85,8 +85,12 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      list; the importer lowers no body of the unit's functions. Phase 3: the parsed AST of
      each module (`ast:PATH`); the importer parses nothing of a unit. Phase 4: a fingerprint
      per module (`fp:PATH`) and `--previous`, which copies the objects of unchanged modules
-     from the last unit. Open: the interface sections (no sema of a unit), MIR sections,
-     fingerprints per item.
+     from the last unit. Decided 2026-12-05: no interface section of its own. The stored AST is
+     the interface, as it is the template (a second encoding of sema's declarations would have
+     to follow every change of sema); the importer collects the declarations from it and skips
+     the checks of the unit's modules. Fingerprints per item are the signature hashes of
+     docs/units.md: a change to a plain body does not regenerate the importers' objects. Open:
+     MIR sections.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).

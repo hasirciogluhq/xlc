@@ -34,19 +34,44 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
 - `obj:KEY`: the native object of each module with code: its own functions and globals, as the
   incremental build generates them.
 - `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
-  the module's object by (src/cli/incremental.xl `moduleHashes`: the module's text, the hashes
-  of what it imports, the configuration, the compiler, and the modules that register names).
+  the module's object by (src/cli/incremental.xl `moduleHashes`). It covers the module's text,
+  the configuration, the compiler, and the signature hashes of what it imports and of the
+  modules that register names, so a change to the body of a plain function leaves the
+  fingerprints of the importers as they were (see "Fingerprints").
 - `obj:<instances>`: the generic instances and drop glue the unit's modules use, and
   `instances`: their symbols, one per line. A unit built while reading other units leaves out
   what their instance objects define.
 
 A unit whose compiler, target or configuration differs from the compilation is refused with a
-message that says which one.
+message that says which one. The importer reads the file once; its sections are views of those
+bytes, not copies.
+
+## Fingerprints
+
+Per module, src/cli/incremental.xl computes three hashes:
+- deep: the text and the deep hashes of the imports, everything the module depends on;
+- signature: the signature text (src/session/signature.xl) and the signature hashes of the
+  imports. The signature text is the module text with the bodies of its plain functions cut out:
+  top-level functions and methods of structs and classes, none of them generic. The bodies of
+  generic functions, of the methods of generic types, interfaces and impls stay (an importer
+  instantiates or copies them), and a module that defines or calls a macro keeps its whole text;
+- object (the fingerprint): the text and the signature hashes of the imports.
+
+A module the interpreter ran for (a compile-time call or an attribute use) takes deep hashes
+for both its signature and its object: a `const` it holds may come from any body the call
+reached. The root module's object holds the generic instances and drop glue of the program, so
+its hash takes in the deep hash of every module.
+
+So a change to a plain body regenerates the object of its own module (and the root's, or the
+unit's instance object), not the objects of the modules that import it; a change to a
+declaration regenerates them too. The incremental build (`--incremental`) names its objects by
+the same hashes.
 
 ## What the program skips
 
-The program parses nothing of the unit (it reads the stored AST), still checks the unit's
-modules and lowers their declarations. It lowers
+The program parses nothing of the unit (it reads the stored AST) and does not run the checks of
+the unit's modules again (the unit build ran them with the same compiler and configuration). It
+still collects their declarations and lowers them. It lowers
 no body of their functions (a generic instance still gets one, from the template), builds no MIR
 for them, runs no flow analysis on them and generates no code for them; their objects come from
 the unit. The rest of the program goes into one object (the root's); an instance or drop glue
@@ -58,15 +83,11 @@ When two units' instance objects define one symbol, the later unit's instance ob
 used: the program lowers that unit's bodies and makes its instances itself, so no symbol is
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
-Measured on macOS arm64 with std v1.6.4: `hello.xl` with `--import std` builds in 0.18 s
-instead of 1.8 s; the std unit is 20 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
+Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
+instead of 1.6 s; the std unit is 20 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
 the same executable as one built without it.
 
 ## Not yet
 
-- The interface sections of the plan: the importer still checks the unit's modules and lowers
-  their declarations.
 - A smaller AST section (the arenas are stored raw).
-- MIR sections for `@inline` and compile-time functions (track C).
-- Fingerprints per item instead of per module, so a change to a body would not regenerate the
-  objects of the modules that import it.
+- MIR sections for compile-time functions (track C).

@@ -267,6 +267,36 @@ if incBuild "$xlc" 2 modules; then
   cp "$xlc" "$inc/xlc-other$exe" && printf 'x' >>"$inc/xlc-other$exe"
   incBuild "$inc/xlc-other$exe" 5 other-compiler && ok "incremental/other-compiler"
 fi
+# A change to a body writes the objects of its module and of the root again, not those of the
+# modules that import it; a change to a declaration writes them too (src/cli/incremental.xl).
+body="$work/incbody"
+mkdir -p "$body/src/lib" "$body/cache"
+cp "$here/inc_body.xl" "$body/src/" && cp "$here/lib/body_user.xl" "$here/lib/body_leaf.xl" "$body/src/lib/"
+bodyBuild() { # the object count the cache must hold afterwards, then the step name
+  if ! "$xlc" "$body/src/inc_body.xl" --incremental --cache-dir "$body/cache" -o "$body/p$exe" 2>"$work/inc.err"; then
+    bad "incremental/$2" "build"; cat "$work/inc.err"; return 1
+  fi
+  "$body/p$exe"; got=$?
+  if [ "$got" != 42 ]; then bad "incremental/$2" "exit $got, want 42"; return 1; fi
+  count=$(find "$body/cache" -type f | wc -l | tr -d ' ')
+  if [ "$count" != "$1" ]; then bad "incremental/$2" "$count objects in the cache, want $1"; ls "$body/cache"; return 1; fi
+  return 0
+}
+if bodyBuild 3 body; then
+  find "$body/cache" -type f -exec touch -t 200001010000 {} +
+  sed -e 's/return 41/return 40 + 1/' "$here/lib/body_leaf.xl" >"$body/src/lib/body_leaf.xl"
+  if bodyBuild 5 body-change; then
+    if [ -n "$(find "$body/cache" -type f -name 'lib.body_user-*' -newermt 2001-01-01)" ]; then
+      bad "incremental/body-change" "the object of the importer was written again"
+    else ok "incremental/body-change"; fi
+  fi
+  printf '\nexport fn extra() -> i32 {\n    return 0\n}\n' >>"$body/src/lib/body_leaf.xl"
+  if bodyBuild 8 declaration-change; then
+    if [ -z "$(find "$body/cache" -type f -name 'lib.body_user-*' -newermt 2001-01-01)" ]; then
+      bad "incremental/declaration-change" "the object of the importer was not written again"
+    else ok "incremental/declaration-change"; fi
+  fi
+fi
 
 # --- 2m. macOS x86-64 under Rosetta ---------------------------------------------------------------------
 # On an Intel Mac section 2 already runs the host target natively; on an arm64 Mac the x86-64 programs run

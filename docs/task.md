@@ -22,9 +22,7 @@ in xlc names them.
 ## Tracks
 
 The tracks of docs/plan.md; only the open parts:
-- U, units (docs/units.md): the interface sections (the importer still checks the unit's
-  modules; `hello.xl` with the std unit spends 0.13 s of 0.20 s in the front end), MIR
-  sections, fingerprints per item.
+- U, units (docs/units.md): MIR sections, a smaller AST section.
 - L, linker (docs/linker.md): the system tools stay for `--crt`, `--link-arg`, and `@library`
   imports on Linux and on macOS beyond libSystem.
 - C, compile-time calls (src/interp): MIR read from a unit, the result cache.
