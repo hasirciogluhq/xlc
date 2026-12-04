@@ -1,0 +1,994 @@
+// The MIR interpreter (track C, phase 1): runs the MIR of a function at compile time.
+//
+// Every value is its bytes, laid out as the target lays it out (src/codegen/common/layout.xl, at
+// the target's pointer width), so `sizeOf`, field offsets, casts between pointers and integers
+// and the bytes of an aggregate are what the compiled program would see. A frame gives every local
+// a block of the address space of memory.xl; a place is an address, an operand is the bytes read at it
+// (or the bytes of a constant). Integers of every width, `bool`, `f32`/`f64`, pointers, function
+// pointers, `str` and slices, arrays, tuples, structs, classes and payload enums are handled.
+//
+// Sandbox: the interpreter refuses (E0782) what compile-time code may not do: `syscall`, `asm`,
+// a call of a `declare fn`, a use of a global that is not a `const`, a virtual or interface call,
+// `try`, and a call of a function it cannot reach. A panic (the registered `panic` function, a
+// failed bounds check, a division by zero), a bad memory access, the step limit and the
+// recursion limit end the evaluation with E0783. `new` and the registered `alloc`/`free` use the
+// interpreter's own memory.
+from "std" import String, Vec, format
+from "../util/source" import Span
+from "../hir/abi" import XlcHirExpr, view, E_INT_CONST, E_FLOAT_CONST, E_BOOL_CONST, E_STR_CONST,
+    E_NIL, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_CAST
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
+    Constant, PK_FIELD, PK_DEREF, PK_INDEX, OK_CONSTANT, CK_NONE, CK_INT, CK_FLOAT, CK_BOOL,
+    CK_STR, CK_NIL, CK_FUNCTION, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST,
+    RK_AGGREGATE, RK_REPEAT, RK_ZERO, RK_SLICE, RK_TO_INTERFACE, BI_ALLOC, BI_ATOMIC_LOAD,
+    BI_ATOMIC_STORE, BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, CL_DIRECT,
+    CL_INDIRECT, CL_VIRTUAL, CL_INTERFACE, CL_SYSCALL, CL_BUILTIN, TK_GOTO, TK_BRANCH, TK_CALL,
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME
+from "../codegen/common/layout" import Layouts, K_INT, K_FLOAT, K_STR, K_SLICE, K_ARRAY, K_TUPLE,
+    K_STRUCT, K_INTERFACE, K_UNKNOWN, K_VOID, K_NEVER
+from "../codegen/common/types" import Scalar, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
+from "memory" import Memory, Block, BK_DATA, BK_STRING, BK_GLOBAL, BK_FUNCTION, MF_OK, faultText,
+    putLE, getLE
+from "compile" import CtContext, FN_NONE, FN_BODY, FN_DECLARED, FN_PANIC, FN_ALLOC, FN_FREE,
+    FN_BROKEN
+
+/// The limits of one evaluation.
+export const MAX_STEPS: u64 = 2000000
+export const MAX_DEPTH: i32 = 512
+
+/// The codes of an evaluation that did not end with a value.
+export const CODE_REFUSED: str = "E0782"
+export const CODE_FAILED: str = "E0783"
+
+/// One call of an interpreted function: its MIR and the address of every local.
+class Frame {
+    body: *Body
+    addrs: Vec<u64>
+
+    fn init(self, body: *Body) {
+        self.body = body
+        self.addrs = Vec<u64>()
+    }
+}
+
+fn f64Of(bits: u64) -> f64 {
+    local b = bits
+    return *((&b) as *f64)
+}
+
+fn bitsOf(x: f64) -> u64 {
+    local v = x
+    return *((&v) as *u64)
+}
+
+fn f32BitsOf(x: f64) -> u64 {
+    local v = x as f32
+    return *((&v) as *u32) as u64
+}
+
+fn f32Of(bits: u64) -> f64 {
+    local b = bits as u32
+    return *((&b) as *f32) as f64
+}
+
+/// The interpreter of one evaluation.
+export class Machine {
+    ctx: *CtContext
+    mem: Memory
+    ptr: u64
+    steps: u64
+    depth: i32
+    failed: bool
+    code: String
+    message: String
+    at: Span
+    hasAt: bool
+    strTexts: Vec<String>
+    strAddrs: Vec<u64>
+    globNames: Vec<String>
+    globAddrs: Vec<u64>
+    fnNames: Vec<String>
+    fnAddrs: Vec<u64>
+    here: Span ///< the span of the statement being run
+
+    fn init(self, ctx: *CtContext) {
+        self.ctx = ctx
+        self.ptr = ctx.ptrBytes
+        self.mem = Memory(ctx.ptrBytes)
+        self.steps = 0
+        self.depth = 0
+        self.failed = false
+        self.code = String()
+        self.message = String()
+        self.hasAt = false
+        self.strTexts = Vec<String>()
+        self.strAddrs = Vec<u64>()
+        self.globNames = Vec<String>()
+        self.globAddrs = Vec<u64>()
+        self.fnNames = Vec<String>()
+        self.fnAddrs = Vec<u64>()
+    }
+
+    // ------------------------------------------------------------------ failures
+
+    fn fail(self, code: str, message: String) {
+        if self.failed { return }
+        self.failed = true
+        self.code = String(code)
+        self.message = message
+        self.at = self.here
+        self.hasAt = self.here.line > 0
+    }
+
+    fn refuse(self, message: String) {
+        self.fail(CODE_REFUSED, message)
+    }
+
+    fn panic(self, message: String) {
+        self.fail(CODE_FAILED, format("it panics: {}", &message))
+    }
+
+    fn step(self) -> bool {
+        self.steps = self.steps + 1
+        if self.steps > MAX_STEPS {
+            self.fail(CODE_FAILED, format("it runs more than {} steps", MAX_STEPS))
+            return false
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------------ types
+
+    fn lay(self) -> *Layouts {
+        return self.ctx.layouts()
+    }
+
+    /// The size of the type spelled `ty`, lowering its declaration when needed.
+    fn sizeOf(self, ty: str) -> u64 {
+        if !self.ctx.ensureType(ty) {
+            self.refuse(format("the type `{}` cannot be laid out at compile time", ty))
+            return 0
+        }
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay().sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    fn scalar(self, ty: str) -> Scalar {
+        return self.lay().scalar(ty)
+    }
+
+    fn kind(self, ty: str) -> u32 {
+        self.ctx.ensureType(ty)
+        return self.lay().kind(ty)
+    }
+
+    // ------------------------------------------------------------------ memory
+
+    fn checked(self, addr: u64, size: u64, write: bool) -> bool {
+        local r = self.mem.check(addr, size, write)
+        if r == MF_OK { return true }
+        local b = self.mem.find(addr)
+        if !write || r != 5 || b < 0 || self.mem.at(b).kind != BK_GLOBAL {
+            self.fail(CODE_FAILED, String(faultText(r)))
+        } else {
+            self.refuse(String("it writes a `const`"))
+        }
+        return false
+    }
+
+    fn load(self, addr: u64, size: u64, out: *Vec<u8>) -> bool {
+        if size == 0 { return true }
+        if !self.checked(addr, size, false) { return false }
+        self.mem.read(addr, size, out)
+        return true
+    }
+
+    fn store(self, addr: u64, bytes: *Vec<u8>, size: u64) -> bool {
+        if size == 0 { return true }
+        if !self.checked(addr, size, true) { return false }
+        local n = bytes.length() as u64
+        if n < size {
+            // A shorter value (a narrower operand) is padded with zeros.
+            local padded = bytes.clone()
+            for i in n..size { padded.push(0) }
+            self.mem.write(addr, &padded, 0, size)
+        } else {
+            self.mem.write(addr, bytes, 0, size)
+        }
+        return true
+    }
+
+    fn loadWord(self, addr: u64) -> u64 {
+        local b = Vec<u8>()
+        if !self.load(addr, self.ptr, &b) { return 0 }
+        return getLE(&b, 0, self.ptr)
+    }
+
+    fn word(self, v: u64) -> Vec<u8> {
+        local out = Vec<u8>()
+        putLE(&out, v, self.ptr)
+        return out
+    }
+
+    fn newBlock(self, size: u64, kind: u8) -> u64 {
+        local a = self.mem.alloc(size, kind)
+        if a == 0 { self.fail(CODE_FAILED, String("it runs out of memory")) }
+        return a
+    }
+
+    /// The NUL-terminated bytes at `addr`, at most 4096 of them.
+    fn cString(self, addr: u64) -> String {
+        local out = String()
+        local a = addr
+        while out.length() < 4096 {
+            if self.mem.check(a, 1, false) != MF_OK { break }
+            local c = self.mem.byteAt(a)
+            if c == 0 { break }
+            out.push(c)
+            a = a + 1
+        }
+        return out
+    }
+
+    /// The address of the read-only bytes of the string literal `text` (NUL after them).
+    fn stringAddr(self, text: str) -> u64 {
+        for i in 0..self.strTexts.length() {
+            if (*self.strTexts.get(i)).asStr() == text { return *self.strAddrs.get(i) }
+        }
+        local n = text.len as u64
+        local a = self.newBlock(n + 1, BK_STRING)
+        if a == 0 { return 0 }
+        local bytes = Vec<u8>()
+        for i in 0..text.len as usize { bytes.push(text[i]) }
+        bytes.push(0)
+        self.mem.fill(a, &bytes, n + 1)
+        self.strTexts.push(String(text))
+        self.strAddrs.push(a)
+        return a
+    }
+
+    /// The address that stands for the function `name`.
+    fn functionAddr(self, name: str) -> u64 {
+        for i in 0..self.fnNames.length() {
+            if (*self.fnNames.get(i)).asStr() == name { return *self.fnAddrs.get(i) }
+        }
+        local a = self.newBlock(0, BK_FUNCTION)
+        if a == 0 { return 0 }
+        self.mem.at(self.mem.find(a)).name = String(name)
+        self.fnNames.push(String(name))
+        self.fnAddrs.push(a)
+        return a
+    }
+
+    /// The address of the `const` global `name`, initialized from its HIR value.
+    fn globalAddr(self, name: str) -> u64 {
+        for i in 0..self.globNames.length() {
+            if (*self.globNames.get(i)).asStr() == name { return *self.globAddrs.get(i) }
+        }
+        local g = self.ctx.global(name)
+        if g == nil {
+            self.refuse(format("it uses `{}`, which compile-time evaluation cannot reach", name))
+            return 0
+        }
+        if g.constant == 0 || g.declared != 0 {
+            self.refuse(format("it uses the global `{}`; only a `const` can be used at compile time", name))
+            return 0
+        }
+        local ty = String(view(g.typeName))
+        local init = g.init
+        local size = self.sizeOf(ty.asStr())
+        if self.failed { return 0 }
+        local bytes = Vec<u8>()
+        if init >= 0 {
+            if !self.constBytes(init, ty.asStr(), &bytes) { return 0 }
+        }
+        while (bytes.length() as u64) < size { bytes.push(0) }
+        local a = self.newBlock(size, BK_GLOBAL)
+        if a == 0 { return 0 }
+        self.mem.fill(a, &bytes, size)
+        self.globNames.push(String(name))
+        self.globAddrs.push(a)
+        return a
+    }
+
+    /// The bytes of the constant HIR expression `idx` (a global's folded initializer) as `ty`.
+    fn constBytes(self, idx: i32, ty: str, out: *Vec<u8>) -> bool {
+        local size = self.sizeOf(ty)
+        if self.failed { return false }
+        local start = out.length()
+        local e: XlcHirExpr = self.ctx.hir.exprs[idx as usize]
+        switch {
+            case e.kind == E_INT_CONST || e.kind == E_BOOL_CONST {
+                local v = e.kind == E_BOOL_CONST ? (e.boolValue != 0 ? 1 as u64 : 0) : e.intValue
+                if self.kind(ty) == K_FLOAT {
+                    putLE(out, size == 4 ? f32BitsOf(v as i64 as f64) : bitsOf(v as i64 as f64), size)
+                } else {
+                    putLE(out, v, size)
+                }
+            }
+            case e.kind == E_FLOAT_CONST {
+                putLE(out, size == 4 ? f32BitsOf(e.floatValue) : bitsOf(e.floatValue), size)
+            }
+            case e.kind == E_STR_CONST {
+                local a = self.stringAddr(view(e.text))
+                putLE(out, a, self.ptr)
+                if self.kind(ty) == K_STR { putLE(out, view(e.text).len as u64, self.ptr) }
+            }
+            case e.kind == E_NIL {
+                putLE(out, 0, size)
+            }
+            case e.kind == E_CAST {
+                if !self.constBytes(e.lhs, ty, out) { return false }
+            }
+            case e.kind == E_ARRAY_LIST || e.kind == E_ARRAY_REPEAT || e.kind == E_TUPLE_LIT {
+                for i in 0..size { out.push(0) }
+                local n = e.kind == E_ARRAY_REPEAT ? e.intValue : e.argCount as u64
+                for k in 0..n {
+                    local sub = e.kind == E_ARRAY_REPEAT ? e.lhs : self.ctx.hir.refs[(e.argFirst as u64 + k) as usize] as i32
+                    local lay = self.lay()
+                    local et = e.kind == E_TUPLE_LIT ? (*lay.tupleElems(ty).get(k as usize)).clone() : lay.elemOf(ty)
+                    local off = e.kind == E_TUPLE_LIT ? lay.fieldOff(ty, k as u32) : k * self.sizeOf(et.asStr())
+                    local part = Vec<u8>()
+                    if !self.constBytes(sub, et.asStr(), &part) { return false }
+                    for j in 0..part.length() { out.set(start + off as usize + j, *part.get(j)) }
+                }
+            }
+            case e.kind == E_STRUCT_LIT {
+                for i in 0..size { out.push(0) }
+                for k in 0..e.fieldCount as usize {
+                    local fi = self.ctx.hir.fields[(e.fieldFirst as usize) + k]
+                    if fi.value < 0 { continue }
+                    local lay = self.lay()
+                    local l = lay.of(ty)
+                    if l == nil || fi.index as usize >= l.fields.length() { break }
+                    local ft = l.fields.get(fi.index as usize).typeName.clone()
+                    local off = l.fields.get(fi.index as usize).offset
+                    local part = Vec<u8>()
+                    if !self.constBytes(fi.value, ft.asStr(), &part) { return false }
+                    for j in 0..part.length() { out.set(start + off as usize + j, *part.get(j)) }
+                }
+            }
+            default {
+                self.refuse(format("the value of a `const` of type `{}` cannot be read at compile time yet", ty))
+                return false
+            }
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------------ places and operands
+
+    fn localValue(self, f: *Frame, id: u32) -> u64 {
+        local ty = f.body.locals.get(id as usize).typeName.clone()
+        local size = self.sizeOf(ty.asStr())
+        local b = Vec<u8>()
+        if !self.load(*f.addrs.get(id as usize), size, &b) { return 0 }
+        return canonical(getLE(&b, 0, size), self.scalar(ty.asStr()))
+    }
+
+    /// The address of place `p`; its type goes to `ty`.
+    fn placeAddr(self, f: *Frame, p: *Place, ty: *String) -> u64 {
+        local addr = *f.addrs.get(p.localId as usize)
+        local cur = f.body.locals.get(p.localId as usize).typeName.clone()
+        for i in 0..p.projections.length() {
+            if self.failed { return 0 }
+            local pr = p.projections.get(i)
+            if pr.kind == PK_FIELD {
+                self.ctx.ensureType(cur.asStr())
+                addr = addr + self.lay().fieldOff(cur.asStr(), pr.field)
+            } else if pr.kind == PK_DEREF {
+                addr = self.loadWord(addr)
+            } else {
+                local k = self.kind(cur.asStr())
+                local es = k == K_STR ? 1 as u64 : self.sizeOf(pr.typeName.asStr())
+                local idx = self.localValue(f, pr.index)
+                if k == K_ARRAY {
+                    local n = self.lay().arrayLen(cur.asStr())
+                    if idx >= n {
+                        self.panic(format("array index {} out of bounds (length {})", idx, n))
+                        return 0
+                    }
+                    addr = addr + idx * es
+                } else if k == K_STR || k == K_SLICE {
+                    local base = self.loadWord(addr)
+                    local len = self.loadWord(addr + self.ptr)
+                    if idx >= len {
+                        self.panic(format("{} index {} out of bounds (length {})", k == K_STR ? "str" : "slice", idx, len))
+                        return 0
+                    }
+                    addr = base + idx * es
+                } else {
+                    addr = self.loadWord(addr) + idx * es
+                }
+            }
+            cur = pr.typeName.clone()
+        }
+        *ty = cur
+        return addr
+    }
+
+    /// The type of operand `o`.
+    fn operandType(self, f: *Frame, o: *Operand) -> String {
+        if o.kind == OK_CONSTANT { return o.constant.typeName.clone() }
+        local cur = f.body.locals.get(o.place.localId as usize).typeName.clone()
+        for i in 0..o.place.projections.length() {
+            cur = o.place.projections.get(i).typeName.clone()
+        }
+        return cur
+    }
+
+    /// The bytes of operand `o`, appended to `out`.
+    fn operand(self, f: *Frame, o: *Operand, out: *Vec<u8>) {
+        if o.kind == OK_CONSTANT {
+            self.constant(&o.constant, out)
+            return
+        }
+        local ty = String()
+        local addr = self.placeAddr(f, &o.place, &ty)
+        if self.failed { return }
+        self.load(addr, self.sizeOf(ty.asStr()), out)
+    }
+
+    fn constant(self, c: *Constant, out: *Vec<u8>) {
+        local ty = c.typeName.asStr()
+        switch {
+            case c.kind == CK_NONE {}
+            case c.kind == CK_INT {
+                local size = self.sizeOf(ty)
+                if self.kind(ty) == K_FLOAT {
+                    putLE(out, size == 4 ? f32BitsOf(c.intBits as i64 as f64) : bitsOf(c.intBits as i64 as f64), size)
+                } else {
+                    putLE(out, c.intBits, size)
+                }
+            }
+            case c.kind == CK_FLOAT {
+                local size = self.sizeOf(ty)
+                putLE(out, size == 4 ? f32BitsOf(c.floatValue) : bitsOf(c.floatValue), size)
+            }
+            case c.kind == CK_BOOL { out.push(c.boolValue ? 1 : 0) }
+            case c.kind == CK_STR {
+                local a = self.stringAddr(c.text.asStr())
+                putLE(out, a, self.ptr)
+                if self.kind(ty) == K_STR || ty.len == 0 { putLE(out, c.text.length() as u64, self.ptr) }
+            }
+            case c.kind == CK_NIL { putLE(out, 0, self.sizeOf(ty)) }
+            case c.kind == CK_FUNCTION { putLE(out, self.functionAddr(c.text.asStr()), self.ptr) }
+            case c.kind == CK_GLOBAL { putLE(out, self.globalAddr(c.text.asStr()), self.ptr) }
+            default { self.refuse(String("a constant of an unknown kind")) }
+        }
+    }
+
+    // ------------------------------------------------------------------ scalars
+
+    /// The canonical 64-bit form of the scalar bytes `b` of type `ty`.
+    fn intOf(self, b: *Vec<u8>, ty: str) -> u64 {
+        local size = b.length() as u64
+        if size > 8 { size = 8 }
+        return canonical(getLE(b, 0, size), self.scalar(ty))
+    }
+
+    fn floatOf(self, b: *Vec<u8>) -> f64 {
+        if b.length() == 4 { return f32Of(getLE(b, 0, 4)) }
+        return f64Of(getLE(b, 0, 8))
+    }
+
+    /// `v` stored as the scalar type `ty`.
+    fn putInt(self, out: *Vec<u8>, v: u64, ty: str) {
+        local size = self.sizeOf(ty)
+        putLE(out, canonical(v, self.scalar(ty)), size)
+    }
+
+    fn putFloat(self, out: *Vec<u8>, x: f64, ty: str) {
+        local size = self.sizeOf(ty)
+        putLE(out, size == 4 ? f32BitsOf(x) : bitsOf(x), size)
+    }
+
+    fn unary(self, op: str, ty: str, a: *Vec<u8>, rty: str, out: *Vec<u8>) {
+        if self.kind(ty) == K_FLOAT {
+            if op == "-" {
+                self.putFloat(out, 0.0 - self.floatOf(a), rty)
+                return
+            }
+            self.refuse(format("the operator `{}` on a float", op))
+            return
+        }
+        local x = self.intOf(a, ty)
+        local s = self.scalar(ty)
+        switch {
+            case op == "-" { self.putInt(out, 0 - x, rty) }
+            case op == "!" { self.putInt(out, s.kind == KIND_BOOL ? (x == 0 ? 1 as u64 : 0) : ~x, rty) }
+            case op == "~" { self.putInt(out, ~x, rty) }
+            default { self.refuse(format("the operator `{}`", op)) }
+        }
+    }
+
+    fn binary(self, f: *Frame, r: *Rvalue, out: *Vec<u8>) {
+        local lhs = r.operands.get(0)
+        local rhs = r.operands.get(1)
+        local lty = self.operandType(f, lhs)
+        local rtyOp = self.operandType(f, rhs)
+        local a = Vec<u8>()
+        local b = Vec<u8>()
+        self.operand(f, lhs, &a)
+        self.operand(f, rhs, &b)
+        if self.failed { return }
+        local op = r.op.asStr()
+        local rty = r.typeName.asStr()
+        local k = self.kind(lty.asStr())
+        if k == K_STR {
+            self.strCompare(op, &a, &b, rty, out)
+            return
+        }
+        if k == K_FLOAT {
+            local x = self.floatOf(&a)
+            local y = self.floatOf(&b)
+            switch {
+                case op == "+" { self.putFloat(out, x + y, rty) }
+                case op == "-" { self.putFloat(out, x - y, rty) }
+                case op == "*" { self.putFloat(out, x * y, rty) }
+                case op == "/" { self.putFloat(out, x / y, rty) }
+                case op == "==" { out.push(x == y ? 1 : 0) }
+                case op == "!=" { out.push(x != y ? 1 : 0) }
+                case op == "<" { out.push(x < y ? 1 : 0) }
+                case op == "<=" { out.push(x <= y ? 1 : 0) }
+                case op == ">" { out.push(x > y ? 1 : 0) }
+                case op == ">=" { out.push(x >= y ? 1 : 0) }
+                default { self.refuse(format("the operator `{}` on floats", op)) }
+            }
+            return
+        }
+        local s = self.scalar(lty.asStr())
+        local x = self.intOf(&a, lty.asStr())
+        local y = self.intOf(&b, rtyOp.asStr())
+        local signed = s.signed && s.kind == KIND_INT
+        switch {
+            case op == "+" { self.putInt(out, x + y, rty) }
+            case op == "-" { self.putInt(out, x - y, rty) }
+            case op == "*" { self.putInt(out, x * y, rty) }
+            case op == "/" || op == "%" {
+                if y == 0 {
+                    self.panic(String(op == "/" ? "division by zero" : "remainder by zero"))
+                    return
+                }
+                local v: u64 = 0
+                if signed {
+                    local sx = x as i64
+                    local sy = y as i64
+                    if sy == -1 {
+                        // MIN / -1 wraps to MIN (and MIN % -1 is 0) instead of trapping.
+                        v = op == "/" ? 0 - x : 0
+                    } else {
+                        v = (op == "/" ? sx / sy : sx % sy) as u64
+                    }
+                } else {
+                    v = op == "/" ? x / y : x % y
+                }
+                self.putInt(out, v, rty)
+            }
+            case op == "&" || op == "&&" { self.putInt(out, x & y, rty) }
+            case op == "|" || op == "||" { self.putInt(out, x | y, rty) }
+            case op == "^" { self.putInt(out, x ^ y, rty) }
+            case op == "<<" { self.putInt(out, x << (y & 63), rty) }
+            case op == ">>" {
+                if signed {
+                    self.putInt(out, ((x as i64) >> ((y & 63) as i64)) as u64, rty)
+                } else {
+                    self.putInt(out, x >> (y & 63), rty)
+                }
+            }
+            case op == "==" { out.push(x == y ? 1 : 0) }
+            case op == "!=" { out.push(x != y ? 1 : 0) }
+            case op == "<" { out.push((signed ? (x as i64) < (y as i64) : x < y) ? 1 : 0) }
+            case op == "<=" { out.push((signed ? (x as i64) <= (y as i64) : x <= y) ? 1 : 0) }
+            case op == ">" { out.push((signed ? (x as i64) > (y as i64) : x > y) ? 1 : 0) }
+            case op == ">=" { out.push((signed ? (x as i64) >= (y as i64) : x >= y) ? 1 : 0) }
+            default { self.refuse(format("the operator `{}`", op)) }
+        }
+    }
+
+    /// `==`, `!=` and the orderings on two `str` values: their bytes compared.
+    fn strCompare(self, op: str, a: *Vec<u8>, b: *Vec<u8>, rty: str, out: *Vec<u8>) {
+        local pa = getLE(a, 0, self.ptr)
+        local la = getLE(a, self.ptr as usize, self.ptr)
+        local pb = getLE(b, 0, self.ptr)
+        local lb = getLE(b, self.ptr as usize, self.ptr)
+        local x = Vec<u8>()
+        local y = Vec<u8>()
+        if !self.load(pa, la, &x) || !self.load(pb, lb, &y) { return }
+        local c: i32 = 0
+        local n = la < lb ? la : lb
+        for i in 0..n as usize {
+            if c == 0 && *x.get(i) != *y.get(i) { c = *x.get(i) < *y.get(i) ? -1 : 1 }
+        }
+        if c == 0 && la != lb { c = la < lb ? -1 : 1 }
+        switch {
+            case op == "==" { out.push(c == 0 ? 1 : 0) }
+            case op == "!=" { out.push(c != 0 ? 1 : 0) }
+            case op == "<" { out.push(c < 0 ? 1 : 0) }
+            case op == "<=" { out.push(c <= 0 ? 1 : 0) }
+            case op == ">" { out.push(c > 0 ? 1 : 0) }
+            case op == ">=" { out.push(c >= 0 ? 1 : 0) }
+            default { self.refuse(format("the operator `{}` on `str`", op)) }
+        }
+    }
+
+    fn cast(self, f: *Frame, r: *Rvalue, out: *Vec<u8>) {
+        local o = r.operands.get(0)
+        local src = self.operandType(f, o)
+        local a = Vec<u8>()
+        self.operand(f, o, &a)
+        if self.failed { return }
+        local to = r.typeName.asStr()
+        local fk = self.kind(src.asStr())
+        local tk = self.kind(to)
+        if fk == K_FLOAT && tk == K_FLOAT {
+            self.putFloat(out, self.floatOf(&a), to)
+        } else if fk == K_FLOAT && tk == K_INT {
+            local x = self.floatOf(&a)
+            local ts = self.scalar(to)
+            if ts.kind == KIND_BOOL {
+                out.push(x != 0.0 ? 1 : 0)
+            } else if ts.signed {
+                self.putInt(out, (x as i64) as u64, to)
+            } else {
+                self.putInt(out, x as u64, to)
+            }
+        } else if fk == K_INT && tk == K_FLOAT {
+            local fs = self.scalar(src.asStr())
+            local x = self.intOf(&a, src.asStr())
+            self.putFloat(out, fs.signed && fs.kind == KIND_INT ? (x as i64) as f64 : x as f64, to)
+        } else if fk == K_INT && tk == K_INT {
+            local x = self.intOf(&a, src.asStr())
+            if self.scalar(to).kind == KIND_BOOL {
+                out.push(x != 0 ? 1 : 0)
+            } else {
+                self.putInt(out, x, to)
+            }
+        } else {
+            // A cast between aggregates of one size keeps the bytes.
+            local size = self.sizeOf(to)
+            if size != a.length() as u64 {
+                self.refuse(format("the cast of `{}` to `{}`", &src, to))
+                return
+            }
+            for i in 0..a.length() { out.push(*a.get(i)) }
+        }
+    }
+
+    /// The bytes of an aggregate rvalue: each operand at its field, element or tuple offset.
+    fn aggregate(self, f: *Frame, r: *Rvalue, out: *Vec<u8>) {
+        local ty = r.typeName.asStr()
+        local size = self.sizeOf(ty)
+        if self.failed { return }
+        local start = out.length()
+        for i in 0..size { out.push(0) }
+        local k = self.kind(ty)
+        local es: u64 = 0
+        if k == K_ARRAY { es = self.sizeOf(self.lay().elemOf(ty).asStr()) }
+        for i in 0..r.operands.length() {
+            local part = Vec<u8>()
+            self.operand(f, r.operands.get(i), &part)
+            if self.failed { return }
+            local off: u64 = 0
+            if k == K_ARRAY {
+                off = i as u64 * es
+            } else {
+                local field = r.fields.length() > 0 ? *r.fields.get(i) : i as u32
+                off = self.lay().fieldOff(ty, field)
+            }
+            if off + part.length() as u64 > size {
+                self.refuse(format("an aggregate of `{}` does not fit its layout", ty))
+                return
+            }
+            for j in 0..part.length() { out.set(start + off as usize + j, *part.get(j)) }
+        }
+    }
+
+    fn slice(self, f: *Frame, r: *Rvalue, out: *Vec<u8>) {
+        local ty = String()
+        local addr = self.placeAddr(f, &r.place, &ty)
+        if self.failed { return }
+        local k = self.kind(ty.asStr())
+        local base: u64 = addr
+        local len: u64 = 0
+        local es: u64 = 1
+        if k == K_ARRAY {
+            len = self.lay().arrayLen(ty.asStr())
+            es = self.sizeOf(self.lay().elemOf(ty.asStr()).asStr())
+        } else if k == K_STR || k == K_SLICE {
+            base = self.loadWord(addr)
+            len = self.loadWord(addr + self.ptr)
+            if k == K_SLICE { es = self.sizeOf(self.lay().elemOf(ty.asStr()).asStr()) }
+        } else {
+            self.refuse(format("a slice of `{}`", &ty))
+            return
+        }
+        local lo: u64 = 0
+        local hi: u64 = len
+        local lop = r.operands.get(0)
+        local hop = r.operands.get(1)
+        if !(lop.kind == OK_CONSTANT && lop.constant.kind == CK_NONE) {
+            local b = Vec<u8>()
+            self.operand(f, lop, &b)
+            lo = self.intOf(&b, self.operandType(f, lop).asStr())
+        }
+        if !(hop.kind == OK_CONSTANT && hop.constant.kind == CK_NONE) {
+            local b = Vec<u8>()
+            self.operand(f, hop, &b)
+            hi = self.intOf(&b, self.operandType(f, hop).asStr())
+        }
+        if self.failed { return }
+        if lo > hi || hi > len {
+            self.panic(format("slice range {}..{} out of bounds (length {})", lo, hi, len))
+            return
+        }
+        putLE(out, base + lo * es, self.ptr)
+        putLE(out, hi - lo, self.ptr)
+    }
+
+    fn rvalue(self, f: *Frame, r: *Rvalue, out: *Vec<u8>) {
+        switch {
+            case r.kind == RK_USE { self.operand(f, r.operands.get(0), out) }
+            case r.kind == RK_ADDRESS_OF {
+                local ty = String()
+                local a = self.placeAddr(f, &r.place, &ty)
+                putLE(out, a, self.ptr)
+            }
+            case r.kind == RK_UNARY {
+                local o = r.operands.get(0)
+                local a = Vec<u8>()
+                self.operand(f, o, &a)
+                if self.failed { return }
+                self.unary(r.op.asStr(), self.operandType(f, o).asStr(), &a, r.typeName.asStr(), out)
+            }
+            case r.kind == RK_BINARY { self.binary(f, r, out) }
+            case r.kind == RK_CAST { self.cast(f, r, out) }
+            case r.kind == RK_AGGREGATE { self.aggregate(f, r, out) }
+            case r.kind == RK_REPEAT {
+                local part = Vec<u8>()
+                self.operand(f, r.operands.get(0), &part)
+                for k in 0..r.count {
+                    for j in 0..part.length() { out.push(*part.get(j)) }
+                }
+            }
+            case r.kind == RK_ZERO {
+                local size = self.sizeOf(r.typeName.asStr())
+                local l = self.lay().of(r.typeName.asStr())
+                if l != nil && l.hasVptr {
+                    self.refuse(format("a value of the class `{}`, which has virtual methods", &r.typeName))
+                    return
+                }
+                for i in 0..size { out.push(0) }
+            }
+            case r.kind == RK_SLICE { self.slice(f, r, out) }
+            case r.kind == RK_TO_INTERFACE {
+                self.refuse(format("it converts a value to the interface `{}`", &r.typeName))
+            }
+            default { self.refuse(String("an rvalue of an unknown kind")) }
+        }
+    }
+
+    // ------------------------------------------------------------------ statements and calls
+
+    fn statement(self, f: *Frame, s: *Statement) {
+        self.here = s.span
+        local bytes = Vec<u8>()
+        self.rvalue(f, &s.value, &bytes)
+        if self.failed { return }
+        local ty = String()
+        local addr = self.placeAddr(f, &s.place, &ty)
+        if self.failed { return }
+        self.store(addr, &bytes, self.sizeOf(ty.asStr()))
+    }
+
+    /// Runs the call terminator `t`; its result goes to the destination.
+    fn callTerm(self, f: *Frame, t: *Terminator) {
+        local args = Vec<Vec<u8>>()
+        local types = Vec<String>()
+        for i in 0..t.args.length() {
+            local b = Vec<u8>()
+            self.operand(f, t.args.get(i), &b)
+            args.push(b)
+            types.push(self.operandType(f, t.args.get(i)))
+        }
+        if self.failed { return }
+        local out = Vec<u8>()
+        local c = &t.callee
+        switch {
+            case c.kind == CL_DIRECT { self.invoke(c.name.asStr(), &args, &out) }
+            case c.kind == CL_INDIRECT {
+                local v = Vec<u8>()
+                self.operand(f, &c.value, &v)
+                if self.failed { return }
+                local a = getLE(&v, 0, self.ptr)
+                local i = self.mem.find(a)
+                if i < 0 || self.mem.at(i).kind != BK_FUNCTION || self.mem.at(i).base != a {
+                    self.fail(CODE_FAILED, String("it calls through a pointer that is no function"))
+                    return
+                }
+                local name = self.mem.at(i).name.clone()
+                self.invoke(name.asStr(), &args, &out)
+            }
+            case c.kind == CL_VIRTUAL || c.kind == CL_INTERFACE {
+                self.refuse(format("it makes a virtual or interface call (`{}`)", &c.name))
+            }
+            case c.kind == CL_SYSCALL { self.refuse(String("it makes a system call")) }
+            case c.kind == CL_BUILTIN { self.builtin(c.builtin, c.typeName.asStr(), &args, &types, &out) }
+            default { self.refuse(String("a call of an unknown kind")) }
+        }
+        if self.failed { return }
+        self.here = t.span
+        if t.hasDestination {
+            local ty = String()
+            local addr = self.placeAddr(f, &t.destination, &ty)
+            if self.failed { return }
+            self.store(addr, &out, self.sizeOf(ty.asStr()))
+        }
+    }
+
+    fn builtin(self, b: u8, ty: str, args: *Vec<Vec<u8>>, types: *Vec<String>, out: *Vec<u8>) {
+        switch {
+            case b == BI_ALLOC {
+                local size = self.sizeOf(ty)
+                local a = self.newBlock(size, BK_DATA)
+                putLE(out, a, self.ptr)
+            }
+            case b == BI_FENCE {}
+            case b == BI_ATOMIC_LOAD || b == BI_ATOMIC_STORE || b == BI_ATOMIC_XCHG || b == BI_ATOMIC_CAS ||
+                 b == BI_ATOMIC_ADD {
+                // One thread: an atomic is a plain access. The value type is the pointee's.
+                local p = getLE(args.get(0), 0, self.ptr)
+                local pt = (*types.get(0)).asStr()
+                local vt = pt.len > 1 && pt[0] == b'*' ? pt[1..pt.len] : "u64"
+                local size = self.sizeOf(vt)
+                local old = Vec<u8>()
+                if !self.load(p, size, &old) { return }
+                if b == BI_ATOMIC_LOAD {
+                    for i in 0..old.length() { out.push(*old.get(i)) }
+                } else if b == BI_ATOMIC_STORE {
+                    self.store(p, args.get(1), size)
+                } else if b == BI_ATOMIC_XCHG {
+                    self.store(p, args.get(1), size)
+                    for i in 0..old.length() { out.push(*old.get(i)) }
+                } else if b == BI_ATOMIC_ADD {
+                    local sum = Vec<u8>()
+                    putLE(&sum, self.intOf(&old, vt) + self.intOf(args.get(1), vt), size)
+                    self.store(p, &sum, size)
+                    for i in 0..old.length() { out.push(*old.get(i)) }
+                } else {
+                    // cas(p, expected, desired) -> the old value
+                    if self.intOf(&old, vt) == self.intOf(args.get(1), vt) { self.store(p, args.get(2), size) }
+                    for i in 0..old.length() { out.push(*old.get(i)) }
+                }
+            }
+            default { self.refuse(String("it uses `asm` or an unwinding builtin")) }
+        }
+    }
+
+    /// Calls the function `name` with the argument bytes `args`; the result goes to `out`.
+    fn invoke(self, name: str, args: *Vec<Vec<u8>>, out: *Vec<u8>) {
+        local body: *Body = nil
+        local how = self.ctx.function(name, &body)
+        switch {
+            case how == FN_BODY { self.run(body, args, out) }
+            case how == FN_PANIC {
+                local msg = args.length() > 0 ? self.cString(getLE(args.get(0), 0, self.ptr)) : String()
+                self.panic(msg)
+            }
+            case how == FN_ALLOC {
+                local size = args.length() > 0 ? getLE(args.get(0), 0, self.ptr) : 0
+                local a = self.newBlock(size, BK_DATA)
+                putLE(out, a, self.ptr)
+            }
+            case how == FN_FREE {
+                local a = args.length() > 0 ? getLE(args.get(0), 0, self.ptr) : 0
+                if a != 0 && !self.mem.release(a) {
+                    self.fail(CODE_FAILED, String("it frees memory that was not allocated, or frees it twice"))
+                }
+            }
+            case how == FN_BROKEN {
+                // The lowering reported the errors; the evaluation ends without a word of its own.
+                self.fail("", String())
+            }
+            case how == FN_DECLARED {
+                self.refuse(format("it calls `{}`, a `declare fn` whose code is not compiled here", name))
+            }
+            default { self.refuse(format("it calls `{}`, which compile-time evaluation cannot reach", name)) }
+        }
+    }
+
+    /// Runs `body` with the argument bytes `args`; the result goes to `out`.
+    fn run(self, body: *Body, args: *Vec<Vec<u8>>, out: *Vec<u8>) {
+        if self.depth >= MAX_DEPTH {
+            self.fail(CODE_FAILED, format("it recurses deeper than {} calls", MAX_DEPTH))
+            return
+        }
+        self.depth = self.depth + 1
+        local f = Frame(body)
+        for i in 0..body.locals.length() {
+            local ty = body.locals.get(i).typeName.clone()
+            local size = self.sizeOf(ty.asStr())
+            if self.failed { break }
+            local a = self.newBlock(size, BK_DATA)
+            f.addrs.push(a)
+            if i < body.paramCount as usize && i < args.length() {
+                self.store(a, args.get(i), size)
+            }
+        }
+        if !self.failed && body.blocks.length() > 0 { self.execute(&f, out) }
+        for i in 0..f.addrs.length() { self.mem.release(*f.addrs.get(i)) }
+        self.depth = self.depth - 1
+    }
+
+    fn execute(self, f: *Frame, out: *Vec<u8>) {
+        local bb: u32 = 0
+        while !self.failed {
+            local blk = f.body.blocks.get(bb as usize)
+            for i in 0..blk.statements.length() {
+                if !self.step() { return }
+                self.statement(f, blk.statements.get(i))
+                if self.failed { return }
+            }
+            if !self.step() { return }
+            local t = &blk.terminator
+            self.here = t.span
+            switch {
+                case t.kind == TK_GOTO { bb = *t.targets.get(0) }
+                case t.kind == TK_BRANCH {
+                    local b = Vec<u8>()
+                    self.operand(f, &t.operand, &b)
+                    if self.failed { return }
+                    bb = getLE(&b, 0, 1) != 0 ? *t.targets.get(0) : *t.targets.get(1)
+                }
+                case t.kind == TK_CALL {
+                    self.callTerm(f, t)
+                    if self.failed { return }
+                    if t.targets.length() == 0 {
+                        self.fail(CODE_FAILED, String("a call that never returns returned"))
+                        return
+                    }
+                    bb = *t.targets.get(0)
+                }
+                case t.kind == TK_DROP {
+                    local ty = String()
+                    local a = self.placeAddr(f, &t.place, &ty)
+                    if self.failed { return }
+                    local args = Vec<Vec<u8>>()
+                    args.push(self.word(a))
+                    local none = Vec<u8>()
+                    self.invoke(t.glue.asStr(), &args, &none)
+                    if self.failed { return }
+                    bb = *t.targets.get(0)
+                }
+                case t.kind == TK_RETURN {
+                    self.operand(f, &t.operand, out)
+                    return
+                }
+                case t.kind == TK_TRY {
+                    self.refuse(String("it uses `try`"))
+                    return
+                }
+                case t.kind == TK_UNREACHABLE {
+                    self.fail(CODE_FAILED, String("it reaches code that cannot be reached (the end of a `-> never` function)"))
+                    return
+                }
+                default {
+                    self.refuse(String("it unwinds"))
+                    return
+                }
+            }
+        }
+    }
+
+    /// The `str` the bytes `b` describe, read from memory.
+    fn strValue(self, b: *Vec<u8>, out: *String) -> bool {
+        local p = getLE(b, 0, self.ptr)
+        local n = getLE(b, self.ptr as usize, self.ptr)
+        local bytes = Vec<u8>()
+        if !self.load(p, n, &bytes) { return false }
+        for i in 0..bytes.length() { out.push(*bytes.get(i)) }
+        return true
+    }
+}

@@ -1,0 +1,514 @@
+// On-demand lowering for compile-time evaluation (track C, phase 1).
+//
+// The interpreter (machine.xl) runs MIR. A `const` initializer, an array length or a global
+// initializer that calls a function is evaluated while the program is still analyzed or lowered,
+// long before the session builds the program's MIR, so the functions it reaches are lowered here
+// on demand, into a HIR builder of their own:
+//
+//   - One `CtContext` per compilation (on `Peers.ct`; a standalone module keeps one on its
+//     `Sema.ct`). It owns a `HirBuilder` that only compile-time work writes to, so nothing lowered
+//     here reaches the program's HIR, objects or symbol table.
+//   - Per module it keeps `Lowerer`s of its own (never the session's: the session's Lowerer may
+//     be in the middle of a function when a length asks for a value). A Lowerer that is busy
+//     with a thunk is not reused; a nested evaluation gets another one.
+//   - The expression to evaluate is lowered as the body of a thunk `$ct<n>() -> T { return e }`
+//     by the Lowerer of the module that wrote it, so overloads, conversions and generic instances
+//     resolve exactly as in the program.
+//   - A function is lowered when the interpreter first calls it, found by its HIR name: a module
+//     function or an overload of one (`m::f`, `m::f$i32`), a method of a non-generic class
+//     (`m::C.f`, lowered with every method of `C`), or an instance of a generic function
+//     (`m::f<i32>`, lowered with the instance's type environment). A struct, class or enum is
+//     lowered when a value of it is laid out. A `const` global is lowered when it is read. Each
+//     item is lowered once per compilation.
+//   - After each batch the builder is materialized again into `hir`, and `lay` is rebuilt over
+//     it. MIR is built per function from that HIR and cached by name.
+//   - Lowering here reports through the module's own diagnostics. The program lowering reports
+//     the same diagnostics later for the same code, and the engine drops a repeat, so an error
+//     in a function is shown once whichever lowering meets it first.
+//   - The transient state of a Sema (the generic environment, the block `const`s the caller
+//     sees) is saved, cleared and restored around the lowering of a function, so an evaluation
+//     inside one function body never sees the names of another.
+// The pending-instance queues of the Sema are never drained here: an instance the compile-time
+// lowering requests stays pending, and the program lowering lowers it into the program as usual.
+from "std" import String, Vec, format
+from "../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirGlobal, view
+from "../sema/sema" import Sema, Peers
+from "../sema/item" import SDecl, SItem
+from "../sema/packs" import isPackDecl
+from "../sema/enums" import isGenericEnumPart
+from "../lang/ast/ast" import XD_FN, XD_GLOBAL, XD_STRUCT, XD_CLASS, XD_ENUM, XD_INTERFACE
+from "../lower/builder" import HirBuilder, HirKeep
+from "../lower/state" import Lowerer
+from "../lower/items" import lowerTopFn, lowerMethods, lowerAggregate, lowerEnum, lowerGlobal,
+    lowerInterface
+from "../lower/function" import beginFunction, endFunction, lowerExprAs
+from "../lower/typing" import exprType, typeNameOf
+from "../lower/instances" import envOf
+from "../mir/model" import Body
+from "../mir/builder/body" import buildBody
+from "../codegen/common/layout" import Layouts, K_UNKNOWN, K_STRUCT, K_ARRAY, K_TUPLE
+
+/// How a function the interpreter calls is reached (`CtContext.function`).
+export const FN_NONE: i32 = 0     ///< no function of that name can be lowered
+export const FN_BODY: i32 = 1     ///< `body` is set
+export const FN_DECLARED: i32 = 2 ///< a `declare fn`: its code is elsewhere
+export const FN_PANIC: i32 = 3    ///< the `register(panic)` function
+export const FN_ALLOC: i32 = 4    ///< the `register(alloc)` function
+export const FN_FREE: i32 = 5     ///< the `register(free)` function
+export const FN_BROKEN: i32 = 6   ///< the code has errors, already reported: no MIR is built
+
+/// The Sema state a function's lowering must not inherit from the code that asked for a value.
+struct Saved {
+    instEnv: *void
+    readConsts: bool
+}
+
+/// The compile-time lowering of one compilation.
+export class CtContext {
+    builder: HirBuilder
+    keep: *HirKeep
+    hir: XlcHirModule
+    stale: bool          ///< the builder holds more than `hir`
+    lay: *Layouts
+    ptrBytes: u64
+    semas: Vec<*Sema>
+    lowerers: Vec<*Lowerer>
+    lowererBusy: Vec<bool>
+    loweredSemas: Vec<*Sema> ///< the items lowered so far: module and item, parallel
+    loweredItems: Vec<i32>
+    loweredInst: Vec<i32>    ///< the instance index for an instance item, -1 else
+    loweredHow: Vec<i32>     ///< what was lowered of it (`lowerItem`)
+    bodyNames: Vec<String>
+    bodies: Vec<*Body>
+    roleNames: Vec<String>   ///< the registered functions by HIR name, and their roles
+    roles: Vec<String>
+    ensured: Vec<String>     ///< the type spellings already laid out or found missing
+    thunks: i32
+    depth: i32               ///< evaluations in progress (a length inside a called function)
+    broken: Vec<String>      ///< functions whose lowering here reported an error: holes in their HIR
+
+    fn init(self, s: *Sema) {
+        self.builder = HirBuilder()
+        self.keep = nil
+        self.stale = true
+        self.lay = nil
+        self.ptrBytes = (s.pointerBits / 8) as u64
+        self.semas = Vec<*Sema>()
+        if s.peers != nil {
+            for i in 0..s.peers.semas.length() { self.semas.push(*s.peers.semas.get(i)) }
+        }
+        if self.semas.length() == 0 { self.semas.push(s) }
+        self.lowerers = Vec<*Lowerer>()
+        self.lowererBusy = Vec<bool>()
+        self.loweredSemas = Vec<*Sema>()
+        self.loweredItems = Vec<i32>()
+        self.loweredInst = Vec<i32>()
+        self.loweredHow = Vec<i32>()
+        self.bodyNames = Vec<String>()
+        self.bodies = Vec<*Body>()
+        self.roleNames = Vec<String>()
+        self.roles = Vec<String>()
+        self.ensured = Vec<String>()
+        self.thunks = 0
+        self.depth = 0
+        self.broken = Vec<String>()
+        // The roles: the lowering of a body names the registered functions (the panic of a
+        // failed check, the allocator of `new`), so the builder knows them as the program's does.
+        for i in 0..self.semas.length() {
+            local m = *self.semas.get(i)
+            for k in 0..m.items.length() {
+                local it = m.items.get(k)
+                if (*it).registered == 0 { continue }
+                local role = m.text((*it).registerRole)
+                local d = m.declOf(k as i32)
+                if role.len == 0 || (*d).kind != XD_FN { continue }
+                local name = m.qualify(m.text((*d).name))
+                self.roleNames.push(name.clone())
+                self.roles.push(String(role))
+                if role == "panic" { self.builder.panicFunction = name.clone() }
+                if role == "alloc" { self.builder.allocFunction = name.clone() }
+                if role == "free" { self.builder.freeFunction = name.clone() }
+                if role == "unwind" { self.builder.unwindFunction = name.clone() }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- lowerers
+
+    /// A Lowerer of module `s` that is not busy, made on first use.
+    fn lowererFor(self, s: *Sema) -> i32 {
+        for i in 0..self.lowerers.length() {
+            local l = *self.lowerers.get(i)
+            if l.s == s && !*self.lowererBusy.get(i) { return i as i32 }
+        }
+        local l = new Lowerer(s, &self.builder, false)
+        l.buildModuleScope()
+        self.lowerers.push(l)
+        self.lowererBusy.push(false)
+        return (self.lowerers.length() - 1) as i32
+    }
+
+    fn take(self, s: *Sema) -> *Lowerer {
+        local i = self.lowererFor(s)
+        self.lowererBusy.set(i as usize, true)
+        return *self.lowerers.get(i as usize)
+    }
+
+    fn give(self, l: *Lowerer) {
+        for i in 0..self.lowerers.length() {
+            if *self.lowerers.get(i) == l { self.lowererBusy.set(i, false) }
+        }
+    }
+
+    fn save(self, s: *Sema) -> Saved {
+        local out = Saved { instEnv: s.instEnv, readConsts: s.readConsts }
+        s.instEnv = nil
+        s.readConsts = false
+        return out
+    }
+
+    fn restore(self, s: *Sema, v: Saved, names: Vec<String>, values: Vec<i32>, inst: String) {
+        s.instEnv = v.instEnv
+        s.readConsts = v.readConsts
+        s.blockConstNames = names
+        s.blockConstValues = values
+        s.currentInstance = inst
+    }
+
+    /// True when item `item` (instance `inst`, or -1) of `s` was lowered already with `how`; else
+    /// records it.
+    fn firstTime(self, s: *Sema, item: i32, inst: i32, how: i32) -> bool {
+        for i in 0..self.loweredItems.length() {
+            if *self.loweredSemas.get(i) == s && *self.loweredItems.get(i) == item &&
+                *self.loweredInst.get(i) == inst && *self.loweredHow.get(i) == how {
+                return false
+            }
+        }
+        self.loweredSemas.push(s)
+        self.loweredItems.push(item)
+        self.loweredInst.push(inst)
+        self.loweredHow.push(how)
+        return true
+    }
+
+    /// Lowers item `item` of `s` with `how` (0 a function, 1 the methods of a class, 2 a type,
+    /// 3 a global), in a clean Sema state; `inst` is the instance index (-1 for a plain item).
+    fn lowerItem(self, s: *Sema, item: i32, inst: i32, how: i32) {
+        if !self.firstTime(s, item, inst, how) { return }
+        local declIdx = s.declOfItem(item)
+        if declIdx < 0 { return }
+        local names = s.blockConstNames.clone()
+        local values = s.blockConstValues.clone()
+        local current = s.currentInstance.clone()
+        local saved = self.save(s)
+        s.blockConstNames = Vec<String>()
+        s.blockConstValues = Vec<i32>()
+        s.currentInstance = String("")
+        if inst >= 0 {
+            s.instEnv = envOf(s, inst as usize) as *void
+            s.currentInstance = String(s.text(*s.instanceNames.get(inst as usize)))
+        }
+        // The diagnostics of a function are its own, whoever asked for a value: a trial typing
+        // that is quiet must not hide them (and must not leave a body lowered with holes).
+        local quiet = s.diag.quiet
+        s.diag.quiet = 0
+        local errors = s.diag.errorCount()
+        local fnsBefore = self.builder.fns.length()
+        local l = self.take(s)
+        local d = s.declOf(item)
+        if how == 0 {
+            lowerTopFn(l, item, declIdx)
+        } else if how == 1 {
+            lowerMethods(l, item, declIdx)
+        } else if how == 2 {
+            if (*d).kind == XD_ENUM {
+                lowerEnum(l, item, declIdx)
+            } else if (*d).kind == XD_INTERFACE {
+                lowerInterface(l, item, declIdx)
+            } else {
+                lowerAggregate(l, item, declIdx)
+            }
+        } else {
+            lowerGlobal(l, item, declIdx)
+        }
+        self.give(l)
+        if s.diag.errorCount() > errors {
+            for i in fnsBefore..self.builder.fns.length() {
+                self.broken.push((*(*self.builder.fns.get(i))).name.clone())
+            }
+        }
+        s.diag.quiet = quiet
+        self.restore(s, saved, names, values, current)
+        self.stale = true
+    }
+
+    /// Whether item `k` of `m` is a plain declaration (no generic, no instance, no pack).
+    fn plainItem(self, m: *Sema, k: i32) -> bool {
+        local declIdx = m.declOfItem(k)
+        if declIdx < 0 { return false }
+        if m.genericParamsOf(k).1 > 0 || m.itemInstanceOf(k) >= 0 { return false }
+        if isGenericEnumPart(m, m.declOf(k)) || isPackDecl(m, declIdx) { return false }
+        return true
+    }
+
+    // ---------------------------------------------------------------- the HIR
+
+    /// Materializes the builder again when it holds more than `hir`.
+    fn refresh(self) {
+        if !self.stale { return }
+        local k = new HirKeep()
+        self.hir = self.builder.materialize(k)
+        if self.keep != nil { delete self.keep }
+        self.keep = k
+        if self.lay != nil { delete self.lay }
+        self.lay = new Layouts(&self.hir, self.ptrBytes)
+        self.stale = false
+    }
+
+    fn layouts(self) -> *Layouts {
+        self.refresh()
+        return self.lay
+    }
+
+    /// The HIR function named `name`, or nil.
+    fn hirFunction(self, name: str) -> *XlcHirFunction {
+        self.refresh()
+        for i in 0..self.hir.functionCount as usize {
+            local f = &self.hir.functions[i]
+            if view(f.name) == name { return f }
+        }
+        return nil
+    }
+
+    /// The HIR global named `name`, lowered on first use (a module global), or nil.
+    fn global(self, name: str) -> *XlcHirGlobal {
+        local g = self.findGlobal(name)
+        if g != nil { return g }
+        for i in 0..self.semas.length() {
+            local m = *self.semas.get(i)
+            local rest = restOf(m, name)
+            if rest.len == 0 { continue }
+            for k in 0..m.items.length() {
+                local item = k as i32
+                if !self.plainItem(m, item) { continue }
+                local d = m.declOf(item)
+                if (*d).kind == XD_GLOBAL && m.text((*d).name) == rest {
+                    self.lowerItem(m, item, -1, 3)
+                }
+            }
+        }
+        return self.findGlobal(name)
+    }
+
+    fn findGlobal(self, name: str) -> *XlcHirGlobal {
+        self.refresh()
+        for i in 0..self.hir.globalCount as usize {
+            local g = &self.hir.globals[i]
+            if view(g.name) == name { return g }
+        }
+        return nil
+    }
+
+    // ---------------------------------------------------------------- functions
+
+    /// The role of the registered function `name`, "" when it has none.
+    fn roleOf(self, name: str) -> str {
+        for i in 0..self.roleNames.length() {
+            if (*self.roleNames.get(i)).asStr() == name { return (*self.roles.get(i)).asStr() }
+        }
+        return ""
+    }
+
+    /// How the function `name` is reached; `out` is its MIR when the result is FN_BODY.
+    fn function(self, name: str, out: **Body) -> i32 {
+        local role = self.roleOf(name)
+        if role == "panic" { return FN_PANIC }
+        if role == "alloc" { return FN_ALLOC }
+        if role == "free" { return FN_FREE }
+        for i in 0..self.bodyNames.length() {
+            if (*self.bodyNames.get(i)).asStr() == name {
+                *out = *self.bodies.get(i)
+                return FN_BODY
+            }
+        }
+        local f = self.hirFunction(name)
+        if f == nil {
+            self.lowerFunctionNamed(name)
+            f = self.hirFunction(name)
+        }
+        if f == nil { return FN_NONE }
+        for i in 0..self.broken.length() {
+            if (*self.broken.get(i)).asStr() == name { return FN_BROKEN }
+        }
+        if f.declared != 0 || f.hasBody == 0 { return FN_DECLARED }
+        local b = new Body()
+        *b = buildBody(&self.hir, f)
+        self.bodyNames.push(String(name))
+        self.bodies.push(b)
+        *out = b
+        return FN_BODY
+    }
+
+    /// Lowers whatever item defines the HIR function `name` (see the header).
+    fn lowerFunctionNamed(self, name: str) {
+        for i in 0..self.semas.length() {
+            local m = *self.semas.get(i)
+            local rest = restOf(m, name)
+            if rest.len == 0 { continue }
+            for k in 0..m.items.length() {
+                local item = k as i32
+                local d = m.declOf(item)
+                if (*d).kind != XD_FN && (*d).kind != XD_CLASS && (*d).kind != XD_STRUCT { continue }
+                if !self.plainItem(m, item) { continue }
+                local n = m.text((*d).name)
+                if (*d).kind == XD_FN && (rest == n || startsWith(rest, n, b'$')) {
+                    self.lowerItem(m, item, -1, 0)
+                } else if (*d).kind != XD_FN && startsWith(rest, n, b'.') {
+                    self.lowerItem(m, item, -1, 1)
+                }
+            }
+            // An instance of a generic function: `m::f<i32>`.
+            for k in 0..m.instanceItems.length() {
+                local item = *m.instanceItems.get(k)
+                local d = m.declOf(item)
+                if (*d).kind != XD_FN { continue }
+                local n = m.text(*m.instanceNames.get(k))
+                if rest == n || startsWith(rest, n, b'$') {
+                    self.lowerItem(m, item, k as i32, 0)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- types
+
+    /// Lays out `s` and every aggregate it holds by value: a struct, class or enum the builder
+    /// does not have yet is lowered from its module. False when one stays unknown.
+    fn ensureType(self, s: str) -> bool {
+        if s.len == 0 || s.ptr[0] == b'*' || s == "void" || s == "never" { return true }
+        if s.len >= 3 && s.ptr[0] == b'f' && s.ptr[1] == b'n' && s.ptr[2] == b'(' { return true }
+        for i in 0..self.ensured.length() {
+            if (*self.ensured.get(i)).asStr() == s { return true }
+        }
+        local lay = self.layouts()
+        local k = lay.kind(s)
+        if k == K_ARRAY {
+            local elem = lay.elemOf(s)
+            if !self.ensureType(elem.asStr()) { return false }
+        } else if k == K_TUPLE {
+            local elems = lay.tupleElems(s)
+            for i in 0..elems.length() {
+                if !self.ensureType((*elems.get(i)).asStr()) { return false }
+            }
+        } else if k == K_UNKNOWN {
+            self.lowerTypeNamed(s)
+            lay = self.layouts()
+            if lay.kind(s) == K_UNKNOWN { return false }
+            k = lay.kind(s)
+        }
+        if k == K_STRUCT {
+            // The fields after the type itself: a field of a type the builder lacks lays out as 0.
+            local a = lay.aggregate(s)
+            if a != nil {
+                if view(a.base).len > 0 && !self.ensureType(view(a.base)) { return false }
+                local types = Vec<String>()
+                for i in 0..a.fieldCount as usize { types.push(String(view(a.fields[i].typeName))) }
+                self.ensured.push(String(s))
+                for i in 0..types.length() {
+                    if !self.ensureType((*types.get(i)).asStr()) { return false }
+                }
+                // Laid out again now that every field is known.
+                if self.stale {
+                    self.refresh()
+                }
+                return true
+            }
+        }
+        self.ensured.push(String(s))
+        return true
+    }
+
+    /// Lowers the struct, class or enum (or instance of one) whose HIR spelling is `s`.
+    fn lowerTypeNamed(self, s: str) {
+        for i in 0..self.semas.length() {
+            local m = *self.semas.get(i)
+            local rest = restOf(m, s)
+            if rest.len == 0 { continue }
+            for k in 0..m.items.length() {
+                local item = k as i32
+                local d = m.declOf(item)
+                if (*d).kind != XD_STRUCT && (*d).kind != XD_CLASS && (*d).kind != XD_ENUM &&
+                    (*d).kind != XD_INTERFACE { continue }
+                if !self.plainItem(m, item) { continue }
+                if m.text((*d).name) == rest { self.lowerItem(m, item, -1, 2) }
+            }
+            for k in 0..m.instanceItems.length() {
+                local item = *m.instanceItems.get(k)
+                local d = m.declOf(item)
+                if (*d).kind != XD_STRUCT && (*d).kind != XD_CLASS && (*d).kind != XD_ENUM { continue }
+                if m.text(*m.instanceNames.get(k)) == rest { self.lowerItem(m, item, k as i32, 2) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- thunks
+
+    /// Lowers the expression `exprIdx` of module `s` as the body of a new thunk; its HIR name, or
+    /// "" when the expression does not lower. `ret` receives the result type's spelling.
+    fn thunk(self, s: *Sema, exprIdx: i32, ret: *String) -> String {
+        local l = self.take(s)
+        local t = exprType(l, exprIdx)
+        if t < 0 {
+            self.give(l)
+            return String("")
+        }
+        *ret = String(typeNameOf(l, t))
+        local name = format("$ct{}", self.thunks)
+        self.thunks = self.thunks + 1
+        beginFunction(l, name.asStr(), name.asStr(), "", (*ret).asStr())
+        l.fnRetTy = t
+        l.defers.push(Vec<i32>())
+        local before = s.diag.errorCount()
+        local v = lowerExprAs(l, exprIdx, t)
+        for i in 0..l.emitted.length() { l.fnBody.push(*l.emitted.get(i)) }
+        l.emitted = Vec<i32>()
+        l.fnBody.push(l.b.returnStmt(v))
+        l.defers.pop()
+        endFunction(l, -1)
+        self.give(l)
+        self.stale = true
+        if v < 0 || s.diag.errorCount() > before { return String("") }
+        return name
+    }
+}
+
+/// The part of the HIR name `name` after the module prefix of `m` (`m::`), "" when `name` is not
+/// of that module. The root module has no prefix: only a name without `::` is its own.
+fn restOf(m: *Sema, name: str) -> str {
+    local key = m.moduleKey.asStr()
+    if key.len == 0 {
+        for i in 0..name.len as usize {
+            if i + 1 < name.len as usize && name[i] == b':' && name[i + 1] == b':' { return "" }
+        }
+        return name
+    }
+    if name.len <= key.len + 2 || name[0..key.len] != key || name[key.len] != b':' || name[key.len + 1] != b':' {
+        return ""
+    }
+    return name[key.len + 2..name.len]
+}
+
+/// True when `s` is `prefix` followed by `sep` and more.
+fn startsWith(s: str, prefix: str, sep: u8) -> bool {
+    return s.len > prefix.len && s[0..prefix.len] == prefix && s[prefix.len] == sep
+}
+
+/// The compile-time context of the compilation `s` belongs to, made on first use.
+export fn ctxOf(s: *Sema) -> *CtContext {
+    if s.peers != nil {
+        if s.peers.ct == nil { s.peers.ct = new CtContext(s) as *void }
+        return s.peers.ct as *CtContext
+    }
+    if s.ct == nil { s.ct = new CtContext(s) as *void }
+    return s.ct as *CtContext
+}
