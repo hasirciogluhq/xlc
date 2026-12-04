@@ -583,13 +583,6 @@ Any time, in commits of their own.
 6. Then the tracks of docs/plan.md: own linker (L), units and the cache (U), compile-time
    functions (C).
 
-## Gaps
-
-From the audit of 2026-11-16 (the deleted memory.md), less what "Open bugs" and "Missing
-checks" now hold. Check each in the source before starting.
-
-- Overloads: a byte-array parameter and a string literal.
-
 ## Codegen
 
 Every backend lowers every MIR statement, rvalue and terminator kind, and every `__builtin_`
