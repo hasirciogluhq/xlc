@@ -7,7 +7,7 @@ functions) and the rules are in docs/plan.md.
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
 "Done"):
-- test/unit/run.sh: 102 diag programs ok, 28 of 28 test files pass, with the xlc built
+- test/unit/run.sh: 103 diag programs ok, 28 of 28 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 268 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
@@ -87,16 +87,8 @@ tracks of 2026-12-04 with probe programs; none has a test yet.
   write, `*(&h.t) = v` drops the place's value twice, and a `push` on a lent `Vec` can leave
   the place pointing at freed memory. Decided on 2026-12-04: a lent binding becomes an alias
   of the payload (a pointer into the place), and stays read-only for direct writes.
-- `byPointer` (src/lower/operators.xl) looks at every overload of an operator name with the
-  same arity: `fn [](g: *Bag, ...)` next to `fn [](g: Grid, ...)` in one module passes `bag`
-  by value, and `bag[i] = v` is E0404. It should decide per chosen overload.
-- Overloads that mix plain and generic declarations: a name with two or more generic
-  overloads is not chosen among (E0404); an operator whose plain overloads take the first
-  operand by pointer passes it by pointer to a generic overload that takes it by value; such
-  a name used as a value finds nothing. The reference does not describe a generic
-  declaration in an overload set (a plain overload that fits, with a conversion too, wins
-  today): it needs a decision there.
-- `fn <<T>(...)` lexes `<<` and is E0002; `fn < <T>` works.
+- A name with two or more generic overloads is chosen among its plain overloads only
+  (E0404 when none fits): instance names such as `f<i32>` would clash.
 - A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
   static archive that both declare it fail to link with "duplicate symbol".
 - A diagnostic in a generic function is reported once per instance (W0601, W0770).
@@ -158,6 +150,15 @@ Any time, in commits of their own.
 
 ## Done
 
+- A name with plain overloads and one generic overload is chosen by conversion cost over all
+  of them (decided on 2026-12-04, the C++ rule): the generic instance wins only when it is
+  strictly cheaper, so a plain overload wins a tie. Operators and derived comparisons follow
+  it, an operand is passed by address per the chosen overload, and the name as a value takes
+  the plain overload of the wanted `fn` type, else the generic instance (typing.xl
+  chooseOverload, operators.xl byPointer, function.xl). `fn <<T>` parses as `<` with type
+  parameters, and a generic operator whose name holds `<` gets its type env (parser.xl
+  parseOperatorName, instances.xl envOf): generic_overload_mix.test.xl,
+  diag/overload_generic_mix.xl.
 - A lent `case` binding is read-only as a whole (decided on 2026-12-04): a write to a field
   or element of one at any depth, to one that needs no drop, or to one a closure captures is
   E0716; a write through a pointer or slice the payload holds stays allowed (diagnose.xl
