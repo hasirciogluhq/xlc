@@ -7,9 +7,11 @@
 #      N = 6    // expect: error[E0716]         a diagnostic of this code on this line
 #      N = 6    // expect: error[E0716]@5       ... at column 5 of this line
 #      // expect-file: warning[W0301]           one of this code on any line, or on none
+#      // expect-message: text                  the output holds this text
 #    Several codes may follow one `expect:`. `xlc --check` (no code generation, no linker) must
 #    report every expected diagnostic and no other error or warning, and exit 1 when an error is
-#    expected, else 0. Every `.xl` file under diag/ is run, except `*_helper.xl` (a module other
+#    expected, else 0. One code reported twice at the same line and column fails the program.
+#    Every `.xl` file under diag/ is run, except `*_helper.xl` (a module other
 #    programs import). A diagnostic reported in another file is matched by `expect-file` only.
 # 2. *.test.xl: xlang programs on std/testing. `xl test` builds each with the given xlc and the
 #    stdlib of xlang.toml and runs it.
@@ -70,6 +72,8 @@ compare() {
       if (n == 0) { print "  no `// expect:` comment in the program"; bad = 1 }
       for (i = 0; i < m; i++) {
         split(got[i], g, " ")
+        if (g[2] != 0 && (gotCol[i] in shown)) { print "  reported twice: " g[1] " on line " g[2]; bad = 1 }
+        shown[gotCol[i]] = 1
         if (gotCol[i] in wantLine) seenLine[gotCol[i]] = 1
         else if (got[i] in wantLine) seenLine[got[i]] = 1
         else if (g[1] in wantFile) seenFile[g[1]] = 1
@@ -89,6 +93,11 @@ for file in "$here"/diag/*.xl "$here"/diag/*/*.xl; do
   expected "$file" >"$work/want"
   reported "$(basename "$file")" "$work/diag.err" >"$work/got"
   compare "$work/want" "$work/got" >"$work/cmp"
+  # `// expect-message: text`: the output holds the text.
+  grep -o '// expect-message: .*' "$file" | cut -c20- | while IFS= read -r text; do
+    grep -qF -- "$text" "$work/diag.err" || echo "  missing message: $text"
+  done >"$work/msg"
+  if [ -s "$work/msg" ]; then { sed '$d' "$work/cmp"; cat "$work/msg"; echo bad; } >"$work/cmp2"; mv "$work/cmp2" "$work/cmp"; fi
   verdict=$(tail -n 1 "$work/cmp")
   if [ "$verdict" = bad ]; then
     echo "FAIL [unit/diag/$name]"; sed '$d' "$work/cmp"; cat "$work/diag.err"; fail=1

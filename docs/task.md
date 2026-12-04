@@ -6,8 +6,9 @@ functions) and the rules are in docs/plan.md.
 ## State on 2026-12-04
 
 Verified on macOS arm64 with std v1.6.2, on the tree with all the fixes of 2026-12-04 (see
-"Done"):
-- test/unit/run.sh: 107 diag programs ok, 31 of 31 test files pass, with the xlc built
+"Done"), the open bugs included (test/selfhost/run.sh `--xl` on that tree: the fixpoint,
+unit, e2e 286 passed, and the xl tool's 104 tests):
+- test/unit/run.sh: 111 diag programs ok, 32 of 32 test files pass, with the xlc built
   by `xl build` and with stage 3. test/native/run.sh passes. scripts/tags.sh check is ok.
 - e2e: 286 passed, 0 failed, none skipped (Docker, Rosetta and the cross targets included),
   with stage 3. The Windows programs of test/e2e/two_libs.xl, which run.sh runs on Windows
@@ -59,19 +60,13 @@ armv7 and i686 Linux branches. Open: MIR optimizations.
 
 ## Open bugs
 
-Wrong code, a crash, or a form the language reference describes that is refused. Found by the
-tracks of 2026-12-04 with probe programs; none has a test yet.
-- Changing or moving the switched place inside an arm of a lent switch
-  (`switch *p { case Opt.Some(t) { *p = Opt.None; ... t ... } }`) drops the payload while
-  the bindings still name it: a use after free for a payload that owns memory. A check of
-  the direct case (an assignment to, or a move of, the switched place expression inside the
-  arm) is possible; it cannot see a write through another alias or in a called function.
-- A name with two or more generic overloads is chosen among its plain overloads only
-  (E0404 when none fits): instance names such as `f<i32>` would clash.
-- A module-level `const` (`const sysWrite`) is a global symbol, so an xlang host and an xlang
-  static archive that both declare it fail to link with "duplicate symbol".
-- A diagnostic in a generic function is reported once per instance (W0601, W0770).
-- Messages: E0723 names a class of another module with its module key (`m_init::C`).
+Wrong code, a crash, or a form the language reference describes that is refused. None is
+known; the bugs of 2026-12-04 are fixed (see "Done"). Known limits of those fixes:
+- The lent `switch` check sees a direct assignment of the place, or a move of the local it is
+  a field of, in the arm. A write through another pointer, in a called function or in a
+  closure, and a use in a loop before the write, are not seen.
+- Two generic overloads whose instances fit a call equally well are E0403; no overload is
+  more specialized than another.
 
 ## Missing checks
 
@@ -120,6 +115,25 @@ Any time, in commits of their own.
 
 ## Done
 
+- A use of a lent `case` binding after its arm assigned the switched place, or moved the
+  local the place is a field of, is E0780: the assignment dropped the payload the binding
+  views (a use after free). sum.xl tracks the arms that bind a droppable payload,
+  diagnose.xl markLentWrite and own.xl markLentMove mark their bindings stale
+  (test/unit/diag/lent_switch_place_write.xl).
+- A name with two or more generic overloads: chooseOverload (src/lower/typing.xl) weighs
+  every generic overload, written type arguments pick by arity (writtenGeneric), a value use
+  tries each. The second generic overload's instances are named `f$2<T...>`
+  (src/sema/instances.xl overloadMark), so they no longer clash with the first's
+  (test/unit/generic_overloads.test.xl, test/unit/diag/generic_overloads_ambiguous.xl).
+- A `const` or `global` of the root module that is not exported is a file-local symbol in
+  every backend's data.xl, so a program and an xlang object or archive that both declare one
+  link (test/e2e/two_objects.xl).
+- A diagnostic is shown and counted once per code, message and primary span
+  (DiagnosticEngine.isRepeat): a generic function reported W0601 and W0770 once per instance
+  (test/unit/diag/generic_warning_once.xl). test/unit/run.sh fails a program that reports
+  one code twice at one place, and checks `// expect-message:` text.
+- E0723 names a class of another module as the program spells it (`NeedsArg`), not with its
+  module key (test/unit/diag/init_literal_cross.xl).
 - An exported `const` or `global` read through a namespace import (`m.K`, `m.G`) is a value:
   namespaceValue (src/lower/call.xl) rewrote only functions, so it was E0706 "`m` has no
   lowered form here" (test/unit/namespace_values.test.xl).
@@ -519,7 +533,7 @@ Any time, in commits of their own.
 
 ## Next
 
-1. "Open bugs", each fix with a test that fails without it.
+1. "Open bugs" as they are found, each fix with a test that fails without it.
 2. "Missing checks": the forms a raised code still misses.
 3. e2e programs for the self-host fixes that have none yet: an array parameter across
    modules, the index of a pointer to an array, the order of parameter drop flags, tuple
