@@ -13,8 +13,5 @@ file; git history keeps it.
 ## Cleanup
 
 Any time, in commits of their own.
-- src/hir/flatten.xl and `xlcMirBuildSession` (src/mir/builder/module.xl) read a C++
-  `hir::Module` through libc++ layouts. Nothing calls them; src/lang/compiler.xl only imports
-  the function. Remove both.
 - E0740 to E0746 (manifest, lock, packages, native files) are checks of the `xl` tool. Nothing
   in xlc raises them; remove their entries from src/util/diagnostics.xl.
