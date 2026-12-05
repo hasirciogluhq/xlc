@@ -661,7 +661,8 @@ else
       "$bin"; got=$?
       if [ "$got" = 42 ]; then ok "$target/crt"; else bad "$target/crt" "exit $got, want 42"; fi
     else
-      ok "$target/crt (linked; run skipped: needs Windows)"
+      need=Windows; case "$target" in aarch64-*) need="Windows on Arm" ;; esac
+      ok "$target/crt (linked; run skipped: needs $need)"
     fi
   done
 fi

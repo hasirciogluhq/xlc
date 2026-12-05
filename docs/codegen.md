@@ -425,9 +425,11 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `main` with the real argc/argv and passes the result to `exit`. A weak `mainCRTStartup` of
   ours would not do: lld-link loads no archive member for a weak external, so ours would stay.
   `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup` calls a `DllMain` the
-  objects lack). Verified on macOS with the xwin CRT and SDK libraries (test/e2e/run.sh 3c-x86,
-  XLC_WIN_CRT): x64 and arm64 images whose entry is libcmt's mainCRTStartup; a stdlib program
-  links too. i686 is not linked here (no x86 CRT libraries); nothing ran on Windows yet.
+  objects lack). test/e2e/run.sh 3c-x86 links exit.xl with `--crt` for x64, arm64 and i686,
+  checks that the entry is libcmt's mainCRTStartup, and runs it: x64 and i686 on Windows, arm64
+  on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
+  the Visual Studio vswhere finds and the newest Windows 10 SDK (the CI runners), else for x64
+  from LIB. A stdlib program links too (macOS, xwin).
 - Imported data: a `declare global x` is defined in another image; every selector reaches it
   through its GOT access, which COFF turns into the import slot `__imp_x` (i686:
   `mov eax, [__imp__x]`, DIR32). The writer then emits no record for `x` itself when nothing else
