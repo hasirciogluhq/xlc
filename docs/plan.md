@@ -72,7 +72,8 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      directory. xlc never looks for a unit by itself.
    - Incremental inside one unit (later): the per-item fingerprints let xlc reuse the native
      code of unchanged functions from the previous unit file handed to it (`--previous`).
-   - Status 2026-12-05: the xlc side is done but for a smaller AST section (docs/units.md).
+   - Status 2026-12-05: the xlc side is done (docs/units.md); the AST section is stored by
+     column, so the std unit is 8.3 MB.
      Decided 2026-12-05: no interface section of its own. The stored AST is the interface, as
      it is the template (a second encoding of sema's declarations would have to follow every
      change of sema). Fingerprints per item are per-module signature hashes: a change to a

@@ -1,10 +1,18 @@
 // The flat AST of one file (build.xl `Ast`) as bytes, for the `ast:PATH` sections of a unit
-// (src/unit). Every arena is copied verbatim: the records are @repr(c) and hold indices and
-// `XStr` offsets, never pointers. The bytes fit only the compiler build that wrote them, which
-// the unit checks (its compiler id).
+// (src/unit). The records are @repr(c) and hold indices and `XStr` offsets, never pointers, so
+// a record is its words. The bytes fit only the compiler build that wrote them, which the unit
+// checks (its compiler id).
 //
-//   per arena, in the order of `Ast`: count u32, then count records
+//   per arena, in the order of `Ast`: count u32, then the records
 //   then the XProgram record and the file id the spans carry
+//
+// The records of an arena whose record size is a multiple of 4 are stored by column: for each
+// 32-bit word of the record, a mode byte and the words of that column in all records. Most words
+// are 0, -1, a kind, or an index or line that grows by little, so a column is written as runs:
+// pairs of varints (value, count), where the value is the word (mode 0) or its difference from
+// the word before it (mode 1), zigzag-coded, and count is how many words in a row give the same
+// value. The writer keeps the shorter mode per column. Other arenas (the string bytes) are copied
+// verbatim. For std v1.6.5 the AST sections fall from 17.8 MB to 2.6 MB.
 //
 // The importer gives the file another id: `decodeAst` rewrites the `file` of every span that
 // names the old one. The default span (file 0, line 0) stays as it is.
@@ -27,23 +35,140 @@ fn get32(s: str, at: *usize) -> u32 {
     return v
 }
 
+fn putVar(out: *String, v: u64) {
+    local x = v
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80) as u8)
+        x = x >> 7
+    }
+    out.push(x as u8)
+}
+
+/// The varint at `*at` in `out`; false when the bytes end inside it or it is longer than 64 bits.
+fn getVar(s: str, at: *usize, out: *u64) -> bool {
+    local v: u64 = 0
+    local shift: u32 = 0
+    local more = true
+    while more {
+        if *at >= s.len as usize || shift > 63 { return false }
+        local c = s[*at] as u64
+        *at = *at + 1
+        v = v | ((c & 0x7f) << shift)
+        more = c >= 0x80
+        shift = shift + 7
+    }
+    *out = v
+    return true
+}
+
+fn zig(d: i64) -> u64 {
+    return ((d << 1) ^ (d >> 63)) as u64
+}
+
+fn unzig(z: u64) -> i64 {
+    return ((z >> 1) as i64) ^ (0 - (z & 1) as i64)
+}
+
+/// The word `k` of record `i` in the records at `base`, `w` words each.
+fn wordAt(base: *u8, w: usize, i: usize, k: usize) -> i64 {
+    return (*((base as usize + (i * w + k) * 4) as *i32)) as i64
+}
+
+/// Column `k` of the `n` records at `base` as runs (see the top of the file).
+fn putColumn(out: *String, base: *u8, n: usize, w: usize, k: usize, delta: bool) {
+    local prev: i64 = 0
+    local i: usize = 0
+    while i < n {
+        local v = wordAt(base, w, i, k)
+        local z = delta ? zig(v - prev) : zig(v)
+        local last = v
+        local j = i + 1
+        local same = true
+        while same && j < n {
+            local u = wordAt(base, w, j, k)
+            same = (delta ? zig(u - last) : zig(u)) == z
+            if same {
+                last = u
+                j = j + 1
+            }
+        }
+        putVar(out, z)
+        putVar(out, (j - i) as u64)
+        prev = last
+        i = j
+    }
+}
+
+/// Reads column `k` of `n` records into `base`; false when the runs do not cover `n` words.
+fn getColumn(s: str, at: *usize, base: *u8, n: usize, w: usize, k: usize, delta: bool) -> bool {
+    local prev: i64 = 0
+    local i: usize = 0
+    while i < n {
+        local z: u64 = 0
+        local run: u64 = 0
+        if !getVar(s, at, &z) || !getVar(s, at, &run) { return false }
+        if run == 0 || run > (n - i) as u64 { return false }
+        local d = unzig(z)
+        for r in 0..run as usize {
+            local v: i32 = delta ? (prev + d) as i32 : d as i32
+            *((base as usize + ((i + r) * w + k) * 4) as *i32) = v
+            prev = v as i64
+        }
+        i = i + run as usize
+    }
+    return true
+}
+
 fn putArena<T>(out: *String, v: *Vec<T>) {
     local n = v.length()
     put32(out, n as u32)
     if n == 0 { return }
-    out.append(fromParts(v.data as *u8, n * sizeOf(T)))
+    local size = sizeOf(T)
+    local base = v.data as *u8
+    if size % 4 != 0 {
+        out.append(fromParts(base, n * size))
+        return
+    }
+    local w = size / 4
+    for k in 0..w {
+        local plain = String("")
+        local deltas = String("")
+        putColumn(&plain, base, n, w, k, false)
+        putColumn(&deltas, base, n, w, k, true)
+        if deltas.length() < plain.length() {
+            out.push(1)
+            out.append(deltas.asStr())
+        } else {
+            out.push(0)
+            out.append(plain.asStr())
+        }
+    }
 }
 
 fn getArena<T>(s: str, at: *usize, v: *Vec<T>) -> bool {
     if *at + 4 > s.len as usize { return false }
     local n = get32(s, at) as usize
-    local bytes = n * sizeOf(T)
-    if *at + bytes > s.len as usize { return false }
     if n == 0 { return true }
+    local size = sizeOf(T)
+    if size % 4 != 0 {
+        local bytes = n * size
+        if *at + bytes > s.len as usize { return false }
+        v.reserve(n)
+        memcpy(v.data as *void, (s.ptr as usize + *at) as *void, bytes)
+        v.len = n
+        *at = *at + bytes
+        return true
+    }
     v.reserve(n)
-    memcpy(v.data as *void, (s.ptr as usize + *at) as *void, bytes)
+    local base = v.data as *u8
+    local w = size / 4
+    for k in 0..w {
+        if *at >= s.len as usize { return false }
+        local mode = s[*at]
+        *at = *at + 1
+        if mode > 1 || !getColumn(s, at, base, n, w, k, mode == 1) { return false }
+    }
     v.len = n
-    *at = *at + bytes
     return true
 }
 

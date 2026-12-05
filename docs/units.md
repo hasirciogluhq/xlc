@@ -29,9 +29,12 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   stdlib; a module found through any of them has one key, the longest name, and the importer
   keys it the same way).
 - `src:PATH`: the source text of each module, PATH relative to DIR.
-- `ast:PATH`: the parsed AST of that module, its arenas copied verbatim (src/lang/ast/store.xl).
-  The importer reads it instead of lexing and parsing the text, and gives its spans the file id
-  of the virtual file. The text stays for the diagnostics that quote it.
+- `ast:PATH`: the parsed AST of that module (src/lang/ast/store.xl). An arena of records is
+  stored by column, one 32-bit word of the record at a time, as runs of zigzag varints: the word
+  itself or its difference from the word before, whichever is shorter for that column. The
+  string bytes are copied verbatim. For std v1.6.5 this is 2.6 MB instead of 17.8 MB for the
+  raw arenas. The importer reads it instead of lexing and parsing the text, and gives its spans
+  the file id of the virtual file. The text stays for the diagnostics that quote it.
 - `obj:KEY`: the native object of each module with code: its own functions and globals, as the
   incremental build generates them.
 - `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
@@ -106,9 +109,6 @@ used: the program lowers that unit's bodies and makes its instances itself, so n
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
 Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
-instead of 1.6 s; the std unit is 23 MB. xlc itself builds faster too. An xlc built with the std unit compiles xlc to
-the same executable as one built without it.
-
-## Not yet
-
-- A smaller AST section (the arenas are stored raw).
+instead of 1.6 s; the std unit is 8.3 MB (23.5 MB when the AST arenas were stored raw). xlc
+itself builds faster too. An xlc built with the std unit compiles xlc to the same executable as
+one built without it.
