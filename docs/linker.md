@@ -47,9 +47,9 @@ long-name members; the linker will read each member's own symbol table.
 
 `--emit=exe` for Linux and the generic OS links a static program with `ElfLinker` (driver/link.xl
 `linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32); `--emit=shared` links a shared
-library with it too. `ld.lld` is still run for `--crt`, for `--link-arg` options other than
-`-LDIR` and `-Wl,-rpath,DIR` (written for the system linker), and for an i386 shared library
-that imports from a shared object. There is no other switch back to `ld.lld`.
+library with it too. `ld.lld` is still run for `--crt` and for `--link-arg` options other than
+`-LDIR` and `-Wl,-rpath,DIR` (written for the system linker). There is no other switch back to
+`ld.lld`.
 
 - Libraries: an `@library` library is searched in the `-L` directories, as `ld.lld` searches
   them (it has no directories of its own). A program links static, so only `libNAME.a` counts;
@@ -105,8 +105,10 @@ that imports from a shared object. There is no other switch back to `ld.lld`.
   pointer-sized field by the absolute relocation (R_X86_64_64, R_AARCH64_ABS64, R_ARM_ABS32)
   against it; a call or branch goes through a stub in `.plt` that jumps through the import's
   GOT slot (x86-64 `jmp *slot(%rip)`, aarch64 `adrp`/`ldr`/`br x17`, arm a pc-relative `ldr pc`
-  in Arm code). Binding is eager: no PLT0, no lazy JUMP_SLOT. Any other reference to an import is
-  refused. An i386 library does not import (its code keeps no GOT pointer for a stub).
+  in Arm code, i386 `call 1f; 1: pop %ecx; jmp *(slot - 1b)(%ecx)`, which needs no GOT pointer
+  in `%ebx` and uses `%ecx`, a scratch register at a C call). Binding is eager: no PLT0, no lazy
+  JUMP_SLOT. Any other reference to an import is refused; the i686 code reaches data
+  pc-relative, so it can only call an import or hold its address in writable data.
 - Not done: a dynamically linked program, thread-local sections (refused), string merging,
   section garbage collection, veneers (a Thumb tail call to an Arm stub is an error).
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The

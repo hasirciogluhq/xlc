@@ -834,10 +834,10 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && command -
     if [ "$got" = 0 ]; then ok "two_libs-shared/$target"; else bad "two_libs-shared/$target" "exit $got, want 0"; fi
     # got_lib.xl: libgot.so takes the address of `twoLibsB` of libtwo_libs.so, so it must load it from
     # its GOT slot (pc-relative, ld.lld refuses the library); got_host.xl calls it through the address.
-    # i686 has no GOT access.
-    case "$target" in i686*) continue ;; esac
+    # i686 has no GOT access: call_lib.xl only calls it, through the stub of xlc's own linker.
+    gl="$here/got_lib.xl"; case "$target" in i686*) gl="$here/call_lib.xl" ;; esac
     # shellcheck disable=SC2086 # emu is empty or two words
-    if ! "$xlc" "$here/got_lib.xl" --emit=shared --target "$target" --link-arg -L"$tl" -o "$tl/libgot.so" 2>"$work/s.err" ||
+    if ! "$xlc" "$gl" --emit=shared --target "$target" --link-arg -L"$tl" -o "$tl/libgot.so" 2>"$work/s.err" ||
        ! "$xlc" "$here/got_host.xl" --emit=obj --target "$target" -o "$tl/got_host.o" 2>"$work/s.err" ||
        ! ld.lld $emu -dynamic-linker "$loader" -rpath /w -o "$tl/got_host" "$tl/got_host.o" "$tl/libgot.so" \
            "$tl/libtwo_libs.so" 2>"$work/s.err"; then
