@@ -571,7 +571,9 @@ else
   # (`/EXPORT:winDataAnswer,DATA`). The program's object must reach it through the import address
   # slot `__imp_winDataAnswer` (`__imp__winDataAnswer` on i386), the image must import it from the
   # DLL, and the program exits 42 where it runs. A declared global was defined in the program's own
-  # object, and the DLL exported no data.
+  # object, and the DLL exported no data. No relocation may name `winDataAnswer` itself: a global
+  # initializer holding its address was a plain ADDR64/DIR32 against it, which our linker resolved
+  # to the import's code thunk.
   for target in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
     dir="$work/win-data-$target"; mkdir -p "$dir"
     if ! "$xlc" "$here/win_data_lib.xl" --emit=shared --target "$target" -o "$dir/win_data_lib.dll" 2>"$work/w.err" ||
@@ -583,6 +585,9 @@ else
     if command -v llvm-readobj >/dev/null 2>&1; then
       if ! llvm-readobj -r "$dir/win_data.obj" | grep -Eq "__imp__?winDataAnswer"; then
         bad "$target/win_data" "the object does not load winDataAnswer through __imp_"; continue
+      fi
+      if llvm-readobj -r "$dir/win_data.obj" | grep -Eq " _?winDataAnswer \("; then
+        bad "$target/win_data" "the object relocates against winDataAnswer, not __imp_"; continue
       fi
       if ! llvm-readobj --coff-exports "$dir/win_data_lib.dll" | grep -q "Name: winDataAnswer$" ||
          ! llvm-readobj --coff-imports "$dir/win_data.exe" | grep -q "Symbol: winDataAnswer "; then

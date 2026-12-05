@@ -1,0 +1,120 @@
+// Global initializers that hold the address of an imported global, on Windows.
+//
+// A `declare global x` lives in another image: the code reaches it through the import address
+// slot `__imp_x`. A constant initializer such as `global p: *i32 = &x` would need a data
+// relocation against `x` in the other image, which PE has not: the loader fills only the import
+// address table. (lld-link refuses the reference; a linker that took the import's code thunk for
+// it would make `p` point at code.) So every selector writes 0 into such a word, places the global
+// in writable data even when it is `const`, and the init hook of the root object (`xl$initHooks`)
+// stores the address read from `__imp_x`, plus the offset, before it runs any `@init` function.
+// The hooks of the objects a program links run before the program's own, so an `@init` function
+// of a linked object that reads such a word of the program sees 0.
+from "std" import Vec
+from "../../hir/abi" import XlcHirModule, XlcHirExpr, XlcHirFieldInit, view, E_GLOBAL_REF, E_ADDR_OF, E_FIELD,
+    E_INDEX, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE, E_CAST
+from "layout" import Layouts
+
+/// One pointer word the init hook writes: at byte `off` of global `owner` (an index of
+/// m.globals), the address of the declared global `target` plus `addend`.
+export struct ImportFix {
+    owner: u32
+    off: u64
+    target: u32
+    addend: u64
+}
+
+/// The index of the global named `name`, -1 for none.
+fn globalNamed(m: *XlcHirModule, name: str) -> i32 {
+    for i in 0..m.globalCount as usize {
+        if view(m.globals[i].name) == name { return i as i32 }
+    }
+    return -1
+}
+
+fn sizeOf(lay: *Layouts, ty: str) -> u64 {
+    local size: u64 = 0
+    local align: u64 = 1
+    lay.sizeAlign(ty, &size, &align)
+    return size
+}
+
+/// The global and the byte offset an address constant `&g`, `&g[const]` or `&g.field` names; -1
+/// when it is not one of these.
+export fn addressedGlobal(m: *XlcHirModule, lay: *Layouts, e: *XlcHirExpr, off: *u64) -> i32 {
+    local cur: *XlcHirExpr = &m.exprs[e.lhs as usize]
+    *off = 0
+    while cur.kind != E_GLOBAL_REF {
+        if cur.kind == E_INDEX {
+            *off += sizeOf(lay, view(cur.typeName)) * m.exprs[cur.rhs as usize].intValue
+            cur = &m.exprs[cur.lhs as usize]
+        } else if cur.kind == E_FIELD && cur.throughPointer == 0 {
+            local base: *XlcHirExpr = &m.exprs[cur.lhs as usize]
+            *off += lay.fieldOff(view(base.typeName), cur.index)
+            cur = base
+        } else {
+            return -1
+        }
+    }
+    return globalNamed(m, view(cur.text))
+}
+
+/// True when the address constant `e` names a declared global: its word is written by the init
+/// hook (see the file header), not relocated.
+export fn addressesImport(m: *XlcHirModule, lay: *Layouts, e: *XlcHirExpr) -> bool {
+    local off: u64 = 0
+    local gi: i32 = addressedGlobal(m, lay, e, &off)
+    return gi >= 0 && m.globals[gi as usize].declared != 0
+}
+
+/// Adds the import words of the constant `e` at byte `at` of global `gi` to `out`; the walk
+/// follows the layout the selectors' `writeConst` writes.
+fn collect(m: *XlcHirModule, lay: *Layouts, gi: u32, at: u64, e: *XlcHirExpr, out: *Vec<ImportFix>) {
+    local k: i32 = e.kind
+    local ty: str = view(e.typeName)
+    if k == E_ADDR_OF {
+        local off: u64 = 0
+        local target: i32 = addressedGlobal(m, lay, e, &off)
+        if target >= 0 && m.globals[target as usize].declared != 0 {
+            out.push(ImportFix { owner: gi, off: at, target: target as u32, addend: off })
+        }
+    } else if k == E_STRUCT_LIT {
+        for i in 0..e.fieldCount as usize {
+            local f: *XlcHirFieldInit = &m.fields[e.fieldFirst as usize + i]
+            if f.value >= 0 {
+                collect(m, lay, gi, at + lay.fieldOff(ty, f.index), &m.exprs[f.value as usize], out)
+            }
+        }
+    } else if k == E_TUPLE_LIT {
+        for i in 0..e.argCount as usize {
+            collect(m, lay, gi, at + lay.fieldOff(ty, i as u32), &m.exprs[m.refs[e.argFirst as usize + i] as usize], out)
+        }
+    } else if k == E_ARRAY_LIST || k == E_ARRAY_REPEAT {
+        local es: u64 = sizeOf(lay, lay.elemOf(ty).asStr())
+        local n: usize = k == E_ARRAY_LIST ? e.argCount as usize : e.intValue as usize
+        for i in 0..n {
+            local el: *XlcHirExpr = k == E_ARRAY_LIST ? &m.exprs[m.refs[e.argFirst as usize + i] as usize] : &m.exprs[e.lhs as usize]
+            collect(m, lay, gi, at + es * i as u64, el, out)
+        }
+    } else if k == E_TO_INTERFACE || k == E_CAST {
+        collect(m, lay, gi, at, &m.exprs[e.lhs as usize], out)
+    }
+}
+
+/// The import words of every global with an initializer, in global order.
+export fn importFixups(m: *XlcHirModule, lay: *Layouts) -> Vec<ImportFix> {
+    local out = Vec<ImportFix>()
+    for gi in 0..m.globalCount as usize {
+        local gl = &m.globals[gi]
+        if gl.declared != 0 || gl.init < 0 { continue }
+        collect(m, lay, gi as u32, 0, &m.exprs[gl.init as usize], &out)
+    }
+    return out
+}
+
+/// True when global `gi` has an import word: it must be writable.
+export fn hasImportFix(fixes: *Vec<ImportFix>, gi: u32) -> bool {
+    for i in 0..fixes.length() {
+        if fixes.get(i).owner == gi { return true }
+    }
+    return false
+}

@@ -26,8 +26,7 @@ Each fix comes with a test that fails without it.
 Details in docs/codegen.md:
 - Windows: `--crt` (static MSVC CRT, programs only) and imported data (`__imp_` slots,
   test/e2e/win_data.xl) are checked by linking only; nothing of them ran on Windows yet, and
-  the i686 CRT is not linked here. A global initializer holding the address of a declared
-  global is a plain ADDR64/DIR32 against it, which a DLL's data cannot satisfy.
+  the i686 CRT is not linked here.
 - Not verified: argv from the real Windows command line through the stdlib role, `syscall`
   arguments 5 to 8 on Windows, and test/e2e/asm_widths.xl run on Windows (only linked here).
 

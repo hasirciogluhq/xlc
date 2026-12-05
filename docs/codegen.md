@@ -435,9 +435,16 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   every undefined record. A DLL exports its `export(c)` globals with `/EXPORT:x,DATA`.
   test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows).
   Before, a declared global was lowered as an ordinary definition of the program's object.
-- **Gaps:** a global initializer holding the address of a declared global is an ADDR64/DIR32
-  against `x`, which a DLL's DATA export cannot satisfy (the PE loader has no data relocation
-  against another image).
+- Imported addresses in global initializers (src/codegen/common/imports.xl): PE has no data
+  relocation against another image, so a constant word holding `&x`, `&x[i]` or `&x.f` of a
+  declared global is left 0 in the object; the global goes to writable data even when `const`;
+  and the root object's init hook (`xl$initHooks`) stores the address read from `__imp_x`, plus
+  the offset, before it calls any `@init` function. The words are found by walking the
+  initializers the way `writeConst` lays them out (struct, tuple and array literals, interface
+  values, casts). The hooks of linked objects run first, so their `@init` functions see 0 there.
+  Before, the word was an ADDR64/DIR32 against `x`, which our linker resolved to the import's
+  code thunk. test/e2e/win_data.xl (`answerAt`, `answerRef`) checks that no relocation names
+  `winDataAnswer` itself.
 - Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
