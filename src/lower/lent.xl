@@ -1,0 +1,900 @@
+// The lent `switch` check of what the arm's own code does not show: a change of the place through
+// another pointer, or in a called function.
+//
+// In an arm of a `switch` on a place whose bindings view a droppable payload (sum.xl), the
+// lowering marks a binding stale when the arm's code assigns or moves the place itself (own.xl
+// markStale, diagnose.xl markLentWrite). What it cannot decide there it records as an event:
+//   - a call: the callee, or a function it calls, may assign, move or drop a value that holds the
+//     place;
+//   - a write through a pointer that the arm's code does not show to reach another place.
+// A use of a binding after an event is recorded too (Lowerer.staleUse). Once the whole program is
+// lowered, `checkLent` decides each event on the HIR and reports E0780 at the uses that follow an
+// event that may change the place.
+//
+// What a function may change is summed up per function: the values it assigns, drops (drop
+// glue, `delete`) or moves out (`__builtin_read`) through memory that is not its own, each as a
+// whole value of a type or as a field of a type, split by where the pointer comes from: one of
+// its parameters, or anywhere (a global, a pointer read from memory the parameters do not
+// reach). A write into the function's own locals changes no caller's place. A pointer a call
+// returns comes from the call's arguments; one from no argument is fresh memory (an
+// allocation). A call maps the callee's sums through its arguments: one that comes from a
+// parameter adds to that parameter's sum, any other adds to "anywhere", and one that points into
+// the caller's own local adds what the pointers that local holds may reach (a closure's
+// captures). The sums are a fixpoint over the call graph: a virtual call takes every function of
+// its slot, an interface call every impl of the method, a call through a function value every
+// function whose address the program takes. A callee without a body (`declare fn`, a function of
+// a unit) may change what its pointer arguments point at.
+//
+// A change of a value of type T changes a place of type S when T is S, holds S by value (a
+// field, a base, a tuple element, a payload), or owns S through a pointer its drop glue releases
+// (`Box<S>`). A place that is the field `f` of an `A` changes only by a write into `f` of an `A`
+// (or a class related to it), by a whole S, or by a change of a value that holds an `A`.
+from "std" import String, Vec, HashMap, format
+from "std/str" import compare, startsWith, endsWith
+from "../hir/abi" import XlcHirModule, XlcHirExpr, XlcHirStmt, XlcHirFunction, view,
+    E_LOCAL_REF, E_GLOBAL_REF, E_FUNC_REF, E_BINARY, E_SELECT, E_CAST, E_CALL, E_CALL_INDIRECT,
+    E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL, E_FIELD, E_INDEX, E_DEREF, E_ADDR_OF,
+    E_ARRAY_LIST, E_TUPLE_LIT, E_STRUCT_LIT, E_NEW, E_TO_INTERFACE, E_CONSTRUCT, E_MOVE,
+    E_MATERIALIZE, E_RAW_READ, S_LOCAL, S_ASSIGN
+from "../util/source" import Span
+from "../util/diagnostics" import DiagnosticEngine
+
+/// One event in an arm of a lent `switch` (see the file comment).
+export class LentEvent {
+    isCall: bool
+    expr: i32          ///< the call (isCall), -1 for a write
+    anchor: i32        ///< `&place` of the `switch` subject: an expression of the same function
+    sumType: String    ///< the type of the place
+    placeOwner: String ///< a place that is a field: the type that declares it, else ""
+    placeField: String ///< ... and the field's name
+    targetType: String ///< a write: the type of the value written
+    targetOwner: String ///< a write into a field: the type that declares it, else ""
+    targetField: String ///< ... and the field's name
+    targetRoot: i32    ///< a write into a local of the function itself: its id; -1 through a pointer
+    placeRoot: i32     ///< the local the place is a part of; -1 when it is reached through a pointer
+    at: Span
+    diag: *DiagnosticEngine
+    result: i32        ///< -1 not decided yet, 0 no change, 1 may change
+
+    fn init(self) {
+        self.isCall = false
+        self.expr = -1
+        self.anchor = -1
+        self.sumType = String("")
+        self.placeOwner = String("")
+        self.placeField = String("")
+        self.targetType = String("")
+        self.targetOwner = String("")
+        self.targetField = String("")
+        self.targetRoot = -1
+        self.placeRoot = -1
+        self.diag = nil
+        self.result = -1
+    }
+}
+
+/// A use of a lent binding after one or more undecided events of its arm.
+export class LentUse {
+    events: Vec<i32>
+    name: String
+    at: Span
+    again: bool ///< a use earlier in a loop that runs again after the event
+
+    fn init(self) {
+        self.events = Vec<i32>()
+        self.name = String("")
+        self.again = false
+    }
+}
+
+// Where a pointer comes from. A value >= 0 is a parameter of the function.
+const R_NONE: i32 = -3   ///< nowhere a caller can see: no pointer, or fresh memory
+const R_ABS: i32 = -1    ///< anywhere
+const R_FRAME: i32 = -100 ///< R_FRAME - x: into the function's own local x
+
+fn frameOf(x: u32) -> i32 { return R_FRAME - x as i32 }
+fn isFrame(r: i32) -> bool { return r <= R_FRAME }
+fn frameLocal(r: i32) -> i32 { return R_FRAME - r }
+
+fn merge(a: i32, b: i32) -> i32 {
+    if a == R_NONE { return b }
+    if b == R_NONE { return a }
+    return a == b ? a : R_ABS
+}
+
+/// What a change writes: a whole value of type `ty`, or the field `field` (of type `ty`) of a
+/// value of type `owner`.
+class WriteKey {
+    ty: i32
+    owner: String
+    field: String
+
+    fn init(self, ty: i32, owner: str, field: str) {
+        self.ty = ty
+        self.owner = String(owner)
+        self.field = String(field)
+    }
+}
+
+fn stripPointer(t: str) -> str {
+    return startsWith(t, "*") ? t[1..t.len] : t
+}
+
+struct NameEntry {
+    name: str
+    idx: u32
+}
+
+fn entryCmp(a: *NameEntry, b: *NameEntry) -> i32 {
+    return compare(a.name, b.name)
+}
+
+fn lookupName(entries: *Vec<NameEntry>, name: str) -> i32 {
+    local lo: usize = 0
+    local hi: usize = entries.length()
+    while lo < hi {
+        local mid = lo + (hi - lo) / 2
+        local c = compare(entries.get(mid).name, name)
+        if c == 0 { return entries.get(mid).idx as i32 }
+        if c < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}
+
+/// Adds `v` to the set `set`; true when it was not in it.
+fn addTo(set: *Vec<i32>, v: i32) -> bool {
+    for i in 0..set.length() {
+        if *set.get(i) == v { return false }
+    }
+    set.push(v)
+    return true
+}
+
+/// One call of a function body: the functions it may run and, per function, where the pointer
+/// each parameter gets comes from.
+class CallSite {
+    expr: i32
+    targets: Vec<i32>
+    roots: Vec<Vec<i32>>
+
+    fn init(self, expr: i32) {
+        self.expr = expr
+        self.targets = Vec<i32>()
+        self.roots = Vec<Vec<i32>>()
+    }
+}
+
+/// What one function may change (see the file comment), by type id.
+class FnInfo {
+    abs: Vec<i32>
+    par: Vec<Vec<i32>>
+    roots: Vec<i32>     ///< per local: where the pointers it holds come from
+    calls: Vec<*CallSite>
+    exprs: Vec<i32>     ///< every expression of the body (for `escapes`)
+
+    fn init(self) {
+        self.abs = Vec<i32>()
+        self.par = Vec<Vec<i32>>()
+        self.roots = Vec<i32>()
+        self.calls = Vec<*CallSite>()
+        self.exprs = Vec<i32>()
+    }
+}
+
+class LentCheck {
+    m: *XlcHirModule
+    fnIndex: Vec<NameEntry>
+    aggrIndex: Vec<NameEntry>
+    infos: Vec<*FnInfo>
+    typeIds: HashMap<String, i32>
+    typeNames: Vec<String>
+    keyIds: HashMap<String, i32>
+    keys: Vec<*WriteKey> ///< what the sums hold: indices into this
+    addressTaken: Vec<i32>
+    glueFns: Vec<i32>    ///< the drop glue functions
+    glueTypes: Vec<i32>  ///< the type each one drops, parallel
+    owner: Vec<i32>      ///< per expression: the function whose body holds it, -1 = none
+
+    fn init(self, m: *XlcHirModule) {
+        self.m = m
+        self.fnIndex = Vec<NameEntry>()
+        self.aggrIndex = Vec<NameEntry>()
+        self.infos = Vec<*FnInfo>()
+        self.typeIds = HashMap<String, i32>()
+        self.typeNames = Vec<String>()
+        self.keyIds = HashMap<String, i32>()
+        self.keys = Vec<*WriteKey>()
+        self.addressTaken = Vec<i32>()
+        self.glueFns = Vec<i32>()
+        self.glueTypes = Vec<i32>()
+        self.owner = Vec<i32>()
+        for i in 0..m.functionCount as usize {
+            self.fnIndex.push(NameEntry { name: view(m.functions[i].name), idx: i as u32 })
+            self.infos.push(nil as *FnInfo)
+        }
+        self.fnIndex.sortBy(entryCmp)
+        for i in 0..m.aggregateCount as usize {
+            self.aggrIndex.push(NameEntry { name: view(m.aggregates[i].name), idx: i as u32 })
+        }
+        self.aggrIndex.sortBy(entryCmp)
+        for i in 0..m.exprCount as usize { self.owner.push(-1) }
+        for i in 0..m.functionCount as usize {
+            local f = &m.functions[i]
+            for j in 0..f.bodyCount as usize { self.ownStmt(f.bodyFirst as usize + j, i as i32) }
+            for j in 0..f.unwindCount as usize { self.ownStmt(f.unwindFirst as usize + j, i as i32) }
+            if endsWith(view(f.name), "$dropGlue") && f.paramCount > 0 && f.localCount > 0 {
+                local pt = view(f.locals[0].typeName)
+                if startsWith(pt, "*") {
+                    self.glueFns.push(i as i32)
+                    self.glueTypes.push(self.typeId(pt[1..pt.len]))
+                }
+            }
+        }
+        for i in 0..m.exprCount as usize {
+            if m.exprs[i].kind == E_FUNC_REF {
+                local f = lookupName(&self.fnIndex, view(m.exprs[i].text))
+                if f >= 0 { addTo(&self.addressTaken, f) }
+            }
+        }
+    }
+
+    fn typeId(self, name: str) -> i32 {
+        local r = self.typeIds.get(String(name))
+        if !r.isNone() { return *r.unwrap() }
+        local id = self.typeNames.length() as i32
+        self.typeNames.push(String(name))
+        self.typeIds.put(String(name), id)
+        return id
+    }
+
+    /// The key of a write of a value of type `ty`, into the field `field` of a `owner` ("" for a
+    /// whole value).
+    fn keyId(self, ty: str, owner: str, field: str) -> i32 {
+        local text = format("{}|{}|{}", ty, owner, field)
+        local r = self.keyIds.get(text.clone())
+        if !r.isNone() { return *r.unwrap() }
+        local id = self.keys.length() as i32
+        self.keys.push(new WriteKey(self.typeId(ty), owner, field))
+        self.keyIds.put(text, id)
+        return id
+    }
+
+    /// The key of a write into the place `idx`: a field names its owner, anything else is a
+    /// whole value.
+    fn placeKey(self, idx: i32) -> i32 {
+        local e = &self.m.exprs[idx as usize]
+        if e.kind == E_FIELD {
+            local owner = stripPointer(view(self.m.exprs[e.lhs as usize].typeName))
+            return self.keyId(view(e.typeName), owner, view(e.text))
+        }
+        return self.keyId(view(e.typeName), "", "")
+    }
+
+    /// The key of a change of what the pointer `idx` points at: `&x.f` names the field.
+    fn pointeeKey(self, idx: i32) -> i32 {
+        local at = idx
+        while self.m.exprs[at as usize].kind == E_CAST { at = self.m.exprs[at as usize].lhs }
+        local e = &self.m.exprs[at as usize]
+        if e.kind == E_ADDR_OF { return self.placeKey(e.lhs) }
+        return self.keyId(stripPointer(view(self.m.exprs[idx as usize].typeName)), "", "")
+    }
+
+    fn ownStmt(self, s: usize, f: i32) {
+        local st = &self.m.stmts[s]
+        if st.target >= 0 { self.ownExpr(st.target, f) }
+        if st.value >= 0 { self.ownExpr(st.value, f) }
+        for i in 0..st.bodyCount as usize { self.ownStmt(st.bodyFirst as usize + i, f) }
+        for i in 0..st.elseCount as usize { self.ownStmt(st.elseFirst as usize + i, f) }
+        for i in 0..st.stepCount as usize { self.ownStmt(st.stepFirst as usize + i, f) }
+    }
+
+    fn ownExpr(self, idx: i32, f: i32) {
+        if idx < 0 { return }
+        self.owner.set(idx as usize, f)
+        local e = &self.m.exprs[idx as usize]
+        self.ownExpr(e.lhs, f)
+        self.ownExpr(e.rhs, f)
+        for i in 0..e.argCount as usize { self.ownExpr(self.m.refs[e.argFirst as usize + i] as i32, f) }
+        for i in 0..e.fieldCount as usize { self.ownExpr(self.m.fields[e.fieldFirst as usize + i].value, f) }
+        for i in 0..e.operandCount as usize { self.ownExpr(self.m.operands[e.operandFirst as usize + i].value, f) }
+    }
+
+    fn arg(self, e: *XlcHirExpr, i: usize) -> i32 {
+        return self.m.refs[e.argFirst as usize + i] as i32
+    }
+
+    // ------------------------------------------------------------------ where pointers come from
+
+    /// Where the local `x` of `info`'s function gets its pointers from (R_NONE: it was given
+    /// none).
+    fn localRoot(self, info: *FnInfo, x: u32) -> i32 {
+        if x as usize >= info.roots.length() { return R_ABS }
+        return *info.roots.get(x as usize)
+    }
+
+    /// Where the pointer the value `idx` holds comes from.
+    fn valueRoot(self, info: *FnInfo, idx: i32) -> i32 {
+        if idx < 0 { return R_NONE }
+        local e = &self.m.exprs[idx as usize]
+        local k = e.kind
+        if k == E_LOCAL_REF { return self.localRoot(info, e.localId) }
+        if k == E_ADDR_OF { return self.pathRoot(info, e.lhs) }
+        if k == E_CAST || k == E_MOVE || k == E_MATERIALIZE || k == E_TO_INTERFACE { return self.valueRoot(info, e.lhs) }
+        if k == E_GLOBAL_REF { return R_ABS }
+        if k == E_SELECT { return merge(self.valueRoot(info, e.rhs), self.valueRoot(info, self.arg(e, 0))) }
+        if k == E_BINARY { return merge(self.valueRoot(info, e.lhs), self.valueRoot(info, e.rhs)) }
+        if k == E_FIELD || k == E_INDEX || k == E_DEREF {
+            // A value read from memory: from a local of the function, what that local holds.
+            local r = self.pathRoot(info, idx)
+            return isFrame(r) ? self.localRoot(info, frameLocal(r) as u32) : r
+        }
+        if k == E_STRUCT_LIT {
+            local r = R_NONE
+            for i in 0..e.fieldCount as usize {
+                r = merge(r, self.valueRoot(info, self.m.fields[e.fieldFirst as usize + i].value))
+            }
+            return r
+        }
+        if k == E_TUPLE_LIT || k == E_ARRAY_LIST || k == E_CALL || k == E_CALL_INDIRECT ||
+            k == E_CALL_VIRTUAL || k == E_CALL_ITABLE || k == E_CALL_EXTERNAL {
+            // A call returns a pointer it was given (or fresh memory).
+            local r = R_NONE
+            if k == E_CALL_ITABLE { r = self.valueRoot(info, e.lhs) }
+            for i in 0..e.argCount as usize { r = merge(r, self.valueRoot(info, self.arg(e, i))) }
+            return r
+        }
+        return R_NONE
+    }
+
+    /// Where the memory of the place `idx` is: a local of the function (R_FRAME), or where the
+    /// pointer it is reached through comes from.
+    fn pathRoot(self, info: *FnInfo, idx: i32) -> i32 {
+        local at = idx
+        while at >= 0 {
+            local e = &self.m.exprs[at as usize]
+            local k = e.kind
+            if k == E_FIELD {
+                if e.throughPointer != 0 { return self.valueRoot(info, e.lhs) }
+                at = e.lhs
+            } else if k == E_INDEX {
+                local bt = view(self.m.exprs[e.lhs as usize].typeName)
+                // An array value is part of its owner; a slice, a pointer and a `str` point.
+                if startsWith(bt, "[") && !startsWith(bt, "[]") {
+                    at = e.lhs
+                } else {
+                    return self.valueRoot(info, e.lhs)
+                }
+            } else if k == E_DEREF {
+                return self.valueRoot(info, e.lhs)
+            } else if k == E_CAST {
+                at = e.lhs
+            } else if k == E_LOCAL_REF {
+                return frameOf(e.localId)
+            } else if k == E_MATERIALIZE {
+                return frameOf(e.localId)
+            } else if k == E_GLOBAL_REF {
+                return R_ABS
+            } else {
+                return R_NONE
+            }
+        }
+        return R_NONE
+    }
+
+    // ------------------------------------------------------------------ the sums
+
+    fn info(self, f: i32) -> *FnInfo {
+        local have = *self.infos.get(f as usize)
+        if have != nil { return have }
+        local info = new FnInfo()
+        self.infos.set(f as usize, info)
+        local func = &self.m.functions[f as usize]
+        for k in 0..func.paramCount as usize { info.par.push(Vec<i32>()) }
+        for x in 0..func.localCount as usize {
+            info.roots.push(x < func.paramCount as usize ? x as i32 : R_NONE)
+        }
+        // The locals' roots: what is assigned to them, until nothing changes.
+        local more = true
+        local rounds = 0
+        while more && rounds < 8 {
+            more = false
+            rounds = rounds + 1
+            for j in 0..func.bodyCount as usize {
+                if self.rootsOf(info, func.bodyFirst as usize + j) { more = true }
+            }
+        }
+        for j in 0..func.bodyCount as usize { self.direct(info, func.bodyFirst as usize + j) }
+        for j in 0..func.unwindCount as usize { self.direct(info, func.unwindFirst as usize + j) }
+        return info
+    }
+
+    fn rootsOf(self, info: *FnInfo, s: usize) -> bool {
+        local st = &self.m.stmts[s]
+        local changed = false
+        local x = -1
+        if st.kind == S_LOCAL && st.value >= 0 { x = st.localId as i32 }
+        if st.kind == S_ASSIGN && st.target >= 0 && self.m.exprs[st.target as usize].kind == E_LOCAL_REF {
+            x = self.m.exprs[st.target as usize].localId as i32
+        }
+        if x >= 0 && (x as usize) < info.roots.length() {
+            local was = *info.roots.get(x as usize)
+            local now = merge(was, self.valueRoot(info, st.value))
+            if now != was {
+                info.roots.set(x as usize, now)
+                changed = true
+            }
+        }
+        for i in 0..st.bodyCount as usize { if self.rootsOf(info, st.bodyFirst as usize + i) { changed = true } }
+        for i in 0..st.elseCount as usize { if self.rootsOf(info, st.elseFirst as usize + i) { changed = true } }
+        for i in 0..st.stepCount as usize { if self.rootsOf(info, st.stepFirst as usize + i) { changed = true } }
+        return changed
+    }
+
+    /// Records the change `key` through memory from `root` in `info`.
+    fn note(self, info: *FnInfo, root: i32, key: i32) -> bool {
+        if root == R_ABS { return addTo(&info.abs, key) }
+        if root >= 0 && (root as usize) < info.par.length() { return addTo(info.par.get(root as usize), key) }
+        return false
+    }
+
+    /// The roots a callee given `root` may write through: `root` itself and, for a pointer into
+    /// a local of the function, where the pointers that local holds come from (a closure's
+    /// captures, an iterator's container).
+    fn expand(self, info: *FnInfo, root: i32) -> Vec<i32> {
+        local out = Vec<i32>()
+        local r = root
+        while true {
+            if !addTo(&out, r) { break }
+            if !isFrame(r) { break }
+            local x = frameLocal(r)
+            if x < 0 || x as usize >= info.roots.length() { break }
+            r = *info.roots.get(x as usize)
+            if r == R_NONE { break }
+        }
+        return out
+    }
+
+    /// As note, for a change a callee makes through the pointer `root` it was given.
+    fn noteVia(self, info: *FnInfo, root: i32, key: i32) -> bool {
+        local grew = false
+        local all = self.expand(info, root)
+        for i in 0..all.length() {
+            if self.note(info, *all.get(i), key) { grew = true }
+        }
+        return grew
+    }
+
+    fn direct(self, info: *FnInfo, s: usize) {
+        local st = &self.m.stmts[s]
+        if st.kind == S_ASSIGN && st.target >= 0 {
+            self.note(info, self.pathRoot(info, st.target), self.placeKey(st.target))
+        }
+        if st.target >= 0 { self.directExpr(info, st.target) }
+        if st.value >= 0 { self.directExpr(info, st.value) }
+        for i in 0..st.bodyCount as usize { self.direct(info, st.bodyFirst as usize + i) }
+        for i in 0..st.elseCount as usize { self.direct(info, st.elseFirst as usize + i) }
+        for i in 0..st.stepCount as usize { self.direct(info, st.stepFirst as usize + i) }
+    }
+
+    fn directExpr(self, info: *FnInfo, idx: i32) {
+        if idx < 0 { return }
+        info.exprs.push(idx)
+        local e = &self.m.exprs[idx as usize]
+        local k = e.kind
+        if k == E_RAW_READ {
+            self.note(info, self.valueRoot(info, e.lhs), self.keyId(view(e.typeName), "", ""))
+        }
+        if k == E_CALL || k == E_CALL_INDIRECT || k == E_CALL_VIRTUAL || k == E_CALL_ITABLE ||
+            k == E_CALL_EXTERNAL || k == E_CONSTRUCT || k == E_NEW {
+            local site = self.site(info, idx)
+            info.calls.push(site)
+            self.callEffects(info, idx)
+        }
+        self.directExpr(info, e.lhs)
+        self.directExpr(info, e.rhs)
+        for i in 0..e.argCount as usize { self.directExpr(info, self.arg(e, i)) }
+        for i in 0..e.fieldCount as usize { self.directExpr(info, self.m.fields[e.fieldFirst as usize + i].value) }
+        for i in 0..e.operandCount as usize { self.directExpr(info, self.m.operands[e.operandFirst as usize + i].value) }
+    }
+
+    /// What the call `idx` itself changes, before its callees' sums: drop glue drops what its
+    /// argument points at, and a callee without a body may change what any pointer argument
+    /// points at.
+    fn callEffects(self, info: *FnInfo, idx: i32) {
+        local roots = Vec<i32>()
+        local keys = Vec<i32>()
+        self.ownEffects(info, idx, &roots, &keys)
+        for i in 0..roots.length() { self.note(info, *roots.get(i), *keys.get(i)) }
+    }
+
+    /// The functions the call `idx` may run, and where each parameter's pointer comes from.
+    fn site(self, info: *FnInfo, idx: i32) -> *CallSite {
+        local site = new CallSite(idx)
+        local e = &self.m.exprs[idx as usize]
+        local k = e.kind
+        // The parameter the first argument goes to, and where parameter 0 comes from before it.
+        local shift: usize = 0
+        local first = R_NONE
+        if k == E_CONSTRUCT || k == E_NEW {
+            // The object is new: what `init` writes into it changes no place.
+            shift = 1
+        } else if k == E_CALL_ITABLE {
+            shift = 1
+            first = self.valueRoot(info, e.lhs)
+        }
+        if k == E_CALL || k == E_CONSTRUCT || k == E_NEW {
+            local f = lookupName(&self.fnIndex, view(e.text))
+            if f >= 0 { site.targets.push(f) }
+        } else if k == E_CALL_VIRTUAL {
+            self.slotTargets(view(e.text), e.index as usize, &site.targets)
+        } else if k == E_CALL_ITABLE {
+            local iface = view(self.m.exprs[e.lhs as usize].typeName)
+            for i in 0..self.m.implCount as usize {
+                local im = &self.m.impls[i]
+                if view(im.interfaceName) != iface || e.index >= im.methodCount { continue }
+                local f = lookupName(&self.fnIndex, view(self.m.strings[(im.methodFirst + e.index) as usize]))
+                if f >= 0 { addTo(&site.targets, f) }
+            }
+        } else if k == E_CALL_INDIRECT {
+            for i in 0..self.addressTaken.length() { site.targets.push(*self.addressTaken.get(i)) }
+        }
+        for t in 0..site.targets.length() {
+            local g = &self.m.functions[*site.targets.get(t) as usize]
+            local roots = Vec<i32>()
+            for p in 0..g.paramCount as usize {
+                if shift == 1 && p == 0 {
+                    roots.push(k == E_CALL_ITABLE ? first : R_NONE)
+                } else if p - shift < e.argCount as usize {
+                    roots.push(self.valueRoot(info, self.arg(e, p - shift)))
+                } else {
+                    roots.push(R_NONE)
+                }
+            }
+            site.roots.push(roots)
+        }
+        return site
+    }
+
+    /// Every function in slot `slot` of a vtable whose method there is the method of `func`.
+    fn slotTargets(self, func: str, slot: usize, out: *Vec<i32>) {
+        local method = String("")
+        for i in 0..self.m.aggregateCount as usize {
+            local a = &self.m.aggregates[i]
+            if slot < a.vtableCount as usize && view(a.vtable[slot].function) == func {
+                method = String(view(a.vtable[slot].method))
+            }
+        }
+        for i in 0..self.m.aggregateCount as usize {
+            local a = &self.m.aggregates[i]
+            if slot >= a.vtableCount as usize { continue }
+            if view(a.vtable[slot].method) != method.asStr() && view(a.vtable[slot].function) != func { continue }
+            local f = lookupName(&self.fnIndex, view(a.vtable[slot].function))
+            if f >= 0 { addTo(out, f) }
+        }
+    }
+
+    /// The sums of every function reachable from `roots`, to their fixpoint.
+    fn solve(self, roots: *Vec<i32>) {
+        local live = Vec<i32>()
+        local seen = Vec<bool>()
+        for i in 0..self.m.functionCount as usize { seen.push(false) }
+        local work = Vec<i32>()
+        for i in 0..roots.length() { work.push(*roots.get(i)) }
+        for i in 0..self.glueFns.length() { work.push(*self.glueFns.get(i)) }
+        while work.length() > 0 {
+            local f = work.pop()
+            if *seen.get(f as usize) { continue }
+            seen.set(f as usize, true)
+            live.push(f)
+            local info = self.info(f)
+            for c in 0..info.calls.length() {
+                local site = *info.calls.get(c)
+                for t in 0..site.targets.length() { work.push(*site.targets.get(t)) }
+            }
+        }
+        local more = true
+        while more {
+            more = false
+            for i in 0..live.length() {
+                local info = self.info(*live.get(i))
+                for c in 0..info.calls.length() {
+                    if self.mapCall(info, *info.calls.get(c)) { more = true }
+                }
+            }
+        }
+    }
+
+    /// Adds the sums of the call's callees to `info`; true when one grew.
+    fn mapCall(self, info: *FnInfo, site: *CallSite) -> bool {
+        local grew = false
+        for t in 0..site.targets.length() {
+            local g = self.info(*site.targets.get(t))
+            for i in 0..g.abs.length() {
+                if addTo(&info.abs, *g.abs.get(i)) { grew = true }
+            }
+            local roots = site.roots.get(t)
+            for p in 0..g.par.length() {
+                if p >= roots.length() { break }
+                local r = *roots.get(p)
+                local set = g.par.get(p)
+                for i in 0..set.length() {
+                    if self.noteVia(info, r, *set.get(i)) { grew = true }
+                }
+            }
+        }
+        return grew
+    }
+
+    // ------------------------------------------------------------------ types
+
+    /// True when a value of type `t` holds a value of type `s` by value.
+    fn holds(self, t: str, s: str, depth: i32) -> bool {
+        if t == s { return true }
+        if depth > 32 { return false }
+        if startsWith(t, "(") {
+            // A tuple: its elements, split at the top level.
+            local level = 0
+            local start: usize = 1
+            for i in 1..t.len {
+                local c = t[i]
+                if c == b'(' || c == b'<' || c == b'[' { level = level + 1 }
+                if c == b')' || c == b'>' || c == b']' { level = level - 1 }
+                if (c == b',' && level == 0) || (c == b')' && level < 0) {
+                    local part = t[start..i]
+                    while part.len > 0 && part[0] == b' ' { part = part[1..part.len] }
+                    if self.holds(part, s, depth + 1) { return true }
+                    start = i + 1
+                }
+            }
+            return false
+        }
+        local a = lookupName(&self.aggrIndex, t)
+        if a < 0 { return false }
+        local rec = &self.m.aggregates[a as usize]
+        if rec.base.len > 0 && self.holds(view(rec.base), s, depth + 1) { return true }
+        for i in 0..rec.fieldCount as usize {
+            if self.holds(view(rec.fields[i].typeName), s, depth + 1) { return true }
+        }
+        return false
+    }
+
+    /// True when a change of a value of type id `t` changes a value of type `s`: `t` holds it,
+    /// or the drop of a `t` releases one through a pointer (`Box<S>`).
+    fn changes(self, t: i32, s: str) -> bool {
+        local name = (*self.typeNames.get(t as usize)).asStr()
+        if self.holds(name, s, 0) { return true }
+        for i in 0..self.glueTypes.length() {
+            if *self.glueTypes.get(i) != t { continue }
+            local g = self.info(*self.glueFns.get(i))
+            if g.par.length() == 0 { continue }
+            local set = g.par.get(0)
+            for k in 0..set.length() {
+                local kt = (*self.keys.get(*set.get(k) as usize)).ty
+                if kt != t && self.holds((*self.typeNames.get(kt as usize)).asStr(), s, 0) { return true }
+            }
+        }
+        return false
+    }
+
+    /// True when one of `a` and `b` is the other or a class derived from it.
+    fn related(self, a: str, b: str) -> bool {
+        return a == b || self.derives(a, b) || self.derives(b, a)
+    }
+
+    fn derives(self, a: str, base: str) -> bool {
+        local at = String(a)
+        for depth in 0..32 {
+            local i = lookupName(&self.aggrIndex, at.asStr())
+            if i < 0 { return false }
+            local b = view(self.m.aggregates[i as usize].base)
+            if b.len == 0 { return false }
+            if b == base { return true }
+            at = String(b)
+        }
+        return false
+    }
+
+    /// True when the change `key` may change the place of the event `ev`. A place that is a field
+    /// of an `A` changes only by a write into that field (of an `A` or a related class) or by a
+    /// change of a value that holds an `A`; any other place by a change of a value that holds it.
+    fn hitsPlace(self, key: i32, ev: *LentEvent) -> bool {
+        local k = *self.keys.get(key as usize)
+        local s = ev.sumType.asStr()
+        if ev.placeOwner.length() == 0 { return self.changes(k.ty, s) }
+        local a = ev.placeOwner.asStr()
+        if k.field.length() > 0 {
+            if k.field.asStr() == ev.placeField.asStr() && self.related(k.owner.asStr(), a) { return true }
+        } else if (*self.typeNames.get(k.ty as usize)).asStr() == s {
+            return true
+        }
+        return self.changes(k.ty, a)
+    }
+
+    fn anyHits(self, set: *Vec<i32>, ev: *LentEvent) -> bool {
+        for i in 0..set.length() {
+            if self.hitsPlace(*set.get(i), ev) { return true }
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------ events
+
+    /// True when the function `f` lets the address of its local `x` go somewhere a pointer
+    /// write or a call could reach it from: anything but a call argument, a `switch` subject or
+    /// a binding of one.
+    fn escapes(self, f: i32, x: i32) -> bool {
+        local info = self.info(f)
+        local func = &self.m.functions[f as usize]
+        // The expressions that are a call's argument or a `switch` subject.
+        local allowed = Vec<i32>()
+        for i in 0..info.exprs.length() {
+            local e = &self.m.exprs[*info.exprs.get(i) as usize]
+            if e.kind == E_CALL || e.kind == E_CALL_INDIRECT || e.kind == E_CALL_VIRTUAL ||
+                e.kind == E_CALL_ITABLE || e.kind == E_CALL_EXTERNAL || e.kind == E_CONSTRUCT || e.kind == E_NEW {
+                for a in 0..e.argCount as usize { allowed.push(self.arg(e, a)) }
+                if e.kind == E_CALL_ITABLE { allowed.push(e.lhs) }
+            }
+        }
+        self.switchSubjects(func, &allowed)
+        for i in 0..info.exprs.length() {
+            local idx = *info.exprs.get(i)
+            local e = &self.m.exprs[idx as usize]
+            if e.kind != E_ADDR_OF { continue }
+            if self.pathRoot(info, e.lhs) != frameOf(x as u32) { continue }
+            local ok = false
+            for a in 0..allowed.length() {
+                local at = *allowed.get(a)
+                // A cast of the address is the same pointer.
+                while at >= 0 && at != idx && self.m.exprs[at as usize].kind == E_CAST { at = self.m.exprs[at as usize].lhs }
+                if at == idx { ok = true }
+            }
+            if !ok { return true }
+        }
+        return false
+    }
+
+    fn switchSubjects(self, func: *XlcHirFunction, out: *Vec<i32>) {
+        for j in 0..func.bodyCount as usize { self.subjectsIn(func, func.bodyFirst as usize + j, out) }
+    }
+
+    fn subjectsIn(self, func: *XlcHirFunction, s: usize, out: *Vec<i32>) {
+        local st = &self.m.stmts[s]
+        if st.kind == S_LOCAL && st.value >= 0 && st.localId < func.localCount {
+            // A `switch` subject and the bindings that view its payload.
+            local name = view(func.locals[st.localId as usize].name)
+            if startsWith(name, "$sw") || endsWith(name, "$view") { out.push(st.value) }
+        }
+        for i in 0..st.bodyCount as usize { self.subjectsIn(func, st.bodyFirst as usize + i, out) }
+        for i in 0..st.elseCount as usize { self.subjectsIn(func, st.elseFirst as usize + i, out) }
+        for i in 0..st.stepCount as usize { self.subjectsIn(func, st.stepFirst as usize + i, out) }
+    }
+
+    /// True when the event `ev` may change its place.
+    fn decide(self, ev: *LentEvent) -> bool {
+        if ev.anchor < 0 || ev.anchor as usize >= self.owner.length() { return false }
+        local f = *self.owner.get(ev.anchor as usize)
+        if f < 0 { return false }
+        // Whether a pointer that is not into one of the function's own locals can reach the place.
+        local reach = ev.placeRoot < 0 || self.escapes(f, ev.placeRoot)
+        if !ev.isCall {
+            local key = self.keyId(ev.targetType.asStr(), ev.targetOwner.asStr(), ev.targetField.asStr())
+            if !self.hitsPlace(key, ev) { return false }
+            if ev.targetRoot >= 0 { return ev.placeRoot < 0 && self.escapes(f, ev.targetRoot) }
+            return reach
+        }
+        local info = self.info(f)
+        local site = nil as *CallSite
+        for c in 0..info.calls.length() {
+            if (*info.calls.get(c)).expr == ev.expr { site = *info.calls.get(c) }
+        }
+        // A call built while lowering and then dropped is not in the body.
+        if site == nil { return false }
+        // What the call itself changes: drop glue, a callee without a body.
+        local effRoots = Vec<i32>()
+        local effKeys = Vec<i32>()
+        self.ownEffects(info, ev.expr, &effRoots, &effKeys)
+        for i in 0..effRoots.length() {
+            local r = *effRoots.get(i)
+            local hits = isFrame(r) ? frameLocal(r) == ev.placeRoot : (r != R_NONE && reach)
+            if hits && self.hitsPlace(*effKeys.get(i), ev) { return true }
+        }
+        for t in 0..site.targets.length() {
+            local g = self.info(*site.targets.get(t))
+            if reach && self.anyHits(&g.abs, ev) { return true }
+            local roots = site.roots.get(t)
+            for p in 0..g.par.length() {
+                if p >= roots.length() { break }
+                // Through a pointer into a local: that local, and what the pointers it holds
+                // point at.
+                local all = self.expand(info, *roots.get(p))
+                for j in 0..all.length() {
+                    local r = *all.get(j)
+                    local hits = isFrame(r) ? frameLocal(r) == ev.placeRoot : (r != R_NONE && reach)
+                    if hits && self.anyHits(g.par.get(p), ev) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// The changes the call `idx` of `info`'s function makes itself (callEffects), with the
+    /// frame roots kept: where each pointer comes from in `roots`, what it changes in `keys`.
+    fn ownEffects(self, info: *FnInfo, idx: i32, roots: *Vec<i32>, keys: *Vec<i32>) {
+        local e = &self.m.exprs[idx as usize]
+        local bodiless = e.kind == E_CALL_EXTERNAL
+        local glue = false
+        if e.kind == E_CALL {
+            local f = lookupName(&self.fnIndex, view(e.text))
+            bodiless = f < 0 || self.m.functions[f as usize].hasBody == 0
+            glue = endsWith(view(e.text), "$dropGlue")
+        }
+        if !bodiless && !glue { return }
+        for i in 0..e.argCount as usize {
+            local a = self.arg(e, i)
+            local at = view(self.m.exprs[a as usize].typeName)
+            if !startsWith(at, "*") { continue }
+            roots.push(self.valueRoot(info, a))
+            keys.push(self.pointeeKey(a))
+            if glue { break }
+        }
+    }
+}
+
+/// Decides the lent events of the lowered module `m` and reports E0780 at every use that follows
+/// an event that may change its place: one report per use, for the first such event, and none
+/// at a use in `reported` (the lowering's own reports).
+export fn checkLent(m: *XlcHirModule, events: *Vec<*LentEvent>, uses: *Vec<*LentUse>, reported: *Vec<Span>) {
+    if uses.length() == 0 { return }
+    local c = new LentCheck(m)
+    // The functions the calls may run.
+    local roots = Vec<i32>()
+    for i in 0..events.length() {
+        local ev = *events.get(i)
+        if !ev.isCall || ev.anchor < 0 || ev.anchor as usize >= c.owner.length() { continue }
+        local f = *c.owner.get(ev.anchor as usize)
+        if f < 0 { continue }
+        local info = c.info(f)
+        for k in 0..info.calls.length() {
+            local site = *info.calls.get(k)
+            if site.expr != ev.expr { continue }
+            for t in 0..site.targets.length() { roots.push(*site.targets.get(t)) }
+        }
+    }
+    c.solve(&roots)
+    // A use seen again (several events in one loop) is reported once.
+    for i in 0..uses.length() {
+        local u = *uses.get(i)
+        local seen = false
+        for r in 0..reported.length() {
+            local s = reported.get(r)
+            if s.file == u.at.file && s.line == u.at.line && s.column == u.at.column { seen = true }
+        }
+        if seen { continue }
+        for k in 0..u.events.length() {
+            local ev = *events.get(*u.events.get(k) as usize)
+            if ev.result < 0 { ev.result = c.decide(ev) ? 1 : 0 }
+            if ev.result == 0 { continue }
+            local label = ev.isCall ? "this call may assign, move or drop the place, which drops the payload"
+                : "this write may change the place through another pointer, which drops the payload"
+            if u.again {
+                ev.diag.twoSites("E0780",
+                    format("`{}` is used again on the next pass of the loop, after the place it views may have been changed",
+                        u.name.asStr()).asStr(),
+                    u.at, "used here on every pass", ev.at, label,
+                    "leave the loop after the change, or read what is needed before the loop")
+            } else {
+                ev.diag.twoSites("E0780",
+                    format("use of `{}` after the place it views may have been changed", u.name.asStr()).asStr(),
+                    u.at, "used here", ev.at, label,
+                    "use the binding before the call or write, or switch on a value the function owns")
+            }
+            reported.push(u.at)
+            break
+        }
+    }
+    delete c
+}

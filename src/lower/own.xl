@@ -14,16 +14,17 @@ from "std" import String, Vec, format
 from "../hir/abi" import E_LOCAL_REF, E_FIELD, E_INDEX, E_DEREF, E_MOVE, E_MATERIALIZE, E_SELECT
 from "../sema/sema" import Sema
 from "../sema/item" import SDecl, SSumVariant
-from "../sema/types" import T_STRUCT, T_CLASS, T_TUPLE, T_ARRAY
-from "../lang/ast/ast" import XSpan
+from "../sema/types" import T_STRUCT, T_CLASS, T_TUPLE, T_ARRAY, T_POINTER
+from "../lang/ast/ast" import XSpan, XE_FIELD
 from "../util/source" import Span
 from "../sema/resolve" import resolve
 from "./state" import Lowerer
 from "./builder" import FnBuild
 from "./methods" import classLoc, methodsNamed, ClassLoc
-from "./typing" import typeNameOf, adoptFrom, classChain
+from "./typing" import typeNameOf, adoptFrom, classChain, exprType
 from "./sum" import Sum, sumOfType, tagTypeName, dataTypeName, payloadTypeName, payloadType, dataIndex
 from "./function" import hiddenLocal
+from "./lent" import LentEvent, LentUse
 
 /// True when a value of type `t` (a Types index of this module) owns something to release: a
 /// class with a `drop` method, a field or base that needs drop, a payload enum with such a
@@ -213,22 +214,14 @@ export fn markLentMove(l: *Lowerer, v: u32, at: Span) {
 export fn markStale(l: *Lowerer, i: usize, at: Span) {
     local lt = l.lentTrack
     local binds = lt.binds.get(i)
-    // The outermost loop inside the arm that runs again.
-    local again = -1
-    local loops = lt.loopStarts.length()
-    local last = lt.nextExit == 2 ? 0 : (lt.nextExit == 1 ? loops - 1 : loops)
-    for d in 0..last {
-        if *lt.loopStarts.get(d) > *lt.starts.get(i) {
-            again = *lt.loopStarts.get(d)
-            break
-        }
-    }
+    local again = againFrom(l, i)
     for k in 0..(*binds).length() {
         local entry = *(*binds).get(k)
         if (*entry).stale { continue }
         (*entry).stale = true
         (*entry).staleAt = at
         if again >= 0 && (*entry).lastUse > again {
+            l.b.lentReported.push((*entry).lastUseAt)
             l.s.diag.twoSites("E0780",
                 format("`{}` is used again on the next pass of the loop, after the place it views was changed",
                     (*entry).name.asStr()).asStr(),
@@ -237,6 +230,86 @@ export fn markStale(l: *Lowerer, i: usize, at: Span) {
                 "leave the loop after changing the place, or read what is needed before the loop")
         }
     }
+}
+
+/// The clock when the outermost loop inside arm `i` began that goes round again after the
+/// statement being lowered (it is not followed by a `return`, or by a `break` out of that loop);
+/// -1 when there is none.
+fn againFrom(l: *Lowerer, i: usize) -> i32 {
+    local lt = l.lentTrack
+    local loops = lt.loopStarts.length()
+    local last = lt.nextExit == 2 ? 0 : (lt.nextExit == 1 ? loops - 1 : loops)
+    for d in 0..last {
+        if *lt.loopStarts.get(d) > *lt.starts.get(i) { return *lt.loopStarts.get(d) }
+    }
+    return -1
+}
+
+/// Records the undecided event `ev` (lent.xl) for the bindings of arm `i`: a later use is
+/// decided once the program is lowered, and so is a use earlier in a loop that goes round again.
+export fn markMaybe(l: *Lowerer, i: usize, ev: i32) {
+    local lt = l.lentTrack
+    local binds = lt.binds.get(i)
+    local again = againFrom(l, i)
+    for k in 0..(*binds).length() {
+        local entry = *(*binds).get(k)
+        if (*entry).stale { continue }
+        (*entry).maybe.push(ev)
+        if again >= 0 && (*entry).lastUse > again {
+            local u = new LentUse()
+            u.events.push(ev)
+            u.name = (*entry).name.clone()
+            u.at = (*entry).lastUseAt
+            u.again = true
+            l.b.lentUses.push(u)
+        }
+    }
+}
+
+/// When the AST place `idx` is a field: the type that declares it (through a pointer, the
+/// pointee) in `owner` and its name in `field`; both stay "" otherwise.
+export fn fieldOfPlace(l: *Lowerer, idx: i32, owner: *String, field: *String) {
+    local e = l.s.exprAt(idx)
+    if (*e).kind != XE_FIELD { return }
+    local t = resolve(l.s, exprType(l, (*e).lhs))
+    if t < 0 { return }
+    if l.s.types.get(t).kind == T_POINTER { t = resolve(l.s, l.s.types.get(t).elem) }
+    if t < 0 { return }
+    *owner = String(typeNameOf(l, t))
+    *field = String(l.s.exprTextAt(idx))
+}
+
+/// A new undecided event of arm `i` at `at`, the last of `HirBuilder.lentEvents`.
+export fn lentEvent(l: *Lowerer, i: usize, isCall: bool, at: Span) -> *LentEvent {
+    local lt = l.lentTrack
+    local ev = new LentEvent()
+    ev.isCall = isCall
+    ev.anchor = *lt.anchors.get(i)
+    ev.sumType = (*lt.sums.get(i)).clone()
+    fieldOfPlace(l, *lt.places.get(i), &ev.placeOwner, &ev.placeField)
+    ev.placeRoot = *lt.roots.get(i)
+    ev.at = at
+    ev.diag = l.s.diag
+    l.b.lentEvents.push(ev)
+    return ev
+}
+
+/// Hands the calls made since the last flush to the lent check: in the arms being lowered, each
+/// one is an event of every arm (lent.xl decides whether it may change the place).
+export fn flushCalls(l: *Lowerer) {
+    local lt = l.lentTrack
+    local n = l.b.callLog.length()
+    if lt.binds.length() > 0 {
+        for c in l.callSeen..n {
+            local call = *l.b.callLog.get(c)
+            for i in 0..lt.binds.length() {
+                local ev = lentEvent(l, i, true, (*l.b.exprAt(call)).span)
+                ev.expr = call
+                markMaybe(l, i, (l.b.lentEvents.length() - 1) as i32)
+            }
+        }
+    }
+    l.callSeen = n
 }
 
 /// The value `value` of type `t` read where it is consumed (an argument, an initializer, a
@@ -323,6 +396,9 @@ export fn materializeTemp(l: *Lowerer, value: i32, t: i32) -> i32 {
 /// `target = value` where the type needs drop: the new value is computed into `$asgN` first (it
 /// may read the old one), the old value is dropped, then stored; a tracked local is live again.
 export fn dropAssign(l: *Lowerer, target: i32, value: i32, t: i32, out: *Vec<i32>) {
+    // The drop of the old value is the assignment's own: the lent check judges the assignment by
+    // its target (diagnose.xl markLentWrite), not as a call.
+    local calls = l.b.callLog.length()
     local tyName = typeNameOf(l, t)
     local tmp = hiddenLocal(l, "asg", tyName)
     (*out).push(l.b.localStmt(tmp, "", tyName, value))
@@ -337,6 +413,7 @@ export fn dropAssign(l: *Lowerer, target: i32, value: i32, t: i32, out: *Vec<i32
     if flag >= 0 {
         (*out).push(l.b.assign(l.b.localRef(flag as u32, "bool"), l.b.boolConst(true, "bool")))
     }
+    l.b.callLog.truncate(calls)
 }
 
 // ---------------------------------------------------------------------------------- the glue

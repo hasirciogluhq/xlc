@@ -7,11 +7,6 @@ file; git history keeps it.
 
 None is known. Each fix comes with a test that fails without it.
 
-Known limit: the lent `switch` check sees a change of the place only in the arm's own code. A
-write through another pointer to the same place, or in a called function (`reset(p)`), is not
-seen. That needs an alias analysis; taking every call with `p` or `self` as a change would
-refuse `self.method()` in the arms of the stdlib.
-
 ## Tracks
 
 - U, units (docs/units.md): a smaller AST section. The arenas are stored raw; the std unit is
