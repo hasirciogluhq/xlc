@@ -603,26 +603,57 @@ else
       ok "$target/win_data (linked; run skipped: needs Windows)"
     fi
   done
-  # --crt: the static MSVC C runtime. Its libraries come from XLC_WIN_CRT, the root of an xwin splat
-  # (crt/lib/<arch>, sdk/lib/ucrt/<arch>, sdk/lib/um/<arch>), or for x64 from LIB (a Visual Studio
-  # developer prompt). The image's entry must be the CRT's mainCRTStartup (libcmt), which calls the
-  # object's C `main`; the object defines no mainCRTStartup of its own then. exit.xl exits 42 through
-  # the CRT's `exit` where it runs.
-  for row in "x86_64-pc-windows-msvc|x86_64" "aarch64-pc-windows-msvc|aarch64"; do
-    IFS='|' read -r target dir <<<"$row"
+  # --crt: the static MSVC C runtime. Its libraries come from, first found:
+  # - XLC_WIN_CRT, the root of an xwin splat (crt/lib/<arch>, sdk/lib/ucrt/<arch>, sdk/lib/um/<arch>);
+  # - on Windows, the Visual Studio that vswhere finds and the newest Windows 10 SDK (the CI runners
+  #   have both; their shells set no LIB);
+  # - for x64 only, LIB (a Visual Studio developer prompt).
+  # The image's entry must be the CRT's mainCRTStartup (libcmt), which calls the object's C `main`; the
+  # object defines no mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42 through
+  # the CRT's `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
+  vsLib=; sdkLib=
+  if [ "$os" = windows ]; then
+    pf86=$(cygpath -u "C:/Program Files (x86)")
+    vswhere="$pf86/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ -x "$vswhere" ]; then
+      vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+           -property installationPath 2>/dev/null | tr -d '\r')
+      if [ -n "$vs" ]; then
+        vs=$(cygpath -u "$vs")
+        ver=$(tr -d '\r\n ' <"$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" 2>/dev/null)
+        [ -n "$ver" ] && [ -d "$vs/VC/Tools/MSVC/$ver/lib" ] && vsLib="$vs/VC/Tools/MSVC/$ver/lib"
+      fi
+    fi
+    kits="$pf86/Windows Kits/10/Lib"
+    for d in $(ls -1 "$kits" 2>/dev/null | grep '^10\.' | sort -t. -k3,3n -k4,4n -r); do
+      [ -d "$kits/$d/ucrt" ] && { sdkLib="$kits/$d"; break; }
+    done
+  fi
+  for row in "x86_64-pc-windows-msvc|x86_64|x64" "aarch64-pc-windows-msvc|aarch64|arm64" \
+      "i686-pc-windows-msvc|x86|x86"; do
+    IFS='|' read -r target dir msdir <<<"$row"
     crtlib=
-    [ "$dir" = x86_64 ] && crtlib=${LIB:-}
-    [ -n "${XLC_WIN_CRT:-}" ] && crtlib="$XLC_WIN_CRT/crt/lib/$dir;$XLC_WIN_CRT/sdk/lib/ucrt/$dir;$XLC_WIN_CRT/sdk/lib/um/$dir"
-    if [ -z "$crtlib" ]; then echo "skip [e2e/$target/crt] no XLC_WIN_CRT or LIB"; continue; fi
+    if [ -n "${XLC_WIN_CRT:-}" ]; then
+      crtlib="$XLC_WIN_CRT/crt/lib/$dir;$XLC_WIN_CRT/sdk/lib/ucrt/$dir;$XLC_WIN_CRT/sdk/lib/um/$dir"
+    elif [ -n "$vsLib" ] && [ -n "$sdkLib" ] && [ -f "$vsLib/$msdir/libcmt.lib" ] &&
+         [ -f "$sdkLib/ucrt/$msdir/libucrt.lib" ] && [ -f "$sdkLib/um/$msdir/kernel32.lib" ]; then
+      crtlib="$(cygpath -w "$vsLib/$msdir");$(cygpath -w "$sdkLib/ucrt/$msdir");$(cygpath -w "$sdkLib/um/$msdir")"
+    elif [ "$dir" = x86_64 ]; then
+      crtlib=${LIB:-}
+    fi
+    if [ -z "$crtlib" ]; then echo "skip [e2e/$target/crt] no XLC_WIN_CRT, Visual Studio $msdir libraries or LIB"; continue; fi
     bin="$work/crt-$target.exe"; map="$work/crt-$target.map"
-    if ! LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" -o "$bin" --link-arg "/map:$map" \
+    # A Windows linker reads the map path as a Windows path; Git Bash converts the other arguments itself.
+    mapArg=$map; [ "$os" = windows ] && mapArg=$(cygpath -w "$map")
+    if ! LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" -o "$bin" --link-arg "/map:$mapArg" \
          2>"$work/w.err"; then
       bad "$target/crt" "build"; cat "$work/w.err"; continue
     fi
-    start=$(awk '$2 == "mainCRTStartup" && $4 ~ /^libcmt:/ { print $1 }' "$map")
+    start=$(awk '$2 ~ /^_?mainCRTStartup$/ && $4 ~ /^libcmt:/ { print $1 }' "$map")
     if [ -z "$start" ] || ! grep -q "entry point at *$start\$" "$map" ||
-       ! awk '$2 == "main" && $4 ~ /tmp\.o$/ { found = 1 } END { exit !found }' "$map"; then
-      bad "$target/crt" "the entry is not the CRT's mainCRTStartup, or the object's main is missing"; continue
+       ! awk '$2 ~ /^_?main$/ && $4 ~ /tmp\.o$/ { found = 1 } END { exit !found }' "$map"; then
+      bad "$target/crt" "the entry is not the CRT's mainCRTStartup, or the object's main is missing"
+      grep -E "entry point|mainCRTStartup| _?main " "$map" | head -8; continue
     fi
     runs=no
     case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
