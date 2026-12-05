@@ -24,9 +24,9 @@ Each fix comes with a test that fails without it.
 ## Codegen
 
 Details in docs/codegen.md:
-- Windows: `--crt` (static MSVC CRT, programs only) and imported data (`__imp_` slots,
-  test/e2e/win_data.xl) are checked by linking only; nothing of them ran on Windows yet, and
-  the i686 CRT is not linked here.
+- Windows: `--crt` (static MSVC CRT, programs only) is checked by linking only; it has not run
+  on Windows yet (the CI runners have no XLC_WIN_CRT or LIB), and the i686 CRT is not linked
+  here.
 - Not verified: argv from the real Windows command line through the stdlib role, `syscall`
   arguments 5 to 8 on Windows, and test/e2e/asm_widths.xl run on Windows (only linked here).
 

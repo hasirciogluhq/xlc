@@ -433,7 +433,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `mov eax, [__imp__x]`, DIR32). The writer then emits no record for `x` itself when nothing else
   refers to it: the import library of a DATA export defines only `__imp_x`, and lld-link reports
   every undefined record. A DLL exports its `export(c)` globals with `/EXPORT:x,DATA`.
-  test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows).
+  test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows;
+  CI runs it on windows-amd64 and windows-11-arm, all three exit 42).
   Before, a declared global was lowered as an ordinary definition of the program's object.
 - Imported addresses in global initializers (src/codegen/common/imports.xl): PE has no data
   relocation against another image, so a constant word holding `&x`, `&x[i]` or `&x.f` of a
