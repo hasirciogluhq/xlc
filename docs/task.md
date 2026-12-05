@@ -3,15 +3,6 @@
 Open work, in order. The goal and the tracks are in docs/plan.md. Finished work leaves this
 file; git history keeps it.
 
-## Open bugs
-
-Each fix comes with a test that fails without it.
-- Integer arithmetic whose operands differ in signedness (`a + b` with `a: usize`, `b: i32`) is
-  accepted without E0601 and gets no type: `local c = a + b` is `void`, and the MIR temporary of
-  the operation has an empty type, which the arm32 selector refuses (E0714 "a value of type ``").
-  xl-std uses it (`std/cpu/features::hwcapWords`, `at + k`), so the fix needs an xl-std change
-  first.
-
 ## Tracks
 
 - U, units (docs/units.md): a smaller AST section. The arenas are stored raw; the std unit is
