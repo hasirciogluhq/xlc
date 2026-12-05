@@ -280,7 +280,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - Layout: the headers (DOS header with e_lfanew 0x40, the PE header, the optional header with
   16 data directories), then `.text`, `.rdata` (with `.xdata`, `.CRT`, the import directory,
   the lookup and address tables, the hint/name entries and DLL names, the export area), `.data`
-  (zero-filled data last), `.tls`, `.pdata` and `.reloc`, each on a 4 KiB page, the file
+  (zero-filled data last), `.tls`, `.fptable` (the C runtime's function pointer table, which it
+  makes read-only after filling it, so it shares its page with nothing), `.pdata` and `.reloc`,
+  each on a 4 KiB page, the file
   aligned to 512 bytes. The image base is lld-link's default: 0x140000000 for a program
   (0x400000 for i686), 0x180000000 for a DLL (0x10000000 for i686). Input sections merge by the
   name before `$` and sort by the full name, so `.rdata$xlhka` .. `$xlhkz` (the hook table) and
