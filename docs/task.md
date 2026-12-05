@@ -13,5 +13,4 @@ file; git history keeps it.
 ## Cleanup
 
 Any time, in commits of their own.
-- E0740 to E0746 (manifest, lock, packages, native files) are checks of the `xl` tool. Nothing
-  in xlc raises them; remove their entries from src/util/diagnostics.xl.
+- None open.
