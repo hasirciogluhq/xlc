@@ -244,11 +244,14 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
   IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
   machine 0 is read for any machine (libcmt's alias maps are such members). An anonymous object
-  (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file and
-  not read as an archive member. A short
+  (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file. An
+  archive member that is no object of the link's machine is not read: an anonymous object, an
+  object of another machine (ARM64EC in an arm64 library) or another kind of file; a name only
+  it defines stays undefined. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
-  NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$` objects are not
-  read, the linker writes the tables.
+  NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); the objects may name it by its
+  symbol too (i686 `_Sleep@4`, so `__imp__Sleep@4`, imports `Sleep`). Its `.idata$` objects
+  are not read, the linker writes the tables.
 - Directives (`.drectve`, options separated by blanks, an argument maybe quoted, a UTF-8 BOM
   skipped): `/EXPORT:sym` and `/EXPORT:sym,DATA` (other export forms are refused);
   `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; `defaultLibs`);
@@ -282,7 +285,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   (0x400000 for i686), 0x180000000 for a DLL (0x10000000 for i686). Input sections merge by the
   name before `$` and sort by the full name, so `.rdata$xlhka` .. `$xlhkz` (the hook table) and
   the C runtime's `.CRT$XCA` .. `$XCZ` and `.tls` .. `.tls$ZZZ` come in order across objects.
-  x86 code is padded with `int3`.
+  `.CRT` goes to `.rdata` whatever its flags (as lld-link). x86 code is padded with `int3`.
 - Directories: export, import, exception (`.pdata`), base relocations, IAT, TLS (`_tls_used`,
   40 bytes, or `__tls_used`, 24 bytes, on i686) and load configuration (`_load_config_used`,
   `__load_config_used` on i686; its size is the structure's first field), each when present.
