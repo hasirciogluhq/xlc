@@ -6,10 +6,13 @@
 // undefined .dynsym entry, and the call goes through a stub that loads the import's GOT slot,
 // which a GLOB_DAT relocation binds. The SONAME of a library reads back. An i386 library calls an
 // import through a stub that needs no GOT pointer; a pc-relative data field to one is refused.
+// A dynamic program (`interp`, `addShared`): ET_EXEC with PT_PHDR and PT_INTERP, DT_NEEDED for the
+// shared object it imports from and not for an as-needed one it does not use, a JUMP_SLOT for
+// the call's stub, a COPY relocation for data it addresses directly, and DT_FLAGS_1 NOW.
 from "std" import String, Vec
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
 from "../../src/codegen/obj" import ObjectFile, SEC_TEXT, SEC_DATA, R_BRANCH26, R_GOT_PAGE21, R_GOT_PAGEOFF12,
-    R_X86_PC32, R_X86_CALL32
+    R_X86_PC32, R_X86_CALL32, R_PAGE21, R_PAGEOFF12
 from "../../src/codegen/elf" import writeElf, EM_AARCH64, EM_386
 from "../../src/link/elf" import ElfLinker, sharedName
 from "../../src/link/bytes" import u8At, le16, le32, le64, cstrAt
@@ -236,6 +239,97 @@ fn imports386(t: *T) {
     expectTrue(t, d.error.length() > 0)
 }
 
+/// The shared object `soname` defining the function `fnName` (ret) and the data `dataName` (the
+/// quad 7).
+fn sharedDep(soname: str, fnName: str, dataName: str) -> String {
+    local o = ObjectFile()
+    local text = o.addSection(SEC_TEXT, 2)
+    local data = o.addSection(SEC_DATA, 3)
+    o.addDefined(fnName, text, 0)
+    o.addWord(text, 0xd65f03c0)
+    o.addDefined(dataName, data, 0)
+    o.addQuad(data, 7)
+    local l = ElfLinker()
+    l.shared = true
+    l.soname = String(soname)
+    l.addFile("dep.o", writeElf(&o, EM_AARCH64))
+    return l.link("_start")
+}
+
+/// _start: bl depFn; adrp x0, depData; add x0, x0, :lo12:depData; ret.
+fn sampleProgram() -> String {
+    local o = ObjectFile()
+    local text = o.addSection(SEC_TEXT, 2)
+    o.addDefined("_start", text, 0)
+    o.addWord(text, 0x94000000)
+    o.addWord(text, 0x90000000)
+    o.addWord(text, 0x91000000)
+    o.addWord(text, 0xd65f03c0)
+    o.addReloc(text, 0, o.addUndefined("depFn"), R_BRANCH26)
+    local d = o.addUndefined("depData")
+    o.addReloc(text, 4, d, R_PAGE21)
+    o.addReloc(text, 8, d, R_PAGEOFF12)
+    return writeElf(&o, EM_AARCH64)
+}
+
+/// The file offset of the address `va` of the program `b` (its PT_LOAD segments), or 0.
+fn progOff(b: str, va: u64) -> usize {
+    local at = le64(b, 32) as usize
+    for i in 0..le16(b, 56) {
+        if le32(b, at) == 1 && va >= le64(b, at + 16) && va < le64(b, at + 16) + le64(b, at + 32) {
+            return (le64(b, at + 8) + va - le64(b, at + 16)) as usize
+        }
+        at += 56
+    }
+    return 0
+}
+
+fn dynamicProgram(t: *T) {
+    local l = ElfLinker()
+    l.interp = String("/lib/ld-linux-aarch64.so.1")
+    expectTrue(t, l.addFile("p.o", sampleProgram()))
+    expectTrue(t, l.addShared("libdep.so", sharedDep("libdep.so", "depFn", "depData"), false))
+    expectTrue(t, l.addShared("libunused.so", sharedDep("libunused.so", "otherFn", "otherData"), true))
+    local out = l.link("_start")
+    expectEq(t, l.error.length() as i64, 0)
+    local b = out.asStr()
+    expectEq(t, le16(b, 16) as i64, 2)                       // ET_EXEC
+    expectTrue(t, phdr(b, 6) != 0)                           // PT_PHDR
+    local ip = phdr(b, 3)                                    // PT_INTERP
+    expectTrue(t, ip != 0)
+    expectTrue(t, cstrAt(b, le64(b, ip + 8) as usize) == "/lib/ld-linux-aarch64.so.1")
+    local dyn = le64(b, phdr(b, 2) + 8) as usize
+    local strtab = progOff(b, dynTag(b, dyn, 5) as u64)
+    // DT_NEEDED: libdep.so only (libunused.so is as-needed and gives nothing).
+    local needed = Vec<String>()
+    local at = dyn
+    while le64(b, at) != 0 {
+        if le64(b, at) == 1 { needed.push(String(cstrAt(b, strtab + le64(b, at + 8) as usize))) }
+        at += 16
+    }
+    expectEq(t, needed.length() as i64, 1)
+    expectTrue(t, needed.get(0).asStr() == "libdep.so")
+    // The relocations: JUMP_SLOT (1026) for depFn's stub slot, COPY (1024) for depData at the
+    // address `adrp`/`add` compute.
+    local entry = le64(b, 24)
+    local e = progOff(b, entry)
+    local adrp = le32(b, e + 4)
+    local pages = ((((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3)) as u64
+    local copyAt = ((entry + 4) & 0xfffffffffffff000) + (pages << 12) + ((le32(b, e + 8) >> 10) & 0xfff) as u64
+    local rela = progOff(b, dynTag(b, dyn, 7) as u64)
+    local jumps = 0
+    local copies = 0
+    for k in 0..(dynTag(b, dyn, 8) / 24) as usize {
+        local r = rela + k * 24
+        local rtype = le64(b, r + 8) & 0xffffffff
+        if rtype == 1026 { jumps += 1 }
+        if rtype == 1024 && le64(b, r) == copyAt { copies += 1 }
+    }
+    expectEq(t, jumps as i64, 1)
+    expectEq(t, copies as i64, 1)
+    expectEq(t, dynTag(b, dyn, 0x6ffffffb) & 1, 1)           // DT_FLAGS_1 NOW
+}
+
 @entry fn main() -> i32 {
     local s: Suite
     suiteInit(&s)
@@ -243,5 +337,6 @@ fn imports386(t: *T) {
     test(&s, "a call to an undefined name", undefinedCall)
     test(&s, "imports from another shared object", imports)
     test(&s, "i386 imports from another shared object", imports386)
+    test(&s, "a dynamic program", dynamicProgram)
     return suiteRun(&s)
 }

@@ -270,25 +270,25 @@ codegen change.
   hidden undefined symbols (STV_HIDDEN), so each image walks its own table. xlc programs have
   their own `_start` and no C library start-up, so nothing walks `.init_array`; the table is
   walked by xlc's own code.
-- The table on Mach-O: the section `__DATA,__xl_hooks`, S_ATTR_NO_DEAD_STRIP (`--crt` links with
-  `-dead_strip`, and nothing names the entries). ld64 defines its bounds per image as
+- The table on Mach-O: the section `__DATA,__xl_hooks`, S_ATTR_NO_DEAD_STRIP (nothing names the
+  entries, so a dead-stripping linker would drop them). The linker defines its bounds per image as
   `section$start$__DATA$__xl_hooks` and `section$end$__DATA$__xl_hooks`, written without the `_`
   prefix (macho writer).
 - ELF and Mach-O keep link order, so the program's own word is 0, and its strong walkers call its
   own hooks after the table (`_xl_initAll`) or before it (`_xl_finiAll`). The weak walkers of a
   library object walk the table only.
-- macOS: `ld` (through `cc`) adds crt and libSystem; dyld calls `main` through LC_MAIN. The
-  kernel refuses static arm64 executables, so there is no `_start` on macOS.
+- macOS: the linker loads libSystem; dyld calls `main` through LC_MAIN. The kernel refuses static
+  arm64 executables, so there is no `_start` on macOS.
 - Linux and the generic OS: the object also defines a **weak** `_start`: the kernel enters with
   sp 16-aligned at argc, then argv, NULL, envp, NULL, auxv
   (https://github.com/torvalds/linux/blob/master/fs/binfmt_elf.c create_elf_tables). `_start`
   clears x29/x30, calls `main(argc, argv)`, then `exit_group(result)`. With `--crt` the C
   library's crt1 `_start` is strong and wins.
-- A shared library runs its hooks when it is loaded: ELF through DT_INIT/DT_FINI (`-init
-  _xl_initAll -fini _xl_finiAll`; glibc runs them, musl on aarch64 runs only DT_INIT_ARRAY),
-  Mach-O through `-init __xl_dylibInit` (data.xl: it runs `_xl_initAll`, then registers
-  `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry and
-  ld64 no fini option; dyld runs it at unload, `exit` at process end), Windows through
+- A shared library runs its hooks when it is loaded: ELF through DT_INIT/DT_FINI (`_xl_initAll`,
+  `_xl_finiAll`; glibc runs them, musl on aarch64 runs only DT_INIT_ARRAY), Mach-O through
+  `__xl_dylibInit` in `__mod_init_func` (data.xl: it runs `_xl_initAll`, then registers
+  `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry;
+  dyld runs it at unload, `exit` at process end), Windows through
   `_DllMainCRTStartup`. Each runs the hooks of every object in that library, and only those: its
   walkers read its own table. test/e2e/run.sh section 3d checks both hooks on the host OS, and
   two_libs_host.xl a library made of two objects.
@@ -303,36 +303,34 @@ codegen change.
   ` /EXPORT:<symbol>` linker directives in a
   `.drectve` section (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE; native/index.xl `markExports`,
   coff writer), so a DLL exports those of the objects added to the link too. The symbol is spelled
-  as in the object (i386 `_name`): lld-link reads a directive's name undecorated in MSVC mode and
-  exports `_name` as `name`. A program object names none; a program linked with a library object
-  exports that library's functions and links with `/noimplib`.
+  as in the object (i386 `_name`): the PE linker, as lld-link in MSVC mode, exports `_name` as
+  `name`. A program object names none; a program linked with a library object exports that
+  library's functions and writes no import library.
 
 ## Linking
 
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,
   docs/linker.md); no archiver is run.
-- macOS: a program and a dylib are linked by xlc's own Mach-O linker (src/link/macho.xl,
-  docs/linker.md), arm64 and x86-64, `@library` imports included. With `--crt` or a
-  `--link-arg` option other than `-L` and `-Wl,-rpath,` it is `cc -arch arm64 -o out objs
-  -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
-  `@library("System")` adds no `-lSystem`: `cc` links
-  libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
-- Linux and the generic OS: a static program and a shared library are linked by xlc's own ELF
-  linker (src/link/elf.xl, docs/linker.md; a library as with `-Bsymbolic`, DT_INIT
-  `_xl_initAll`, DT_FINI `_xl_finiAll`, the SONAME its file name), `@library` imports included.
-  With `--crt`, a `--link-arg` option other than `-L` and `-Wl,-rpath,`, or an i386 library
-  that imports from a shared object, it is `ld.lld -static -o out objs` (or GNU `ld` on a Linux
-  host); shared with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`. Works from
-  any host: no C library, no sysroot. `--crt`
-  uses the host `cc` and needs a Linux host. -Bsymbolic binds the library's own symbols inside
-  it: the selector reaches them pc-relative (`adrp`), which lld refuses against a preemptible
-  symbol (arm64 `-shared` failed to link before). The SONAME keeps a program's DT_NEEDED free of
-  the build path.
-- Windows: a program and a DLL are linked by xlc's own PE linker (src/link/pe.xl,
-  docs/linker.md), which writes the import tables, the export directory and a DLL's import
-  library itself, and reads static and import libraries, for x86-64, i686 and arm64. lld-link
-  stays for `--crt` and `--link-arg` ("Windows arm64", Link).
-- arm32: the same with `-m armelf_linux_eabi` (GNU `ld` defaults to its host emulation).
+- Every output is linked by xlc's own linkers (src/driver/link.xl, src/link, docs/linker.md); no
+  system tool runs. `--link-arg` takes only `-LDIR`, `-lNAME`, `-Wl,-rpath,DIR` (not Windows),
+  `/libpath:DIR` (Windows) and input file paths; any other option is an error.
+- macOS: a program and a dylib are linked by the Mach-O linker (src/link/macho.xl), arm64 and
+  x86-64, `@library` imports included. `@library("System")` and its parts (`c`, `m`, `pthread`,
+  `dl`) add no load command: libSystem is loaded anyway. `--crt` loads the SDK's libc++, binds
+  the names no library is named for by flat lookup, and writes `__unwind_info` from the objects'
+  `__compact_unwind`, so C++ code with exceptions runs (test/e2e/crt_cxx.xl).
+- Linux and the generic OS: a static program and a shared library are linked by the ELF linker
+  (src/link/elf.xl; a library as with `-Bsymbolic`, DT_INIT `_xl_initAll`, DT_FINI
+  `_xl_finiAll`, the SONAME its file name), `@library` imports included. Works from any host: no
+  C library, no sysroot. -Bsymbolic binds the library's own symbols inside it: the selector
+  reaches them pc-relative (`adrp`), which a loader cannot redirect to another object's
+  definition. The SONAME keeps a program's DT_NEEDED free of the build path. `--crt` needs a
+  Linux host: the program is dynamic and links the host's C library (docs/linker.md, ELF,
+  "Dynamic programs"); the C library's crt1 `_start` replaces ours.
+- Windows: a program and a DLL are linked by the PE linker (src/link/pe.xl), which writes the
+  import tables, the export directory and a DLL's import library itself, and reads static and
+  import libraries, for x86-64, i686 and arm64; `--crt` links the static MSVC CRT ("Windows
+  arm64", `--crt`).
 - Docker runs the results here: `docker run --rm --platform linux/arm64 -v DIR:/w busybox /w/prog`
   (`linux/arm/v7` for arm32).
   OrbStack quirk: the first exec of a bind-mounted file inside `sh -c` may say "not found"; run
@@ -401,15 +399,12 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `.rdata$*` into `.rdata` sorted by the part after `$`, the objects of one group in link order,
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
-- Link: xlc's own PE linker ("Linking"); a DLL's entry is `_DllMainCRTStartup` and its import
-  library is written next to it. With `--crt` or `--link-arg`:
-  `lld-link /machine:arm64 /nodefaultlib /stack:8M,8M /Brepro /subsystem:console
-  /entry:mainCRTStartup objs <lib>.lib...` (`/Brepro`: the image's time stamp is a hash of its
-  content, so the same objects link to the same bytes); one import library per DLL (kernel32 always, plus
-  every `@library`) generated from a `.def` file by `llvm-dlltool -m arm64`, so no Windows SDK is
-  needed and any host links. `-shared`: `/dll /entry:_DllMainCRTStartup`; the exports are the
-  `/EXPORT` directives of the objects ("Entry and boot", Exports), and lld-link also writes the
-  DLL's import library. A program adds `/noimplib`.
+- Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved and
+  committed (no `__chkstk` probes), the image's time stamp a hash of its content (the same
+  objects link to the same bytes), the import tables of kernel32 and every `@library` DLL
+  written directly, so no Windows SDK is needed and any host links. A DLL's entry is
+  `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
+  boot", Exports), and its import library is written next to it.
 - Unwind data (winunwind.xl): every generated function gets an `.xdata` record (header, one
   epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (function, record). Spec:
@@ -419,21 +414,22 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
   rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the
-  static MSVC CRT instead of `/nodefaultlib`: `/defaultlib:libcmt /defaultlib:libvcruntime
-  /defaultlib:libucrt /defaultlib:kernel32`, found through LIB or `--link-arg /libpath:`. The
-  CRT's `mainCRTStartup` (libcmt exe_main.obj) is the entry: it initializes the CRT, calls
-  `main` with the real argc/argv and passes the result to `exit`. A weak `mainCRTStartup` of
-  ours would not do: lld-link loads no archive member for a weak external, so ours would stay.
-  `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup` calls a `DllMain` the
-  objects lack). test/e2e/run.sh 3c-x86 links exit.xl with `--crt` for x64, arm64 and i686,
-  checks that the entry is libcmt's mainCRTStartup, and runs it: x64 and i686 on Windows, arm64
+  static MSVC CRT: libcmt, libvcruntime, libucrt and kernel32, then every `/DEFAULTLIB` library
+  their objects name, found in the `/libpath:` and `-L` directories and LIB (docs/linker.md,
+  PE/COFF). The CRT's `mainCRTStartup` (libcmt exe_main.obj) is the entry: it initializes the
+  CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
+  `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
+  so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`
+  calls a `DllMain` the objects lack). test/e2e/run.sh 3c-x86 links exit.xl with `--crt` for
+  x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
+  i686 on Windows, arm64
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
   the Visual Studio vswhere finds and the newest Windows 10 SDK (the CI runners), else for x64
   from LIB. A stdlib program links too (macOS, xwin).
 - Imported data: a `declare global x` is defined in another image; every selector reaches it
   through its GOT access, which COFF turns into the import slot `__imp_x` (i686:
   `mov eax, [__imp__x]`, DIR32). The writer then emits no record for `x` itself when nothing else
-  refers to it: the import library of a DATA export defines only `__imp_x`, and lld-link reports
+  refers to it: the import library of a DATA export defines only `__imp_x`, and a linker reports
   every undefined record. A DLL exports its `export(c)` globals with `/EXPORT:x,DATA`.
   test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows;
   CI runs it on windows-amd64 and windows-11-arm, all three exit 42).
@@ -552,12 +548,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   from memory). Arguments 1 to 4 go to rcx, rdx, r8, r9; arguments 5 to 8
   go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
   use the kernel's register sequence (macOS adds the BSD class and negates an errno).
-- **Linking:** the own linkers on every OS (see "Linking"). The fallbacks: Linux `ld.lld -m
-  elf_x86_64` / `-m elf_i386` (static, or `-shared -Bsymbolic` with `-init _xl_initAll -fini
-  _xl_finiAll`); macOS `cc -arch x86_64`; Windows `lld-link /machine:x64` or `/machine:x86` with
-  `/entry:mainCRTStartup` (lld-link adds the `_` of an i386 entry itself), a DLL with
-  `/entry:_DllMainCRTStartup` or, on i386, `/entry:DllMainCRTStartup`, and import libraries
-  from `llvm-dlltool -m i386:x86-64` or `-m i386`; i386 adds `/safeseh:no`.
+- **Linking:** the own linkers on every OS (see "Linking"). The i386 PE entry is
+  `_mainCRTStartup` (the object spells C names with `_`); a DLL's is `_DllMainCRTStartup`, the
+  same C name, as the object adds no `_` to it.
 - **Status:** every test/e2e program passes on Linux x86-64 and i686 (docker linux/amd64,
   linux/386), on macOS x86-64 (Rosetta) and, run under Wine (CrossOver), on Windows x86-64 and
   i686, c_abi included; the shared libraries run their hooks on all of them. Open: i686 Windows
@@ -586,11 +579,11 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 ## Status
 
 - Done: macOS arm64 as before; Linux arm64 and the generic OS (ELF writer, Linux syscalls,
-  `_start`, static ld.lld link), verified in Docker by test/e2e/run.sh section 3b; Linux arm32
+  `_start`, static link), verified in Docker by test/e2e/run.sh section 3b; Linux arm32
   and the generic OS (A32 selector, ELF32, `_start` with exit_group 248), verified the same way
   (exit, write, packs; lazy_methods and impl_calls also pass by hand). layout_queries.xl takes
   the pointer width from `sizeOf(*u8)` and runs on every Linux target of section 3b.
-- Windows arm64 (COFF, lld-link): objects and linked images verified statically, not run (see
+- Windows arm64 (COFF): objects and linked images verified statically, not run (see
   "Windows arm64"). Mach-O fix: the segment file image now mirrors its memory image, so
   filesize == vmsize (nm rejected objects where the file padding differed); run.sh section 3
   checks every object with llvm-readobj and the Mach-O one with nm.

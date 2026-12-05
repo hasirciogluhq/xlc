@@ -42,7 +42,7 @@
 #
 # The stdlib and module flags are the ones `xl build` passes for this project (`xl env --json`).
 # CI runs it on every runner that has the `xl` tool. The byte comparison needs a linker that does
-# not stamp the time into the image: the driver passes /Brepro to lld-link for that.
+# not stamp the time into the image: xlc's own PE linker writes a hash of the image as its stamp.
 # This is the chain of the host's own target. test/selfhost/cross.sh runs the same chain on a Mac
 # for the targets the Mac is not (x86-64 macOS under Rosetta, Linux x86-64 and arm64 in Docker,
 # Windows x86-64 under CrossOver); it is run by hand, not in CI.

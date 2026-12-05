@@ -60,7 +60,26 @@ const STT_FUNC: u32 = 2
 const SHT_HASH: u32 = 5
 const SHT_DYNAMIC: u32 = 6
 const SHT_DYNSYM: u32 = 11
+const SHT_GNU_VERSYM: u32 = 0x6fffffff
+const SHT_GNU_VERNEED: u32 = 0x6ffffffe
+const SHT_GNU_VERDEF: u32 = 0x6ffffffd
 const PT_DYNAMIC: u32 = 2
+const PT_INTERP: u32 = 3
+const PT_PHDR: u32 = 6
+const PT_GNU_EH_FRAME: u32 = 0x6474e550
+const DT_DEBUG: u64 = 21
+const DT_INIT_ARRAY: u64 = 25
+const DT_FINI_ARRAY: u64 = 26
+const DT_INIT_ARRAYSZ: u64 = 27
+const DT_FINI_ARRAYSZ: u64 = 28
+const DT_PREINIT_ARRAY: u64 = 32
+const DT_PREINIT_ARRAYSZ: u64 = 33
+const DT_FLAGS_1: u64 = 0x6ffffffb
+const DT_VERSYM: u64 = 0x6ffffff0
+const DT_VERNEED: u64 = 0x6ffffffe
+const DT_VERNEEDNUM: u64 = 0x6fffffff
+const DF_BIND_NOW: u64 = 8
+const DF_1_NOW: u64 = 1
 const DT_NULL: u64 = 0
 const DT_HASH: u64 = 4
 const DT_STRTAB: u64 = 5
@@ -109,11 +128,19 @@ class Global {
     commonAddr: u64
     linker: bool      // defined by the linker (value in `value`)
     value: u64
-    dyn: i64          // a shared library's import: its index among the imports, -1 otherwise
+    dyn: i64          // an import: its index among the imports, -1 otherwise
+    soDef: i64        // the definition a shared object gives it (index into soDef*), -1 for none
+    copy: bool        // a program's data import, copied into its `.bss` (R_*_COPY)
+    copyAddr: u64
+    canon: bool       // a program's function import whose address is its stub (canonical PLT)
 
     fn init(self, name: String) {
         self.name = name
         self.dyn = -1
+        self.soDef = -1
+        self.copy = false
+        self.copyAddr = 0
+        self.canon = false
         self.def = -1
         self.weakDef = false
         self.strongRef = false
@@ -228,8 +255,63 @@ export class ElfLinker {
     stubOut: i64
     dynType: Vec<u32>
     dynSym: Vec<u32>
+    // A dynamically linked program (`interp` set, not `shared`): ET_EXEC with PT_INTERP. Its
+    // imports are the undefined names a shared object added with `addShared` defines: a call goes
+    // through a stub whose GOT slot JUMP_SLOT binds, a GOT access through a slot GLOB_DAT binds, a
+    // pointer in writable data through an absolute relocation, a function's address taken in code
+    // is its stub (canonical, exported with the stub's address), and data referenced other than
+    // through the GOT is copied into the program's `.bss` (R_*_COPY, exported there).
+    interp: String
+    gotIsStub: Vec<bool>        // per GOT slot: the slot of a stub (JUMP_SLOT in a program)
+    soAsNeeded: Vec<bool>       // per shared object: needed only when it gives an import
+    soUsed: Vec<bool>
+    soSoname: Vec<String>
+    soDefs: HashMap<String, u32>
+    soDefSo: Vec<u32>
+    soDefFunc: Vec<bool>
+    soDefTls: Vec<bool>
+    soDefSize: Vec<u64>
+    soDefValue: Vec<u64>
+    soDefVer: Vec<String>       // the version an unversioned reference binds to, "" for none
+    soDefHidden: Vec<bool>
+    soRefs: HashMap<String, u32> // names the shared objects reference: a program exports them
+    lateName: Vec<String>       // objects that go after every other input (crtend.o, crtn.o)
+    lateData: Vec<String>
+    ehHdrOut: i64
+    // The versions the imports ask for: per entry its shared object and name (its index + 2 is
+    // its .gnu.version value), the objects in .gnu.version_r order, and per import its entry or
+    // -1.
+    vnaSo: Vec<u32>
+    vnaName: Vec<String>
+    vnSo: Vec<u32>
+    impVna: Vec<i64>
+    versymOut: i64
+    verneedOut: i64
 
     fn init(self) {
+        self.vnaSo = Vec<u32>()
+        self.vnaName = Vec<String>()
+        self.vnSo = Vec<u32>()
+        self.impVna = Vec<i64>()
+        self.versymOut = -1
+        self.verneedOut = -1
+        self.interp = String()
+        self.gotIsStub = Vec<bool>()
+        self.soAsNeeded = Vec<bool>()
+        self.soUsed = Vec<bool>()
+        self.soSoname = Vec<String>()
+        self.soDefs = HashMap<String, u32>()
+        self.soDefSo = Vec<u32>()
+        self.soDefFunc = Vec<bool>()
+        self.soDefTls = Vec<bool>()
+        self.soDefSize = Vec<u64>()
+        self.soDefValue = Vec<u64>()
+        self.soDefVer = Vec<String>()
+        self.soDefHidden = Vec<bool>()
+        self.soRefs = HashMap<String, u32>()
+        self.lateName = Vec<String>()
+        self.lateData = Vec<String>()
+        self.ehHdrOut = -1
         self.needed = Vec<String>()
         self.runpaths = Vec<String>()
         self.importable = HashMap<String, u32>()
@@ -304,6 +386,292 @@ export class ElfLinker {
     fn addRunpath(self, path: str) {
         for p in self.runpaths { if p.asStr() == path { return } }
         self.runpaths.push(String(path))
+    }
+
+    /// Adds the object `name` after every other input, archive members read on demand included
+    /// (crtend.o and crtn.o close `.eh_frame` and `.init`).
+    fn addLast(self, name: str, data: String) {
+        self.lateName.push(String(name))
+        self.lateData.push(data)
+    }
+
+    /// Adds the shared object `name` (bytes `data`): the output imports what it defines and
+    /// nothing else does, and needs it (DT_NEEDED by its DT_SONAME, else `name`'s file name) from
+    /// the first import on, or always unless `asNeeded`. A name two objects define binds to the
+    /// first. An unversioned reference binds to a symbol's default version (`name@@V`): the import
+    /// asks for V (.gnu.version_r), as a loader with versions refuses a name of several versions
+    /// otherwise.
+    fn addShared(self, name: str, data: String, asNeeded: bool) -> bool {
+        local b = data.asStr()
+        if b.len < 52 || le32(b, 0) != 0x464c457f || le16(b, 16) != 3 {
+            return self.fail(format("{}: not an ELF shared object", name))
+        }
+        local wide = u8At(b, 4) == 2
+        local machine: u32 = le16(b, 18)
+        if self.arch.machine != 0 && (machine != self.arch.machine || wide != self.arch.wide) {
+            return self.fail(format("{}: machine {} differs from the objects ({})", name, machine, self.arch.machine))
+        }
+        local shoff: u64 = wide ? le64(b, 0x28) : le32(b, 0x20) as u64
+        local shent: u64 = le16(b, wide ? 0x3a : 0x2e) as u64
+        local shnum: u64 = le16(b, wide ? 0x3c : 0x30) as u64
+        if shent == 0 || shoff + shent * shnum > b.len as u64 {
+            return self.fail(format("{}: section headers outside the file", name))
+        }
+        local dynsym: i64 = -1
+        local versym: i64 = -1
+        local verdef: i64 = -1
+        for i in 0..shnum {
+            local t = le32(b, (shoff + i * shent) as usize + 4)
+            if t == SHT_DYNSYM { dynsym = i as i64 }
+            if t == SHT_GNU_VERSYM { versym = i as i64 }
+            if t == SHT_GNU_VERDEF { verdef = i as i64 }
+        }
+        local so: u32 = self.soSoname.length() as u32
+        local slash = String(name).findLast("/")
+        local file = slash >= 0 ? String(sliceAt(name, slash as usize + 1, name.len)) : String(name)
+        self.soSoname.push(sharedName(b, file.asStr()))
+        self.soAsNeeded.push(asNeeded)
+        self.soUsed.push(false)
+        if !asNeeded { self.addNeeded(self.soSoname.get(so as usize).asStr()) }
+        if dynsym < 0 { return true }
+        local sh = (shoff + (dynsym as u64) * shent) as usize
+        local symOff: u64 = wide ? le64(b, sh + 24) : le32(b, sh + 16) as u64
+        local symSize: u64 = wide ? le64(b, sh + 32) : le32(b, sh + 20) as u64
+        local strIdx: u64 = le32(b, sh + (wide ? 40 : 24)) as u64
+        local strSh = (shoff + strIdx * shent) as usize
+        local strOff: u64 = wide ? le64(b, strSh + 24) : le32(b, strSh + 16) as u64
+        local strSize: u64 = wide ? le64(b, strSh + 32) : le32(b, strSh + 20) as u64
+        local strs = sliceAt(b, strOff as usize, strSize as usize)
+        // The version names by index (verdef): index 1, the base, and a VER_FLG_BASE entry name
+        // the object itself and ask for nothing.
+        local verNames = Vec<String>()
+        if verdef >= 0 {
+            local vh = (shoff + (verdef as u64) * shent) as usize
+            local at: usize = (wide ? le64(b, vh + 24) : le32(b, vh + 16) as u64) as usize
+            local vstrIdx: u64 = le32(b, vh + (wide ? 40 : 24)) as u64
+            local vstrSh = (shoff + vstrIdx * shent) as usize
+            local vstrOff: u64 = wide ? le64(b, vstrSh + 24) : le32(b, vstrSh + 16) as u64
+            local guard: u32 = 0
+            while at + 20 <= b.len && guard < 65536 {
+                local flags = le16(b, at + 2)
+                local ndx = le16(b, at + 4) as usize
+                local aux = le32(b, at + 12) as usize
+                while verNames.length() <= ndx { verNames.push(String()) }
+                if (flags & 1) == 0 && aux > 0 {
+                    verNames.set(ndx, String(cstrAt(b, vstrOff as usize + le32(b, at + aux) as usize)))
+                }
+                local next = le32(b, at + 16) as usize
+                if next == 0 { break }
+                at += next
+                guard += 1
+            }
+        }
+        local ent: u64 = wide ? 24 : 16
+        local vsOff: u64 = 0
+        if versym >= 0 {
+            local vh = (shoff + (versym as u64) * shent) as usize
+            vsOff = wide ? le64(b, vh + 24) : le32(b, vh + 16) as u64
+        }
+        for k in 1..(symSize / ent) as usize {
+            local s = symOff as usize + k * ent as usize
+            local info = u8At(b, s + (wide ? 4 : 12))
+            local other = u8At(b, s + (wide ? 5 : 13))
+            local shndx = le16(b, s + (wide ? 6 : 14))
+            local value: u64 = wide ? le64(b, s + 8) : le32(b, s + 4) as u64
+            local size: u64 = wide ? le64(b, s + 16) : le32(b, s + 8) as u64
+            local bind = info >> 4
+            local stype = info & 0xf
+            local symName = String(cstrAt(strs, le32(b, s) as usize))
+            if bind != 1 && bind != 2 && bind != 10 { continue }
+            if shndx == SHN_UNDEF {
+                self.soRefs.put(symName, 1 as u32)
+                continue
+            }
+            if (other & 3) == 1 || (other & 3) == 2 { continue }   // internal, hidden
+            local vs: u32 = versym >= 0 ? le16(b, (vsOff + (k as u64) * 2) as usize) : 1
+            if (vs & 0x7fff) == 0 { continue }                    // local
+            local hidden: bool = (vs & 0x8000) != 0
+            local vi = (vs & 0x7fff) as usize
+            local ver = vi < verNames.length() ? verNames.get(vi).clone() : String()
+            local prior = self.soDefs.get(symName.clone())
+            if prior.isSome() {
+                local p = *prior.unwrap() as usize
+                // A default version replaces a hidden one of the same object only.
+                if !(*self.soDefHidden.get(p) && !hidden && *self.soDefSo.get(p) == so) { continue }
+                self.soDefFunc.set(p, stype == 2 || stype == 10 || stype == 0)
+                self.soDefTls.set(p, stype == 6)
+                self.soDefSize.set(p, size)
+                self.soDefValue.set(p, value)
+                self.soDefVer.set(p, ver)
+                self.soDefHidden.set(p, hidden)
+                continue
+            }
+            self.soDefs.put(symName, self.soDefSo.length() as u32)
+            self.soDefSo.push(so)
+            self.soDefFunc.push(stype == 2 || stype == 10 || stype == 0)
+            self.soDefTls.push(stype == 6)
+            self.soDefSize.push(size)
+            self.soDefValue.push(value)
+            self.soDefVer.push(ver)
+            self.soDefHidden.push(hidden)
+        }
+        return true
+    }
+
+    /// True for a dynamically linked program.
+    fn dynExe(self) -> bool {
+        return !self.shared && self.interp.length() > 0
+    }
+
+    /// The versions the imports ask for (`vnaSo`, `vnaName`, `vnSo`, `impVna`).
+    fn planVersions(self) {
+        for gi in self.imports {
+            local gl: *Global = self.globals.get(*gi as usize)
+            local at: i64 = -1
+            if gl.soDef >= 0 && self.soDefVer.get(gl.soDef as usize).length() > 0 {
+                local so = *self.soDefSo.get(gl.soDef as usize)
+                local ver = self.soDefVer.get(gl.soDef as usize)
+                for k in 0..self.vnaName.length() {
+                    if *self.vnaSo.get(k) == so && self.vnaName.get(k).equals(ver) { at = k as i64 }
+                }
+                if at < 0 {
+                    at = self.vnaName.length() as i64
+                    self.vnaSo.push(so)
+                    self.vnaName.push(ver.clone())
+                    local seen = false
+                    for s in self.vnSo { if *s == so { seen = true } }
+                    if !seen { self.vnSo.push(so) }
+                }
+            }
+            self.impVna.push(at)
+        }
+    }
+
+    /// True when the unwinder of the target's C++ runtime finds code through `.eh_frame_hdr`
+    /// (not Arm, which unwinds with `.ARM.exidx`).
+    fn machineHasEhHdr(self) -> bool {
+        return self.arch.machine != EM_ARM
+    }
+
+    /// The FDEs in the input sections of output section `o` (records whose CIE pointer is not 0).
+    fn countFdes(self, o: u32) -> usize {
+        local n: usize = 0
+        for is in 0..self.isFile.length() {
+            if *self.isOut.get(is) != o { continue }
+            local b = self.fileData.get(*self.isFile.get(is) as usize).asStr()
+            local at: usize = *self.isOff.get(is) as usize
+            local end: usize = at + *self.isSize.get(is) as usize
+            while at + 8 <= end {
+                local len = le32(b, at) as usize
+                if len == 0 || len == 0xffffffff { break }
+                if le32(b, at + 4) != 0 { n += 1 }
+                at += 4 + len
+            }
+        }
+        return n
+    }
+
+    /// Writes `.eh_frame_hdr` for the relocated `.eh_frame` (output section `eh`) in `p`:
+    /// version 1, the `.eh_frame` address (pcrel sdata4), the FDE count (udata4) and the table
+    /// of (initial location, FDE address) pairs sorted by location, both relative to the header
+    /// (datarel sdata4).
+    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+    fn writeEhHdr(self, p: *u8, eh: u32) -> bool {
+        local h: *OutSec = self.outs.get(self.ehHdrOut as usize)
+        local e: *OutSec = self.outs.get(eh as usize)
+        local locs = Vec<i64>()
+        local fdes = Vec<i64>()
+        local cieEnc = HashMap<String, u32>()
+        local at: u64 = 0
+        while at + 8 <= e.size {
+            local rec: usize = (e.off + at) as usize
+            local len = rd32(&p[rec]) as u64
+            if len == 0xffffffff { return self.fail(String(".eh_frame: 64-bit records are not supported")) }
+            if len == 0 {
+                at += 4
+                continue
+            }
+            local id = rd32(&p[rec + 4])
+            if id == 0 {
+                cieEnc.put(format("{}", at), self.cieFdeEncoding(p, rec, len as usize))
+            } else {
+                local cie: u64 = at + 4 - id as u64
+                local enc = cieEnc.get(format("{}", cie))
+                local fe: u32 = enc.isSome() ? *enc.unwrap() : 0x1b
+                local field: u64 = e.addr + at + 8
+                local raw: i64 = 0
+                local low = fe & 0x0f
+                if low == 0x0b || low == 0x03 { raw = (low == 0x0b ? rd32(&p[rec + 8]) as i32 as i64 : rd32(&p[rec + 8]) as i64) }
+                else if low == 0x0c || low == 0x04 { raw = (rd32(&p[rec + 8]) as u64 | ((rd32(&p[rec + 12]) as u64) << 32)) as i64 }
+                else if low == 0x00 { raw = self.arch.wide ? (rd32(&p[rec + 8]) as u64 | ((rd32(&p[rec + 12]) as u64) << 32)) as i64 : rd32(&p[rec + 8]) as i64 }
+                else { return self.fail(format(".eh_frame: FDE pointer encoding {} is not supported", fe)) }
+                local loc: i64 = (fe & 0x70) == 0x10 ? field as i64 + raw : raw
+                locs.push(loc - h.addr as i64)
+                fdes.push((e.addr + at) as i64 - h.addr as i64)
+            }
+            at += 4 + len
+        }
+        // Insertion sort by location.
+        for i in 1..locs.length() {
+            local j = i
+            while j > 0 && *locs.get(j - 1) > *locs.get(j) {
+                local t = *locs.get(j)
+                locs.set(j, *locs.get(j - 1))
+                locs.set(j - 1, t)
+                local u = *fdes.get(j)
+                fdes.set(j, *fdes.get(j - 1))
+                fdes.set(j - 1, u)
+                j -= 1
+            }
+        }
+        local out = String()
+        out.push(1)
+        out.push(0x1b)
+        out.push(0x03)
+        out.push(0x3b)
+        put32(&out, ((e.addr as i64) - (h.addr + 4) as i64) as u32)
+        put32(&out, locs.length() as u32)
+        for i in 0..locs.length() {
+            put32(&out, *locs.get(i) as u32)
+            put32(&out, *fdes.get(i) as u32)
+        }
+        local n = out.length() < h.size as usize ? out.length() : h.size as usize
+        for k in 0..n { p[h.off as usize + k] = out.at(k) }
+        return true
+    }
+
+    /// The FDE pointer encoding of the CIE at `rec` (length `len`): its augmentation's `R`, else
+    /// absptr (0).
+    fn cieFdeEncoding(self, p: *u8, rec: usize, len: usize) -> u32 {
+        local end = rec + 4 + len
+        local at = rec + 9                                // version byte at rec + 8
+        local aug = String()
+        while at < end && p[at] != 0 {
+            aug.push(p[at])
+            at += 1
+        }
+        at += 1
+        if aug.length() == 0 || aug.at(0) != b'z' { return 0 }
+        at = skipUleb(p, at)                              // code alignment
+        at = skipUleb(p, at)                              // data alignment (sleb: same bytes)
+        at = skipUleb(p, at)                              // return address register (version 3)
+        at = skipUleb(p, at)                              // augmentation length
+        for k in 1..aug.length() {
+            local c = aug.at(k)
+            if c == b'R' { return p[at] as u32 }
+            if c == b'L' { at += 1 }
+            else if c == b'P' {
+                local pe = p[at] as u32
+                at += 1
+                local low = pe & 0x0f
+                at += low == 0x0b || low == 0x03 ? 4 : low == 0x0c || low == 0x04 ? 8 : low == 0x02 || low == 0x0a ? 2 : self.arch.wide ? 8 : 4
+            } else if c == b'S' || c == b'B' {
+                continue
+            } else {
+                return 0
+            }
+        }
+        return 0
     }
 
     fn fail(self, message: String) -> bool {
@@ -625,6 +993,7 @@ export class ElfLinker {
     /// True when `name` is a symbol the linker defines; `__start_X`/`__stop_X` need an output
     /// section X.
     fn linkerDefined(self, name: str) -> bool {
+        if name == "__dso_handle" { return true }
         local fixed: [str; 22] = ["_GLOBAL_OFFSET_TABLE_", "__ehdr_start", "__executable_start", "__bss_start",
             "_edata", "edata", "_end", "end", "_etext", "etext", "__etext", "__exidx_start", "__exidx_end",
             "__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end",
@@ -672,6 +1041,32 @@ export class ElfLinker {
         return g >= 0 ? format("g{}", g) : format("l{}", flat)
     }
 
+    /// The key of the GOT slot the stub of `flat` jumps through: its GOT slot in a shared
+    /// library, a slot of its own in a program (JUMP_SLOT, which the loader never binds to the
+    /// program's own canonical address).
+    fn stubKey(self, flat: usize) -> String {
+        local k = self.gotKey(flat)
+        return self.shared ? k : format("p{}", k.asStr())
+    }
+
+    /// The GOT slot `key` of `flat`, made when new; `stub` marks a stub's slot.
+    fn gotSlot(self, key: String, flat: usize, stub: bool) {
+        if self.gotKeys.containsKey(key.clone()) { return }
+        self.gotKeys.put(key, self.gotTargets.length() as u32)
+        self.gotTargets.push(flat as u64)
+        self.gotIsStub.push(stub)
+    }
+
+    /// The stub of the import `flat` and its slot, made when new.
+    fn addStub(self, flat: usize) {
+        local key = self.stubKey(flat)
+        if !self.stubOf.containsKey(key.clone()) {
+            self.stubOf.put(key.clone(), self.stubFlat.length() as u32)
+            self.stubFlat.push(flat as u64)
+        }
+        self.gotSlot(key, flat, !self.shared)
+    }
+
     /// Calls `visit` style work: walks every relocation of every kept section. `mode` 0 collects
     /// GOT slots, 1 applies.
     fn relocations(self, mode: u32, out: *u8, phOff: u64) -> bool {
@@ -703,6 +1098,28 @@ export class ElfLinker {
                     local imp: i64 = self.importOf(flat)
                     if mode == 0 {
                         local viaGot = usesGot(self.arch.machine, rtype)
+                        if imp >= 0 && self.dynExe() {
+                            local gl: *Global = self.globals.get(*self.symGlobal.get(flat) as usize)
+                            local writable = (self.outs.get(*self.isOut.get(is as usize) as usize).flags & SHF_WRITE) != 0
+                            if gl.soDef >= 0 && *self.soDefTls.get(gl.soDef as usize) {
+                                return self.fail(format("{}: `{}` is thread-local data of a shared object, which is not supported",
+                                    self.fileName.get(f).asStr(), gl.name.asStr()))
+                            }
+                            local func: bool = gl.soDef < 0 || *self.soDefFunc.get(gl.soDef as usize)
+                            if viaGot {
+                                self.gotSlot(self.gotKey(flat), flat, false)
+                            } else if !func {
+                                gl.copy = true
+                            } else if isCall(self.arch.machine, rtype) {
+                                self.addStub(flat)
+                            } else if isAbsPtr(self.arch.machine, rtype) && writable {
+                                self.dynCount += 1
+                            } else {
+                                gl.canon = true
+                                self.addStub(flat)
+                            }
+                            continue
+                        }
                         if imp >= 0 && !viaGot && !isAbsPtr(self.arch.machine, rtype) {
                             // A call reaches an import through a stub and its GOT slot; nothing
                             // else but the GOT or an absolute pointer reaches one.
@@ -710,19 +1127,9 @@ export class ElfLinker {
                                 return self.fail(format("{}: `{}` is in another shared object; relocation type {} cannot reach it (only a call, a GOT access or a pointer in writable data can)",
                                     self.fileName.get(f).asStr(), self.flatName(flat).asStr(), rtype))
                             }
-                            local key = self.gotKey(flat)
-                            if !self.stubOf.containsKey(key.clone()) {
-                                self.stubOf.put(key, self.stubFlat.length() as u32)
-                                self.stubFlat.push(flat as u64)
-                            }
-                            viaGot = true
-                        }
-                        if viaGot {
-                            local key = self.gotKey(flat)
-                            if !self.gotKeys.containsKey(key.clone()) {
-                                self.gotKeys.put(key, self.gotTargets.length() as u32)
-                                self.gotTargets.push(flat as u64)
-                            }
+                            self.addStub(flat)
+                        } else if viaGot {
+                            self.gotSlot(self.gotKey(flat), flat, false)
                         }
                         if self.shared {
                             if isAbsNarrow(self.arch.machine, rtype) {
@@ -749,11 +1156,26 @@ export class ElfLinker {
                     }
                     site.s = self.symAddr(flat)
                     site.sFunc = (*self.symInfo.get(self.defOf(flat)) & 0xf) == STT_FUNC
-                    if imp >= 0 && isCall(self.arch.machine, rtype) {
+                    if imp >= 0 && (isCall(self.arch.machine, rtype) || self.globals.get(*self.symGlobal.get(flat) as usize).canon) &&
+                            !usesGot(self.arch.machine, rtype) && self.stubOf.containsKey(self.stubKey(flat)) {
                         // The stub is Arm code on arm (bit 0 clear).
-                        site.s = self.stubAddr(*self.stubOf.get(self.gotKey(flat)).unwrap())
+                        site.s = self.stubAddr(*self.stubOf.get(self.stubKey(flat)).unwrap())
                         site.sFunc = true
                     }
+                    // A pointer the loader fills: in a shared library every absolute pointer (its
+                    // own ones RELATIVE), in a program one to a function of a shared object in
+                    // writable data. The field holds the addend then.
+                    local dynAbs = false
+                    if isAbsPtr(self.arch.machine, rtype) && !self.undefinedWeak(flat) {
+                        if self.shared {
+                            dynAbs = true
+                        } else if self.dynExe() && imp >= 0 {
+                            local gl: *Global = self.globals.get(*self.symGlobal.get(flat) as usize)
+                            local o: *OutSec = self.outs.get(*self.isOut.get(is as usize) as usize)
+                            dynAbs = !gl.copy && (o.flags & SHF_WRITE) != 0
+                        }
+                    }
+                    if dynAbs && imp >= 0 { site.s = 0 }
                     if usesGot(self.arch.machine, rtype) {
                         site.g = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
                     }
@@ -763,7 +1185,7 @@ export class ElfLinker {
                         return self.fail(format("{}: {} (symbol `{}`)", self.fileName.get(f).asStr(), err.asStr(),
                             self.flatName(flat).asStr()))
                     }
-                    if self.shared && isAbsPtr(self.arch.machine, rtype) && !self.undefinedWeak(flat) {
+                    if dynAbs {
                         local o: *OutSec = self.outs.get(*self.isOut.get(is as usize) as usize)
                         if (o.flags & SHF_WRITE) == 0 {
                             return self.fail(format("{}: an absolute address in the read-only section {} (symbol `{}`) would need a text relocation",
@@ -818,7 +1240,7 @@ export class ElfLinker {
         local o: *OutSec = self.outs.get(self.stubOut as usize)
         for i in 0..self.stubFlat.length() {
             local flat = *self.stubFlat.get(i) as usize
-            local slot = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
+            local slot = self.gotAddr(*self.gotKeys.get(self.stubKey(flat)).unwrap())
             local at = (o.off + (i as u64) * self.stubSize()) as usize
             local s = o.addr + (i as u64) * self.stubSize()
             local words = Vec<u32>()
@@ -878,6 +1300,8 @@ export class ElfLinker {
             if gl.def >= 0 { return self.localAddr(gl.def as usize) }
             if gl.common > 0 { return gl.commonAddr }
             if gl.linker { return gl.value }
+            if gl.copy { return gl.copyAddr }
+            if gl.canon && self.stubOut >= 0 { return self.stubAddr(*self.stubOf.get(self.stubKey(flat)).unwrap()) }
             return 0
         }
         return self.localAddr(flat)
@@ -935,12 +1359,27 @@ export class ElfLinker {
             return String()
         }
         if !self.pullMembers() { return String() }
-        // A shared library imports what nothing defines and the driver allows (`allowImport`).
-        if self.shared {
+        for i in 0..self.lateName.length() {
+            if !self.addObject(self.lateName.get(i).clone(), self.lateData.get(i).clone()) { return String() }
+        }
+        if self.lateName.length() > 0 && !self.pullMembers() { return String() }
+        // A shared library or a dynamically linked program imports what nothing defines and a
+        // shared object gives, or the driver allows (`allowImport`).
+        if self.shared || self.dynExe() {
             for gi in 0..self.globals.length() {
                 local gl: *Global = self.globals.get(gi)
-                if gl.def >= 0 || gl.common > 0 || !self.importable.containsKey(gl.name.clone()) { continue }
-                if self.linkerDefined(gl.name.asStr()) { continue }
+                if gl.def >= 0 || gl.common > 0 || self.linkerDefined(gl.name.asStr()) { continue }
+                local d = self.soDefs.get(gl.name.clone())
+                if d.isSome() {
+                    gl.soDef = *d.unwrap() as i64
+                    local so = *self.soDefSo.get(gl.soDef as usize) as usize
+                    if !*self.soUsed.get(so) {
+                        self.soUsed.set(so, true)
+                        self.addNeeded(self.soSoname.get(so).asStr())
+                    }
+                } else if !self.importable.containsKey(gl.name.clone()) {
+                    continue
+                }
                 gl.dyn = self.imports.length() as i64
                 self.imports.push(gi as u32)
             }
@@ -976,20 +1415,45 @@ export class ElfLinker {
             self.stubOut = self.synthetic(".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
                 (self.stubFlat.length() as u64) * self.stubSize(), 16, 0)
         }
-        // Commons go to `.bss`.
+        // Commons and a program's copies of shared data go to `.bss`.
         local hasCommon = false
-        for gl in self.globals { if gl.def < 0 && gl.common > 0 { hasCommon = true } }
+        for gl in self.globals { if (gl.def < 0 && gl.common > 0) || gl.copy { hasCommon = true } }
         local bssOut: i64 = -1
         if hasCommon {
             bssOut = self.outSection(String(".bss"), SHT_NOBITS, SHF_ALLOC | SHF_WRITE) as i64
         }
         local exidx: i64 = self.outByName(".ARM.exidx")
-        // A shared library: base 0 and the dynamic sections, sized before the layout.
+        // A program's interpreter.
+        local interpOut: i64 = -1
+        if self.dynExe() {
+            interpOut = self.synthetic(".interp", SHT_PROGBITS, SHF_ALLOC, (self.interp.length() + 1) as u64, 1, 0)
+        }
+        // `.eh_frame_hdr` (PT_GNU_EH_FRAME): the sorted table of the `.eh_frame` FDEs, which the
+        // unwinder of a C++ runtime looks a pc up in.
+        local ehOut: i64 = self.outByName(".eh_frame")
+        if ehOut >= 0 && self.machineHasEhHdr() {
+            local fdes = self.countFdes(ehOut as u32)
+            if fdes > 0 {
+                self.ehHdrOut = self.synthetic(".eh_frame_hdr", SHT_PROGBITS, SHF_ALLOC, 12 + (fdes as u64) * 8, 4, 0)
+            }
+        }
+        // A shared library (base 0) or a dynamically linked program: the dynamic sections, sized
+        // before the layout.
         local exports = Vec<u32>()
         local dynstr = String()
-        if self.shared {
-            self.arch.base = 0
-            self.dynCount += self.gotTargets.length() as u64
+        if self.shared || self.dynExe() {
+            if self.shared {
+                self.arch.base = 0
+                self.dynCount += self.gotTargets.length() as u64
+            } else {
+                // A program binds only the GOT slots of imports (its own addresses are fixed) and
+                // copies each copied symbol.
+                for i in 0..self.gotTargets.length() {
+                    local g: i64 = *self.symGlobal.get(*self.gotTargets.get(i) as usize)
+                    if g >= 0 && self.globals.get(g as usize).dyn >= 0 && !self.globals.get(g as usize).copy { self.dynCount += 1 }
+                }
+                for gl in self.globals { if gl.copy { self.dynCount += 1 } }
+            }
             dynstr.push(0)
             dynstr.append(self.soname.asStr())
             dynstr.push(0)
@@ -999,6 +1463,8 @@ export class ElfLinker {
                 local d = gl.def as usize
                 local bind = *self.symInfo.get(d) >> 4
                 if (bind != 1 && bind != 2) || (*self.symOther.get(d) & 3) != 0 { continue }
+                // A program exports only what a shared object references.
+                if !self.shared && !self.soRefs.containsKey(gl.name.clone()) { continue }
                 exports.push(gi as u32)
                 dynstr.append(gl.name.asStr())
                 dynstr.push(0)
@@ -1014,13 +1480,27 @@ export class ElfLinker {
             }
             dynstr.append(joinRunpaths(&self.runpaths).asStr())
             dynstr.push(0)
+            // The versions the imports ask for (.gnu.version_r): one entry per object and name.
+            self.planVersions()
+            for v in self.vnaName {
+                dynstr.append(v.asStr())
+                dynstr.push(0)
+            }
             local nsym: u64 = (exports.length() + self.imports.length() + 1) as u64
             local rela = usesRela(self.arch.machine)
             local relEnt: u64 = rela ? (self.arch.wide ? 24 : 12) : (self.arch.wide ? 16 : 8)
-            local dynEntries: u64 = 13 + self.needed.length() as u64 + (self.runpaths.length() > 0 ? 1 : 0)
+            local dynEntries: u64 = DYN_ENTRIES + self.needed.length() as u64
             self.dynsymOut = self.synthetic(".dynsym", SHT_DYNSYM, SHF_ALLOC, nsym * (self.arch.wide ? 24 : 16), w, self.arch.wide ? 24 : 16)
             self.dynstrOut = self.synthetic(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr.length() as u64, 1, 0)
             self.hashOut = self.synthetic(".hash", SHT_HASH, SHF_ALLOC, (2 + 2 * nsym) * 4, 4, 4)
+            if self.vnaName.length() > 0 {
+                self.versymOut = self.synthetic(".gnu.version", SHT_GNU_VERSYM, SHF_ALLOC, nsym * 2, 2, 2)
+                self.verneedOut = self.synthetic(".gnu.version_r", SHT_GNU_VERNEED, SHF_ALLOC,
+                    (self.vnSo.length() as u64) * 16 + (self.vnaName.length() as u64) * 16, 4, 0)
+                self.outs.get(self.versymOut as usize).linkOut = self.dynsymOut
+                self.outs.get(self.verneedOut as usize).linkOut = self.dynstrOut
+                self.outs.get(self.verneedOut as usize).info = self.vnSo.length() as u32
+            }
             if self.dynCount > 0 {
                 self.relOut = self.synthetic(rela ? ".rela.dyn" : ".rel.dyn", rela ? SHT_RELA : SHT_REL, SHF_ALLOC,
                     self.dynCount * relEnt, w, relEnt)
@@ -1035,7 +1515,8 @@ export class ElfLinker {
         // Headers.
         local ehsize: u64 = self.arch.wide ? 64 : 52
         local phent: u64 = self.arch.wide ? 56 : 32
-        local phnum: u64 = (exidx >= 0 ? 4 : 3) + (self.shared ? 1 : 0)
+        local phnum: u64 = (exidx >= 0 ? 4 : 3) + (self.shared || self.dynExe() ? 1 : 0) + (self.dynExe() ? 2 : 0) +
+            (self.ehHdrOut >= 0 ? 1 : 0)
         local page: u64 = self.arch.page
         local addr: u64 = self.arch.base + ehsize + phnum * phent
         local off: u64 = ehsize + phnum * phent
@@ -1078,6 +1559,16 @@ export class ElfLinker {
                     gl.commonAddr = addr + size
                     size += gl.common
                 }
+                // A copy keeps the alignment its address in the shared object has (up to 64).
+                for gl in self.globals {
+                    if !gl.copy { continue }
+                    local v = *self.soDefValue.get(gl.soDef as usize)
+                    local a: u64 = v == 0 ? 64 : v & (~v + 1)
+                    if a > 64 { a = 64 }
+                    size = alignUp(addr + size, a) - addr
+                    gl.copyAddr = addr + size
+                    size += *self.soDefSize.get(gl.soDef as usize)
+                }
             }
             o.size = size
             addr += size
@@ -1093,6 +1584,8 @@ export class ElfLinker {
         // Linker symbols.
         self.setLinker("__ehdr_start", self.arch.base)
         self.setLinker("__executable_start", self.arch.base)
+        // The image's handle for `__cxa_atexit` (crtbegin.o defines it where it is linked).
+        self.setLinker("__dso_handle", self.arch.base)
         self.setLinker("_etext", self.arch.base + rxEnd)
         self.setLinker("etext", self.arch.base + rxEnd)
         self.setLinker("__etext", self.arch.base + rxEnd)
@@ -1163,31 +1656,61 @@ export class ElfLinker {
         }
         if !self.relocations(1, p, 0) { return String() }
         self.writeStubs(p)
-        if self.shared {
-            // Every GOT slot holds an address of the library (RELATIVE) or an import (GLOB_DAT).
+        if self.ehHdrOut >= 0 && !self.writeEhHdr(p, ehOut as u32) { return String() }
+        if interpOut >= 0 {
+            local io: *OutSec = self.outs.get(interpOut as usize)
+            for k in 0..self.interp.length() { p[io.off as usize + k] = self.interp.at(k) }
+        }
+        if self.shared || self.dynExe() {
+            // A library's GOT slot holds an address of the library (RELATIVE) or an import
+            // (GLOB_DAT); a program's holds an import (GLOB_DAT, or JUMP_SLOT for a stub's) and
+            // its other slots are fixed. A copy is filled from its shared object (COPY).
             if self.gotOut >= 0 {
                 local got: *OutSec = self.outs.get(self.gotOut as usize)
                 for i in 0..self.gotTargets.length() {
                     local flat = *self.gotTargets.get(i) as usize
                     if self.undefinedWeak(flat) { continue }
                     local imp = self.importOf(flat)
+                    local rtype: u32 = relativeType(self.arch.machine)
+                    if imp >= 0 {
+                        if self.globals.get(*self.symGlobal.get(flat) as usize).copy && !self.shared { continue }
+                        rtype = *self.gotIsStub.get(i) ? jumpSlotType(self.arch.machine) : globDatType(self.arch.machine)
+                    } else if !self.shared {
+                        continue
+                    }
                     self.dynAt.push(got.addr + (i as u64) * w)
-                    self.dynValue.push(self.symAddr(flat))
-                    self.dynType.push(imp >= 0 ? globDatType(self.arch.machine) : relativeType(self.arch.machine))
+                    self.dynValue.push(imp >= 0 ? 0 : self.symAddr(flat))
+                    self.dynType.push(rtype)
                     self.dynSym.push(imp >= 0 ? (imp + 1) as u32 : 0)
                 }
             }
+            for gl in self.globals {
+                if !gl.copy { continue }
+                self.dynAt.push(gl.copyAddr)
+                self.dynValue.push(0)
+                self.dynType.push(copyType(self.arch.machine))
+                self.dynSym.push((gl.dyn + 1) as u32)
+            }
             if !self.writeDynamic(&file, &order, &exports, &dynstr) { return String() }
         }
-        // Headers.
+        // Headers. A program's PT_PHDR and PT_INTERP come before its PT_LOADs.
         local head = String()
         self.writeEhdr(&head, entryAddr, phnum)
+        if interpOut >= 0 {
+            self.writePhdr(&head, PT_PHDR, 4, ehsize, self.arch.base + ehsize, phnum * phent, phnum * phent, w)
+            local io: *OutSec = self.outs.get(interpOut as usize)
+            self.writePhdr(&head, PT_INTERP, 4, io.off, io.addr, io.size, io.size, 1)
+        }
         local rxSize: u64 = rxEnd
         self.writePhdr(&head, 1, 5, 0, self.arch.base, rxSize, rxSize, page)
         self.writePhdr(&head, 1, 6, rwOff, rwStart, fileEnd - rwOff, addr - rwStart, page)
-        if self.shared {
+        if self.shared || self.dynExe() {
             local d: *OutSec = self.outs.get(self.dynamicOut as usize)
             self.writePhdr(&head, PT_DYNAMIC, 6, d.off, d.addr, d.size, d.size, w)
+        }
+        if self.ehHdrOut >= 0 {
+            local h: *OutSec = self.outs.get(self.ehHdrOut as usize)
+            self.writePhdr(&head, PT_GNU_EH_FRAME, 4, h.off, h.addr, h.size, h.size, 4)
         }
         self.writePhdr(&head, 0x6474e551, 6, 0, 0, 0, 0, 16)   // PT_GNU_STACK: no executable stack
         if exidx >= 0 {
@@ -1253,24 +1776,40 @@ export class ElfLinker {
             }
             strAt += (gl.name.length() + 1) as u32
         }
-        // The imports: undefined, global (weak when every reference is weak), no type.
+        // The imports: undefined, global (weak when every reference is weak), no type. A
+        // program's copy is defined in its `.bss`, a canonical function at its stub (undefined).
+        local bssIndex: u32 = 0
+        local bss: i64 = self.outByName(".bss")
+        if bss >= 0 { bssIndex = *secIndex.get(bss as usize) }
         for gi in self.imports {
             local gl: *Global = self.globals.get(*gi as usize)
             local info: u32 = gl.strongRef ? 0x10 : 0x20
+            local shndx: u32 = SHN_UNDEF
+            local value: u64 = 0
+            local size: u64 = 0
+            if gl.copy {
+                info = 0x11
+                shndx = bssIndex
+                value = gl.copyAddr
+                size = *self.soDefSize.get(gl.soDef as usize)
+            } else if gl.canon {
+                info = 0x12
+                value = self.stubAddr(*self.stubOf.get(format("pg{}", *gi)).unwrap())
+            }
             if wide {
                 put32(&syms, strAt)
                 syms.push(info as u8)
                 syms.push(0)
-                put16(&syms, SHN_UNDEF)
-                put64(&syms, 0)
-                put64(&syms, 0)
+                put16(&syms, shndx)
+                put64(&syms, value)
+                put64(&syms, size)
             } else {
                 put32(&syms, strAt)
-                put32(&syms, 0)
-                put32(&syms, 0)
+                put32(&syms, value as u32)
+                put32(&syms, size as u32)
                 syms.push(info as u8)
                 syms.push(0)
-                put16(&syms, SHN_UNDEF)
+                put16(&syms, shndx)
             }
             strAt += (gl.name.length() + 1) as u32
         }
@@ -1280,8 +1819,14 @@ export class ElfLinker {
             strAt += (n.length() + 1) as u32
         }
         local runpathAt = strAt
-        // .hash: nbucket = nchain = the symbol count; the chains link the defined symbols of one
-        // bucket (an import is looked up elsewhere).
+        strAt += (joinRunpaths(&self.runpaths).length() + 1) as u32
+        local vnaAt = Vec<u32>()
+        for v in self.vnaName {
+            vnaAt.push(strAt)
+            strAt += (v.length() + 1) as u32
+        }
+        // .hash: nbucket = nchain = the symbol count; the chains link every symbol of one bucket
+        // (the loader skips an undefined one: a program's copies and canonical functions are found).
         local nsym: u32 = (exports.length() + self.imports.length() + 1) as u32
         local buckets = Vec<u32>()
         local chains = Vec<u32>()
@@ -1289,11 +1834,47 @@ export class ElfLinker {
             buckets.push(0)
             chains.push(0)
         }
-        for k in 0..exports.length() {
+        for k in 0..exports.length() + self.imports.length() {
             local idx: u32 = (k + 1) as u32
-            local h = elfHash(self.globals.get(*exports.get(k) as usize).name.asStr()) % nsym
+            local gi: u32 = k < exports.length() ? *exports.get(k) : *self.imports.get(k - exports.length())
+            local h = elfHash(self.globals.get(gi as usize).name.asStr()) % nsym
             chains.set(idx as usize, *buckets.get(h as usize))
             buckets.set(h as usize, idx)
+        }
+        // .gnu.version: 0 for the null symbol, 1 (global) for an export, the version an import
+        // asks for (1 when none); .gnu.version_r: per object its file and its versions.
+        local versym = String()
+        local verneed = String()
+        if self.versymOut >= 0 {
+            put16(&versym, 0)
+            for k in 0..exports.length() { put16(&versym, 1) }
+            for k in 0..self.imports.length() {
+                local v: i64 = *self.impVna.get(k)
+                put16(&versym, v < 0 ? 1 : (v + 2) as u32)
+            }
+            for j in 0..self.vnSo.length() {
+                local so = *self.vnSo.get(j)
+                local count: u32 = 0
+                for k in 0..self.vnaName.length() { if *self.vnaSo.get(k) == so { count += 1 } }
+                local fileAt: u32 = 0
+                local soname = self.soSoname.get(so as usize)
+                for n in 0..self.needed.length() { if self.needed.get(n).equals(soname) { fileAt = *neededAt.get(n) } }
+                put16(&verneed, 1)
+                put16(&verneed, count)
+                put32(&verneed, fileAt)
+                put32(&verneed, 16)
+                put32(&verneed, j + 1 < self.vnSo.length() ? 16 + count * 16 : 0)
+                local seen: u32 = 0
+                for k in 0..self.vnaName.length() {
+                    if *self.vnaSo.get(k) != so { continue }
+                    seen += 1
+                    put32(&verneed, elfHash(self.vnaName.get(k).asStr()))
+                    put16(&verneed, 0)
+                    put16(&verneed, (k + 2) as u32)
+                    put32(&verneed, *vnaAt.get(k))
+                    put32(&verneed, seen < count ? 16 : 0)
+                }
+            }
         }
         local hash = String()
         put32(&hash, nsym)
@@ -1351,18 +1932,46 @@ export class ElfLinker {
             self.putDyn(&dyn, rela ? DT_RELASZ : DT_RELSZ, rel.length() as u64, &entries)
             self.putDyn(&dyn, rela ? DT_RELAENT : DT_RELENT, relEnt, &entries)
         }
-        self.putDyn(&dyn, DT_SONAME, 1, &entries)
-        self.putDyn(&dyn, DT_FLAGS, DF_SYMBOLIC, &entries)
+        if self.shared {
+            self.putDyn(&dyn, DT_SONAME, 1, &entries)
+            self.putDyn(&dyn, DT_FLAGS, DF_SYMBOLIC, &entries)
+        } else {
+            // A program binds every import at start (its stubs have no lazy path).
+            self.putDyn(&dyn, DT_DEBUG, 0, &entries)
+            self.putDyn(&dyn, DT_FLAGS, DF_BIND_NOW, &entries)
+            self.putDyn(&dyn, DT_FLAGS_1, DF_1_NOW, &entries)
+        }
         local init = self.definedAddr(self.initName.asStr())
         if init != 0 { self.putDyn(&dyn, DT_INIT, init, &entries) }
         local fini = self.definedAddr(self.finiName.asStr())
         if fini != 0 { self.putDyn(&dyn, DT_FINI, fini, &entries) }
-        local planned: u64 = 13 + self.needed.length() as u64 + (self.runpaths.length() > 0 ? 1 : 0)
+        // The init and fini arrays the loader (and a C library's start) runs.
+        local arrays: [str; 3] = [".preinit_array", ".init_array", ".fini_array"]
+        local arrayTags: [u64; 6] = [DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_INIT_ARRAY, DT_INIT_ARRAYSZ,
+            DT_FINI_ARRAY, DT_FINI_ARRAYSZ]
+        for k in 0..3 {
+            local ai: i64 = self.outByName(arrays[k])
+            if ai < 0 || (self.shared && k == 0) { continue }
+            local a: *OutSec = o.get(ai as usize)
+            if a.size == 0 { continue }
+            self.putDyn(&dyn, arrayTags[k * 2], a.addr, &entries)
+            self.putDyn(&dyn, arrayTags[k * 2 + 1], a.size, &entries)
+        }
+        if self.versymOut >= 0 {
+            self.putDyn(&dyn, DT_VERSYM, o.get(self.versymOut as usize).addr, &entries)
+            self.putDyn(&dyn, DT_VERNEED, o.get(self.verneedOut as usize).addr, &entries)
+            self.putDyn(&dyn, DT_VERNEEDNUM, self.vnSo.length() as u64, &entries)
+        }
+        local planned: u64 = DYN_ENTRIES + self.needed.length() as u64
         while entries < planned { self.putDyn(&dyn, DT_NULL, 0, &entries) }
         // Copy each into its place.
         self.place(file, self.dynstrOut, dynstr)
         self.place(file, self.dynsymOut, &syms)
         self.place(file, self.hashOut, &hash)
+        if self.versymOut >= 0 {
+            self.place(file, self.versymOut, &versym)
+            self.place(file, self.verneedOut, &verneed)
+        }
         if self.relOut >= 0 { self.place(file, self.relOut, &rel) }
         self.place(file, self.dynamicOut, &dyn)
         return true
@@ -1609,6 +2218,34 @@ fn globDatType(machine: u32) -> u32 {
     if machine == EM_X86_64 || machine == EM_386 { return 6 }
     if machine == EM_AARCH64 { return 1025 }
     return 21
+}
+
+/// The dynamic relocation of `machine` that binds a stub's GOT slot (JUMP_SLOT).
+fn jumpSlotType(machine: u32) -> u32 {
+    if machine == EM_X86_64 || machine == EM_386 { return 7 }
+    if machine == EM_AARCH64 { return 1026 }
+    return 22
+}
+
+/// The dynamic relocation of `machine` that copies a shared object's data into a program (COPY).
+fn copyType(machine: u32) -> u32 {
+    if machine == EM_X86_64 || machine == EM_386 { return 5 }
+    if machine == EM_AARCH64 { return 1024 }
+    return 20
+}
+
+/// The `.dynamic` entries planned besides DT_NEEDED: the most a library or a program writes.
+const DYN_ENTRIES: u64 = 28
+
+fn rd32(f: *u8) -> u32 {
+    return (f[0] as u32) | ((f[1] as u32) << 8) | ((f[2] as u32) << 16) | ((f[3] as u32) << 24)
+}
+
+/// The position after the LEB128 number at `at`.
+fn skipUleb(p: *u8, at: usize) -> usize {
+    local i = at
+    while (p[i] & 0x80) != 0 { i += 1 }
+    return i + 1
 }
 
 /// The dynamic relocation of `machine` that stores a symbol's address in a pointer.

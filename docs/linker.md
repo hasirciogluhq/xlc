@@ -1,7 +1,18 @@
 # Linker
 
-xlc's own linker lives in src/link/ (docs/plan.md, track L). It replaces the external tools of
-src/driver/link.xl one output at a time. This document describes what it does today.
+xlc's own linker lives in src/link/ (docs/plan.md, track L). src/driver/link.xl hands it the
+objects, the libraries and the `--link-arg` options; no system tool (`cc`, `ld.lld`, `lld-link`,
+`llvm-dlltool`, an archiver) runs. This document describes what it does today.
+
+## Driver
+
+- `--link-arg` takes `-LDIR` (a library directory), `-lNAME` (a library, searched as an
+  `@library` one), `-Wl,-rpath,DIR` (a run path; not Windows), `/libpath:DIR` or `-libpath:DIR`
+  (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
+  text stub, an import library). Any other option is an error naming it (`parseLinkArgs`); on
+  Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
+- `--crt` links the C library (and its startup) of the target: see "Dynamic programs" (Linux),
+  the Mach-O libraries and the PE C runtime below.
 
 ## Files
 
@@ -14,11 +25,13 @@ src/driver/link.xl one output at a time. This document describes what it does to
 - src/link/archive.xl: the `ar` writer and reader.
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
-- src/link/elf.xl: the ELF linker of static programs and shared libraries (`ElfLinker`:
-  `addFile` per input, then `link`).
+- src/link/elf.xl: the ELF linker of static and dynamic programs and shared libraries
+  (`ElfLinker`: `addFile` per object or archive, `addShared` per shared object, `addLast` for
+  crtend.o and crtn.o, then `link`).
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
 - src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
-  function, `addFile` per object or import library, then `link`; `importLibrary` after a DLL).
+  function, `addFile` per object or import library, `pullMembers` while the driver loads the
+  `defaultLibs`, then `link`; `importLibrary` after a DLL).
 
 ## Static archives
 
@@ -43,20 +56,24 @@ Every header has date 0, uid 0, gid 0 and mode 644, so the same objects give the
 `readArchive` lists the members of an archive in any of the three flavors, without the index and
 long-name members; the linker will read each member's own symbol table.
 
-## ELF static executables and shared libraries
+## ELF executables and shared libraries
 
-`--emit=exe` for Linux and the generic OS links a static program with `ElfLinker` (driver/link.xl
-`linkElfOwn`) for x86-64, i386, aarch64 and arm (A32 and T32); `--emit=shared` links a shared
-library with it too. `ld.lld` is still run for `--crt` and for `--link-arg` options other than
-`-LDIR` and `-Wl,-rpath,DIR` (written for the system linker). There is no other switch back to
-`ld.lld`.
+`--emit=exe` for Linux and the generic OS links a program with `ElfLinker` (driver/link.xl
+`linkElf`) for x86-64, i386, aarch64 and arm (A32 and T32): static, or dynamic with `--crt`;
+`--emit=shared` links a shared library with it too.
 
-- Libraries: an `@library` library is searched in the `-L` directories, as `ld.lld` searches
-  them (it has no directories of its own). A program links static, so only `libNAME.a` counts;
-  its members are read like any archive's. A shared library takes `libNAME.so` before
-  `libNAME.a` per directory: the shared object's DT_SONAME (else its file name) becomes a
-  DT_NEEDED and the imports that name the library stay undefined (see "Shared library"). A
-  library found nowhere is an error. `-Wl,-rpath,DIR` adds DT_RUNPATH to a shared library.
+- Libraries: an `@library` or `-l` library is searched in the `-L` directories (with `--crt`
+  also the C library's, below). A static program takes only `libNAME.a`; its members are read
+  like any archive's. A shared library and a dynamic program take `libNAME.so` before
+  `libNAME.a` per directory: the shared object's definitions become imports and its DT_SONAME
+  (else its file name) a DT_NEEDED (see "Shared library"); a `.so` that is a GNU linker script
+  adds the files it names (`GROUP`, `INPUT`, `AS_NEEDED`, `-lX`). A library found nowhere is an
+  error. `-Wl,-rpath,DIR` adds DT_RUNPATH.
+- Shared objects (`addShared`): the definitions of `.dynsym` with their size, type and default
+  version (`name@@V` of `.gnu.version_d`; a hidden version is skipped), and its undefined names
+  (a program exports a name a shared object references, such as glibc's `_IO_stdin_used`). A
+  name two objects define binds to the first. An as-needed object (inside `AS_NEEDED`) is a
+  DT_NEEDED only when it gives an import.
 
 - Input: ELF relocatable objects (ours and prebuilt ones, REL or RELA) and `ar` archives of them.
   An archive member is read when it defines a symbol that is referenced, not only weakly, and still
@@ -109,28 +126,60 @@ library with it too. `ld.lld` is still run for `--crt` and for `--link-arg` opti
   in `%ebx` and uses `%ecx`, a scratch register at a C call). Binding is eager: no PLT0, no lazy
   JUMP_SLOT. Any other reference to an import is refused; the i686 code reaches data
   pc-relative, so it can only call an import or hold its address in writable data.
-- Not done: a dynamically linked program, thread-local sections (refused), string merging,
-  section garbage collection, veneers (a Thumb tail call to an Arm stub is an error).
+- Dynamic programs (`interp` set, `--crt` on a Linux host): ET_EXEC at the static base, with
+  PT_PHDR and PT_INTERP before the PT_LOADs, `.interp`, the dynamic sections as in a shared
+  library, PT_GNU_EH_FRAME with `.eh_frame_hdr` (its sorted FDE table; not on arm, which unwinds
+  with `.ARM.exidx`), DT_DEBUG, DT_FLAGS BIND_NOW, DT_FLAGS_1 NOW, DT_INIT `_init` and DT_FINI
+  `_fini` (crti.o), and the init, fini and preinit arrays. An import is reached as its use
+  needs: a call through a stub whose GOT slot a JUMP_SLOT binds; a GOT access through a slot
+  GLOB_DAT binds; a pointer in writable data by the absolute relocation; data addressed directly
+  is copied into `.bss` (R_*_COPY, the program exports the copy); a function whose address code
+  takes is its stub (canonical, exported with the stub's address). A thread-local import is
+  refused. An import that asks for a version gets `.gnu.version` and `.gnu.version_r` entries
+  (glibc refuses an unversioned reference to a name of several versions). `__dso_handle` is the
+  image's base.
+  - The driver's `--crt` inputs, in order: crt1.o (a program), crti.o, crtbegin.o (crtbeginS.o
+    for a shared library), the objects and libraries, libgcc.a, libc.so (glibc's is a linker
+    script: libc.so.6, libc_nonshared.a, the loader as needed), libgcc_s as needed, then
+    crtend.o (crtendS.o) and crtn.o after everything (`addLast`). They are searched in the `-L`
+    directories, the multiarch directory of the arch (`/usr/lib/x86_64-linux-gnu`, `i386-`,
+    `aarch64-`, `arm-linux-gnueabihf`), `/usr/lib64` or `/usr/lib32`, `/usr/lib`, `/lib`, and
+    GCC's directory (`/usr/lib/gcc/<triple>/<version>`, or its `32` for i386, the greatest
+    version whose crtbegin.o has the machine), skipping an ELF file of another machine. The
+    interpreter is the first of glibc's and musl's loaders for the arch that exists on the host.
+    A Linux host is needed: the files are the host's.
+- Not done: thread-local sections (refused), string merging, section garbage collection,
+  veneers (a Thumb tail call to an Arm stub is an error), lazy binding.
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 
 ## Mach-O executables and dylibs
 
 `--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link.xl
-`linkMachoOwn`) for arm64 and x86-64. `cc` is still run for `--crt` and for `--link-arg` options
-other than `-LDIR` and `-Wl,-rpath,DIR`, which the own linker takes.
+`linkMacho`) for arm64 and x86-64.
 
-- Libraries: an `@library` library that is not part of libSystem (`System`, `c`, `m`, `pthread`
-  and `dl` are) is searched as `cc` searches it: in the `-L` directories, then LIBRARY_PATH, the
-  SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK) and /usr/local/lib; per
-  directory `libNAME.tbd`, `libNAME.dylib`, then `libNAME.a`. A text stub or a dylib (also a
-  universal one) gives its install name and versions: the output loads it (LC_LOAD_DYLIB, ordinal
-  2 on) and the imports the library names bind to it. An archive is linked in. A library found
-  nowhere is an error. `-Wl,-rpath,DIR` adds an LC_RPATH.
+- Libraries: an `@library` or `-l` library that is not part of libSystem (`System`, `c`, `m`,
+  `pthread` and `dl` are) is searched as `cc` searches it: in the `-L` directories, then
+  LIBRARY_PATH, the SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK) and
+  /usr/local/lib; per directory `libNAME.tbd`, `libNAME.dylib`, then `libNAME.a`. A text stub or
+  a dylib (also a universal one) gives its install name and versions: the output loads it
+  (LC_LOAD_DYLIB, ordinal 2 on) and the imports an `@library` names bind to it. A `-l` library,
+  or a dylib or stub among the input files, binds the names no library is named for by flat
+  lookup (library ordinal 0xfe: dyld searches every loaded image). An archive is linked in. A
+  library found nowhere is an error. `-Wl,-rpath,DIR` adds an LC_RPATH.
+- `--crt` (C++ code): the SDK's libc++ is loaded too, flat lookup binds the C++ runtime's names,
+  and `__eh_frame` is kept and `__unwind_info` written, so exceptions unwind.
 
 - Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
-  ELF linker reads them. Debug sections, `__eh_frame` and `__compact_unwind` are dropped (xlang
-  code unwinds with its own tables); thread-local sections are refused.
+  ELF linker reads them. Debug sections are dropped; `__eh_frame` and `__compact_unwind` too
+  unless `--crt` (xlang code unwinds with its own tables); thread-local sections are refused.
+- Unwind info (`--crt`): `__unwind_info` (version 1) from the objects' `__compact_unwind`
+  entries, sorted by function: the common encodings table is empty, the personalities are
+  GOT slots (ARM64_RELOC_POINTER_TO_GOT in a CIE uses the same slots), the LSDA index lists the
+  functions with one, and the second-level pages are regular ones (511 entries at most). A
+  function only an `__eh_frame` FDE describes gets the DWARF mode with the FDE's offset
+  (0x03000000 on arm64, 0x04000000 on x86-64); an entry of encoding 0 ends a function where no
+  other starts.
 - Resolution: one definition per external name; a strong one wins over `N_WEAK_DEF` ones, two
   strong ones are an error, a common symbol goes to `__DATA,__common`. The linker defines
   `__mh_execute_header` and `___dso_handle` (the image's header) and `section$start$SEG$SECT`
@@ -173,28 +222,45 @@ other than `-LDIR` and `-Wl,-rpath,DIR`, which the own linker takes.
 
 ## PE executables and DLLs
 
-`--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link.xl `linkPeOwn`)
+`--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link.xl `linkPe`)
 for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables itself, so no
 import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
-`lld-link` is still run only for `--crt` (the CRT's libraries are found through LIB) and for
-`--link-arg` options.
+
+- Libraries: a `-l` library is `NAME.lib` (`.lib` added when the name has no extension),
+  searched in the `/libpath:` and `-L` directories, then LIB, the name's case ignored.
+- `--crt` (a program): libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib, then every
+  library a `/DEFAULTLIB` directive of a read object names and no `/NODEFAULTLIB` excludes,
+  until no member read names another; searched as `-l` libraries. The entry is the CRT's
+  `mainCRTStartup` (`_mainCRTStartup` on i686). Without `--crt` the directives name nothing to
+  load, as with `/nodefaultlib`.
 
 - Input: COFF objects (ours and prebuilt ones) and `ar` archives (static libraries and import
   libraries, mixed members allowed). An object member is read when it defines a name that is
   still undefined and not satisfied by a weak external's alias, or the X of an `__imp_X` no
   import names; the loop runs until nothing more is read, so archive order does not matter.
   Sections with
-  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO and the `.debug*` and `.llvm*` sections are
-  dropped; thread-local sections are refused; a section with IMAGE_SCN_LNK_NRELOC_OVFL has its
-  relocation count in the first relocation entry. Of `.drectve` only `/EXPORT:sym` and
-  `/EXPORT:sym,DATA` are read (what codegen/coff writes); other export forms are refused, other
-  options ignored. A short import member of an archive declares one import, by the name its
-  name type gives (NAME, NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$`
-  objects are not read, the linker writes the tables.
+  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO, the `.debug*` and `.llvm*` sections and the
+  control flow guard, safe SEH, volatile metadata and checksum tables (`.gfids`, `.giats`,
+  `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
+  IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
+  machine 0 is read for any machine; an anonymous object (/bigobj, /GL) is refused. A short
+  import member of an archive declares one import, by the name its name type gives (NAME,
+  NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$` objects are not
+  read, the linker writes the tables.
+- Directives (`.drectve`, options separated by blanks, an argument maybe quoted, a UTF-8 BOM
+  skipped): `/EXPORT:sym` and `/EXPORT:sym,DATA` (other export forms are refused);
+  `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; `defaultLibs`);
+  `/ALTERNATENAME:X=Y` (X takes Y's value when nothing defines or imports X); `/INCLUDE:sym`
+  (sym must be defined, and an archive member defining it is read). Other options, such as
+  `/FAILIFMISMATCH` and `/MERGE`, are ignored.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
-  takes the largest size and goes to the zero-filled end of `.data`.
+  takes the largest size and goes to the zero-filled end of `.data`. The entry is required, so
+  an archive member defining it is read. Linker-defined when nothing defines them (as lld-link):
+  `__ImageBase` (RVA 0), and absolute 0, with no base relocation, the control flow guard names
+  (`__guard_fids_table`, `__guard_flags` ...), `__enclave_config` and `__safe_se_handler_table`
+  and `__safe_se_handler_count` that the CRT's load configuration refers to; i686 adds a `_`.
 - Imports: kernel32 `ExitProcess` (the object's `mainCRTStartup` ends with it), every
   `@library` function, from `<library>.dll` with the library name in lowercase, and the imports
   of the import libraries among the inputs. Every other undefined name is an error. A call of
@@ -207,17 +273,23 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   the names follow the import area in `.rdata`, packed as lld-link lays them out. A program has
   one too when its objects name exports (lld-link does the same).
 - Layout: the headers (DOS header with e_lfanew 0x40, the PE header, the optional header with
-  16 data directories), then `.text`, `.rdata` (with `.xdata`, the import directory, the lookup
-  and address tables, the hint/name entries and DLL names, the export area), `.data`
-  (zero-filled data last), `.pdata` and `.reloc`, each on a 4 KiB page, the file aligned to 512
-  bytes. The image base is lld-link's default: 0x140000000 for a program (0x400000 for i686),
-  0x180000000 for a DLL (0x10000000 for i686). Input sections merge by the name before `$` and sort by the
-  full name, so `.rdata$xlhka` .. `$xlhkz` (the hook table) come in order across objects. x86
-  code is padded with `int3`.
+  16 data directories), then `.text`, `.rdata` (with `.xdata`, `.CRT`, the import directory,
+  the lookup and address tables, the hint/name entries and DLL names, the export area), `.data`
+  (zero-filled data last), `.tls`, `.pdata` and `.reloc`, each on a 4 KiB page, the file
+  aligned to 512 bytes. The image base is lld-link's default: 0x140000000 for a program
+  (0x400000 for i686), 0x180000000 for a DLL (0x10000000 for i686). Input sections merge by the
+  name before `$` and sort by the full name, so `.rdata$xlhka` .. `$xlhkz` (the hook table) and
+  the C runtime's `.CRT$XCA` .. `$XCZ` and `.tls` .. `.tls$ZZZ` come in order across objects.
+  x86 code is padded with `int3`.
+- Directories: export, import, exception (`.pdata`), base relocations, IAT, TLS (`_tls_used`,
+  40 bytes, or `__tls_used`, 24 bytes, on i686) and load configuration (`_load_config_used`,
+  `__load_config_used` on i686; its size is the structure's first field), each when present.
 - Relocations: x86-64 ADDR64, ADDR32, ADDR32NB, REL32 (and REL32_1..5), SECTION, SECREL; i386
   DIR32, DIR32NB, REL32, SECTION, SECREL; arm64 ADDR64, ADDR32, ADDR32NB, REL32, BRANCH26, BRANCH19,
-  BRANCH14, PAGEBASE_REL21, REL21, PAGEOFFSET_12A, PAGEOFFSET_12L, SECTION, SECREL. Every
-  absolute address gets a base relocation (DIR64, or HIGHLOW for i386), one block per page.
+  BRANCH14, PAGEBASE_REL21, REL21, PAGEOFFSET_12A, PAGEOFFSET_12L, SECTION, SECREL,
+  SECREL_LOW12A, SECREL_HIGH12A, SECREL_LOW12L. A SECREL is relative to its output section
+  (`.tls` for a thread-local). Every absolute address gets a base relocation (DIR64, or HIGHLOW
+  for i386), one block per page, except the address of an absolute symbol.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
   (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
   probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
@@ -232,8 +304,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   bytes lld-link writes.
 - Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
   sections, such as the weak-definition thunks of a library object; they stay here), exports by
-  ordinal, under another name or PRIVATE, thread-local storage, resources, debug data,
-  `/safeseh` tables.
+  ordinal, under another name or PRIVATE, resources, debug data, `/safeseh` and control flow
+  guard tables, anonymous objects.
 - The same inputs give the same bytes.
 
 ## Tests
@@ -253,9 +325,19 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   directory, a DIR64 base relocation; an arm64 object with more than 65535 relocations in one
   section (the NRELOC_OVFL form of the writer, each one applied); an undefined name; a DLL with
   a code and a DATA export (the export directory), and its import library read back to link a
-  program against it; an archive of three objects of which the two the program needs are read.
+  program against it; an archive of three objects of which the two the program needs are read;
+  on hand-made objects the directives (`/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`,
+  `/INCLUDE`) and the TLS and load configuration directories, a SECREL into `.tls`,
+  `__ImageBase` and an absolute `__guard_flags` without a base relocation.
 - test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
-  RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME) and an undefined call.
+  RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME), an undefined call,
+  imports of a library (aarch64 and i386), and a dynamic program (PT_PHDR, PT_INTERP, DT_NEEDED
+  of a used and not of an unused as-needed object, JUMP_SLOT, COPY, DT_FLAGS_1).
+- test/unit/link_args.test.xl: the `--link-arg` options taken and refused per OS, and the
+  inputs of a GNU linker script.
+- test/e2e/run.sh: crt_cxx.xl links C++ with exceptions and a static constructor under `--crt`
+  on macOS (arm64, x86-64 under Rosetta) and on a Linux host (with `-lstdc++`); exit.xl links
+  with `--crt` on a Linux host and, with the MSVC CRT, for the three Windows machines.
 - The Linux rows of test/e2e/run.sh link their programs with the own linker and run them, and
   the shared rows load libraries it linked (shared/, two_libs-shared/ on the five targets); so do
   the macOS rows with the Mach-O linker.

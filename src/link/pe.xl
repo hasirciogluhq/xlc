@@ -1,7 +1,8 @@
 // The PE/COFF linker: links COFF objects into a Windows console program or a DLL (PE32+ for x64
 // and arm64, PE32 for x86) with its import tables written directly, so no import library and no
 // `llvm-dlltool` is needed; a DLL's own import library is written here too (`importLibrary`). It
-// is what `--emit=exe` and `--emit=shared` run for Windows without `--crt` (driver/link.xl).
+// is what `--emit=exe` and `--emit=shared` run for Windows (driver/link.xl); with `--crt` it links
+// the static MSVC C runtime too.
 //
 // Steps:
 // - read the objects; resolve one definition per global name. A COMDAT section is kept once per
@@ -9,22 +10,30 @@
 //   alias when nothing defines the name. In an archive among the inputs a short import member
 //   declares one import, and an object member is read when it defines a name still undefined
 //   (the loop runs until nothing more is read, so archive order does not matter);
+// - directives (`.drectve`): `/EXPORT` (below), `/DEFAULTLIB` and `/NODEFAULTLIB` (the driver
+//   loads the libraries named, found through LIB), `/ALTERNATENAME:X=Y` (X takes Y's value when
+//   nothing defines X) and `/INCLUDE` (the name must be defined); other options are ignored;
 // - exports: the `/EXPORT` directives of the objects' `.drectve` sections, sorted by name, in an
 //   export directory in `.rdata` (a program has one too when an object names exports);
+// - linker-defined names, when nothing defines them: `__ImageBase` and, absolute 0, the control
+//   flow guard and safe SEH table names of the C runtime's load configuration (no such tables
+//   are written);
 // - imports: every name still undefined must be an import the program declared (`addImport`,
 //   one DLL and one C name each). A call `X` gets a thunk in `.text` that jumps through the
 //   import address slot; a load of `__imp_X` reads the slot itself. `__imp_X` of a symbol the
 //   image defines is a slot in `.rdata` holding its address (what a COFF object uses for a GOT
 //   access);
 // - lay out `.text`, `.rdata` (with `.xdata`, the import directory, lookup and address tables,
-//   names), `.data` (with the uninitialized data, zero-filled), `.pdata`, `.reloc`. Input sections
-//   merge by the name before `$` and sort by the full name, so `.rdata$xlhka` .. `$xlhkz` (the
-//   hook table) come in order across objects;
+//   names), `.data` (with the uninitialized data, zero-filled), `.tls`, `.pdata`, `.reloc`. Input
+//   sections merge by the name before `$` and sort by the full name, so `.rdata$xlhka` ..
+//   `$xlhkz` (the hook table) and the C runtime's `.CRT$XCA` .. `$XCZ` come in order across
+//   objects. `_tls_used` is the TLS directory and `_load_config_used` the load configuration
+//   (`__tls_used`, `__load_config_used` on i386);
 // - apply the relocations and record a base relocation for every absolute address, so the image
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
-// bytes. Not done: exports by ordinal or under another name, TLS
-// (refused), resources, debug data, `/safeseh` tables.
+// bytes. Not done: exports by ordinal or under another name, resources, debug data, `/safeseh`
+// and control flow guard tables, anonymous (/bigobj, /GL) objects.
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii
@@ -51,9 +60,14 @@ const SCN_WRITE: u32 = 0x80000000
 const OUT_TEXT: u32 = 0
 const OUT_RDATA: u32 = 1
 const OUT_DATA: u32 = 2
-const OUT_PDATA: u32 = 3
-const OUT_RELOC: u32 = 4
-const NOUT: u32 = 5
+const OUT_TLS: u32 = 3
+const OUT_PDATA: u32 = 4
+const OUT_RELOC: u32 = 5
+const NOUT: u32 = 6
+
+// A linker-defined name (`PeGlobal.synth`): an RVA, or an absolute value (no base relocation).
+const SYNTH_RVA: u32 = 1
+const SYNTH_ABS: u32 = 2
 
 const SECTION_ALIGN: u64 = 0x1000
 const FILE_ALIGN: u64 = 0x200
@@ -68,6 +82,9 @@ class PeGlobal {
     impSlot: bool       // the name is `__imp_X` (the slot), not `X` (the thunk)
     slot: i64           // local slot index (`__imp_X` of a symbol the image defines)
     referenced: bool
+    alt: i64            // `/alternatename:X=Y`: the global Y taken when X stays undefined
+    synth: u32          // SYNTH_RVA or SYNTH_ABS when the linker defines the name
+    synthValue: u64
 
     fn init(self, name: String) {
         self.name = name
@@ -78,6 +95,15 @@ class PeGlobal {
         self.impSlot = false
         self.slot = -1
         self.referenced = false
+        self.alt = -1
+        self.synth = 0
+        self.synthValue = 0
+    }
+
+    /// True when the name has a value without an import: a definition, a common, a weak alias,
+    /// an alternate name or a linker-defined value.
+    fn resolved(self) -> bool {
+        return self.def >= 0 || self.def <= -2 || self.common > 0 || self.weakAlias >= 0 || self.alt >= 0 || self.synth > 0
     }
 }
 
@@ -133,6 +159,7 @@ export class PeLinker {
     impSize: u64
     localRva: u64
     baseRelocs: Vec<u64>        // RVA << 4 | type
+    relocAbs: bool              // the relocation applied names an absolute symbol
     // Exports: the `/EXPORT` directives of the objects, then sorted by export name.
     exportSyms: Vec<String>     // the symbol, as the object spells it
     exportData: Vec<bool>
@@ -148,6 +175,14 @@ export class PeLinker {
     lazyData: Vec<String>
     lazyDone: Vec<bool>
     lazyByName: HashMap<String, u32>
+    // `/DEFAULTLIB` directives in order (lowercase, `.lib` added) and the `/NODEFAULTLIB` ones;
+    // the driver loads them (`defaultLibs`).
+    defaultLibs: Vec<String>
+    noDefaultLibs: Vec<String>
+    tlsRva: u64                 // `_tls_used`: the TLS directory
+    tlsSize: u64
+    loadCfgRva: u64             // `_load_config_used`: the load configuration directory
+    loadCfgSize: u64
     error: String
 
     fn init(self) {
@@ -203,6 +238,7 @@ export class PeLinker {
         self.impSize = 0
         self.localRva = 0
         self.baseRelocs = Vec<u64>()
+        self.relocAbs = false
         self.exportSyms = Vec<String>()
         self.exportData = Vec<bool>()
         self.expNames = Vec<String>()
@@ -216,6 +252,12 @@ export class PeLinker {
         self.lazyData = Vec<String>()
         self.lazyDone = Vec<bool>()
         self.lazyByName = HashMap<String, u32>()
+        self.defaultLibs = Vec<String>()
+        self.noDefaultLibs = Vec<String>()
+        self.tlsRva = 0
+        self.tlsSize = 0
+        self.loadCfgRva = 0
+        self.loadCfgSize = 0
         self.error = String()
     }
 
@@ -281,6 +323,8 @@ export class PeLinker {
     }
 
     fn setMachine(self, name: str, machine: u32) -> bool {
+        // IMAGE_FILE_MACHINE_UNKNOWN: an object with no code of its own (some library members).
+        if machine == 0 { return true }
         if machine != PE_AMD64 && machine != PE_I386 && machine != PE_ARM64 {
             return self.fail(format("{}: not a COFF object of a supported machine", name))
         }
@@ -341,7 +385,7 @@ export class PeLinker {
             local n: usize = self.globals.length()
             for g in 0..n {
                 local gl: *PeGlobal = self.globals.get(g)
-                if gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 { continue }
+                if gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 || gl.synth > 0 { continue }
                 local name = gl.name.clone()
                 local m = self.lazyByName.get(name.clone())
                 if m.isNone() {
@@ -367,6 +411,9 @@ export class PeLinker {
     fn addObject(self, name: str, data: String) -> bool {
         local b = data.asStr()
         if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
+        if le16(b, 0) == 0 && le16(b, 2) == 0xffff {
+            return self.fail(format("{}: an anonymous object (/bigobj or /GL) is not supported", name))
+        }
         if !self.setMachine(name, le16(b, 0)) { return false }
         local nsec: usize = le16(b, 2) as usize
         local symptr: usize = le32(b, 8) as usize
@@ -442,8 +489,12 @@ export class PeLinker {
             if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             local name = self.secName(f, k)
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
-            if name.startsWith(".tls") {
-                return self.fail(format("{}: thread-local sections are not supported", self.fileName.get(f).asStr()))
+            // Control flow guard and safe SEH tables, volatile metadata and checksums: read only
+            // by a linker that writes those tables, which this one does not.
+            if name.startsWith(".gfids") || name.startsWith(".giats") || name.startsWith(".gljmp") ||
+                name.startsWith(".gehcont") || name.startsWith(".sxdata") || name.startsWith(".voltbl") ||
+                name.startsWith(".chks64") {
+                continue
             }
             local out: u32 = outOf(name.asStr(), chars)
             local alignBits: u32 = (chars >> 20) & 0xf
@@ -516,19 +567,63 @@ export class PeLinker {
         return String(name)
     }
 
-    /// The linker directives of file `f` (`.drectve`, space-separated options). `/EXPORT:sym` and
-    /// `/EXPORT:sym,DATA` are kept; every other option is ignored (codegen/coff writes only these).
+    /// The linker directives of file `f` (`.drectve`, options separated by spaces, an argument
+    /// maybe quoted). Kept: `/EXPORT:sym` and `/EXPORT:sym,DATA` (codegen/coff writes these),
+    /// `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (`defaultLibs`), `/ALTERNATENAME:X=Y` and
+    /// `/INCLUDE:sym` (the MSVC C runtime's objects carry them). Every other option, such as
+    /// `/FAILIFMISMATCH` or `/MERGE`, is ignored.
     fn directives(self, f: usize, text: str) -> bool {
         local i: usize = 0
+        // A UTF-8 byte order mark may start the text.
+        if text.len >= 3 && text.ptr[0] == 0xef && text.ptr[1] == 0xbb && text.ptr[2] == 0xbf { i = 3 }
         while i < text.len {
-            while i < text.len && (text.ptr[i] == b' ' || text.ptr[i] == 0) { i += 1 }
-            local start = i
-            while i < text.len && text.ptr[i] != b' ' && text.ptr[i] != 0 { i += 1 }
-            local opt = String(sliceAt(text, start, i - start))
-            if opt.length() < 8 { continue }
-            local head = toLowerAscii(opt.slice(0, 8).asStr())
-            if !head.equals("/export:") && !head.equals("-export:") { continue }
-            local rest = opt.slice(8, opt.length() - 8)
+            while i < text.len && (text.ptr[i] == b' ' || text.ptr[i] == 0 || text.ptr[i] == b'\t' ||
+                text.ptr[i] == b'\r' || text.ptr[i] == b'\n') {
+                i += 1
+            }
+            local opt = String()
+            local quoted = false
+            while i < text.len && (quoted || (text.ptr[i] != b' ' && text.ptr[i] != 0 && text.ptr[i] != b'\t' &&
+                text.ptr[i] != b'\r' && text.ptr[i] != b'\n')) {
+                if text.ptr[i] == b'"' {
+                    quoted = !quoted
+                } else {
+                    opt.push(text.ptr[i])
+                }
+                i += 1
+            }
+            if opt.length() < 2 { continue }
+            local colon = opt.find(":")
+            if colon < 0 { continue }
+            local key = toLowerAscii(opt.slice(1, colon as usize - 1).asStr())
+            local arg = opt.slice(colon as usize + 1, opt.length() - colon as usize - 1)
+            if key.equals("defaultlib") {
+                local lib = libFileName(arg.asStr())
+                local seen = false
+                for d in self.defaultLibs { if d.equals(&lib) { seen = true } }
+                if !seen { self.defaultLibs.push(lib) }
+                continue
+            }
+            if key.equals("nodefaultlib") {
+                self.noDefaultLibs.push(libFileName(arg.asStr()))
+                continue
+            }
+            if key.equals("alternatename") {
+                local eq = arg.find("=")
+                if eq <= 0 { continue }
+                local name = self.global(arg.slice(0, eq as usize).asStr())
+                local target = self.global(arg.slice(eq as usize + 1, arg.length() - eq as usize - 1).asStr())
+                local gl: *PeGlobal = self.globals.get(name as usize)
+                if gl.alt < 0 { gl.alt = target as i64 }
+                continue
+            }
+            if key.equals("include") {
+                local g = self.global(arg.asStr())
+                self.globals.get(g as usize).referenced = true
+                continue
+            }
+            if !key.equals("export") { continue }
+            local rest = arg
             local data = false
             local cut = rest.find(",")
             if cut >= 0 {
@@ -580,10 +675,24 @@ export class PeLinker {
         // Mark the referenced globals: every global some relocation names.
         for f in 0..self.fileName.length() { self.relocations(f, 0, nil) }
         local n: usize = self.globals.length()
+        // A referenced name that takes its alternate name references that one.
+        local more = true
+        while more {
+            more = false
+            for g in 0..n {
+                local gl: *PeGlobal = self.globals.get(g)
+                if !gl.referenced || gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 || gl.synth > 0 || gl.alt < 0 { continue }
+                local to: *PeGlobal = self.globals.get(gl.alt as usize)
+                if !to.referenced {
+                    to.referenced = true
+                    more = true
+                }
+            }
+        }
         for g in 0..n {
             local gl: *PeGlobal = self.globals.get(g)
             if gl.def >= 0 || gl.common > 0 || !gl.referenced { continue }
-            if gl.weakAlias >= 0 { continue }
+            if gl.weakAlias >= 0 || gl.synth > 0 { continue }
             local name = gl.name.clone()
             local prefix: str = self.machine == PE_I386 ? "__imp__" : "__imp_"
             if name.startsWith(prefix) {
@@ -618,6 +727,7 @@ export class PeLinker {
                     continue
                 }
             }
+            if gl.alt >= 0 { continue }
             if count < 20 {
                 missing.append("\n  ")
                 missing.append(name.asStr())
@@ -757,13 +867,34 @@ export class PeLinker {
     fn symRva(self, flat: usize) -> u64 {
         local g: i64 = *self.symGlobal.get(flat)
         if g < 0 { return self.defRva(flat) }
-        local gl: *PeGlobal = self.globals.get(g as usize)
+        return self.globalRva(g as usize, 0)
+    }
+
+    /// The RVA of global `g` (`depth` bounds a chain of alternate names).
+    fn globalRva(self, g: usize, depth: u32) -> u64 {
+        local gl: *PeGlobal = self.globals.get(g)
         if gl.def >= 0 { return self.defRva(gl.def as usize) }
         if gl.def <= -2 { return (-2 - gl.def) as u64 }
+        if gl.synth == SYNTH_RVA { return gl.synthValue }
+        if gl.synth == SYNTH_ABS { return gl.synthValue - self.imageBase }
         if gl.imp >= 0 { return gl.impSlot ? self.iatSlotRva(gl.imp as usize) : self.thunkOf(gl.imp as usize) }
         if gl.slot >= 0 { return self.localRva + (gl.slot as u64) * self.ptrSize() }
         if gl.weakAlias >= 0 { return self.symRva(gl.weakAlias as usize) }
+        if gl.alt >= 0 && depth < 16 { return self.globalRva(gl.alt as usize, depth + 1) }
         return 0
+    }
+
+    /// True when flat symbol `flat` has an absolute value: no base relocation for its address.
+    fn isAbsolute(self, flat: usize) -> bool {
+        local at: usize = flat
+        local g: i64 = *self.symGlobal.get(flat)
+        if g >= 0 {
+            local gl: *PeGlobal = self.globals.get(g as usize)
+            if gl.def < 0 && gl.def > -2 && gl.synth == SYNTH_ABS { return true }
+            if gl.def < 0 { return false }
+            at = gl.def as usize
+        }
+        return *self.symSection.get(at) == 0xffff
     }
 
     fn thunkOf(self, k: usize) -> u64 {
@@ -843,6 +974,7 @@ export class PeLinker {
                 }
                 local p: u64 = *self.isRva.get(is as usize) + off
                 local field: *u8 = &image[self.fileOff(p)]
+                self.relocAbs = self.isAbsolute(sym)
                 local err = self.apply(rtype, field, p, self.symRva(sym))
                 if err.length() > 0 {
                     return self.fail(format("{}: {} (symbol `{}`)", self.fileName.get(f).asStr(), err.asStr(), self.symName(sym).asStr()))
@@ -857,7 +989,9 @@ export class PeLinker {
         return g >= 0 ? self.globals.get(g as usize).name.clone() : String("<local>")
     }
 
+    /// Records a base relocation, except for the address of an absolute symbol (`relocAbs`).
     fn reloc(self, rva: u64, kind: u64) {
+        if self.relocAbs { return }
         self.baseRelocs.push((rva << 4) | kind)
     }
 
@@ -946,6 +1080,20 @@ export class PeLinker {
             return String()
         }
         if rtype == 8 { return set32(f, self.secrel(s) + sx32(w)) }   // SECREL
+        if rtype == 9 || rtype == 0xa {                      // SECREL_LOW12A, SECREL_HIGH12A (add)
+            local v: i64 = self.secrel(s) + ((w >> 10) & 0xfff) as i64
+            local part: u32 = rtype == 9 ? (v as u64 & 0xfff) as u32 : ((v as u64 >> 12) & 0xfff) as u32
+            wr32(f, (w & 0xffc003ff) | (part << 10))
+            return String()
+        }
+        if rtype == 0xb {                                    // SECREL_LOW12L (ldr/str, scaled)
+            local size: u32 = w >> 30
+            if (w & 0x4800000) == 0x4800000 { size += 4 }
+            local lo: u64 = self.secrel(s) as u64 & 0xfff
+            if (lo & (((1 as u64) << (size as u64)) - 1)) != 0 { return String("misaligned ldr/str offset") }
+            wr32(f, (w & 0xffc003ff) | (((lo >> (size as u64)) as u32 & 0xfff) << 10))
+            return String()
+        }
         if rtype == 0xd { return self.setSection(f, s) }
         return format("relocation type {} is not supported", rtype)
     }
@@ -979,10 +1127,23 @@ export class PeLinker {
         }
         // lld-link's default bases.
         self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
+        // The entry may come from a library (the C runtime's mainCRTStartup).
+        self.require(entry)
         if !self.pullMembers() { return String() }
+        self.defineSynthetic()
         if !self.resolveImports() { return String() }
         if !self.resolveExports() { return String() }
         if !self.layout() { return String() }
+        // The TLS and load configuration directories: structures the C runtime defines.
+        local tls = self.globalIds.get(String(self.machine == PE_I386 ? "__tls_used" : "_tls_used"))
+        if tls.isSome() && self.globals.get(*tls.unwrap() as usize).def >= 0 {
+            self.tlsRva = self.globalRva(*tls.unwrap() as usize, 0)
+            self.tlsSize = self.wide ? 40 : 24
+        }
+        local cfg = self.globalIds.get(String(self.machine == PE_I386 ? "__load_config_used" : "_load_config_used"))
+        if cfg.isSome() && self.globals.get(*cfg.unwrap() as usize).def >= 0 {
+            self.loadCfgRva = self.globalRva(*cfg.unwrap() as usize, 0)
+        }
         local ef = self.globalIds.get(String(entry))
         // The entry may be a weak external (the DLL entry is one) that takes its alias.
         if ef.isNone() || (self.globals.get(*ef.unwrap() as usize).def < 0 && self.globals.get(*ef.unwrap() as usize).weakAlias < 0) {
@@ -1029,6 +1190,8 @@ export class PeLinker {
             local to: usize = self.fileOff(*self.isRva.get(is))
             for k in 0..n { p[to + k] = b.ptr[at + k] }
         }
+        // The load configuration's size is its first field.
+        if self.loadCfgRva > 0 { self.loadCfgSize = rd32(&p[self.fileOff(self.loadCfgRva)]) as u64 }
         self.writeImports(p)
         self.writeExports(p)
         for f in 0..self.fileName.length() {
@@ -1061,6 +1224,31 @@ export class PeLinker {
         local stamp: u32 = ((hsh ^ (hsh >> 32)) & 0xffffffff) as u32
         wr32(&p[0x40 + 4 + 4], stamp)
         return image
+    }
+
+    /// Marks `name` referenced, so a library member defining it is read and it must be defined.
+    fn require(self, name: str) {
+        local g = self.global(name)
+        self.globals.get(g as usize).referenced = true
+    }
+
+    /// Defines the names lld-link defines when nothing else does: `__ImageBase` (RVA 0) and the
+    /// control flow guard and safe SEH table names the C runtime's load configuration refers to
+    /// (absolute 0: no such tables are written). The i386 spellings add a `_`.
+    fn defineSynthetic(self) {
+        local p: str = self.machine == PE_I386 ? "_" : ""
+        local names: [str; 13] = ["__ImageBase", "__guard_fids_count", "__guard_fids_table", "__guard_flags",
+            "__guard_iat_count", "__guard_iat_table", "__guard_longjmp_count", "__guard_longjmp_table",
+            "__enclave_config", "__guard_eh_cont_count", "__guard_eh_cont_table", "__safe_se_handler_count",
+            "__safe_se_handler_table"]
+        for k in 0..13 {
+            local f = self.globalIds.get(format("{}{}", p, names[k as usize]))
+            if f.isNone() { continue }
+            local gl: *PeGlobal = self.globals.get(*f.unwrap() as usize)
+            if gl.resolved() { continue }
+            gl.synth = k == 0 ? SYNTH_RVA : SYNTH_ABS
+            gl.synthValue = 0
+        }
     }
 
     /// Writes the import directory, lookup and address tables, names, the thunks and the local
@@ -1276,7 +1464,8 @@ export class PeLinker {
         // Optional header.
         local code: u64 = *self.outRaw.get(OUT_TEXT as usize)
         local data: u64 = *self.outRaw.get(OUT_RDATA as usize) + *self.outRaw.get(OUT_DATA as usize) +
-            *self.outRaw.get(OUT_PDATA as usize) + *self.outRaw.get(OUT_RELOC as usize)
+            *self.outRaw.get(OUT_TLS as usize) + *self.outRaw.get(OUT_PDATA as usize) +
+            *self.outRaw.get(OUT_RELOC as usize)
         put16(out, wide ? 0x20b : 0x10b)
         out.push(14)
         out.push(0)
@@ -1323,7 +1512,8 @@ export class PeLinker {
         }
         put32(out, 0)
         put32(out, 16)
-        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 12 IAT.
+        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 9 TLS, 10 load
+        // configuration, 12 IAT.
         for d in 0..16 {
             local rva: u64 = 0
             local size: u64 = 0
@@ -1343,6 +1533,14 @@ export class PeLinker {
                 rva = *self.outRva.get(OUT_RELOC as usize)
                 size = *self.outSize.get(OUT_RELOC as usize)
             }
+            if d == 9 && self.tlsSize > 0 {
+                rva = self.tlsRva
+                size = self.tlsSize
+            }
+            if d == 10 && self.loadCfgSize > 0 {
+                rva = self.loadCfgRva
+                size = self.loadCfgSize
+            }
             if d == 12 && self.iatSize > 0 {
                 rva = self.iatRva
                 size = self.iatSize
@@ -1351,9 +1549,10 @@ export class PeLinker {
             put32(out, size as u32)
         }
         // Section headers.
-        local names: [str; 5] = [".text", ".rdata", ".data", ".pdata", ".reloc"]
-        local chars: [u32; 5] = [SCN_CNT_CODE | SCN_EXECUTE | SCN_READ, SCN_CNT_INIT | SCN_READ,
-            SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ, SCN_CNT_INIT | SCN_READ | SCN_DISCARDABLE]
+        local names: [str; 6] = [".text", ".rdata", ".data", ".tls", ".pdata", ".reloc"]
+        local chars: [u32; 6] = [SCN_CNT_CODE | SCN_EXECUTE | SCN_READ, SCN_CNT_INIT | SCN_READ,
+            SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ,
+            SCN_CNT_INIT | SCN_READ | SCN_DISCARDABLE]
         for o in 0..NOUT {
             if *self.outSize.get(o as usize) == 0 && o != OUT_RELOC { continue }
             putField(out, names[o as usize], 8, 0)
@@ -1379,9 +1578,21 @@ export fn outOf(name: str, chars: u32) -> u32 {
     if base == ".rdata" || base == ".xdata" || base == ".rodata" { return OUT_RDATA }
     if base == ".data" || base == ".bss" { return OUT_DATA }
     if base == ".pdata" { return OUT_PDATA }
+    if base == ".tls" { return OUT_TLS }
     if (chars & SCN_EXECUTE) != 0 { return OUT_TEXT }
     if (chars & SCN_WRITE) != 0 { return OUT_DATA }
     return OUT_RDATA
+}
+
+/// The file name of the library a `/DEFAULTLIB` directive names: lowercase, `.lib` added when the
+/// name has no extension.
+export fn libFileName(name: str) -> String {
+    local n = toLowerAscii(name)
+    local slash = n.findLast("/")
+    local back = n.findLast("\\")
+    local base: i64 = slash > back ? slash : back
+    if n.findLast(".") <= base { n.append(".lib") }
+    return n
 }
 
 fn alignUp(v: u64, a: u64) -> u64 {

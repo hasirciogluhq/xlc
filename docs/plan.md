@@ -31,12 +31,15 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      `llvm-dlltool` and import libraries); then shared libraries (ELF `.so`, `.dylib`, `.dll`).
    - Input: our own objects plus prebuilt objects/archives handed on the command line, so the
      reader parses the standard formats, not only what xlc writes.
-   - Tests: e2e rows link and run per OS; the linker driver (src/driver/link.xl) is deleted
-     at the end.
-   - Status 2026-12-05: done but for the fallbacks in docs/task.md. Archives, ELF, Mach-O and
-     PE programs and shared libraries, with `@library` imports, are linked by src/link/
-     (docs/linker.md). Decided 2026-12-05: the CLI keeps its options; the own linkers take
-     `-L` and `-Wl,-rpath,` of `--link-arg`.
+   - Tests: e2e rows link and run per OS; the system-tool paths of the linker driver
+     (src/driver/link.xl) are deleted at the end.
+   - Status 2026-12-05: done. Archives, ELF, Mach-O and PE programs and shared libraries, with
+     `@library` imports and `--crt` (a dynamic ELF program with the host's C library, libc++
+     and `__unwind_info` on macOS, the static MSVC CRT on Windows), are linked by src/link/
+     (docs/linker.md); no system tool runs. Decided 2026-12-05: the CLI keeps its options;
+     `--link-arg` takes `-L`, `-l`, `-Wl,-rpath,`, `/libpath:` and input files and refuses the
+     rest. src/driver/link.xl stays as the thin driver that finds the libraries and feeds the
+     linkers.
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,

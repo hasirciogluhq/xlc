@@ -340,6 +340,46 @@ if [ "$os" = macos ]; then
     "$work/mac_dylib-$t"; got=$?
     if [ "$got" = 0 ]; then ok "mac_dylib/$t"; else bad "mac_dylib/$t" "exit $got, want 0"; fi
   done
+  # `--crt` with C++ (crt_cxx.cpp): xlc's own linker loads libc++, binds its names by flat lookup and
+  # writes `__unwind_info`, so the exception is caught. Both CPUs.
+  if command -v clang++ >/dev/null 2>&1; then
+    for t in arm64 x86_64; do
+      if [ "$t" = x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then continue; fi
+      if ! clang++ -arch "$t" -O1 -c "$here/crt_cxx.cpp" -o "$work/crt_cxx-$t.o" 2>"$work/l.err" ||
+         ! "$xlc" "$here/crt_cxx.xl" "$work/crt_cxx-$t.o" --crt --allow W0301 --target "$t-apple-darwin" \
+             -o "$work/crt_cxx-$t" 2>"$work/l.err"; then
+        bad "crt_cxx/macos-$t" "build"; cat "$work/l.err"; continue
+      fi
+      arch "-$t" "$work/crt_cxx-$t"; got=$?
+      if [ "$got" = 42 ]; then ok "crt_cxx/macos-$t"; else bad "crt_cxx/macos-$t" "exit $got, want 42"; fi
+    done
+  else
+    echo "skip [e2e/crt_cxx macos] no clang++"
+  fi
+fi
+# --- 2o. Linux --crt ------------------------------------------------------------------------------------
+# `--crt` on a Linux host: xlc's own linker makes a dynamic program with the host's crt1.o, crti.o,
+# crtbegin.o, libc.so (a linker script on glibc), libgcc, crtend.o and crtn.o. exit.xl exits 42 from
+# `main`, called by the C library's `_start`; crt_cxx.xl adds C++ with libstdc++ (`-lstdc++`).
+if [ "$os" = linux ]; then
+  if ! "$xlc" "$here/exit.xl" --crt -o "$work/crt-exit" 2>"$work/l.err"; then
+    bad "crt/linux" "build"; cat "$work/l.err"
+  else
+    "$work/crt-exit"; got=$?
+    if [ "$got" = 42 ]; then ok "crt/linux"; else bad "crt/linux" "exit $got, want 42"; fi
+  fi
+  if command -v c++ >/dev/null 2>&1; then
+    if ! c++ -O1 -c "$here/crt_cxx.cpp" -o "$work/crt_cxx.o" 2>"$work/l.err" ||
+       ! "$xlc" "$here/crt_cxx.xl" "$work/crt_cxx.o" --crt --allow W0301 --link-arg -lstdc++ \
+           -o "$work/crt_cxx" 2>"$work/l.err"; then
+      bad "crt_cxx/linux" "build"; cat "$work/l.err"
+    else
+      "$work/crt_cxx"; got=$?
+      if [ "$got" = 42 ]; then ok "crt_cxx/linux"; else bad "crt_cxx/linux" "exit $got, want 42"; fi
+    fi
+  else
+    echo "skip [e2e/crt_cxx linux] no c++"
+  fi
 fi
 
 # --- 2b. the C convention -------------------------------------------------------------------------------
@@ -371,7 +411,7 @@ else
 fi
 # The same on Linux arm64 (AAPCS64, 8-byte stack slots) and arm32 (AAPCS32 hard-float) from any host:
 # clang cross-builds the peer, the program runs in a container.
-if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && command -v docker >/dev/null 2>&1 &&
+if command -v clang >/dev/null 2>&1 && command -v docker >/dev/null 2>&1 &&
    docker info >/dev/null 2>&1; then
   for row in "aarch64-unknown-linux-gnu|aarch64-linux-gnu|linux/arm64|" \
       "armv7-unknown-linux-gnueabihf|armv7-linux-gnueabihf|linux/arm/v7|-mfloat-abi=hard -mfpu=vfpv3-d16 -marm" \
@@ -394,7 +434,7 @@ if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1 && comm
     fi
   done
 else
-  echo "skip [e2e/c_abi linux] needs clang, ld.lld and docker"
+  echo "skip [e2e/c_abi linux] needs clang and docker"
 fi
 
 # --- 2c. the C header -----------------------------------------------------------------------------------
@@ -630,8 +670,9 @@ else
   # - on Windows, the Visual Studio that vswhere finds and the newest Windows 10 SDK (the CI runners
   #   have both; their shells set no LIB);
   # - for x64 only, LIB (a Visual Studio developer prompt).
-  # The image's entry must be the CRT's mainCRTStartup (libcmt), which calls the object's C `main`; the
-  # object defines no mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42 through
+  # xlc's own PE linker links them. The image's entry is the CRT's mainCRTStartup (libcmt), which calls
+  # the object's C `main`; the object defines no mainCRTStartup of its own then (i386 adds `_` to both).
+  # exit.xl exits 42 through
   # the CRT's `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
   vsLib=; sdkLib=
   if [ "$os" = windows ]; then
@@ -664,18 +705,16 @@ else
       crtlib=${LIB:-}
     fi
     if [ -z "$crtlib" ]; then echo "skip [e2e/$target/crt] no XLC_WIN_CRT, Visual Studio $msdir libraries or LIB"; continue; fi
-    bin="$work/crt-$target.exe"; map="$work/crt-$target.map"
-    # A Windows linker reads the map path as a Windows path; Git Bash converts the other arguments itself.
-    mapArg=$map; [ "$os" = windows ] && mapArg=$(cygpath -w "$map")
-    if ! LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" -o "$bin" --link-arg "/map:$mapArg" \
-         2>"$work/w.err"; then
+    bin="$work/crt-$target.exe"
+    if ! LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" -o "$bin" 2>"$work/w.err"; then
       bad "$target/crt" "build"; cat "$work/w.err"; continue
     fi
-    start=$(awk '$2 ~ /^_?mainCRTStartup$/ && $4 ~ /^libcmt:/ { print $1 }' "$map")
-    if [ -z "$start" ] || ! grep -q "entry point at *$start\$" "$map" ||
-       ! awk '$2 ~ /^_?main$/ && $4 ~ /tmp\.o$/ { found = 1 } END { exit !found }' "$map"; then
-      bad "$target/crt" "the entry is not the CRT's mainCRTStartup, or the object's main is missing"
-      grep -E "entry point|mainCRTStartup| _?main " "$map" | head -8; continue
+    # The object has no mainCRTStartup under --crt, so a link that succeeds took libcmt's. Without the
+    # CRT the image imports only ExitProcess; the CRT imports much more of kernel32.
+    if command -v llvm-readobj >/dev/null 2>&1 &&
+       [ "$(llvm-readobj --coff-imports "$bin" | grep -c 'Symbol:')" -lt 10 ]; then
+      bad "$target/crt" "the image does not import what the C runtime needs"
+      llvm-readobj --coff-imports "$bin" | head -20; continue
     fi
     runs=no
     case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
