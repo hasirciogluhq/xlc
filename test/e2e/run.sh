@@ -269,6 +269,28 @@ if bodyBuild 3 body; then
   fi
 fi
 
+# --- 2n. argv on a real command line, with the stdlib ---------------------------------------------------
+# std_args.xl is built with `--import std` and started with four arguments a shell must quote. On Windows
+# the stdlib's `register(args)` role splits GetCommandLineW; elsewhere the kernel passes the vector. The
+# stdlib is XLANG_STD (CI sets it), else the one `xl env` names for this project; with neither it skips.
+stdDir=${XLANG_STD:-}
+if [ -z "$stdDir" ] && command -v xl >/dev/null 2>&1; then
+  stdDir=$(cd "$here/../.." && xl env --json 2>/dev/null | sed -n 's/.*"std":"\([^"]*\)".*/\1/p')
+fi
+if [ -z "$stdDir" ] || [ ! -d "$stdDir" ]; then
+  echo "skip [e2e/std_args] no stdlib (XLANG_STD or xl env)"
+else
+  bin="$work/std_args$exe"
+  if ! "$xlc" "$here/std_args.xl" -M "std=$stdDir" --import std -DfeatureDefaultAllocator=true -o "$bin" \
+       2>"$work/a.err"; then
+    bad "std_args" "build"; cat "$work/a.err"
+  else
+    # The arguments leave the shell as UTF-8 (Git Bash turns them into the UTF-16 command line).
+    LC_ALL=C.UTF-8 "$bin" "a b" 'c"d' $'\xc3\xa9' 'x\y'; got=$?
+    if [ "$got" = 0 ]; then ok "std_args"; else bad "std_args" "exit $got, want 0"; fi
+  fi
+fi
+
 # --- 2m. macOS x86-64 under Rosetta ---------------------------------------------------------------------
 # On an Intel Mac section 2 already runs the host target natively; on an arm64 Mac the x86-64 programs run
 # under Rosetta (`arch -x86_64`).
@@ -666,6 +688,33 @@ else
     fi
   done
 fi
+
+# --- 3e. Windows `syscall` arguments 5 to 8 -------------------------------------------------------------
+# win_syscall_args.xl makes NT system calls of six and eight arguments whose results show where the kernel
+# found each one; the numbers are `const`s, which the Windows selectors need folded. Linked from any host;
+# run on Windows x64 (not under the x64 emulation of Windows on Arm) and on Windows on Arm for arm64.
+for row in "x86_64-pc-windows-msvc|AMD64" "aarch64-pc-windows-msvc|ARM64"; do
+  IFS='|' read -r target machine <<<"$row"
+  bin="$work/wsa-$target.exe"
+  if ! "$xlc" "$here/win_syscall_args.xl" --target "$target" -o "$bin" 2>"$work/w.err"; then
+    bad "$target/win_syscall_args" "build"; cat "$work/w.err"; continue
+  fi
+  if command -v llvm-readobj >/dev/null 2>&1 &&
+     ! llvm-readobj --file-headers "$bin" | grep -q "IMAGE_FILE_MACHINE_$machine"; then
+    bad "$target/win_syscall_args" "not a $machine PE"; continue
+  fi
+  runs=no
+  case "$target" in
+    aarch64-*) [ "$win_arm" = yes ] && runs=yes ;;
+    *) [ "$os" = windows ] && [ "$win_arm" = no ] && runs=yes ;;
+  esac
+  if [ "$runs" = yes ]; then
+    "$bin"; got=$?
+    if [ "$got" = 0 ]; then ok "$target/win_syscall_args"; else bad "$target/win_syscall_args" "exit $got, want 0"; fi
+  else
+    ok "$target/win_syscall_args (linked; run skipped: needs $([ "$machine" = ARM64 ] && echo "Windows on Arm" || echo "x64 Windows"))"
+  fi
+done
 
 # --- 3d. shared libraries -------------------------------------------------------------------------------
 # `--emit=shared` of shared_init.xl: the loader runs its `@init` hook, so the host shared_init.c exits 7. On

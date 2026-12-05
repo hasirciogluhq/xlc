@@ -547,7 +547,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   `xl$chkstk` (rax = frame size; it touches each page from the top) before rsp moves, so the
   guard page grows the stack in order.
 - **syscall on Windows (x86-64):** the NT stub sequence, `mov r10, rcx; mov eax, N; syscall`.
-  N is a constant from 0 to 0xffff. Arguments 1 to 4 go to rcx, rdx, r8, r9; arguments 5 to 8
+  N is a constant from 0 to 0xffff: a tree of literals or one that names a `const`, which the
+  lowering folds into one literal (src/lower/call.xl `lowerSyscall`; a `const` is otherwise read
+  from memory). Arguments 1 to 4 go to rcx, rdx, r8, r9; arguments 5 to 8
   go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
   use the kernel's register sequence (macOS adds the BSD class and negates an errno).
 - **Linking:** the own linkers on every OS (see "Linking"). The fallbacks: Linux `ld.lld -m
