@@ -9,19 +9,17 @@ Reached on 2026-12-02:
 - Second gate: the self-built xlc builds the `xl` tool (xlang repo, `src/main.xl`, std v1.6.2).
 - Self-host: xlc built by xlc builds itself to the same bytes (test/selfhost/run.sh).
 
-Now: the language as xlang-docs describes it, in this order:
-1. No wrong code: every form the docs describe is lowered as they say, or refused with a
-   diagnostic (docs/task.md, "Open bugs").
-2. Every check of the diagnostic table (src/util/diagnostics.xl) is made (docs/task.md,
-   "Missing checks").
-3. The backend gaps (docs/codegen.md).
-Then the tracks below.
+Reached on 2026-12-05: no form the docs describe is known to be lowered wrong, and every check
+of the diagnostic table is made.
 
-## Later tracks
+Now: the backend gaps (docs/codegen.md), then the open parts of the tracks below
+(docs/task.md).
 
-Later tracks (user request 2026-11-17; design, not started). Split of duties: xlc only
-translates what it is given (files in, files out, no cache directory of its own, no network);
-everything about where files live, when to rebuild and what to fetch is `xl`.
+## Tracks
+
+User request 2026-11-17. Split of duties: xlc only translates what it is given (files in, files
+out, no cache directory of its own, no network); everything about where files live, when to
+rebuild and what to fetch is `xl`.
 
 L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
    - xlc already writes the objects; the link is one more output of the same translation
@@ -35,19 +33,10 @@ L. Own linker (no `cc`, `ld.lld`, `lld-link`, `llvm-dlltool`, `llvm-ar` left).
      reader parses the standard formats, not only what xlc writes.
    - Tests: e2e rows link and run per OS; the linker driver (src/driver/link.xl) is deleted
      at the end.
-   - Status 2026-12-05 (docs/linker.md): `--emit=static` writes the GNU, BSD and COFF archives
-     itself; a static ELF program (x86-64, i386, aarch64, arm) is linked by src/link/elf.xl
-     with the `@library` archives, and so is an ELF shared library, which also imports from the
-     `@library` shared objects (`ld.lld` only for `--crt`, other `--link-arg` options and an
-     i386 library that imports); `--link-arg -LDIR` and `-Wl,-rpath,DIR` are the own linkers'
-     (decided 2026-12-05: the CLI keeps its options, the linkers take the two common ones); a
-     macOS program (arm64, x86-64) is linked by src/link/macho.xl with libSystem, chained fixups and the ad-hoc
-     signature, and so is a macOS dylib; both load the dylib of each `@library` library (`cc`
-     only for `--crt` and `--link-arg` options other than `-L` and `-Wl,-rpath,`).
-     A Windows program or DLL (x86-64, i686, arm64) is linked by src/link/pe.xl with its import
-     tables written directly; it reads static and import libraries and writes a DLL's own
-     (`lld-link` only for `--crt` and `--link-arg`). Open: the remaining fallbacks to the
-     system tools (`--crt`, the other `--link-arg` options, i386 shared-library imports).
+   - Status 2026-12-05: done but for the fallbacks in docs/task.md. Archives, ELF, Mach-O and
+     PE programs and shared libraries, with `@library` imports, are linked by src/link/
+     (docs/linker.md). Decided 2026-12-05: the CLI keeps its options; the own linkers take
+     `-L` and `-Wl,-rpath,` of `--link-arg`.
 
 U. Compiled packages ("units"; the name is open), incremental builds and the cache.
    - A unit is one package compiled once per (compiler version, target, defines, features,
@@ -83,19 +72,13 @@ U. Compiled packages ("units"; the name is open), incremental builds and the cac
      directory. xlc never looks for a unit by itself.
    - Incremental inside one unit (later): the per-item fingerprints let xlc reuse the native
      code of unchanged functions from the previous unit file handed to it (`--previous`).
-   - Status 2026-12-04: phase 1 is in xlc (docs/units.md): `--emit=unit`, `--unit`, the
-     container with the sources and one object per module; the importer skips MIR, analysis
-     and code generation of the unit's modules. Phase 2: an instance object with its symbol
-     list; the importer lowers no body of the unit's functions. Phase 3: the parsed AST of
-     each module (`ast:PATH`); the importer parses nothing of a unit. Phase 4: a fingerprint
-     per module (`fp:PATH`) and `--previous`, which copies the objects of unchanged modules
-     from the last unit. Decided 2026-12-05: no interface section of its own. The stored AST is
-     the interface, as it is the template (a second encoding of sema's declarations would have
-     to follow every change of sema); the importer collects the declarations from it and skips
-     the checks of the unit's modules. Fingerprints per item are the signature hashes of
-     docs/units.md: a change to a plain body does not regenerate the importers' objects. The
-     MIR of the module's functions (`mir:KEY`) is what the importer's compile-time calls run.
-     Open: a smaller AST section.
+   - Status 2026-12-05: the xlc side is done but for a smaller AST section (docs/units.md).
+     Decided 2026-12-05: no interface section of its own. The stored AST is the interface, as
+     it is the template (a second encoding of sema's declarations would have to follow every
+     change of sema). Fingerprints per item are per-module signature hashes: a change to a
+     plain body does not regenerate the importers' objects. The `xl` side (unit keys, the cache
+     directory, `--unit` and `--previous` flags) is not started; it is work in the xlang
+     repository.
 
 C. Compile-time functions and attributes (libraries extend the language without the compiler
    knowing them).
@@ -124,26 +107,12 @@ C. Compile-time functions and attributes (libraries extend the language without 
      hash).
    - Needs: the MIR interpreter (also gives `const` evaluation of calls), and track U for
      sharing across packages.
-   - Status 2026-12-04: phase 1 is in xlc (src/interp): a call in a `const`, a global
-     initializer or an array length runs in a MIR interpreter (a sandbox: E0782 refuses what
-     it forbids, E0783 reports a panic, a fault or a limit). Functions are lowered on demand
-     from the AST into a compile-time HIR builder. Phase 2: a call takes the block `const`s
-     it names as arguments; impl methods and methods of generic class instances; a struct,
-     array or tuple result becomes a literal (a class result stays E0715, a pointer, payload
-     enum or union inside is E0782); attributes as above; an array length reads module
-     `const`s and the block `const`s before it (`[u8; A]`, `[u8; f(A)]`, per instance in a
-     generic body; a `local` of the same name hides one). std `String`, `Vec` and `Box` run
-     at compile time from xl-std v1.6.5: they allocate through the registered `alloc`/`free`,
-     which the interpreter serves from its own memory, and the program forwards to
-     `currentAllocator` (test/unit/ct_std.test.xl). A `HashMap` stays refused: it draws its
-     hash key from OS entropy. A function a unit stores MIR for runs from that MIR (a body that
-     names a generic instance is lowered from the AST, docs/units.md). A unit build keeps the
-     results of its calls in the section `ct` and takes them back with `--previous` while the
-     modules each depends on are unchanged (docs/units.md "Compile-time results").
-
-Order of the tracks: U interface + template sections and the stdlib as a unit first (largest
-build time gain), then L (needed for the native-code sections and instance dedupe across units),
-then C (needs the interpreter and the unit MIR).
+   - Status 2026-12-05: done (src/interp). A call in a `const`, a global initializer or an
+     array length runs in the MIR interpreter, and so does an `@attribute` function. E0782
+     refuses what the sandbox forbids, E0783 reports a panic, a fault or a limit. A struct,
+     array or tuple result becomes a literal; a class result stays E0715. std `String`, `Vec`
+     and `Box` run at compile time (xl-std v1.6.5); a `HashMap` stays refused, as it draws its
+     hash key from OS entropy. Units store the MIR and the results (docs/units.md).
 
 ## Codegen
 
@@ -152,8 +121,3 @@ runner), arm32 (armv7 Linux and the generic OS, A32 and T32 for thumbv7, GOT acc
 register allocator for 4-byte integers), x86-64 and i686 (Linux, the generic OS, Windows;
 x86-64 also macOS). Every selector reads function bodies from MIR. Gaps: docs/task.md
 "Codegen" and docs/codegen.md.
-
-## Rules
-
-- Port by improving the old C++, never by copying. The deleted C++ pass is read with
-  `git show 6ed7fa6^:src/sema/lower/<path>`.

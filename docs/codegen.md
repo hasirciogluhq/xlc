@@ -306,15 +306,17 @@ codegen change.
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,
   docs/linker.md); no archiver is run.
 - macOS: a program and a dylib are linked by xlc's own Mach-O linker (src/link/macho.xl,
-  docs/linker.md), arm64 and x86-64. With `@library` imports or `--link-arg` it is `cc -arch arm64 -o out objs
+  docs/linker.md), arm64 and x86-64, `@library` imports included. With `--crt` or a
+  `--link-arg` option other than `-L` and `-Wl,-rpath,` it is `cc -arch arm64 -o out objs
   -lLIB` (shared: `-dynamiclib -Wl,-init,__xl_dylibInit`).
   `@library("System")` adds no `-lSystem`: `cc` links
   libSystem already, and a second one makes `ld` warn "ignoring duplicate libraries".
 - Linux and the generic OS: a static program and a shared library are linked by xlc's own ELF
   linker (src/link/elf.xl, docs/linker.md; a library as with `-Bsymbolic`, DT_INIT
-  `_xl_initAll`, DT_FINI `_xl_finiAll`, the SONAME its file name). With `@library` imports or
-  `--link-arg` it is `ld.lld -static -o out objs` (or GNU `ld` on a Linux host); shared
-  with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`. Works from
+  `_xl_initAll`, DT_FINI `_xl_finiAll`, the SONAME its file name), `@library` imports included.
+  With `--crt`, a `--link-arg` option other than `-L` and `-Wl,-rpath,`, or an i386 library
+  that imports from a shared object, it is `ld.lld -static -o out objs` (or GNU `ld` on a Linux
+  host); shared with `-shared -Bsymbolic -init _xl_initAll -fini _xl_finiAll -soname <file name>`. Works from
   any host: no C library, no sysroot. `--crt`
   uses the host `cc` and needs a Linux host. -Bsymbolic binds the library's own symbols inside
   it: the selector reaches them pc-relative (`adrp`), which lld refuses against a preemptible
@@ -532,12 +534,12 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   N is a constant from 0 to 0xffff. Arguments 1 to 4 go to rcx, rdx, r8, r9; arguments 5 to 8
   go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
   use the kernel's register sequence (macOS adds the BSD class and negates an errno).
-- **Linking:** Linux `ld.lld -m elf_x86_64` / `-m elf_i386` (static, or `-shared -Bsymbolic`
-  with `-init _xl_initAll -fini _xl_finiAll`); macOS the own Mach-O linker (`cc -arch x86_64` for
-  `@library` imports and `--link-arg`); Windows `lld-link
-  /machine:x64` or `/machine:x86` with `/entry:mainCRTStartup` (lld-link adds the `_` of an i386
-  entry itself), a DLL with `/entry:_DllMainCRTStartup` or, on i386, `/entry:DllMainCRTStartup`,
-  and import libraries from `llvm-dlltool -m i386:x86-64` or `-m i386`; i386 adds `/safeseh:no`.
+- **Linking:** the own linkers on every OS (see "Linking"). The fallbacks: Linux `ld.lld -m
+  elf_x86_64` / `-m elf_i386` (static, or `-shared -Bsymbolic` with `-init _xl_initAll -fini
+  _xl_finiAll`); macOS `cc -arch x86_64`; Windows `lld-link /machine:x64` or `/machine:x86` with
+  `/entry:mainCRTStartup` (lld-link adds the `_` of an i386 entry itself), a DLL with
+  `/entry:_DllMainCRTStartup` or, on i386, `/entry:DllMainCRTStartup`, and import libraries
+  from `llvm-dlltool -m i386:x86-64` or `-m i386`; i386 adds `/safeseh:no`.
 - **Status:** every test/e2e program passes on Linux x86-64 and i686 (docker linux/amd64,
   linux/386), on macOS x86-64 (Rosetta) and, run under Wine (CrossOver), on Windows x86-64 and
   i686, c_abi included; the shared libraries run their hooks on all of them. Open: i686 Windows
