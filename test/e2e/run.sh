@@ -693,31 +693,6 @@ else
       [ -d "$kits/$d/ucrt" ] && { sdkLib="$kits/$d"; break; }
     done
   fi
-  # When the CRT program fails: its headers and the fault under cdb (the Windows SDK debugger),
-  # then the same object linked by lld-link, where there is one, for comparison.
-  crt_diag() {
-    command -v llvm-readobj >/dev/null 2>&1 &&
-      llvm-readobj --file-headers --sections --coff-tls-directory --coff-load-config "$bin" | head -400
-    local dbg=x64; [ "$dir" = x86 ] && dbg=x86
-    local cdb="$pf86/Windows Kits/10/Debuggers/$dbg/cdb.exe"
-    if [ -x "$cdb" ]; then
-      # At the initial break (after the loader) the image's page protections, then every later
-      # protection change with its caller, then at the fault the protections again.
-      "$cdb" -G -c "sxe -c \".exr -1; r; u @\$scopeip-0x20 L20; kn 30; !address -f:Image; q\" av; bp ntdll!NtProtectVirtualMemory \"kn 8; gc\"; !address -f:Image; g" \
-        "$(cygpath -w "$bin")" 2>&1 | grep -vE 'natvis|Gallery|[Rr]epositor' | tail -250
-    else
-      echo "(no cdb at $cdb)"
-    fi
-    if command -v lld-link >/dev/null 2>&1 &&
-       LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" --emit=obj -o "$work/crt-$target.obj"; then
-      local m=x64; [ "$dir" = x86 ] && m=x86
-      MSYS2_ARG_CONV_EXCL='*' LIB="$crtlib" lld-link -nologo -machine:$m -subsystem:console -out:"$(cygpath -w "$work/ref-$target.exe")" \
-        "$(cygpath -w "$work/crt-$target.obj")" libcmt.lib && {
-        "$work/ref-$target.exe"; echo "lld-link image exit $?"
-        llvm-readobj --file-headers --sections --coff-tls-directory --coff-load-config "$work/ref-$target.exe" | head -400
-      }
-    fi
-  }
   for row in "x86_64-pc-windows-msvc|x86_64|x64" "aarch64-pc-windows-msvc|aarch64|arm64" \
       "i686-pc-windows-msvc|x86|x86"; do
     IFS='|' read -r target dir msdir <<<"$row"
@@ -746,7 +721,7 @@ else
     case "$target" in aarch64-*) [ "$win_arm" = yes ] && runs=yes ;; *) [ "$os" = windows ] && runs=yes ;; esac
     if [ "$runs" = yes ]; then
       "$bin"; got=$?
-      if [ "$got" = 42 ]; then ok "$target/crt"; else bad "$target/crt" "exit $got, want 42"; crt_diag; fi
+      if [ "$got" = 42 ]; then ok "$target/crt"; else bad "$target/crt" "exit $got, want 42"; fi
     else
       need=Windows; case "$target" in aarch64-*) need="Windows on Arm" ;; esac
       ok "$target/crt (linked; run skipped: needs $need)"
