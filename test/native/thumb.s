@@ -69,6 +69,11 @@ vmov s2, r1
 vcvt.f64.u32 d2, s4
 vmrs APSR_nzcv, fpscr
 vstr d8, [r0, #40]
+vldr d9, [r11, #16]
+vpush {d8, d9, d10}
+vpop {d8, d9, d10}
+vmov r0, s18
+vmov d10, r4, r5
 it lt
 movlt r0, r3
 it eq

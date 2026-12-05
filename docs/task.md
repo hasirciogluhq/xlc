@@ -5,7 +5,12 @@ file; git history keeps it.
 
 ## Open bugs
 
-None is known. Each fix comes with a test that fails without it.
+Each fix comes with a test that fails without it.
+- Integer arithmetic whose operands differ in signedness (`a + b` with `a: usize`, `b: i32`) is
+  accepted without E0601 and gets no type: `local c = a + b` is `void`, and the MIR temporary of
+  the operation has an empty type, which the arm32 selector refuses (E0714 "a value of type ``").
+  xl-std uses it (`std/cpu/features::hwcapWords`, `at + k`), so the fix needs an xl-std change
+  first.
 
 ## Tracks
 
@@ -19,7 +24,6 @@ None is known. Each fix comes with a test that fails without it.
 ## Codegen
 
 Details in docs/codegen.md:
-- arm32: floats, 64-bit and narrow integer locals stay in memory (slower, not wrong).
 - Windows: `--crt` (static MSVC CRT, programs only) and imported data (`__imp_` slots,
   test/e2e/win_data.xl) are checked by linking only; nothing of them ran on Windows yet, and
   the i686 CRT is not linked here. A global initializer holding the address of a declared

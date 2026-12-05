@@ -118,6 +118,6 @@ C. Compile-time functions and attributes (libraries extend the language without 
 
 Done: arm64 (macOS, Linux, the generic OS, Windows; Windows arm64 runs on the windows-11-arm CI
 runner), arm32 (armv7 Linux and the generic OS, A32 and T32 for thumbv7, GOT accesses, a
-register allocator for 4-byte integers), x86-64 and i686 (Linux, the generic OS, Windows;
+register allocator for integers and floats), x86-64 and i686 (Linux, the generic OS, Windows;
 x86-64 also macOS). Every selector reads function bodies from MIR. Gaps: docs/task.md
 "Codegen" and docs/codegen.md.
