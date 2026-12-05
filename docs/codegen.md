@@ -563,9 +563,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   i686, c_abi included; the shared libraries run their hooks on all of them. Open: i686 Windows
   `syscall` is E0714 by decision: Windows has no stable system call numbers, so a program calls an
   imported kernel32 or ntdll function instead. On Windows both stubs take argc and argv from the
-  `register(args)` role (test/e2e/entry_args.xl registers a fixed one). Not verified: argv from
-  the real Windows command line through the stdlib role, and syscall arguments 5 to 8 on Windows
-  (disassembly only).
+  `register(args)` role (test/e2e/entry_args.xl registers a fixed one). On the Windows CI
+  runners test/e2e/std_args.xl takes a real command line through the stdlib's role, and
+  test/e2e/win_syscall_args.xl checks `syscall` arguments 5 to 8 against the NT kernel on x64
+  and arm64.
 
 ## Language facts met while writing codegen
 
