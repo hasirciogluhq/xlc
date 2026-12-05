@@ -203,38 +203,38 @@ src/lang/parser/items.xl:1467:/// @grammar `import * as ns from "m"`, `from "m" 
 src/lang/parser/items.xl:1530:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
 src/lang/parser/items.xl:1531:/// @grammar `export { a, b as c } from "m"`
 src/lang/parser/items.xl:1609:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
-src/lang/parser/parser.xl:472:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
-src/lang/parser/parser.xl:510:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
-src/lang/parser/parser.xl:537:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
-src/lang/parser/parser.xl:549:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
-src/lang/parser/parser.xl:573:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
-src/lang/parser/parser.xl:714:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
-src/lang/parser/parser.xl:725:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
-src/lang/parser/parser.xl:726:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
-src/lang/parser/parser.xl:727:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
-src/lang/parser/parser.xl:728:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
-src/lang/parser/parser.xl:729:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
-src/lang/parser/parser.xl:730:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
+src/lang/parser/parser.xl:471:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
+src/lang/parser/parser.xl:509:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
+src/lang/parser/parser.xl:536:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
+src/lang/parser/parser.xl:548:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
+src/lang/parser/parser.xl:572:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
+src/lang/parser/parser.xl:713:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
+src/lang/parser/parser.xl:724:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
+src/lang/parser/parser.xl:725:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
+src/lang/parser/parser.xl:726:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
+src/lang/parser/parser.xl:727:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
+src/lang/parser/parser.xl:728:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
+src/lang/parser/parser.xl:729:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
 src/lang/parser/stmt.xl:58:/// @grammar `{ stmt; stmt }`
 src/lang/parser/stmt.xl:134:/// @grammar `@attribute` applied to a statement, before any statement form
-src/lang/parser/stmt.xl:151:/// @grammar `label: while ...`, `label: do ... while ...`, `label: for ...`
-src/lang/parser/stmt.xl:152:/// @grammar `switch ...`, `if ...`, `while ...`, `do ... while ...`, `for ...`
-src/lang/parser/stmt.xl:153:/// @grammar `return e`, `return`, `break [label]`, `continue [label]`, `defer stmt`
-src/lang/parser/stmt.xl:154:/// @grammar `try { } catch e { }`, `unsafe { }`, `{ ... }`, `local ...`
-src/lang/parser/stmt.xl:155:/// @grammar the simple statement: assignment, compound assignment, `++`, `--`, expression
-src/lang/parser/stmt.xl:276:/// @grammar `local name`, `local name: T`, `local name := expr`
-src/lang/parser/stmt.xl:277:/// @grammar `local name = expr`, `local name: T = expr`
-src/lang/parser/stmt.xl:340:/// @grammar `target = v`, `target += v` (and the other compound assignments)
-src/lang/parser/stmt.xl:341:/// @grammar `target++`, `target--`, `expr`
-src/lang/parser/stmt.xl:417:/// @grammar `for init; cond; step { body }` (every part optional)
-src/lang/parser/stmt.xl:418:/// @grammar `for x in e { body }`, `for x, i in e { body }`
-src/lang/parser/stmt.xl:419:/// @grammar `for i in lo..hi { body }`, `for i in lo..=hi { body }`
-src/lang/parser/stmt.xl:420:/// @grammar `for` header vs `for x in` is decided by `Ident` followed by `in` or `,` on the next
-src/lang/parser/stmt.xl:421:/// @grammar token, so `for i in 0..n` and `for x, i in s` never reach the C-style form
-src/lang/parser/stmt.xl:490:/// @grammar `for init; cond; step { body }` and the range/foreach forms share one rule so a
-src/lang/parser/stmt.xl:491:/// @grammar `local` in the initializer behaves exactly as in statement position
-src/lang/parser/stmt.xl:503:/// @grammar `switch v { case a, b { ... } default { ... } }`, `switch { case cond { } ... }`
-src/lang/parser/stmt.xl:504:/// @grammar `case a, b` takes a list; `default` takes none, at most one arm
+src/lang/parser/stmt.xl:152:/// @grammar `label: while ...`, `label: do ... while ...`, `label: for ...`
+src/lang/parser/stmt.xl:153:/// @grammar `switch ...`, `if ...`, `while ...`, `do ... while ...`, `for ...`
+src/lang/parser/stmt.xl:154:/// @grammar `return e`, `return`, `break [label]`, `continue [label]`, `defer stmt`
+src/lang/parser/stmt.xl:155:/// @grammar `try { } catch e { }`, `unsafe { }`, `{ ... }`, `local ...`
+src/lang/parser/stmt.xl:156:/// @grammar the simple statement: assignment, compound assignment, `++`, `--`, expression
+src/lang/parser/stmt.xl:277:/// @grammar `local name`, `local name: T`, `local name := expr`
+src/lang/parser/stmt.xl:278:/// @grammar `local name = expr`, `local name: T = expr`
+src/lang/parser/stmt.xl:341:/// @grammar `target = v`, `target += v` (and the other compound assignments)
+src/lang/parser/stmt.xl:342:/// @grammar `target++`, `target--`, `expr`
+src/lang/parser/stmt.xl:418:/// @grammar `for init; cond; step { body }` (every part optional)
+src/lang/parser/stmt.xl:419:/// @grammar `for x in e { body }`, `for x, i in e { body }`
+src/lang/parser/stmt.xl:420:/// @grammar `for i in lo..hi { body }`, `for i in lo..=hi { body }`
+src/lang/parser/stmt.xl:421:/// @grammar `for` header vs `for x in` is decided by `Ident` followed by `in` or `,` on the next
+src/lang/parser/stmt.xl:422:/// @grammar token, so `for i in 0..n` and `for x, i in s` never reach the C-style form
+src/lang/parser/stmt.xl:491:/// @grammar `for init; cond; step { body }` and the range/foreach forms share one rule so a
+src/lang/parser/stmt.xl:492:/// @grammar `local` in the initializer behaves exactly as in statement position
+src/lang/parser/stmt.xl:504:/// @grammar `switch v { case a, b { ... } default { ... } }`, `switch { case cond { } ... }`
+src/lang/parser/stmt.xl:505:/// @grammar `case a, b` takes a list; `default` takes none, at most one arm
 ```
 
 ### @invariant (20)
@@ -251,14 +251,14 @@ src/lang/parser/expr.xl:719:/// @invariant a parameter type may be omitted only 
 src/lang/parser/expr.xl:720:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
 src/lang/parser/expr.xl:938:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
 src/lang/parser/expr.xl:939:/// @invariant be a struct literal
-src/lang/parser/parser.xl:574:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
-src/lang/parser/parser.xl:575:    /// @invariant cast, so `castType` is cleared here and restored on exit
-src/lang/parser/parser.xl:731:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
-src/lang/parser/parser.xl:732:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
-src/lang/parser/stmt.xl:422:/// @invariant `noStruct` and `forHeader` are put back on every return path, including the
-src/lang/parser/stmt.xl:423:/// @invariant two early returns of the range forms; the `for` header is not a struct context
-src/lang/parser/stmt.xl:505:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
-src/lang/parser/stmt.xl:506:/// @invariant the end-of-file error, so a raised depth never leaks past it
+src/lang/parser/parser.xl:573:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
+src/lang/parser/parser.xl:574:    /// @invariant cast, so `castType` is cleared here and restored on exit
+src/lang/parser/parser.xl:730:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
+src/lang/parser/parser.xl:731:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
+src/lang/parser/stmt.xl:423:/// @invariant `noStruct` and `forHeader` are put back on every return path, including the
+src/lang/parser/stmt.xl:424:/// @invariant two early returns of the range forms; the `for` header is not a struct context
+src/lang/parser/stmt.xl:506:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
+src/lang/parser/stmt.xl:507:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
 ```
 
@@ -285,10 +285,10 @@ src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en
 src/codegen/x86_64/isel/index.xl:13:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
-src/link/elf.xl:26:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
-src/link/macho.xl:31:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
-src/link/macho.xl:32:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
-src/link/macho.xl:33:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
+src/link/elf.xl:32:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+src/link/macho.xl:32:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+src/link/macho.xl:33:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+src/link/macho.xl:34:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
 src/link/pe.xl:28:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 src/link/reloc.xl:6:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
 src/link/reloc.xl:7:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)

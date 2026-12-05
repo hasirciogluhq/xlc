@@ -63,7 +63,8 @@ Per module, src/cli/incremental.xl computes three hashes:
   imports. The signature text is the module text with the bodies of its plain functions cut out:
   top-level functions and methods of structs and classes, none of them generic. The bodies of
   generic functions, of the methods of generic types, interfaces and impls stay (an importer
-  instantiates or copies them), and a module that defines or calls a macro keeps its whole text;
+  instantiates or copies them), and a module that defines or calls a macro keeps its whole text.
+  A CRLF line end is written as LF, so a change of the line ends alone keeps the signature;
 - object (the fingerprint): the text and the signature hashes of the imports.
 
 A module the interpreter ran for (a compile-time call or an attribute use) takes deep hashes
