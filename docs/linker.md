@@ -243,7 +243,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   control flow guard, safe SEH, volatile metadata and checksum tables (`.gfids`, `.giats`,
   `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
   IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
-  machine 0 is read for any machine; an anonymous object (/bigobj, /GL) is refused. A short
+  machine 0 is read for any machine (libcmt's alias maps are such members). An anonymous object
+  (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file and
+  not read as an archive member. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
   NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); its `.idata$` objects are not
   read, the linker writes the tables.

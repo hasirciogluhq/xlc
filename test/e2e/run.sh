@@ -344,7 +344,8 @@ if [ "$os" = macos ]; then
   # writes `__unwind_info`, so the exception is caught. Both CPUs.
   if command -v clang++ >/dev/null 2>&1; then
     for t in arm64 x86_64; do
-      if [ "$t" = x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then continue; fi
+      # An Intel Mac runs no arm64 code; an arm64 Mac runs x86-64 only under Rosetta.
+      if ! arch "-$t" /usr/bin/true 2>/dev/null; then continue; fi
       if ! clang++ -arch "$t" -O1 -c "$here/crt_cxx.cpp" -o "$work/crt_cxx-$t.o" 2>"$work/l.err" ||
          ! "$xlc" "$here/crt_cxx.xl" "$work/crt_cxx-$t.o" --crt --allow W0301 --target "$t-apple-darwin" \
              -o "$work/crt_cxx-$t" 2>"$work/l.err"; then
