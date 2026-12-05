@@ -247,7 +247,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file. An
   archive member that is no object of the link's machine is not read: an anonymous object, an
   object of another machine (ARM64EC in an arm64 library) or another kind of file; a name only
-  it defines stays undefined. A short
+  it defines stays undefined. A short import of another machine is not read either. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
   NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); the objects may name it by its
   symbol too (i686 `_Sleep@4`, so `__imp__Sleep@4`, imports `Sleep`). Its `.idata$` objects

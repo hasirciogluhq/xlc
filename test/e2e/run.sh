@@ -701,14 +701,17 @@ else
     local dbg=x64; [ "$dir" = x86 ] && dbg=x86
     local cdb="$pf86/Windows Kits/10/Debuggers/$dbg/cdb.exe"
     if [ -x "$cdb" ]; then
-      "$cdb" -g -G -c ".lastevent; r; u @\$scopeip-0x20 L20; kn 30; lmf; q" "$(cygpath -w "$bin")" 2>&1 | tail -120
+      # At the initial break (after the loader) the image's page protections, then every later
+      # protection change with its caller, then at the fault the protections again.
+      "$cdb" -G -c "sxe -c \".exr -1; r; u @\$scopeip-0x20 L20; kn 30; !address -f:Image; q\" av; bp ntdll!NtProtectVirtualMemory \"kn 8; gc\"; !address -f:Image; g" \
+        "$(cygpath -w "$bin")" 2>&1 | grep -vE 'natvis|Gallery|[Rr]epositor' | tail -250
     else
       echo "(no cdb at $cdb)"
     fi
     if command -v lld-link >/dev/null 2>&1 &&
        LIB="$crtlib" "$xlc" "$here/exit.xl" --crt --target "$target" --emit=obj -o "$work/crt-$target.obj"; then
       local m=x64; [ "$dir" = x86 ] && m=x86
-      LIB="$crtlib" lld-link /nologo /machine:$m /subsystem:console /out:"$(cygpath -w "$work/ref-$target.exe")" \
+      MSYS2_ARG_CONV_EXCL='*' LIB="$crtlib" lld-link -nologo -machine:$m -subsystem:console -out:"$(cygpath -w "$work/ref-$target.exe")" \
         "$(cygpath -w "$work/crt-$target.obj")" libcmt.lib && {
         "$work/ref-$target.exe"; echo "lld-link image exit $?"
         llvm-readobj --file-headers --sections --coff-tls-directory --coff-load-config "$work/ref-$target.exe" | head -400
