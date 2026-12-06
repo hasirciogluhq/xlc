@@ -35,7 +35,9 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Object | `xlc main.xl --emit=obj` |
 | Static / shared library, C header | `xlc lib.xl --emit=static\|shared\|header` |
 | Type-check only | `xlc main.xl --check` |
-| Dumps | `--dump-ast`, `--dump-hir`, `--dump-mir`, `--dump-layout[=Type]`, `--print-cfg` |
+| Optimization level | `-O0` (cleanups only), `-O1`, `-O2` (default), `-O3` |
+| Dumps | `--dump-ast`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
+| Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
 | Explain a diagnostic | `xlc --explain E0501` |
 
 The first `.xl` input is the program root. Every other input is a prebuilt object or library that
@@ -246,7 +248,8 @@ src/lower/       the lowering pass to the flat HIR: program.xl is its entry, sta
                  methods, instances.xl the generic instances and lazy instance methods, pack.xl
                  parameter packs (`..args`), inherent.xl struct `impl` calls
 src/hir/         the flat HIR (abi.xl), its dump (dump.xl) and the reachability prune (prune.xl)
-src/mir/         HIR -> MIR (control-flow graph per function): builder/, model.xl, dump.xl
+src/mir/         HIR -> MIR (control-flow graph per function): builder/, model.xl, dump.xl, and
+                 opt/ the optimization pipeline (pass manager, validator, the passes)
 src/analysis/    static analyses over MIR (moves.xl, findings.xl): read only, findings sorted by
                  position
 src/codegen/     the code generator (details in docs/codegen.md): target/ (triples), native/ (picks the

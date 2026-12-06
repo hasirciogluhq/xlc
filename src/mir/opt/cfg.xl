@@ -1,0 +1,442 @@
+// The facts about one MIR body (src/mir/model.xl) the optimization passes share: the edges of the
+// control-flow graph, the reverse postorder, the dominator tree, the natural loops, and per local
+// how often it is defined and read and whether its address is taken.
+//
+// The graph has two roots: block 0, and the landing pad (`padBlock`) the unwinder enters. A
+// block neither reaches is unreachable. The dominators are those of the graph with a virtual root
+// above both (Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", 2001); a block
+// whose immediate dominator is the virtual root has idom -1.
+//
+// A local's address is taken when `&` or a slice reaches its root without a dereference, when it
+// is dropped (the glue gets its address), or when it is a `try` buffer or message: such a local
+// may change behind any call or store through a pointer, so the passes leave it alone.
+from "std" import Vec
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
+    PK_DEREF, PK_INDEX, OK_CONSTANT, RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL,
+    TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+
+/// The control-flow graph of one body.
+export class Cfg {
+    n: usize
+    preds: Vec<Vec<u32>>
+    reachable: Vec<bool>
+    rpo: Vec<u32>      ///< the reachable blocks in reverse postorder (roots first)
+    order: Vec<i32>    ///< per block: its index in `rpo`, -1 when unreachable
+    idom: Vec<i32>     ///< per block: its immediate dominator, -1 for a root or unreachable
+    depth: Vec<u32>    ///< per block: how many natural loops contain it
+    header: Vec<i32>   ///< per block: the header of the innermost loop that contains it, -1 none
+
+    fn init(self) {
+        self.n = 0
+        self.preds = Vec<Vec<u32>>()
+        self.reachable = Vec<bool>()
+        self.rpo = Vec<u32>()
+        self.order = Vec<i32>()
+        self.idom = Vec<i32>()
+        self.depth = Vec<u32>()
+        self.header = Vec<i32>()
+    }
+
+    /// Whether block `a` dominates block `b` (a block dominates itself).
+    fn dominates(self, a: u32, b: u32) -> bool {
+        local x = b as i32
+        while x >= 0 {
+            if x == a as i32 {
+                return true
+            }
+            x = *self.idom.get(x as usize)
+        }
+        return false
+    }
+}
+
+/// The edges, the reverse postorder and the dominators of `b`.
+export fn buildCfg(b: *Body) -> Cfg {
+    local g = Cfg()
+    local n = b.blocks.length()
+    g.n = n
+    for i in 0..n {
+        g.preds.push(Vec<u32>())
+        g.reachable.push(false)
+        g.order.push(-1)
+        g.idom.push(-1)
+        g.depth.push(0)
+        g.header.push(-1)
+    }
+    for i in 0..n {
+        local succ = b.blocks.get(i).terminator.successors()
+        for k in 0..succ.length() {
+            local s = *succ.get(k) as usize
+            if s < n {
+                g.preds.get(s).push(i as u32)
+            }
+        }
+    }
+    // Iterative depth-first search from each root; the postorder reversed is the RPO.
+    local post = Vec<u32>()
+    local state = Vec<u8>()
+    for i in 0..n {
+        state.push(0)
+    }
+    local roots = Vec<u32>()
+    if n > 0 {
+        roots.push(0)
+    }
+    if b.hasPad && (b.padBlock as usize) < n {
+        roots.push(b.padBlock)
+    }
+    local backSrc = Vec<u32>()
+    local backDst = Vec<u32>()
+    for r in 0..roots.length() {
+        local root = *roots.get(r)
+        if *state.get(root as usize) != 0 {
+            continue
+        }
+        local stack = Vec<u32>()
+        local next = Vec<u32>()
+        stack.push(root)
+        next.push(0)
+        state.set(root as usize, 1)
+        while stack.length() > 0 {
+            local top = stack.length() - 1
+            local v = *stack.get(top)
+            local succ = b.blocks.get(v as usize).terminator.successors()
+            local k = *next.get(top)
+            if k as usize >= succ.length() {
+                state.set(v as usize, 2)
+                post.push(v)
+                stack.pop()
+                next.pop()
+                continue
+            }
+            next.set(top, k + 1)
+            local w = *succ.get(k as usize)
+            if w as usize >= n {
+                continue
+            }
+            local sw = *state.get(w as usize)
+            if sw == 0 {
+                state.set(w as usize, 1)
+                stack.push(w)
+                next.push(0)
+            } else if sw == 1 {
+                backSrc.push(v)
+                backDst.push(w)
+            }
+        }
+    }
+    local k = post.length()
+    while k > 0 {
+        k--
+        local v = *post.get(k)
+        g.order.set(v as usize, g.rpo.length() as i32)
+        g.rpo.push(v)
+        g.reachable.set(v as usize, true)
+    }
+    computeDominators(b, &g, &roots)
+    computeLoops(&g, &backSrc, &backDst)
+    return g
+}
+
+/// Cooper-Harvey-Kennedy over the RPO; the roots have no dominator.
+fn computeDominators(b: *Body, g: *Cfg, roots: *Vec<u32>) {
+    local n = g.n
+    // -2: not computed yet; -1: the virtual root.
+    local dom = Vec<i32>()
+    for i in 0..n {
+        dom.push(-2)
+    }
+    for r in 0..roots.length() {
+        dom.set(*roots.get(r) as usize, -1)
+    }
+    local changed = true
+    while changed {
+        changed = false
+        for i in 0..g.rpo.length() {
+            local v = *g.rpo.get(i)
+            if isRoot(roots, v) {
+                continue
+            }
+            local ps = g.preds.get(v as usize)
+            local newIdom: i32 = -2
+            for p in 0..ps.length() {
+                local pred = *ps.get(p)
+                if !*g.reachable.get(pred as usize) || *dom.get(pred as usize) == -2 {
+                    continue
+                }
+                if newIdom == -2 {
+                    newIdom = pred as i32
+                } else {
+                    newIdom = intersect(g, &dom, pred as i32, newIdom)
+                }
+            }
+            if newIdom != *dom.get(v as usize) {
+                dom.set(v as usize, newIdom)
+                changed = true
+            }
+        }
+    }
+    for i in 0..n {
+        local d = *dom.get(i)
+        g.idom.set(i, d < 0 ? -1 : d)
+    }
+}
+
+fn isRoot(roots: *Vec<u32>, v: u32) -> bool {
+    for i in 0..roots.length() {
+        if *roots.get(i) == v {
+            return true
+        }
+    }
+    return false
+}
+
+/// The nearest common dominator of `a` and `b`, -1 for the virtual root.
+fn intersect(g: *Cfg, dom: *Vec<i32>, a: i32, b: i32) -> i32 {
+    local x = a
+    local y = b
+    while x != y {
+        if x < 0 || y < 0 {
+            return -1
+        }
+        while x >= 0 && y >= 0 && *g.order.get(x as usize) > *g.order.get(y as usize) {
+            x = *dom.get(x as usize)
+        }
+        while x >= 0 && y >= 0 && *g.order.get(y as usize) > *g.order.get(x as usize) {
+            y = *dom.get(y as usize)
+        }
+        if x < 0 || y < 0 {
+            return -1
+        }
+    }
+    return x
+}
+
+/// The natural loop of each back edge: its header and every block that reaches the edge's source
+/// without passing the header. Loops that share a header are one loop.
+fn computeLoops(g: *Cfg, backSrc: *Vec<u32>, backDst: *Vec<u32>) {
+    local n = g.n
+    // Headers are processed outermost first (lowest RPO index), so the innermost header wins.
+    local headers = Vec<u32>()
+    for e in 0..backDst.length() {
+        local h = *backDst.get(e)
+        if !headers.contains(&h) {
+            headers.push(h)
+        }
+    }
+    for i in 0..headers.length() {
+        for j in i + 1..headers.length() {
+            if *g.order.get(*headers.get(j) as usize) < *g.order.get(*headers.get(i) as usize) {
+                headers.swap(i, j)
+            }
+        }
+    }
+    for hi in 0..headers.length() {
+        local h = *headers.get(hi)
+        local inLoop = loopBlocks(g, h, backSrc, backDst)
+        for i in 0..n {
+            if *inLoop.get(i) {
+                g.depth.set(i, *g.depth.get(i) + 1)
+                g.header.set(i, h as i32)
+            }
+        }
+    }
+}
+
+/// The blocks of the natural loop headed by `h` (every back edge into `h`).
+export fn loopBlocks(g: *Cfg, h: u32, backSrc: *Vec<u32>, backDst: *Vec<u32>) -> Vec<bool> {
+    local inLoop = Vec<bool>()
+    for i in 0..g.n {
+        inLoop.push(false)
+    }
+    inLoop.set(h as usize, true)
+    local work = Vec<u32>()
+    for e in 0..backDst.length() {
+        if *backDst.get(e) != h {
+            continue
+        }
+        local src = *backSrc.get(e)
+        if !*inLoop.get(src as usize) {
+            inLoop.set(src as usize, true)
+            work.push(src)
+        }
+    }
+    while work.length() > 0 {
+        local v = work.pop()
+        local ps = g.preds.get(v as usize)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if *g.reachable.get(p as usize) && !*inLoop.get(p as usize) {
+                inLoop.set(p as usize, true)
+                work.push(p)
+            }
+        }
+    }
+    return inLoop
+}
+
+/// The blocks of the loop whose header is `h`: every reachable block whose innermost-or-outer
+/// loop chain contains `h`, found as the blocks `h` dominates that reach a back edge into `h`.
+export fn blocksOfLoop(b: *Body, g: *Cfg, h: u32) -> Vec<bool> {
+    local backSrc = Vec<u32>()
+    local backDst = Vec<u32>()
+    local ps = g.preds.get(h as usize)
+    for k in 0..ps.length() {
+        local p = *ps.get(k)
+        if *g.reachable.get(p as usize) && g.dominates(h, p) {
+            backSrc.push(p)
+            backDst.push(h)
+        }
+    }
+    return loopBlocks(g, h, &backSrc, &backDst)
+}
+
+// ---- locals -------------------------------------------------------------------------------------
+
+/// Per local: how often it is written as a whole, written in part, read, and whether its address
+/// is taken. Per-local vectors are indexed by local id.
+export class Uses {
+    defs: Vec<u32>     ///< whole-local writes: statements and call destinations
+    partial: Vec<u32>  ///< writes into a part of the local (`_1.f = ...`)
+    reads: Vec<u32>    ///< reads anywhere: operands, places, index locals, the landing pad
+    taken: Vec<bool>
+
+    fn init(self) {
+        self.defs = Vec<u32>()
+        self.partial = Vec<u32>()
+        self.reads = Vec<u32>()
+        self.taken = Vec<bool>()
+    }
+
+    fn isTaken(self, id: u32) -> bool {
+        return *self.taken.get(id as usize)
+    }
+
+    fn readCount(self, id: u32) -> u32 {
+        return *self.reads.get(id as usize)
+    }
+
+    fn defCount(self, id: u32) -> u32 {
+        return *self.defs.get(id as usize)
+    }
+
+    /// Whether `id` is written once, as a whole, and never in part, and its address is never taken.
+    fn singleDef(self, id: u32) -> bool {
+        local i = id as usize
+        return *self.defs.get(i) == 1 && *self.partial.get(i) == 0 && !*self.taken.get(i)
+    }
+
+    fn read(self, id: u32) {
+        self.reads.set(id as usize, *self.reads.get(id as usize) + 1)
+    }
+
+    fn readPlace(self, p: *Place) {
+        self.read(p.localId)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.read(pr.index)
+            }
+        }
+    }
+
+    /// A write to `p`: a whole write defines the local, a write into a part reads the rest
+    /// (through a pointer, the pointer itself).
+    fn writePlace(self, p: *Place) {
+        if p.projections.length() == 0 {
+            self.defs.set(p.localId as usize, *self.defs.get(p.localId as usize) + 1)
+            return
+        }
+        self.partial.set(p.localId as usize, *self.partial.get(p.localId as usize) + 1)
+        self.readPlace(p)
+    }
+
+    fn readOperand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT {
+            self.readPlace(&o.place)
+        }
+    }
+}
+
+/// Whether taking the address of `p` takes the address of its root local: no step reads through
+/// a pointer (a dereference, or an index of a pointer-typed local).
+export fn addressesRoot(b: *Body, p: *Place) -> bool {
+    local ty: str = b.locals.get(p.localId as usize).typeName.asStr()
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF {
+            return false
+        }
+        if pr.kind == PK_INDEX && ty.len > 0 && ty.ptr[0] == b'*' {
+            return false
+        }
+        ty = pr.typeName.asStr()
+    }
+    return true
+}
+
+/// Whether `p` reads through a pointer anywhere on its path.
+export fn hasDeref(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).kind == PK_DEREF {
+            return true
+        }
+    }
+    return false
+}
+
+/// The uses of every local of `b`, counted over every block (reachable or not).
+export fn countUses(b: *Body) -> Uses {
+    local u = Uses()
+    for i in 0..b.locals.length() {
+        u.defs.push(0)
+        u.partial.push(0)
+        u.reads.push(0)
+        u.taken.push(false)
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            countRvalue(b, &u, &s.value)
+            u.writePlace(&s.place)
+        }
+        local t = &blk.terminator
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            u.readOperand(&t.operand)
+        } else if t.kind == TK_CALL {
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                u.readOperand(&t.callee.value)
+            }
+            for i in 0..t.args.length() {
+                u.readOperand(t.args.get(i))
+            }
+            if t.hasDestination {
+                u.writePlace(&t.destination)
+            }
+        } else if t.kind == TK_DROP {
+            u.readPlace(&t.place)
+            if addressesRoot(b, &t.place) {
+                u.taken.set(t.place.localId as usize, true)
+            }
+        } else if t.kind == TK_TRY {
+            u.readPlace(&t.place)
+            u.taken.set(t.place.localId as usize, true)
+            u.read(t.message)
+            u.taken.set(t.message as usize, true)
+        }
+    }
+    return u
+}
+
+fn countRvalue(b: *Body, u: *Uses, r: *Rvalue) {
+    if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+        u.readPlace(&r.place)
+        if addressesRoot(b, &r.place) {
+            u.taken.set(r.place.localId as usize, true)
+        }
+    }
+    for i in 0..r.operands.length() {
+        u.readOperand(r.operands.get(i))
+    }
+}

@@ -1,0 +1,216 @@
+// The MIR optimization pipeline (docs/plan.md, track O). It runs on a program without errors,
+// after the mandatory analyses (src/analysis) have checked the unoptimized MIR, so no diagnostic
+// depends on the optimization level.
+//
+//   -O0  the cleanups: simplify-cfg, dead-locals
+//   -O1  the scalar passes, per body: const-prop, inst-simplify, copy-prop, dead-stores and the
+//        cleanups again
+//   -O2  (the default) and -O3: sroa and the -O1 passes per body, then the inliner over the call
+//        graph, then sroa, the scalar passes, gvn, bce, licm, strength-reduce and the cleanups
+//        on every body again
+//
+// Options: `--verify-mir` runs the validator (validate.xl) after every pass and stops at the first
+// broken body; `--dump-mir=PASS` prints every body as the last run of PASS left it (`opt`: as the
+// pipeline left it); `--time-passes` sums the time of each pass.
+from "std" import String, Vec, format
+from "std/collections/hashmap" import HashMap
+from "std/sys" import sysClockNanos
+from "../model" import Module, Body
+from "../dump" import dumpBody
+from "../../hir/abi" import XlcHirModule, view
+from "context" import OptOptions, OptContext, passName, P_SIMPLIFY_CFG, P_DEAD_LOCALS, P_CONST_PROP,
+    P_INST_SIMPLIFY, P_COPY_PROP, P_DEAD_STORES, P_SROA, P_INLINE, P_GVN, P_BCE, P_LICM,
+    P_STRENGTH_REDUCE, P_COUNT
+from "validate" import validateBody
+from "simplify" import simplifyCfg, removeDeadLocals
+from "constprop" import constProp, instSimplify
+from "copyprop" import copyProp, deadStores
+from "sroa" import sroa
+from "inline" import inlineModule
+from "gvn" import gvn
+from "bce" import bce
+from "loops" import licm, strengthReduce
+
+export { OptOptions, OptContext, passName, isPassName } from "context"
+
+/// Runs pass `p` on body `i`, timed, verified and dumped as the options ask.
+fn runPass(cx: *OptContext, p: u32, i: usize) {
+    local o = cx.opts
+    if o.failed {
+        return
+    }
+    local b = cx.module.bodies.get(i)
+    local start: i64 = o.timing ? sysClockNanos() : 0
+    local changed = false
+    switch {
+        case p == P_SIMPLIFY_CFG { changed = simplifyCfg(b) }
+        case p == P_DEAD_LOCALS { changed = removeDeadLocals(b) }
+        case p == P_CONST_PROP { changed = constProp(b, cx) }
+        case p == P_INST_SIMPLIFY { changed = instSimplify(b, cx) }
+        case p == P_COPY_PROP { changed = copyProp(b, cx) }
+        case p == P_DEAD_STORES { changed = deadStores(b, cx) }
+        case p == P_SROA { changed = sroa(b, cx) }
+        case p == P_GVN { changed = gvn(b, cx) }
+        case p == P_BCE { changed = bce(b, cx) }
+        case p == P_LICM { changed = licm(b, cx) }
+        case p == P_STRENGTH_REDUCE { changed = strengthReduce(b, cx) }
+        default {}
+    }
+    if o.timing {
+        o.nanos.set(p as usize, *o.nanos.get(p as usize) + (sysClockNanos() - start))
+    }
+    if changed {
+        o.runs.set(p as usize, *o.runs.get(p as usize) + 1)
+    }
+    afterPass(cx, p, i)
+}
+
+/// The validator and the dump after pass `p` ran on body `i`.
+fn afterPass(cx: *OptContext, p: u32, i: usize) {
+    local o = cx.opts
+    local b = cx.module.bodies.get(i)
+    if o.verify {
+        local problem = validateBody(b)
+        if problem.length() > 0 {
+            o.failed = true
+            o.problem = format("MIR validation failed after `{}` in `{}`: {}", passName(p), &b.name, &problem)
+            return
+        }
+    }
+    if o.dumpAfter.length() > 0 && o.dumpAfter.asStr() == passName(p) {
+        local text = String()
+        dumpBody(&text, b)
+        cx.dumps.set(i, text)
+    }
+}
+
+/// Runs the passes `list` on every active body, one body at a time.
+fn runList(cx: *OptContext, list: *Vec<u32>) {
+    for i in 0..cx.module.bodies.length() {
+        if !*cx.active.get(i) {
+            continue
+        }
+        for k in 0..list.length() {
+            runPass(cx, *list.get(k), i)
+        }
+    }
+}
+
+/// The per-body passes of the first round at `level`.
+fn firstRound(level: i64) -> Vec<u32> {
+    local l = Vec<u32>()
+    l.push(P_SIMPLIFY_CFG)
+    if level >= 1 {
+        if level >= 2 {
+            l.push(P_SROA)
+        }
+        l.push(P_CONST_PROP)
+        l.push(P_INST_SIMPLIFY)
+        l.push(P_COPY_PROP)
+        l.push(P_DEAD_STORES)
+        l.push(P_SIMPLIFY_CFG)
+    }
+    l.push(P_DEAD_LOCALS)
+    return l
+}
+
+/// The per-body passes after the inliner.
+fn secondRound() -> Vec<u32> {
+    local l = Vec<u32>()
+    l.push(P_SIMPLIFY_CFG)
+    l.push(P_SROA)
+    l.push(P_CONST_PROP)
+    l.push(P_INST_SIMPLIFY)
+    l.push(P_COPY_PROP)
+    l.push(P_GVN)
+    l.push(P_BCE)
+    l.push(P_LICM)
+    l.push(P_STRENGTH_REDUCE)
+    l.push(P_CONST_PROP)
+    l.push(P_INST_SIMPLIFY)
+    l.push(P_COPY_PROP)
+    l.push(P_DEAD_STORES)
+    l.push(P_SIMPLIFY_CFG)
+    l.push(P_DEAD_LOCALS)
+    return l
+}
+
+/// Optimizes the bodies of `m` whose functions `hir` still holds with a body (the prune may have
+/// removed the rest). False when `--verify-mir` found a broken body (`opts.problem`).
+export fn optimizeModule(m: *Module, hir: *XlcHirModule, opts: *OptOptions) -> bool {
+    local cx = new OptContext(m, hir, opts)
+    local names = HashMap<String, bool>()
+    for i in 0..hir.functionCount as usize {
+        local f = &hir.functions[i]
+        if f.hasBody != 0 {
+            names.put(String(view(f.name)), true)
+        }
+    }
+    for i in 0..m.bodies.length() {
+        cx.active.set(i, names.get(m.bodies.get(i).name.clone()).isSome())
+    }
+    pipeline(cx)
+    local ok = !opts.failed
+    delete cx
+    return ok
+}
+
+/// The rounds of the level: the first per-body round, then at -O2 the inliner and the second.
+fn pipeline(cx: *OptContext) {
+    local opts = cx.opts
+    local first = firstRound(opts.level)
+    runList(cx, &first)
+    if opts.level < 2 || opts.failed {
+        return
+    }
+    local start: i64 = opts.timing ? sysClockNanos() : 0
+    local changed = inlineModule(cx)
+    if opts.timing {
+        opts.nanos.set(P_INLINE as usize, *opts.nanos.get(P_INLINE as usize) + (sysClockNanos() - start))
+    }
+    if changed {
+        opts.runs.set(P_INLINE as usize, *opts.runs.get(P_INLINE as usize) + 1)
+    }
+    for i in 0..cx.module.bodies.length() {
+        if *cx.active.get(i) {
+            afterPass(cx, P_INLINE, i)
+        }
+    }
+    local second = secondRound()
+    runList(cx, &second)
+}
+
+/// `--dump-mir=PASS`: optimizes every body of `m` and returns the text of each as the last run of
+/// PASS left it (as the pipeline left it for `opt` or a pass that did not run).
+export fn dumpAfter(m: *Module, hir: *XlcHirModule, opts: *OptOptions) -> String {
+    local cx = new OptContext(m, hir, opts)
+    pipeline(cx)
+    local out = String()
+    if opts.failed {
+        delete cx
+        return out
+    }
+    for i in 0..m.bodies.length() {
+        if cx.dumps.get(i).length() > 0 {
+            out.append(cx.dumps.get(i).asStr())
+        } else {
+            dumpBody(&out, m.bodies.get(i))
+        }
+    }
+    delete cx
+    return out
+}
+
+/// The `--time-passes` lines of the pipeline: one per pass that ran, in milliseconds.
+export fn passTimes(opts: *OptOptions) -> String {
+    local out = String()
+    for p in 0..P_COUNT {
+        local ns = *opts.nanos.get(p as usize)
+        if ns == 0 && *opts.runs.get(p as usize) == 0 {
+            continue
+        }
+        out.append(format("  opt/{:<16} {:>8.1} ms  ({} bodies changed)\n", passName(p), ns as f64 / 1000000.0,
+            *opts.runs.get(p as usize)))
+    }
+    return out
+}

@@ -1,0 +1,275 @@
+// The cleanups: the cheap passes that run at every level, `-O0` included, because a smaller graph
+// with fewer locals is also faster to generate code for.
+//
+//   simplify-cfg  a branch on a constant or with two equal targets becomes a `goto`; a normal edge
+//                 into an empty block that only jumps on goes straight to its target; a block
+//                 reached by one `goto` from one block is merged into it; the blocks no root
+//                 reaches are removed and the rest renumbered in their order.
+//   dead-locals   the locals nothing names are removed and the rest renumbered; the parameters
+//                 keep their ids.
+//
+// Only normal edges are retargeted: the `catch` target of a `try` and the unwind edge of a call or
+// a drop are where the unwinder lands, and the code generator gives those blocks a landing
+// sequence, so they keep the block they name.
+from "std" import Vec
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Local,
+    PK_INDEX, OK_CONSTANT, CK_BOOL, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY, TK_UNREACHABLE
+from "cfg" import buildCfg, Cfg
+from "rewrite" import mapLocals, compactBlocks
+
+/// The normal targets of `t`: the ones a jump threads through. The catch target of a `try` is not
+/// one.
+fn normalTargets(t: *Terminator) -> usize {
+    if t.kind == TK_TRY {
+        return 1
+    }
+    return t.targets.length()
+}
+
+/// A branch whose outcome is known becomes a `goto`; true when one changed.
+fn foldBranches(b: *Body) -> bool {
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local t = &b.blocks.get(bi).terminator
+        if t.kind != TK_BRANCH || t.targets.length() != 2 {
+            continue
+        }
+        local live: i32 = -1
+        if t.operand.kind == OK_CONSTANT && t.operand.constant.kind == CK_BOOL {
+            live = t.operand.constant.boolValue ? 0 : 1
+        } else if *t.targets.get(0) == *t.targets.get(1) {
+            live = 0
+        }
+        if live < 0 {
+            continue
+        }
+        local target = *t.targets.get(live as usize)
+        t.kind = TK_GOTO
+        t.operand = Operand()
+        t.targets.clear()
+        t.targets.push(target)
+        changed = true
+    }
+    return changed
+}
+
+/// Whether block `i` is an empty block that only jumps on, and not a root.
+fn isForwarder(b: *Body, i: u32) -> bool {
+    if i == 0 || (b.hasPad && b.padBlock == i) {
+        return false
+    }
+    local blk = b.blocks.get(i as usize)
+    return blk.statements.length() == 0 && blk.terminator.kind == TK_GOTO && *blk.terminator.targets.get(0) != i
+}
+
+/// The block a chain of forwarders starting at `i` ends in.
+fn finalTarget(b: *Body, i: u32) -> u32 {
+    local x = i
+    local steps: usize = 0
+    while isForwarder(b, x) && steps <= b.blocks.length() {
+        x = *b.blocks.get(x as usize).terminator.targets.get(0)
+        steps++
+    }
+    // A cycle of forwarders: leave the edge as it was.
+    return steps > b.blocks.length() ? i : x
+}
+
+/// Every normal edge into a forwarder goes to the end of the chain; true when one changed.
+fn threadJumps(b: *Body) -> bool {
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local t = &b.blocks.get(bi).terminator
+        local n = normalTargets(t)
+        for k in 0..n {
+            local old = *t.targets.get(k)
+            local to = finalTarget(b, old)
+            if to != old {
+                t.targets.set(k, to)
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+/// How many edges of any kind enter each block.
+fn edgeCounts(b: *Body) -> Vec<u32> {
+    local count = Vec<u32>()
+    for i in 0..b.blocks.length() {
+        count.push(0)
+    }
+    for bi in 0..b.blocks.length() {
+        local succ = b.blocks.get(bi).terminator.successors()
+        for k in 0..succ.length() {
+            local s = *succ.get(k) as usize
+            count.set(s, *count.get(s) + 1)
+        }
+    }
+    return count
+}
+
+/// A block whose only edge is a `goto` from one other block is appended to that block; true when
+/// one was merged. The merged block is left empty and unreachable.
+fn mergeBlocks(b: *Body) -> bool {
+    local changed = false
+    local count = edgeCounts(b)
+    for bi in 0..b.blocks.length() {
+        while true {
+            local t = &b.blocks.get(bi).terminator
+            if t.kind != TK_GOTO {
+                break
+            }
+            local s = *t.targets.get(0)
+            if s as usize == bi || s == 0 || (b.hasPad && b.padBlock == s) || *count.get(s as usize) != 1 {
+                break
+            }
+            // Move the successor's statements and terminator into block `bi`.
+            local moved = Vec<Statement>()
+            local src = b.blocks.get(s as usize)
+            while src.statements.length() > 0 {
+                moved.push(src.statements.pop())
+            }
+            local term = src.terminator.clone()
+            src.terminator = Terminator()
+            src.terminator.kind = TK_UNREACHABLE
+            local into = b.blocks.get(bi)
+            while moved.length() > 0 {
+                into.statements.push(moved.pop())
+            }
+            into.terminator = term
+            count.set(s as usize, 0)
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// Removes the blocks no root reaches; true when one was removed.
+fn removeUnreachable(b: *Body) -> bool {
+    local g = buildCfg(b)
+    local any = false
+    for i in 0..b.blocks.length() {
+        if !*g.reachable.get(i) {
+            any = true
+        }
+    }
+    if !any {
+        return false
+    }
+    compactBlocks(b, &g.reachable)
+    return true
+}
+
+/// `simplify-cfg`.
+export fn simplifyCfg(b: *Body) -> bool {
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local changed = false
+    local again = true
+    local rounds = 0
+    while again && rounds < 8 {
+        again = false
+        if foldBranches(b) { again = true }
+        if threadJumps(b) { again = true }
+        if removeUnreachable(b) { again = true }
+        if mergeBlocks(b) { again = true }
+        if again { changed = true }
+        rounds++
+    }
+    removeUnreachable(b)
+    return changed
+}
+
+/// `dead-locals`: removes the locals nothing names and renumbers the rest.
+export fn removeDeadLocals(b: *Body) -> bool {
+    local n = b.locals.length()
+    if n == 0 {
+        return false
+    }
+    local named = Vec<bool>()
+    for i in 0..n {
+        named.push(i < b.paramCount as usize)
+    }
+    local seen = Collector(&named)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            seen.place(&s.place)
+            seen.place(&s.value.place)
+            for k in 0..s.value.operands.length() {
+                seen.operand(s.value.operands.get(k))
+            }
+        }
+        local t = &blk.terminator
+        seen.operand(&t.operand)
+        seen.operand(&t.callee.value)
+        for k in 0..t.args.length() {
+            seen.operand(t.args.get(k))
+        }
+        if t.hasDestination {
+            seen.place(&t.destination)
+        }
+        if t.kind == TK_DROP || t.kind == TK_TRY {
+            seen.place(&t.place)
+        }
+        if t.kind == TK_TRY {
+            named.set(t.message as usize, true)
+        }
+    }
+    // Unused fields of statements and terminators hold local 0, so it stays.
+    if n > 0 {
+        named.set(0, true)
+    }
+    local map = Vec<u32>()
+    local next: u32 = 0
+    for i in 0..n {
+        map.push(next)
+        if *named.get(i) {
+            next++
+        }
+    }
+    if next as usize == n {
+        return false
+    }
+    mapLocals(b, &map)
+    local kept = Vec<Local>()
+    local i = n
+    while i > 0 {
+        i--
+        local l = b.locals.pop()
+        if *named.get(i) {
+            kept.push(l)
+        }
+    }
+    while kept.length() > 0 {
+        b.locals.push(kept.pop())
+    }
+    return true
+}
+
+/// Marks the locals a place or operand names.
+class Collector {
+    named: *Vec<bool>
+
+    fn init(self, named: *Vec<bool>) {
+        self.named = named
+    }
+
+    fn place(self, p: *Place) {
+        self.named.set(p.localId as usize, true)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.named.set(pr.index as usize, true)
+            }
+        }
+    }
+
+    fn operand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT {
+            self.place(&o.place)
+        }
+    }
+}

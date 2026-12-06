@@ -12,13 +12,6 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
    `String` work, struct-heavy code, a hash map, recursion). `harness bench` builds both
    (`rustc -O`), runs them and prints compile and run times. `--time-passes` in xlc prints the
    time of each stage (parse, sema, HIR, MIR, analysis, opt, codegen, link).
-2. Analysis cost. src/analysis/moves.xl keeps a full row of every local per block: track only
-   the locals that can be moved (not Copy), and copy rows in bulk. It takes 47% of a std build.
-3. Pass manager. src/mir/opt: an ordered pass list, `-O0`/`-O1`/`-O2`, a MIR validator run after
-   every pass in the tests, `--dump-mir=PASS`, per-pass timing. MIR-in/MIR-out unit tests.
-4. Cleanups (run at `-O0` too): simplify CFG (unreachable blocks, straight-line merges, a branch
-   on a constant becomes a goto), remove dead locals and renumber. Move the "folded temporary"
-   logic of src/codegen/common/mirinfo.xl here, so every selector gets it.
 5. Constant propagation and folding, and instruction simplification (`x + 0`, `x * 1`, shifts
    for powers of two, comparisons of known values).
 6. Copy propagation and dead store elimination: a temporary assigned once and read once is
