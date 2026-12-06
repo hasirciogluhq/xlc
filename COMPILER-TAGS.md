@@ -262,7 +262,7 @@ src/lang/parser/stmt.xl:507:/// @invariant the end-of-file error, so a raised de
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
 ```
 
-### @spec (34)
+### @spec (35)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -273,12 +273,13 @@ src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentatio
 src/codegen/arm64/isel/call.xl:23:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
-src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset)
-src/codegen/arm64/isel/expr.xl:22:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
+src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset, and register offset)
+src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
 src/codegen/arm64/isel/index.xl:18:// @spec https://developer.arm.com/documentation/ddi0487/latest
-src/codegen/arm64/isel/regs.xl:23:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
-src/codegen/arm64/isel/regs.xl:24:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/regs.xl:27:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/regs.xl:28:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/winunwind.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
+src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
@@ -309,5 +310,5 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-Total: 151 tag lines.
+Total: 152 tag lines.
 <!-- END COLLECTED TAGS -->
