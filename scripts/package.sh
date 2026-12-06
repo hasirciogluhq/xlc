@@ -6,7 +6,7 @@
 #   os       darwin | linux | windows
 #   arch     amd64 | arm64
 #   binary   path to the compiler to ship (xlc, or xlc.exe on windows); _chain.yml passes stage 3
-#            of test/selfhost/run.sh
+#            of `harness selfhost` (docs/harness.md)
 #
 # Output:
 #   dist/xlc_<version>_<os>_<arch>.tar.gz   (zip on windows)

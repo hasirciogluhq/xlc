@@ -30,8 +30,9 @@ packages go to the root node_modules (ignored by git). `bun run typecheck` check
 - src/lib: what the rest is made of. fs (files, directories, globs, temp directories, hashes),
   process (Bun.spawn, every process measured), cmd (the command lines of xlc, git, tar, bash,
   rustc), output (stdout, notes, the clock of every line, colors, tables, numbers), metrics
-  (usage, the cost of one test case and of its steps, statistics, the `--time` report), pool
-  (parallel work, locks), paths, host, errors.
+  (usage, the cost of one test case and of its steps, statistics, the `--time` report), progress
+  (the start and end lines of the steps of a long command, with their cost, and checks that run
+  at the same time), pool (parallel work, locks), paths, host, errors.
 
 The harness runs processes with Bun.spawn, reads and writes files with Bun.file and Bun.write,
 and finds them with Bun.Glob. Other work is done by npm packages: commander, pathe, picocolors,
@@ -66,7 +67,8 @@ To move to a new xlc or stdlib, change toolchain.json.
 - `setup`: fetch the toolchain; `env`, `xlc`, `std`, `flags` print it (`xlc`, `std` and
   `flags` print bare values, without the clock, for `$(h std)`).
 - `build [-o FILE] [--xlc XLC] [xlc flags]`: build src/main.xl with the stdlib. Default: build/xlc
-  with the released xlc.
+  with the released xlc. A start line, and an end line with the wall time, CPU time and peak
+  memory of the build.
 - `run [--xlc XLC] [-f FLAG]... FILE [args]`: build FILE with the stdlib and run it with the
   args. The compiler is `--xlc`, else XLC, else the released xlc.
 - `unit [XLC] [-j N] [--source] [--suite S]... [--slowest [N]] [patterns]`: the unit tests
@@ -78,8 +80,8 @@ To move to a new xlc or stdlib, change toolchain.json.
   assembles test/native/NAME.s with clang and compares the listed bytes, halfwords or words with
   what NAME.xl prints, built with the stdlib by `--xlc`, else XLC, else the released xlc. The arm64
   case runs on Apple silicon only; off macOS nothing runs. One result line per case, as `unit`.
-- `selfhost [args]`: test/selfhost/run.sh; `cross [args]`: test/selfhost/cross.sh. The scripts
-  take the stdlib flags and run the unit tests through the harness.
+- `selfhost [options] [XLC]`: the self-host check of XLC (default: XLC, else build/xlc), below.
+- `cross [-k DIR] [XLC] [TARGET...]`: the self-host chain for the other targets, on a Mac, below.
 - `bench self`, `bench programs`: measurements (below).
 
 Global options, before or after the command: `--time` reports, after the command, the wall
@@ -216,3 +218,99 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
   same; the command fails when they differ.
 
 `--json FILE` also writes the numbers of a measurement as JSON.
+
+## Self-host
+
+`selfhost [-o FILE] [--xl DIR] [--stage1] [--digests FILE] [-j N] [--only PARTS] [--stage3 FILE]
+[--shard K/N] [XLC]`: the compiler under test, XLC, builds xlc from this tree (stage 2), and
+stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so stages 2
+and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3 building
+the same source, and the compiler is deterministic.
+
+The fixpoint proves the compiler consistent, not correct: a miscompile that reproduces itself
+in the compiler it builds leaves stages 2 and 3 equal. `--stage1` says XLC is stage 1, built from
+this tree by the released xlc, and adds the checks against it: the diff runs stage 1 and stage
+3 on every test input, and two compilers of the same source made by different code generators
+must exit, print and write the same bytes.
+
+The parts (`--only`, separated by commas):
+- chain: stages 2 and 3, the fixpoint, and stage 3 checks the tree for i686 Windows
+  (`--check`): a 32-bit target, where `usize` is not `u64`. `-o FILE` copies stage 3 to FILE when
+  every check passed; the release ships it.
+- stage1: the unit and e2e tests of stage 1 (needs `--stage1`), run while the chain builds.
+- stage3: the unit and e2e tests of stage 3 (`harness unit` as a child process, whose result
+  lines are counted for the progress; the e2e suite in the harness itself).
+- diff: stage 1 against stage 3 (needs `--stage1`). Each input runs by both in a directory of
+  its own with the same relative output name; both must exit the same, print the same to stdout
+  and to stderr, and write the same object. The compilers are started directly and the bytes
+  compared in the harness. The inputs:
+  - std: each compiler writes the std unit (docs/units.md) once; the units must agree section
+    by section, apart from the two that name the compiler by design (the `compiler=` line of
+    `meta`, and every `fp:PATH`);
+  - unit: every test/unit/*.test.xl, `--emit obj` for the host, each compiler reading its own
+    std unit: the object of the program itself must be the same;
+  - e2e: every test/e2e/*.xl, no stdlib, `--emit obj` for each of the 13 targets xlc has a
+    backend for;
+  - diag: every test/unit/diag program, `--check`.
+  A and B of one input run at the same time; the costliest inputs run first. `--shard K/N` runs
+  the K-th of N parts: the inputs are sorted by weight, then name, and each goes to the part
+  with the least weight so far, so the split is the same on every host and the slow inputs are
+  spread evenly.
+- digests: stage 3 compiles src/main.xl with the stdlib for each of the 8 targets the tree
+  builds for, and `--digests FILE` gets one `<target> <sha256>` line per target. CI compares the
+  files of every runner: the same tree must compile to the same bytes for a target whatever
+  host, CPU and code generator lineage made the compiler (diverse double-compiling). It needs
+  stage 3 only, no stage 1.
+- xl: with the source of the `xl` tool (`--xl DIR`, else XL_SOURCE; a checkout of
+  github.com/hasirciogluhq/xlang), stage 3 builds `xl` from its src/main.xl with the stdlib, and
+  the program must start and print its version. Without the source this prints a skip.
+
+Default: chain, stage3 and xl; `--stage1` adds stage1 and diff, `--digests` adds digests, and
+diff given with `--digests` runs digests too. Without chain, `--stage3 FILE` names the stage 3
+to check and nothing is built. Refused, with exit 2: an unknown part; stage1 or diff without
+`--stage1`; `--stage3` with chain; no `--stage3` without chain when a part needs stage 3; `-o`
+without chain; digests without `--digests` or `--digests` without digests; `--shard` without
+diff.
+
+The checks after the chain run at the same time and share the `-j N` CPUs (default: one per
+CPU): a check that runs one process at a time (i686, xl) holds one, and the checks that run
+many (unit, diff, digests) share the rest equally. The e2e tests run as many at once as the
+share, but hold one CPU: their processes mostly wait. Every phase prints a start line
+(`==> stage 2: stage 1 builds this tree`) and an end line with its result and its cost
+(`<== ok   [selfhost/stage2] built | wall 10.9s, cpu 10.7s, peak 2.05 GiB`): each stage, the
+fixpoint, each check, the xl build and its start, the copy. Each diff input and digest target
+prints the lines of a test case (see "Test results"). The cost of a phase is its wall time, the
+CPU time of its processes (and of the harness itself for a phase that runs in it, such as a
+compare) and the largest peak memory of one of them. The output of a check is printed as it
+comes; a check that failed prints its FAIL lines again below its end line. While checks run, a line about every 30 seconds names each one with its time and
+how far it got (`stage 1 and stage 3 differ (1:30, 212/281)`). The last line gives the result
+and the cost of the whole command.
+
+CI (.github/workflows/_chain.yml) runs the parts on runners of their own, for example:
+
+```
+selfhost --only chain -o build/stage3/xlc build/xlc
+selfhost --only stage3 --stage3 build/stage3/xlc build/xlc
+selfhost --only digests,xl --xl build/xlang --stage3 build/stage3/xlc --digests build/digests/OS-ARCH.txt
+selfhost --stage1 --only diff --shard 1/2 --stage3 build/stage3/xlc build/xlc
+```
+
+The byte comparisons need a linker that does not stamp the time into the image: xlc's own PE
+linker writes a hash of the image as its stamp.
+
+`cross [-k DIR] [XLC] [TARGET...]` runs the same chain on a Mac for the targets the Mac is not.
+For each target XLC cross-builds xlc for the target (stage 1x); stage 1x builds stage 2 in the
+target's environment, and stage 2 builds stage 3 there. Stages 2 and 3 must be the same bytes
+(fixpoint), and so must stages 1x and 2 (host: the same source compiled and linked by xlc's own
+linker for the same target). TARGET is one of:
+- macos-x86_64: x86_64-apple-darwin under Rosetta (`arch -x86_64`), on an arm64 Mac;
+- linux-x86_64, linux-arm64: x86_64- and aarch64-unknown-linux-gnu in Docker (`--platform
+  linux/amd64` or `linux/arm64`), in the alpine:3.22 image (fetched on first use). The tree,
+  the stdlib, the module roots and the work directory are mounted at their physical host paths,
+  so every stage sees the same paths. The cost of a stage there is that of the docker client;
+  the container is not measured;
+- windows-x86_64: x86_64-pc-windows-msvc under CrossOver: `cxrun EXE -- ARGS` runs a 64-bit
+  Windows program in the bottle, where a Mac path P is Z:P.
+The default is all four. A target whose environment is missing is skipped, not failed. `-k DIR`
+keeps the stages and their logs in DIR; a target's old stages there are removed first. CI does
+not run it.

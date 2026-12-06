@@ -1,3 +1,4 @@
+export { sameBytes } from "./compare";
 export { mkdirs, move, remove } from "./dirs";
 export { exists, readBytes, readText, size, write } from "./files";
 export { glob } from "./glob";

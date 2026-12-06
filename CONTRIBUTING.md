@@ -28,14 +28,15 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    With `--xl <xlang checkout>` (or `XL_SOURCE`) the self-built xlc must build the `xl` tool
    from its source, and that program must start. `--stage1`
    says the compiler under test was built from this tree: it passes the unit and e2e tests too,
-   and `test/selfhost/diff.sh` runs it and stage 3 on every test input, which must give the same
-   exit, messages and bytes. `-o <file>` keeps stage 3; the release ships it. CI also compares
-   the objects every host's stage 3 makes of the tree for every target (`--digests`).
+   and the diff part runs it and stage 3 on every test input, which must give the same exit,
+   messages and bytes. `-o <file>` keeps stage 3; the release ships it. CI also compares the
+   objects every host's stage 3 makes of the tree for every target (`--digests`).
+   docs/harness.md ("Self-host") lists the parts.
    `h e2e` also cross-builds Linux programs and runs them in Docker when `docker` and `ld.lld`
    are present, and links Windows executables when `lld-link` is present.
    On a Mac, `h cross build/xlc` runs the self-host chain for the other targets:
    x86-64 macOS under Rosetta, Linux x86-64 and arm64 in Docker, Windows x86-64 under CrossOver
-   (its header says what each needs). CI does not run it.
+   (`h help cross` says what each needs). CI does not run it.
 3. Every fixed bug gets a test that fails without the fix. A result that is the same on every
    OS and CPU is a unit test in `test/unit/`: a `*.test.xl` program on std/testing, or a
    program in `test/unit/diag/` the compiler must refuse or warn about. Such a program names

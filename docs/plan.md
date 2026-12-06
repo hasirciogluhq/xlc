@@ -7,7 +7,7 @@ The goal of xlc and the features still to add. The open work, in order, is in do
 Reached on 2026-12-02:
 - First gate: the self-built xlc compiles `hello.xl` with `--import std` and runs it.
 - Second gate: the self-built xlc builds the `xl` tool (xlang repo, `src/main.xl`, std v1.6.2).
-- Self-host: xlc built by xlc builds itself to the same bytes (test/selfhost/run.sh).
+- Self-host: xlc built by xlc builds itself to the same bytes (`harness selfhost`, docs/harness.md).
 
 Reached on 2026-12-05: no form the docs describe is known to be lowered wrong, and every check
 of the diagnostic table is made.
