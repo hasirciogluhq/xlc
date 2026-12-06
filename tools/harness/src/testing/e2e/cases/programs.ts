@@ -45,6 +45,7 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("asm_clobbers"),
   p("arm64_asm_branches"),
   p("reg_locals"),
+  p("zero_reg_local"),
   p("reg_alloc"),
   p("isel_forms"),
   p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
