@@ -16,22 +16,24 @@
 //     sub sp, x29, #total         the same two patched words, rebuilding the body's sp
 //     ... the pad's blocks, then unwind(2) at `resume` ...
 // The blocks reached from the entry are laid out in block order; a jump to the block laid out next
-// is left out. A block nothing reaches is not emitted. The pad table gets one (function address,
+// is left out, and so is the jump of a `return` in the last block to the epilog. A block nothing reaches is not emitted. The pad table gets one (function address,
 // pad address or 0) entry for every function: the unwinder looks a return address up by the
 // nearest function start below it.
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
-from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
-    TK_RETURN, TK_UNREACHABLE, TK_RESUME
-from "../encode" import X8, X16, X29, X30, SP, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b
+from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, OK_CONSTANT, CK_INT, CK_BOOL
+from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b,
+    csel64, cset64
 from "call" import callUnwind, genCall, genDrop
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
 from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg
-from "expr" import genCond
+from "expr" import genCond, flagsOf, srcI, isZero, invert, localType
 from "gen" import Gen, Cold, PadRec
 from "../../common/layout" import K_INT, K_FLOAT
 from "../../common/mirinfo" import analyzeBody
-from "regs" import assignFrame
+from "../../common/select" import Arm, SelectPlan, findSelects, selectDest
+from "regs" import assignFrame, LK_REG, LK_MEM
 from "stmt" import genStatement, genReturn, genTry
 from "../../common/types" import scalarOf
 from "winunwind" import recordUnwind
@@ -132,8 +134,9 @@ fn jumpTo(g: *Gen, target: u32, next: i32) {
     g.fixup(*g.blockLabel.get(target as usize))
 }
 
-/// The terminator of a block; `next` is the block laid out after it (-1 = none).
-fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
+/// The terminator of a block; `next` is the block laid out after it (-1 = none), `last` says the
+/// epilog comes right after it.
+fn genTerminator(g: *Gen, t: *Terminator, next: i32, last: bool) {
     local top: u32 = g.tempTop
     local k = t.kind
     if k == TK_GOTO {
@@ -161,7 +164,7 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
         genTry(g, t, *g.blockLabel.get(*t.targets.get(1) as usize))
         jumpTo(g, *t.targets.get(0), next)
     } else if k == TK_RETURN {
-        genReturn(g, t)
+        genReturn(g, t, last)
     } else if k == TK_RESUME {
         callUnwind(g, 2, -1, -1)
         brk(&g.code, 1)
@@ -171,11 +174,91 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
     g.tempTop = top
 }
 
-/// Emits the blocks marked `mark` in `seen`, in block order.
+// ---------------------------------------------------------------------------------------------
+// Selects
+//
+// A branch that only picks the value of one integer-class local (common/select.xl) becomes `csel`
+// (or `cset` for 1 and 0) and a jump to the join. The flags come first; the values are read after
+// them by `mov`, `ldr` and constant moves, none of which sets the flags.
+
+/// The locals a select may read and write: integer-class, not in memory, not held by address.
+fn selectEligible(g: *Gen) -> Vec<bool> {
+    local e = Vec<bool>()
+    for i in 0..g.body.locals.length() {
+        e.push(*g.fr.kind.get(i) != LK_MEM && !*g.fr.via.get(i) && g.lay.kind(localType(g, i as u32)) == K_INT)
+    }
+    return e
+}
+
+/// The register holding the value an arm gives the local `dest`: its copy's operand, or the local
+/// itself. 0 is `xzr`.
+fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
+    local s: *Statement = plan.copyOf(g.body, a)
+    if s == nil {
+        if *g.fr.kind.get(dest as usize) == LK_REG {
+            return *g.fr.home.get(dest as usize) as u32
+        }
+        g.loadLocalI(d, dest)
+        return d
+    }
+    local o: *Operand = s.value.operands.get(0)
+    if isZero(g, o) {
+        return XZR
+    }
+    return srcI(g, o, d)
+}
+
+/// The 0/1 value of an arm when it is that constant; -1 otherwise.
+fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm) -> i32 {
+    local s: *Statement = plan.copyOf(g.body, a)
+    if s == nil {
+        return -1
+    }
+    local o: *Operand = s.value.operands.get(0)
+    if isZero(g, o) {
+        return 0
+    }
+    if o.kind == OK_CONSTANT && ((o.constant.kind == CK_BOOL && o.constant.boolValue) || (o.constant.kind == CK_INT && o.constant.intBits == 1)) {
+        return 1
+    }
+    return -1
+}
+
+/// The select that ends block `bi`: the flags, both values, `csel` into the local, the jump.
+fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
+    local t: *Terminator = &g.body.blocks.get(bi as usize).terminator
+    local yes: *Arm = plan.arms.get(2 * bi as usize)
+    local no: *Arm = plan.arms.get(2 * bi as usize + 1)
+    local dest: u32 = selectDest(plan, g.body, bi)
+    local reg: bool = *g.fr.kind.get(dest as usize) == LK_REG
+    local ta: u32 = g.allocI()
+    local d: u32 = reg ? *g.fr.home.get(dest as usize) as u32 : ta
+    local cond: u32 = flagsOf(g, &t.operand)
+    local by: i32 = armBit(g, plan, yes)
+    local bn: i32 = armBit(g, plan, no)
+    if by >= 0 && bn >= 0 && by != bn {
+        cset64(&g.code, d, by == 1 ? cond : invert(cond))
+    } else {
+        local tb: u32 = g.allocI()
+        local a: u32 = armValue(g, plan, yes, dest, ta)
+        local b2: u32 = armValue(g, plan, no, dest, tb)
+        csel64(&g.code, d, a, b2, cond)
+        g.freeI(tb)
+    }
+    if !reg {
+        g.storeLocalI(d, dest)
+    }
+    g.freeI(ta)
+    jumpTo(g, yes.join, next)
+}
+
+/// Emits the blocks marked `mark` in `seen`, in block order; the arm blocks of selects are left out.
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+    local eligible: Vec<bool> = selectEligible(g)
+    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible)
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
-        if *seen.get(i) == mark {
+        if *seen.get(i) == mark && !*plan.skip.get(i) {
             order.push(i as u32)
         }
     }
@@ -187,7 +270,14 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
             genStatement(g, blk.statements.get(si))
         }
         local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
-        genTerminator(g, &blk.terminator, next)
+        if *plan.isSel.get(bi as usize) {
+            local top: u32 = g.tempTop
+            genSelect(g, &plan, bi, next)
+            g.tempTop = top
+            continue
+        }
+        // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
+        genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
 }
 

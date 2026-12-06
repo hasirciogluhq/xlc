@@ -16,11 +16,15 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
 11. Bounds-check elimination beyond loops: the pass (src/mir/opt/bce.xl) proves an index below
     an array's length or a view's length from the conditions on the way; a range analysis
     (Go's `prove`) would also prove indexes that are sums and indexes into fields.
-13. Register allocation: liveness and linear scan for arm64 and x86-64 (then arm32 and i686) in
-    place of the use-count plan; values stay in registers across blocks, copies are coalesced,
-    caller-saved registers are used with spills around calls.
-14. Instruction selection: addressing modes (base + scaled index), `madd`/`msub`, `csel`/`cmov`,
-    compare-and-branch fusion, wider immediates; then a peephole pass over the machine code.
+13. Register allocation for arm32 and i686: the linear scan of arm64 and x86-64
+    (src/codegen/common/regalloc.xl) in place of their use-count plans. On x86-64 every register
+    local is callee-saved (rbx, r12-r15): the accumulator model leaves no caller-saved register
+    free; a model with values in registers would let short ranges take rsi, rdi and r8-r11.
+14. Instruction selection, the rest: x86-64 `[base + index * scale]` operands and register
+    sources for the left operand (the accumulator model loads it into rax first); arm64 call
+    arguments straight into x0-x7 when nothing between clobbers them (they are staged in frame
+    slots now); `ccmp` for `&&`/`||` conditions; a frame with no slots and no saves keeps no
+    `sub sp`; then a peephole pass over the machine code.
 15. Parallel code generation: the bodies are generated on several threads into one object.
     Each thread selects a share of the functions into its own code buffer; one pass then joins
     the buffers, moves the labels and relocations by the offset of each buffer and resolves the

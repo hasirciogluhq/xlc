@@ -1,0 +1,581 @@
+// Register allocation for the native code generators: live intervals over the MIR and linear scan
+// (Poletto and Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999).
+//
+// Positions. The blocks reached from the entry are numbered in block order, the order func.xl lays
+// them out. Every statement and terminator `k` gets two positions: `2k`, where it reads its
+// operands, and `2k + 1`, where it writes its destination. Position 1 is the prolog, where the
+// parameters are written. A folded temporary (mirinfo.xl) has no home: its definition is evaluated
+// where it is read, so the locals it reads are read at the position of its use.
+//
+// Liveness. A backward data-flow pass over the blocks gives the locals live into and out of each
+// block. The interval of a local is the smallest range of positions that holds every position where
+// it is live, read or written. A range is a superset of the true lifetime (it has no holes), so two
+// locals whose ranges do not overlap are never live at once: on every path from a write of a local
+// to a read of it, the local is live, so a write of another local in between would lie in both
+// ranges.
+//
+// Calls. A call terminator at `k` clobbers the caller-saved registers between `2k` and `2k + 1`:
+// its arguments are read before, its result is written after. A range that holds both crosses the
+// call and takes a callee-saved register; any other range may take a caller-saved register the
+// selector leaves free (`RegSet.scratch`), so a leaf function or a call-free stretch of code keeps
+// its values in registers it need not save. A destination read through (`*p = f()`) is read after
+// the call, at `2k + 1`.
+//
+// Scan. Ranges are visited by start. A range takes the register of the local it is copied from or
+// to (`x = y`) when that register is free, so the copy costs nothing (coalescing); else a free
+// scratch register when it crosses no call; else a free callee-saved register. When none is free,
+// the lightest of the range and the active ranges whose register it could take is spilled to a stack
+// slot (the weights of mirinfo.xl: uses counted by loop depth). A local keeps one home for its
+// whole life: a spilled range is never split.
+// @spec https://doi.org/10.1145/330249.330250
+from "std" import Vec
+from "../../mir/model" import Body, Statement, Terminator, Place, Operand, Rvalue, PK_INDEX, OK_CONSTANT,
+    RK_USE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+from "mirinfo" import BodyInfo, rvalueRefs, statementRefs
+
+/// The register class of a local: none (it lives in memory), integer or float.
+export const RA_NONE: u8 = 0
+export const RA_INT: u8 = 1
+export const RA_FLOAT: u8 = 2
+
+/// The registers of one class a function may give its locals.
+export class RegSet {
+    saved: Vec<u32>   ///< callee-saved, handed out in this order; a function that uses one saves it
+    scratch: Vec<u32> ///< caller-saved, kept free by the selector: only for a range that crosses no call
+
+    fn init(self) {
+        self.saved = Vec<u32>()
+        self.scratch = Vec<u32>()
+    }
+}
+
+/// The reads and the write of one statement or terminator, in dense candidate indices.
+class Access {
+    uses: Vec<u32>  ///< read at the first position
+    late: Vec<u32>  ///< read at the second position (a call's destination read through)
+    defs: Vec<u32>  ///< written at the second position
+    call: bool
+
+    fn init(self) {
+        self.uses = Vec<u32>()
+        self.late = Vec<u32>()
+        self.defs = Vec<u32>()
+        self.call = false
+    }
+}
+
+/// The state of one allocation.
+class Scan {
+    b: *Body
+    info: *BodyInfo
+    cls: *Vec<u8>
+    via: *Vec<bool>
+    dense: Vec<i32>   ///< local -> candidate index, -1 = not a candidate
+    cand: Vec<u32>    ///< candidate index -> local
+    words: usize      ///< u64 words of one candidate set
+
+    fn init(self, b: *Body, info: *BodyInfo, cls: *Vec<u8>, via: *Vec<bool>) {
+        self.b = b
+        self.info = info
+        self.cls = cls
+        self.via = via
+        self.dense = Vec<i32>()
+        self.cand = Vec<u32>()
+        for i in 0..b.locals.length() {
+            if *cls.get(i) != RA_NONE {
+                self.dense.push(self.cand.length() as i32)
+                self.cand.push(i as u32)
+            } else {
+                self.dense.push(-1)
+            }
+        }
+        self.words = (self.cand.length() + 63) / 64
+    }
+
+    /// Adds local `id` to `out` as a read: a candidate directly, a folded temporary through the
+    /// locals its definition reads.
+    fn read(self, id: u32, out: *Vec<u32>) {
+        if self.info.isFolded(id) {
+            local s: *Statement = self.b.blocks.get(*self.info.defBlock.get(id as usize) as usize).statements.get(*self.info.defStmt.get(id as usize) as usize)
+            local refs = Vec<u32>()
+            rvalueRefs(&s.value, &refs)
+            for k in 0..refs.length() {
+                self.read(*refs.get(k), out)
+            }
+            return
+        }
+        local d: i32 = *self.dense.get(id as usize)
+        if d >= 0 {
+            out.push(d as u32)
+        }
+    }
+
+    /// Records a write of local `id`. A write of an aggregate parameter held by address writes
+    /// through the address: it reads the local at both positions.
+    fn write(self, id: u32, a: *Access) {
+        local d: i32 = *self.dense.get(id as usize)
+        if d < 0 {
+            return
+        }
+        if *self.via.get(id as usize) {
+            a.uses.push(d as u32)
+            a.late.push(d as u32)
+        } else {
+            a.defs.push(d as u32)
+        }
+    }
+
+    fn statement(self, s: *Statement) -> Access {
+        local a = Access()
+        if s.place.projections.length() == 0 && self.info.isFolded(s.place.localId) {
+            return a
+        }
+        local refs = Vec<u32>()
+        statementRefs(s, false, &refs)
+        for k in 0..refs.length() {
+            self.read(*refs.get(k), &a.uses)
+        }
+        if s.place.projections.length() == 0 {
+            self.write(s.place.localId, &a)
+        }
+        return a
+    }
+
+    fn operand(self, o: *Operand, out: *Vec<u32>) {
+        if o.kind != OK_CONSTANT {
+            self.place(&o.place, out)
+        }
+    }
+
+    /// The locals a place reads: its root and every index local.
+    fn place(self, p: *Place, out: *Vec<u32>) {
+        self.read(p.localId, out)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.read(pr.index, out)
+            }
+        }
+    }
+
+    fn terminator(self, t: *Terminator) -> Access {
+        local a = Access()
+        if t.kind == TK_CALL {
+            a.call = true
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                self.operand(&t.callee.value, &a.uses)
+            }
+            for i in 0..t.args.length() {
+                self.operand(t.args.get(i), &a.uses)
+            }
+            if t.hasDestination {
+                if t.destination.projections.length() == 0 {
+                    self.write(t.destination.localId, &a)
+                } else {
+                    self.place(&t.destination, &a.late)
+                }
+            }
+            return a
+        }
+        if t.kind == TK_DROP || t.kind == TK_TRY {
+            a.call = true
+            self.place(&t.place, &a.uses)
+            return a
+        }
+        // Branch and return read their operand; the rest read nothing.
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand, &a.uses)
+        }
+        return a
+    }
+}
+
+fn setHas(s: *Vec<u64>, base: usize, i: u32) -> bool {
+    return (*s.get(base + (i / 64) as usize) & ((1 as u64) << (i % 64) as u64)) != 0
+}
+
+fn setAdd(s: *Vec<u64>, base: usize, i: u32) {
+    local w = base + (i / 64) as usize
+    s.set(w, *s.get(w) | ((1 as u64) << (i % 64) as u64))
+}
+
+fn setDel(s: *Vec<u64>, base: usize, i: u32) {
+    local w = base + (i / 64) as usize
+    s.set(w, *s.get(w) & ~((1 as u64) << (i % 64) as u64))
+}
+
+/// One interval per candidate, and the scan over them.
+class Ranges {
+    start: Vec<u32>
+    end: Vec<u32>
+
+    fn init(self, n: usize) {
+        self.start = Vec<u32>()
+        self.end = Vec<u32>()
+        for i in 0..n {
+            self.start.push(0xffffffff)
+            self.end.push(0)
+        }
+    }
+
+    fn extend(self, c: u32, pos: u32) {
+        if pos < *self.start.get(c as usize) {
+            self.start.set(c as usize, pos)
+        }
+        if pos > *self.end.get(c as usize) {
+            self.end.set(c as usize, pos)
+        }
+    }
+}
+
+/// Whether a call's first position lies in [s, e - 1]: the range holds a value across it.
+fn crosses(calls: *Vec<u32>, s: u32, e: u32) -> bool {
+    local lo: usize = 0
+    local hi: usize = calls.length()
+    while lo < hi {
+        local mid = lo + (hi - lo) / 2
+        if *calls.get(mid) < s {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo < calls.length() && *calls.get(lo) < e
+}
+
+/// The register of every local of `b` (-1: memory). `cls` gives each local's class (RA_NONE for
+/// a local that must stay in memory: an aggregate, an address-taken local, a folded temporary),
+/// `via` marks an aggregate parameter held by its address, `sets` the registers of RA_INT (index 0)
+/// and RA_FLOAT (index 1). The caller saves the callee-saved registers the result names.
+export fn allocate(b: *Body, info: *BodyInfo, cls: *Vec<u8>, via: *Vec<bool>, sets: *Vec<RegSet>) -> Vec<i32> {
+    local nl = b.locals.length()
+    local out = Vec<i32>()
+    for i in 0..nl {
+        out.push(-1)
+    }
+    local sc = Scan(b, info, cls, via)
+    local nc = sc.cand.length()
+    if nc == 0 {
+        return out
+    }
+    // The blocks reached from the entry, in block order.
+    local nb = b.blocks.length()
+    local seen = Vec<bool>()
+    for i in 0..nb {
+        seen.push(false)
+    }
+    local work = Vec<u32>()
+    seen.set(0, true)
+    work.push(0)
+    while work.length() > 0 {
+        local v = *work.get(work.length() - 1)
+        work.pop()
+        local succ = b.blocks.get(v as usize).terminator.successors()
+        for k in 0..succ.length() {
+            local w = *succ.get(k)
+            if !*seen.get(w as usize) {
+                seen.set(w as usize, true)
+                work.push(w)
+            }
+        }
+    }
+    local order = Vec<u32>()
+    for i in 0..nb {
+        if *seen.get(i) {
+            order.push(i as u32)
+        }
+    }
+    // The accesses of every instruction, the first instruction index of every block, the calls.
+    local acc = Vec<Access>()
+    local first = Vec<u32>()   // per block: the index of its first instruction (instruction 0 is the prolog)
+    for i in 0..nb {
+        first.push(0)
+    }
+    local calls = Vec<u32>()
+    local idx: u32 = 1
+    for k in 0..order.length() {
+        local bi = *order.get(k)
+        local blk = b.blocks.get(bi as usize)
+        first.set(bi as usize, idx)
+        for si in 0..blk.statements.length() {
+            acc.push(sc.statement(blk.statements.get(si)))
+            idx += 1
+        }
+        local ta = sc.terminator(&blk.terminator)
+        if ta.call {
+            calls.push(idx * 2)
+        }
+        acc.push(ta)
+        idx += 1
+    }
+    // Per-block upward-exposed reads (gen) and writes (kill), then live-in and live-out.
+    local w = sc.words
+    local gen = Vec<u64>()
+    local kill = Vec<u64>()
+    local liveIn = Vec<u64>()
+    local liveOut = Vec<u64>()
+    for i in 0..(nb * w) {
+        gen.push(0)
+        kill.push(0)
+        liveIn.push(0)
+        liveOut.push(0)
+    }
+    for k in 0..order.length() {
+        local bi = *order.get(k) as usize
+        local base = bi * w
+        local n = b.blocks.get(bi).statements.length() + 1
+        local f0 = (*first.get(bi) - 1) as usize
+        local j = n
+        while j > 0 {
+            j -= 1
+            local a = acc.get(f0 + j)
+            for q in 0..a.defs.length() {
+                local c = *a.defs.get(q)
+                setDel(&gen, base, c)
+                setAdd(&kill, base, c)
+            }
+            for q in 0..a.late.length() {
+                setAdd(&gen, base, *a.late.get(q))
+            }
+            for q in 0..a.uses.length() {
+                setAdd(&gen, base, *a.uses.get(q))
+            }
+        }
+    }
+    local changed = true
+    while changed {
+        changed = false
+        local k = order.length()
+        while k > 0 {
+            k -= 1
+            local bi = *order.get(k) as usize
+            local base = bi * w
+            local succ = b.blocks.get(bi).terminator.successors()
+            for q in 0..w {
+                local o: u64 = 0
+                for s in 0..succ.length() {
+                    o |= *liveIn.get(*succ.get(s) as usize * w + q)
+                }
+                liveOut.set(base + q, o)
+                local nin: u64 = *gen.get(base + q) | (o & ~*kill.get(base + q))
+                if nin != *liveIn.get(base + q) {
+                    liveIn.set(base + q, nin)
+                    changed = true
+                }
+            }
+        }
+    }
+    // The ranges: a backward walk of every block from its live-out set.
+    local r = Ranges(nc)
+    local hint = Vec<i32>()    // per candidate: the candidate it is copied from or to, -1 = none
+    for c in 0..nc {
+        hint.push(-1)
+    }
+    for p in 0..(b.paramCount as usize) {
+        local d: i32 = *sc.dense.get(p)
+        if d >= 0 {
+            r.extend(d as u32, 1)
+        }
+    }
+    local live = Vec<u64>()
+    for q in 0..w {
+        live.push(0)
+    }
+    for k in 0..order.length() {
+        local bi = *order.get(k) as usize
+        local base = bi * w
+        local blk = b.blocks.get(bi)
+        local n = blk.statements.length() + 1
+        local f0 = *first.get(bi)
+        local startPos: u32 = f0 * 2
+        local endPos: u32 = (f0 + n as u32 - 1) * 2 + 1
+        for q in 0..w {
+            local bits: u64 = *liveOut.get(base + q)
+            live.set(q, bits)
+            while bits != 0 {
+                local t: u32 = 0
+                while ((bits >> t as u64) & 1) == 0 {
+                    t += 1
+                }
+                bits &= ~((1 as u64) << t as u64)
+                r.extend((q * 64) as u32 + t, endPos)
+            }
+        }
+        local j = n
+        while j > 0 {
+            j -= 1
+            local a = acc.get((f0 - 1) as usize + j)
+            local up: u32 = (f0 + j as u32) * 2
+            for q in 0..a.defs.length() {
+                local c = *a.defs.get(q)
+                r.extend(c, up + 1)
+                setDel(&live, 0, c)
+            }
+            for q in 0..a.late.length() {
+                local c = *a.late.get(q)
+                r.extend(c, up + 1)
+                setAdd(&live, 0, c)
+            }
+            for q in 0..a.uses.length() {
+                local c = *a.uses.get(q)
+                r.extend(c, up)
+                setAdd(&live, 0, c)
+            }
+        }
+        for q in 0..w {
+            local bits: u64 = *live.get(q)
+            while bits != 0 {
+                local t: u32 = 0
+                while ((bits >> t as u64) & 1) == 0 {
+                    t += 1
+                }
+                bits &= ~((1 as u64) << t as u64)
+                r.extend((q * 64) as u32 + t, startPos)
+            }
+        }
+        // Copy hints: `x = y` between two candidates of one class.
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() != 0 || s.value.kind != RK_USE {
+                continue
+            }
+            local o = s.value.operands.get(0)
+            if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
+                continue
+            }
+            local dx: i32 = *sc.dense.get(s.place.localId as usize)
+            local dy: i32 = *sc.dense.get(o.place.localId as usize)
+            if dx >= 0 && dy >= 0 && dx != dy && *cls.get(s.place.localId as usize) == *cls.get(o.place.localId as usize) &&
+                    !*via.get(s.place.localId as usize) && !*via.get(o.place.localId as usize) {
+                hint.set(dx as usize, dy)
+                hint.set(dy as usize, dx)
+            }
+        }
+    }
+    // The candidates in order of their range's start: one list per start position.
+    local maxPos: usize = (idx as usize) * 2 + 2
+    local head = Vec<i32>()
+    for p in 0..maxPos {
+        head.push(-1)
+    }
+    local next = Vec<i32>()
+    for c in 0..nc {
+        next.push(-1)
+    }
+    local cc = nc
+    while cc > 0 {
+        cc -= 1
+        local s = *r.start.get(cc)
+        if s == 0xffffffff {
+            continue
+        }
+        next.set(cc, *head.get(s as usize))
+        head.set(s as usize, cc as i32)
+    }
+    // The scan. `owner[k * 64 + reg]` is the candidate holding register `reg` of class `k`
+    // (0 integer, 1 float), -1 = free.
+    local owner = Vec<i32>()
+    for q in 0..128 {
+        owner.push(-1)
+    }
+    local reg = Vec<i32>()      // per candidate
+    local kind = Vec<u32>()     // per candidate: 0 integer, 1 float
+    for c in 0..nc {
+        reg.push(-1)
+        kind.push((*cls.get(*sc.cand.get(c) as usize) - 1) as u32)
+    }
+    local active = Vec<u32>()
+    for p in 0..maxPos {
+        local c0: i32 = *head.get(p)
+        while c0 >= 0 {
+            local c = c0 as u32
+            c0 = *next.get(c as usize)
+            local s = *r.start.get(c as usize)
+            local e = *r.end.get(c as usize)
+            // Expire the ranges that ended before this one starts.
+            local keep = Vec<u32>()
+            for q in 0..active.length() {
+                local a = *active.get(q)
+                if *r.end.get(a as usize) < s {
+                    owner.set((*kind.get(a as usize) * 64) as usize + *reg.get(a as usize) as usize, -1)
+                } else {
+                    keep.push(a)
+                }
+            }
+            active = keep
+            local lid = *sc.cand.get(c as usize)
+            local k: u32 = *kind.get(c as usize)
+            local ob: usize = (k * 64) as usize
+            local set: *RegSet = sets.get(k as usize)
+            local cross = crosses(&calls, s, e)
+            local pick: i32 = -1
+            local h: i32 = *hint.get(c as usize)
+            if h >= 0 && *reg.get(h as usize) >= 0 && *kind.get(h as usize) == k {
+                local hr: i32 = *reg.get(h as usize)
+                if *owner.get(ob + hr as usize) < 0 && (inSet(&set.saved, hr as u32) || (!cross && inSet(&set.scratch, hr as u32))) {
+                    pick = hr
+                }
+            }
+            if pick < 0 && !cross {
+                pick = freeIn(&set.scratch, &owner, ob)
+            }
+            if pick < 0 {
+                pick = freeIn(&set.saved, &owner, ob)
+            }
+            if pick < 0 {
+                // Spill the lightest of this range and the active ones whose register it may take.
+                local victim: i32 = -1
+                local vw: u64 = *info.weight.get(lid as usize)
+                for q in 0..active.length() {
+                    local a = *active.get(q)
+                    local ar = *reg.get(a as usize) as u32
+                    local ok = *kind.get(a as usize) == k && (inSet(&set.saved, ar) || (!cross && inSet(&set.scratch, ar)))
+                    local aw: u64 = *info.weight.get(*sc.cand.get(a as usize) as usize)
+                    if ok && aw < vw {
+                        victim = a as i32
+                        vw = aw
+                    }
+                }
+                if victim >= 0 {
+                    pick = *reg.get(victim as usize)
+                    reg.set(victim as usize, -1)
+                    local keep2 = Vec<u32>()
+                    for q in 0..active.length() {
+                        if *active.get(q) != victim as u32 {
+                            keep2.push(*active.get(q))
+                        }
+                    }
+                    active = keep2
+                }
+            }
+            if pick >= 0 {
+                reg.set(c as usize, pick)
+                owner.set(ob + pick as usize, c as i32)
+                active.push(c)
+            }
+        }
+    }
+    for c in 0..nc {
+        out.set(*sc.cand.get(c) as usize, *reg.get(c))
+    }
+    return out
+}
+
+fn inSet(v: *Vec<u32>, r: u32) -> bool {
+    for i in 0..v.length() {
+        if *v.get(i) == r {
+            return true
+        }
+    }
+    return false
+}
+
+/// The first register of `v` no range holds, -1 when all are taken.
+fn freeIn(v: *Vec<u32>, owner: *Vec<i32>, base: usize) -> i32 {
+    for i in 0..v.length() {
+        if *owner.get(base + *v.get(i) as usize) < 0 {
+            return *v.get(i) as i32
+        }
+    }
+    return -1
+}

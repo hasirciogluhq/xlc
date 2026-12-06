@@ -1,0 +1,173 @@
+// Selects for the native code generators: a branch that only picks the value of one local.
+//
+// `if c { t = a } else { t = b }` and `t = c ? a : b` reach the MIR as a diamond: the head ends in
+// `branch c -> Y, N`, each arm copies a value into `t` and goes to the join. A backend emits such a
+// head as a conditional select (arm64 `csel`, x86 `cmov`) and one jump to the join, with no branch
+// on the condition; the arm blocks are then not laid out.
+//
+// The shape. Each arm is either the join itself (the arm keeps `t`) or a block whose only
+// predecessor is the head, holding one statement `t = v` besides folded definitions
+// (mirinfo.xl), that goes to the join. At least one arm copies, both copy into the same `t`, and
+// both arms reach the same join. `t` and every local `v` reads must be `eligible`: the backend
+// marks the locals it can read with no side effect and no change of the flags, and write as a
+// whole. `v` is a constant (an integer, a bool or nil) or such a local, directly or through folded
+// copies. Both values are then computed before the choice, which is safe because neither can trap.
+from "std" import Vec
+from "../../mir/model" import Body, Statement, Operand, Rvalue, TK_GOTO, TK_BRANCH, RK_USE,
+    OK_CONSTANT, CK_INT, CK_BOOL, CK_NIL
+from "mirinfo" import BodyInfo
+
+/// One arm of a select: `block` is the arm block to leave out (-1: the arm is the join), `stmt`
+/// its copy (-1: the arm keeps the local), `join` where it goes.
+export struct Arm {
+    block: i32
+    stmt: i32
+    join: u32
+}
+
+/// The selects of the blocks of one layout pass: `isSel[b]` says block `b` ends in one, with
+/// arms `arms[2b]` (taken when the condition holds) and `arms[2b + 1]`; `skip[b]` says block `b`
+/// is an arm block that is not laid out.
+export class SelectPlan {
+    isSel: Vec<bool>
+    arms: Vec<Arm>
+    skip: Vec<bool>
+
+    fn init(self) {
+        self.isSel = Vec<bool>()
+        self.arms = Vec<Arm>()
+        self.skip = Vec<bool>()
+    }
+
+    /// The copy of arm `a`, or nil when it keeps the local.
+    fn copyOf(self, b: *Body, a: *Arm) -> *Statement {
+        if a.stmt < 0 {
+            return nil
+        }
+        return b.blocks.get(a.block as usize).statements.get(a.stmt as usize)
+    }
+}
+
+/// The predecessor count of every block reached (`seen` not 0); the entry and the pad count one
+/// more, for the caller and the unwinder.
+fn predCounts(b: *Body, seen: *Vec<u8>) -> Vec<u32> {
+    local n = Vec<u32>()
+    for i in 0..b.blocks.length() {
+        n.push(0)
+    }
+    n.set(0, 1)
+    if b.hasPad {
+        n.set(b.padBlock as usize, *n.get(b.padBlock as usize) + 1)
+    }
+    for i in 0..b.blocks.length() {
+        if *seen.get(i) == 0 {
+            continue
+        }
+        local succ = b.blocks.get(i).terminator.successors()
+        for k in 0..succ.length() {
+            local w = *succ.get(k) as usize
+            n.set(w, *n.get(w) + 1)
+        }
+    }
+    return n
+}
+
+/// Whether operand `o` is a constant or an eligible local, directly or through folded copies.
+fn cheap(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, o: *Operand) -> bool {
+    if o.kind == OK_CONSTANT {
+        local k = o.constant.kind
+        return k == CK_INT || k == CK_BOOL || k == CK_NIL
+    }
+    if !o.place.isLocal() {
+        return false
+    }
+    local i: u32 = o.place.localId
+    if info.isFolded(i) {
+        local s: *Statement = b.blocks.get(*info.defBlock.get(i as usize) as usize).statements.get(*info.defStmt.get(i as usize) as usize)
+        return s.value.kind == RK_USE && cheap(b, info, eligible, s.value.operands.get(0))
+    }
+    return *eligible.get(i as usize)
+}
+
+/// The arm that starts at block `target`.
+fn armOf(b: *Body, info: *BodyInfo, target: u32, preds: *Vec<u32>) -> Arm {
+    local blk = b.blocks.get(target as usize)
+    if *preds.get(target as usize) != 1 || blk.terminator.kind != TK_GOTO {
+        return Arm { block: -1, stmt: -1, join: target }
+    }
+    local stmt: i32 = -1
+    for si in 0..blk.statements.length() {
+        local s = blk.statements.get(si)
+        if s.place.isLocal() && info.isFolded(s.place.localId) {
+            continue
+        }
+        if stmt >= 0 {
+            return Arm { block: -1, stmt: -1, join: target }
+        }
+        stmt = si as i32
+    }
+    return Arm { block: target as i32, stmt: stmt, join: *blk.terminator.targets.get(0) }
+}
+
+/// Whether arm copy `s` is `t = v` with an eligible whole local `t` and a cheap `v`.
+fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement) -> bool {
+    return s.place.isLocal() && *eligible.get(s.place.localId as usize) && s.value.kind == RK_USE &&
+        cheap(b, info, eligible, s.value.operands.get(0))
+}
+
+/// The selects among the blocks marked `mark` in `seen` (the reached blocks are those not 0).
+export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligible: *Vec<bool>) -> SelectPlan {
+    local plan = SelectPlan()
+    local none = Arm { block: -1, stmt: -1, join: 0 }
+    for i in 0..b.blocks.length() {
+        plan.isSel.push(false)
+        plan.arms.push(none)
+        plan.arms.push(none)
+        plan.skip.push(false)
+    }
+    local preds: Vec<u32> = predCounts(b, seen)
+    for i in 0..b.blocks.length() {
+        if *seen.get(i) != mark || *plan.skip.get(i) {
+            continue
+        }
+        local t = &b.blocks.get(i).terminator
+        if t.kind != TK_BRANCH || *t.targets.get(0) == *t.targets.get(1) {
+            continue
+        }
+        local yes: Arm = armOf(b, info, *t.targets.get(0), &preds)
+        local no: Arm = armOf(b, info, *t.targets.get(1), &preds)
+        if yes.join != no.join || (yes.block < 0 && no.block < 0) {
+            continue
+        }
+        local sy: *Statement = plan.copyOf(b, &yes)
+        local sn: *Statement = plan.copyOf(b, &no)
+        if sy == nil && sn == nil {
+            continue
+        }
+        if (sy != nil && !goodCopy(b, info, eligible, sy)) || (sn != nil && !goodCopy(b, info, eligible, sn)) {
+            continue
+        }
+        if sy != nil && sn != nil && sy.place.localId != sn.place.localId {
+            continue
+        }
+        plan.isSel.set(i, true)
+        plan.arms.set(2 * i, yes)
+        plan.arms.set(2 * i + 1, no)
+        if yes.block >= 0 {
+            plan.skip.set(yes.block as usize, true)
+        }
+        if no.block >= 0 {
+            plan.skip.set(no.block as usize, true)
+        }
+    }
+    return plan
+}
+
+/// The local a select at block `bi` writes.
+export fn selectDest(plan: *SelectPlan, b: *Body, bi: u32) -> u32 {
+    local sy: *Statement = plan.copyOf(b, plan.arms.get(2 * bi as usize))
+    if sy != nil {
+        return sy.place.localId
+    }
+    return plan.copyOf(b, plan.arms.get(2 * bi as usize + 1)).place.localId
+}
