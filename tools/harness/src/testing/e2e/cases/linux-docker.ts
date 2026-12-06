@@ -10,9 +10,9 @@ import { type E2eEnv, exec } from "../env";
 
 export const PLATFORMS = ["linux/arm64", "linux/arm/v7", "linux/amd64", "linux/386"] as const;
 
-/** `docker run --rm --platform P -v DIR:/w IMAGE CMD`, the step `run`. */
-function dockerRun(platform: string, dir: string, image: string, cmd: string) {
-  return exec("run", ["docker", "run", "--rm", "--platform", platform, "-v", `${dir}:/w`, image, cmd], { label: `docker ${basename(cmd)}` });
+/** `docker run --rm --platform P -v DIR:/w IMAGE CMD`, the step `run`, under the image's lock. */
+function dockerRun(env: E2eEnv, platform: string, dir: string, image: string, cmd: string) {
+  return env.dockerImageRun("run", platform, image, ["-v", `${dir}:/w`, image, cmd], { label: `docker ${basename(cmd)}` });
 }
 
 /** A case that runs only when Docker runs containers of `platform`; else it prints nothing. */
@@ -59,7 +59,7 @@ function cAbiRow(row: CRow): E2eCase {
       if (c.code !== 0) return bad("C peer", c.output);
       const b = await env.build([env.src("c_abi.xl"), peer, "--allow", "W0301", "--target", row.target, "-o", join(dir, "c_abi")]);
       if (b.code !== 0) return bad("build", b.output);
-      const r = await dockerRun(row.platform, dir, "busybox", "/w/c_abi");
+      const r = await dockerRun(env, row.platform, dir, "busybox", "/w/c_abi");
       return r.code === 0 ? ok() : bad(`call ${r.code} came back wrong`, r.output);
     }).run(env),
   );
@@ -94,18 +94,11 @@ function emulation(target: string): string[] {
 
 /**
  * Runs `cmd` in a glibc container of `platform`. busybox:glibc ships only the 32-bit loader for
- * amd64, so the x86-64 row uses debian:bookworm-slim (it has /lib64/ld-linux-x86-64.so.2). The
- * busybox:glibc tag holds one platform at a time: the right one is pulled when it holds
- * another, and the runs of one image wait for each other so no row pulls under another.
+ * amd64, so the x86-64 row uses debian:bookworm-slim (it has /lib64/ld-linux-x86-64.so.2).
  */
 function glibcRun(env: E2eEnv, row: SharedRow, dir: string, cmd: string) {
   const image = row.target === "x86_64-unknown-linux-gnu" ? "debian:bookworm-slim" : "busybox:glibc";
-  const want = row.platform.replace(/^linux\//, "").split("/")[0]!;
-  return env.locks.with(`image ${image}`, async () => {
-    const have = await exec("docker", ["docker", "image", "inspect", "-f", "{{.Architecture}}", image]);
-    if (have.stdout.trim() !== want) await exec("docker", ["docker", "pull", "-q", "--platform", row.platform, image]);
-    return dockerRun(row.platform, dir, image, cmd);
-  });
+  return dockerRun(env, row.platform, dir, image, cmd);
 }
 
 /** Builds every command in turn; the verdict of the first that fails, or null. */
@@ -251,7 +244,7 @@ function linuxProgram(target: string, [name, code, want, flags]: [string, number
       const bin = join(dir, `linux-${target}-${name}`);
       const b = await env.build([env.src(`${name}.xl`), ...flags, "--target", target, "-o", bin]);
       if (b.code !== 0) return bad("build", b.output);
-      const r = await dockerRun(platform, dir, "busybox", `/w/${basename(bin)}`);
+      const r = await dockerRun(env, platform, dir, "busybox", `/w/${basename(bin)}`);
       if (r.code !== code) return bad(`exit ${r.code}, want ${code}`, r.output);
       if (want && !r.output.includes(want)) return bad(`stdout lacks '${want}'`, r.output);
       return ok();
@@ -283,7 +276,7 @@ function linuxTwoLibs(target: string): E2eCase {
       );
       if (v) return v;
       next = true;
-      const r = await dockerRun(platform, dir, "busybox", "/w/two_libs");
+      const r = await dockerRun(env, platform, dir, "busybox", "/w/two_libs");
       return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
     });
     if (!next) return [two];
@@ -297,7 +290,7 @@ function linuxTwoLibs(target: string): E2eCase {
         "build",
       );
       if (v) return v;
-      const r = await dockerRun(platform, dir, "busybox", "/w/ar_host");
+      const r = await dockerRun(env, platform, dir, "busybox", "/w/ar_host");
       return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
     });
     return [two, archive];

@@ -106,15 +106,28 @@ export class E2eEnv {
   }
 
   /**
+   * `docker run --rm --platform P ARGS...` as the step `name`, where ARGS holds `image` and the
+   * command. A tag holds one platform at a time, and two pulls of one tag for different platforms
+   * at once leave it on either one (then the other run fails with exit 125, "platform does not
+   * match"). So the runs of one image wait for each other, and the platform is pulled first when
+   * the tag holds another.
+   */
+  dockerImageRun(name: string, platform: string, image: string, args: readonly string[], opts: SpawnOptions = {}): Promise<CapturedResult> {
+    const want = platform.replace(/^linux\//, "").split("/")[0]!;
+    return this.locks.with(`image ${image}`, async () => {
+      const have = await exec("docker", ["docker", "image", "inspect", "-f", "{{.Architecture}}", image]);
+      if (have.code !== 0 || have.stdout.trim() !== want) await exec("docker", ["docker", "pull", "-q", "--platform", platform, image]);
+      return exec(name, ["docker", "run", "--rm", "--platform", platform, ...args], opts);
+    });
+  }
+
+  /**
    * Whether Docker runs containers of `platform` (linux/arm64, ...) here, natively or through an
-   * emulator. The probes run one at a time: each may pull busybox.
+   * emulator. The probe runs busybox, under the lock of that image.
    */
   dockerRuns(platform: string): Promise<boolean> {
-    return this.once(`docker ${platform}`, () =>
-      this.locks.with("docker probe", async () => {
-        const r = await exec("docker", ["docker", "run", "--rm", "--platform", platform, "busybox", "true"]);
-        return r.code === 0;
-      }),
+    return this.once(`docker ${platform}`, async () =>
+      (await this.dockerImageRun("docker", platform, "busybox", ["busybox", "true"])).code === 0,
     );
   }
 
