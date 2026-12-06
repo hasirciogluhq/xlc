@@ -263,7 +263,8 @@ src/codegen/     the code generator (details in docs/codegen.md): target/ (tripl
                  object writers), header.xl (the C header, `--emit=header`)
 src/driver/      the linker driver (`link.xl`): finds the libraries and feeds the linkers
 src/link/        xlc's own linkers: ELF, Mach-O, PE/COFF, and the archive writer
-src/util/        source files and diagnostics
+src/util/        source files, diagnostics, timing, and the compiler's own fast tables
+                 (`strindex.xl`, `rapidhash.xl`)
 src/session/     the compilation session: module loading, the multi-module lowering driver
 src/main.xl      the CLI entry
 src/cli.xl       command line parser and the run it drives
