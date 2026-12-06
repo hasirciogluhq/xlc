@@ -29,7 +29,9 @@ codegen change.
   field offsets at the target's pointer width), types.xl (`scalarOfW(m, ty, ptrBits)`),
   syms.xl (the `Syms` table and `flushSyms` into the object), mirinfo.xl (`analyzeBody`: use
   counts, the folded temporaries that get no slot and are evaluated where they are read,
-  address-taken locals, the type of a place or operand).
+  address-taken locals, the type of a place or operand), regalloc.xl (live intervals and linear
+  scan, arm64 and x86-64), select.xl (the branches that only pick a local's value, for
+  `csel`/`cmov`).
 - **Body shape, all selectors.** func.xl lays out the blocks reached from block 0 in block order
   (a jump to the block laid out next is left out; a branch tests the inverse condition when its
   true target comes next), then the landing pad's blocks after the epilog. stmt.xl generates
@@ -121,6 +123,20 @@ codegen change.
   depth) is spilled to a stack slot for its whole life. A statement whose value reads no local
   held in the destination's register is computed straight into it. A function with a `try` or a
   landing pad keeps every local in memory. test/e2e/reg_alloc.xl, reg_locals.xl.
+- Instruction selection (arm64/isel/expr.xl, func.xl, emit.xl): an operand that is a register
+  local is read in its home (`srcI`, `srcF`), so no operation, store, argument or return copies
+  it first; a call result goes straight from x0 or d0 to a register local. An element access at a
+  register index whose element size is the access size is one `ldr`/`str` with
+  `[base, index, lsl #log2(size)]`; a base that is a register local or an array at offset 0 is
+  used in place. A folded `x * y` under `+` or `-` becomes `madd`/`msub` (no constant factor;
+  operands evaluated left to right). `add`, `sub` and `cmp` take a 12-bit immediate or one
+  shifted by 12; a compare with a small negative constant is `cmn`; `and`, `orr`, `eor` take
+  bitmask immediates. `x == 0` and `x != 0` (and nil) branch with `cbz`/`cbnz`. A select
+  (common/select.xl: a branch whose arms only copy a constant or a register or slot local into one
+  integer-class local) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
+  its arm blocks are not laid out. The `b` of a `return` to an epilog that follows is left out.
+  When a form does not apply, the general sequence is emitted. test/e2e/isel_forms.xl,
+  test/native/encode.xl (the register-offset, `cmn` and shifted `cmp` encodings).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack
   arguments one 8-byte slot each.
@@ -503,7 +519,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   use, so every register local is callee-saved. A function with a `try`, a landing pad or an `asm`
   template keeps every local in memory (a template may write rbx unnamed, test/e2e/asm_widths.xl).
   A right operand that is a constant or a local's home is loaded straight into rcx or taken as an
-  imm32 (`cmp`, `add`, `sub`, `and`, `or`, `xor`, `imul`, shifts) with no push and pop.
+  imm32 (`cmp`, `add`, `sub`, `and`, `or`, `xor`, `imul`, shifts) with no push and pop. A select
+  (common/select.xl, as on arm64) on x86-64 becomes the flags, the two values in r10 and r11 and
+  `cmov` (or `setcc` for 1 and 0); the `jmp` of a `return` to an epilog that follows is left out.
 - **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,
   aggregates by pointer, sret in rdi. The C convention (`export(c)`, `declare`) is SysV on Linux and
   macOS (eightbyte classes). Win64 C (x86_64 windows): the four positions rcx, rdx, r8, r9 (or
