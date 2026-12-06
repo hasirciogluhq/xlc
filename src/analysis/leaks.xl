@@ -1,6 +1,573 @@
-// W0775: an object from `new` that no path deletes, returns or hands to anything else.
-from "../mir/model" import Body
-from "findings" import Findings
+// W0775: an object from `new` that a path of the function never deletes or hands on.
+//
+// A forward dataflow over the MIR of one function (src/analysis/flow.xl, with a refinement of the
+// edges of a branch) keeps one cell per tracked local: nothing, nil, or the object of one `new`.
+// A tracked local is a pointer that the user declared, or the temporary that receives the result of
+// `new`, and whose address is never taken (`&p`, `p[a..b]`): what is done through an address is not
+// followed, so such a local is not tracked at all.
+//
+// The result of `new` stored into a tracked local makes it own that object (the cell holds the site
+// of the `new`). The temporaries the builder makes between the `new` and the user local are
+// followed across blocks; a copy of a user local into a temporary that is stored once (`_3 = copy p`,
+// the receiver of a method call, the pointer a `delete` frees) is the same pointer, and what is done
+// with the temporary is done with the local.
+//
+// A local stops owning the object (its cell becomes nothing) when the pointer is deleted, returned,
+// stored into anything that is not a whole tracked local (a field, an element, a global, memory a
+// pointer points to), passed to a call (a method call included), copied into another local,
+// converted to an interface value, cast, put in an aggregate or captured by a closure, or when the
+// address of a part of the object is taken. Passing it to the `init` the `new` itself calls is not
+// handing it on. Reading or writing through it (`p.f`, `*p`) and comparing it keep it.
+// A branch that tests the pointer against `nil` (`p == nil`, `p != nil`, through `!` and the copies
+// lowering makes in the block) makes it nil on the edge where it is nil: a failed allocation owns
+// nothing. A nil edge and an owning edge merge to owning, any other two edges that disagree merge to
+// nothing: only an object owned on every path that reaches a point is reported there. A panic
+// leaves a function through the landing pad, never through a return, and the edges a panic takes
+// to a `catch` carry nothing.
+//
+// Reported, once per local, at the first of these in source order, with the `new` as the other
+// label:
+//   - a `return` that is reached while the local owns an object;
+//   - a store into the whole local that is reached while it owns an object: the object is lost.
+// A function that does not return on a path reports nothing there.
+//
+// Deliberately not followed, so never reported: aliases (`q = p` ends the tracking of both), what
+// a callee does with the pointer, an object a loop leaves owned from one iteration to the next
+// (the loop head merges an empty and an owning edge), and a parameter or a local whose address is
+// taken.
+from "std" import String, Vec, format
+from "../util/source" import Span
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, LK_USER,
+    LK_TEMP, PK_DEREF, OK_CONSTANT, CK_NIL, RK_USE, RK_UNARY, RK_BINARY, RK_ADDRESS_OF,
+    RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, CL_DIRECT, CL_INDIRECT, CL_INTERFACE, CL_BUILTIN, BI_ALLOC
+from "findings" import Finding, Findings
+from "flow" import Rows, solveEdges
 
+// A cell: 0 owns nothing, 1 to 253 owns the object of that `new` site (the index of the site plus
+// one), SEVERAL owns the object of one of several sites, NIL is nil.
+const SEVERAL: u8 = 254
+const NIL: u8 = 255
+
+fn joinState(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a
+    }
+    if a == NIL {
+        return b
+    }
+    if b == NIL {
+        return a
+    }
+    if a == 0 || b == 0 {
+        return 0
+    }
+    return SEVERAL
+}
+
+fn owns(c: u8) -> bool {
+    return c != 0 && c != NIL
+}
+
+fn earlier(a: *Span, b: *Span) -> bool {
+    return a.line < b.line || (a.line == b.line && a.column < b.column)
+}
+
+fn isPointer(t: str) -> bool {
+    return t.len > 1 && t.ptr[0] == b'*'
+}
+
+/// Whether `n` is the name of a constructor: it ends in `.init`.
+fn isInitName(n: str) -> bool {
+    if n.len < 6 {
+        return false
+    }
+    local k = n.len - 5
+    return n.ptr[k] == b'.' && n.ptr[k + 1] == b'i' && n.ptr[k + 2] == b'n' && n.ptr[k + 3] == b'i' &&
+        n.ptr[k + 4] == b't'
+}
+
+/// The local an operand reads as a whole, or -1.
+fn wholeLocal(o: *Operand) -> i64 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() {
+        return -1
+    }
+    return o.place.localId as i64
+}
+
+fn isNilConstant(o: *Operand) -> bool {
+    return o.kind == OK_CONSTANT && o.constant.kind == CK_NIL
+}
+
+/// Whether `op` only compares its operands.
+fn isCompare(op: str) -> bool {
+    return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+}
+
+/// Whether `p`, the place an address or a slice is made of, may expose the address of its local.
+fn exposesLocal(p: *Place) -> bool {
+    return p.projections.length() == 0 || p.projections.get(0).kind != PK_DEREF
+}
+
+/// Applies the effect of statements and terminators to the working row; when `reporting`, it also
+/// keeps the first place where each local is lost.
+class Walker {
+    b: *Body
+    rows: *Rows
+    track: Vec<i32>   ///< per local: its column in the rows, or -1
+    ids: Vec<u32>     ///< per column: the local
+    user: Vec<u8>     ///< per column: 1 for a local of the user
+    alias: Vec<i32>   ///< per local: the column of the user local it is a copy of, or -1
+    siteBlock: Vec<*BasicBlock> ///< per site: the block that ends in its `new`
+    siteAt: Vec<Span> ///< per site: where the `new` is
+    reporting: bool
+    hit: Vec<u8>      ///< per column: 1 when a loss was found
+    hitSite: Vec<u8>  ///< per column: the cell at that loss
+    hitAt: Vec<Span>  ///< per column: where the first loss is
+    hitStore: Vec<u8> ///< per column: 1 when it is a store over the object, 0 for a return
+
+    fn init(self, b: *Body, rows: *Rows, track: Vec<i32>, ids: Vec<u32>, user: Vec<u8>, alias: Vec<i32>,
+        siteBlock: Vec<*BasicBlock>, siteAt: Vec<Span>) {
+        self.b = b
+        self.rows = rows
+        self.track = track
+        self.ids = ids
+        self.user = user
+        self.alias = alias
+        self.siteBlock = siteBlock
+        self.siteAt = siteAt
+        self.reporting = false
+        self.hit = Vec<u8>()
+        self.hitSite = Vec<u8>()
+        self.hitAt = Vec<Span>()
+        self.hitStore = Vec<u8>()
+        for i in 0..self.ids.length() {
+            self.hit.push(0)
+            self.hitSite.push(0)
+            self.hitAt.push(b.span)
+            self.hitStore.push(0)
+        }
+    }
+
+    fn state(self, c: usize) -> u8 {
+        return self.rows.at(self.rows.work(), c)
+    }
+
+    fn set(self, c: usize, s: u8) {
+        self.rows.put(self.rows.work(), c, s)
+    }
+
+    /// The site cell of the `new` that ends block `blk`.
+    fn siteOf(self, blk: *BasicBlock) -> u8 {
+        for i in 0..self.siteBlock.length() {
+            if *self.siteBlock.get(i) == blk {
+                return i < 253 ? (i + 1) as u8 : SEVERAL
+            }
+        }
+        return SEVERAL
+    }
+
+    fn block(self, blk: *BasicBlock) {
+        for i in 0..blk.statements.length() {
+            self.statement(blk.statements.get(i))
+        }
+        self.terminator(blk)
+    }
+
+    /// The object of local `id`, or of the user local it is a copy of, is handed on.
+    fn kill(self, id: u32) {
+        local c = *self.track.get(id as usize)
+        if c >= 0 {
+            self.set(c as usize, 0)
+        }
+        local a = *self.alias.get(id as usize)
+        if a >= 0 {
+            self.set(a as usize, 0)
+        }
+    }
+
+    /// An operand that hands its value on: a whole local is lost; a read through a pointer is not.
+    fn handOn(self, o: *Operand) {
+        if o.kind != OK_CONSTANT && o.place.isLocal() {
+            self.kill(o.place.localId)
+        }
+    }
+
+    /// A store into the whole local of column `c` while it owns an object loses the object.
+    fn overwrite(self, c: usize, at: *Span, declares: bool) {
+        local s = self.state(c)
+        if !self.reporting || declares || !owns(s) || *self.user.get(c) == 0 {
+            return
+        }
+        self.found(c, s, at, 1)
+    }
+
+    fn found(self, c: usize, s: u8, at: *Span, store: u8) {
+        if *self.hit.get(c) == 0 || earlier(at, self.hitAt.get(c)) {
+            self.hit.set(c, 1)
+            self.hitSite.set(c, s)
+            self.hitAt.set(c, *at)
+            self.hitStore.set(c, store)
+        }
+    }
+
+    fn statement(self, s: *Statement) {
+        local v = &s.value
+        local dest: i32 = -1
+        if s.place.isLocal() {
+            dest = *self.track.get(s.place.localId as usize)
+        }
+        if v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
+            // The address of a part of the object may be kept by anything.
+            self.kill(v.place.localId)
+        }
+        if v.kind == RK_USE && v.operands.length() == 1 && wholeLocal(v.operands.get(0)) >= 0 {
+            self.copy(s, dest)
+            return
+        }
+        local compares = v.kind == RK_BINARY && isCompare(v.op.asStr())
+        if !compares {
+            for i in 0..v.operands.length() {
+                self.handOn(v.operands.get(i))
+            }
+        }
+        if dest >= 0 {
+            self.overwrite(dest as usize, &s.span, s.declares)
+            local isNil = v.kind == RK_USE && v.operands.length() == 1 && isNilConstant(v.operands.get(0))
+            self.set(dest as usize, isNil ? NIL : 0)
+        }
+    }
+
+    /// `dest = copy src`, `dest = move src` of a whole local.
+    fn copy(self, s: *Statement, dest: i32) {
+        local src = wholeLocal(s.value.operands.get(0)) as u32
+        local sc = *self.track.get(src as usize)
+        local sa = *self.alias.get(src as usize)
+        if sc < 0 && sa < 0 {
+            // Not a pointer this pass follows.
+            if dest >= 0 {
+                self.overwrite(dest as usize, &s.span, s.declares)
+                self.set(dest as usize, 0)
+            }
+            return
+        }
+        if !s.place.isLocal() {
+            self.kill(src)
+            return
+        }
+        local id = s.place.localId
+        if dest >= 0 {
+            if sc == dest {
+                return
+            }
+            self.overwrite(dest as usize, &s.span, s.declares)
+            local moved: u8 = 0
+            if sc >= 0 && *self.user.get(sc as usize) == 0 {
+                moved = self.state(sc as usize)
+            }
+            self.kill(src)
+            self.set(dest as usize, moved)
+            return
+        }
+        if *self.alias.get(id as usize) >= 0 {
+            // A copy of a user local in a temporary: the same pointer, nothing changes hands yet.
+            if sc >= 0 && *self.user.get(sc as usize) == 0 {
+                self.kill(src)
+            }
+            return
+        }
+        self.kill(src)
+    }
+
+    fn terminator(self, blk: *BasicBlock) {
+        local t = &blk.terminator
+        switch {
+            case t.kind == TK_RETURN {
+                self.handOn(&t.operand)
+                if self.reporting {
+                    for c in 0..self.ids.length() {
+                        local s = self.state(c)
+                        if *self.user.get(c) != 0 && owns(s) {
+                            self.found(c, s, &t.span, 0)
+                        }
+                    }
+                }
+            }
+            case t.kind == TK_CALL {
+                local ctor = t.callee.kind == CL_DIRECT && isInitName(t.callee.name.asStr())
+                if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                    self.handOn(&t.callee.value)
+                }
+                for i in 0..t.args.length() {
+                    local a = t.args.get(i)
+                    // The constructor of a `new` gets the pointer first, and keeps nothing of it.
+                    if i == 0 && ctor && wholeLocal(a) >= 0 && *self.track.get(wholeLocal(a) as usize) >= 0 {
+                        continue
+                    }
+                    self.handOn(a)
+                }
+                if t.hasDestination && t.destination.isLocal() {
+                    local c = *self.track.get(t.destination.localId as usize)
+                    if c >= 0 {
+                        self.overwrite(c as usize, &t.span, false)
+                        local alloc = t.callee.kind == CL_BUILTIN && t.callee.builtin == BI_ALLOC
+                        self.set(c as usize, alloc ? self.siteOf(blk) : 0)
+                    }
+                }
+            }
+            default {}
+        }
+    }
+
+    /// Whether a statement of `blk` from index `start` on stores into local `id`.
+    fn storedAfter(self, blk: *BasicBlock, start: usize, id: u32) -> bool {
+        for i in start..blk.statements.length() {
+            if blk.statements.get(i).place.localId == id {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The pointer a branch at the end of `blk` tests against `nil`, as `column * 2 + nilOnTrue`:
+    /// the operand is the result of `==` or `!=` with `nil`, maybe under `!`, with copies between.
+    /// -1 when it is none, or when the pointer is stored again after the test was computed.
+    fn tested(self, blk: *BasicBlock) -> i32 {
+        local ns = blk.statements.length()
+        local cur = wholeLocal(&blk.terminator.operand)
+        local negated = false
+        local end = ns
+        while cur >= 0 {
+            local i = self.definition(blk, end, cur)
+            if i < 0 {
+                return -1
+            }
+            end = i as usize
+            local v = &blk.statements.get(end).value
+            if v.kind == RK_UNARY && v.op.asStr() == "!" && v.operands.length() == 1 {
+                negated = !negated
+                cur = wholeLocal(v.operands.get(0))
+            } else if v.kind == RK_USE && v.operands.length() == 1 {
+                cur = wholeLocal(v.operands.get(0))
+            } else if v.kind == RK_BINARY && v.operands.length() == 2 {
+                local op = v.op.asStr()
+                if op != "==" && op != "!=" {
+                    return -1
+                }
+                local x: i64 = -1
+                if isNilConstant(v.operands.get(1)) {
+                    x = wholeLocal(v.operands.get(0))
+                } else if isNilConstant(v.operands.get(0)) {
+                    x = wholeLocal(v.operands.get(1))
+                }
+                local pos = end
+                while x >= 0 {
+                    local c = *self.track.get(x as usize)
+                    if c >= 0 {
+                        if self.storedAfter(blk, pos + 1, x as u32) {
+                            return -1
+                        }
+                        local nilOnTrue = (op == "==") != negated
+                        return c * 2 + (nilOnTrue ? 1 : 0)
+                    }
+                    local j = self.definition(blk, pos, x)
+                    if j < 0 {
+                        return -1
+                    }
+                    pos = j as usize
+                    local sv = &blk.statements.get(pos).value
+                    if sv.kind != RK_USE || sv.operands.length() != 1 {
+                        return -1
+                    }
+                    x = wholeLocal(sv.operands.get(0))
+                }
+                return -1
+            } else {
+                return -1
+            }
+        }
+        return -1
+    }
+
+    /// The index of the last statement before `end` that stores the whole local `id`, or -1.
+    fn definition(self, blk: *BasicBlock, end: usize, id: i64) -> i64 {
+        local i = end
+        while i > 0 {
+            i--
+            local s = blk.statements.get(i)
+            if s.place.isLocal() && s.place.localId as i64 == id {
+                return i as i64
+            }
+        }
+        return -1
+    }
+
+    /// Refines the working row for the edge to successor `k` of `blk`. A panic edge carries nothing.
+    fn edge(self, blk: *BasicBlock, k: usize) {
+        if k >= blk.terminator.targets.length() {
+            for c in 0..self.ids.length() {
+                self.set(c, 0)
+            }
+            return
+        }
+        if blk.terminator.kind != TK_BRANCH || k > 1 {
+            return
+        }
+        local t = self.tested(blk)
+        if t < 0 {
+            return
+        }
+        local col = (t / 2) as usize
+        local nilOnTrue = t % 2 == 1
+        local nilEdge = (k == 0) == nilOnTrue
+        if nilEdge && owns(self.state(col)) {
+            self.set(col, NIL)
+        }
+    }
+
+    /// One finding per local that was lost.
+    fn report(self, findings: *Findings) {
+        for k in 0..self.ids.length() {
+            if *self.hit.get(k) == 0 {
+                continue
+            }
+            local l = self.b.locals.get(*self.ids.get(k) as usize)
+            local name = l.name.asStr()
+            local cell = *self.hitSite.get(k)
+            // Several sites: the first `new` of the function is shown.
+            local site = cell == SEVERAL ? 0 : (cell - 1) as usize
+            if site >= self.siteAt.length() {
+                site = 0
+            }
+            local f = new Finding("W0775", format("`{}` holds an object from `new` that is never deleted", name))
+            f.severity = 0
+            f.label(*self.siteAt.get(site), "allocated here")
+            if *self.hitStore.get(k) != 0 {
+                f.label(*self.hitAt.get(k), "overwritten here while it still owns the object")
+                f.detail = format("`{}` is the only pointer to the object, and this store replaces it", name)
+            } else {
+                f.label(*self.hitAt.get(k), "the function returns here without deleting it")
+                f.detail = format("`{}` is the only pointer to the object on every path that reaches this return: it is not deleted, returned, stored or passed to anything",
+                    name)
+            }
+            f.reason = String("nothing can free the object after that, so its memory stays allocated until the program ends")
+            f.fix = format("`delete {}` on this path, or hand the object to an owner (return it, store it, pass it on)", name)
+            findings.add(f)
+        }
+    }
+}
+
+fn stepBlock(ctx: *u8, blk: *BasicBlock) {
+    (ctx as *Walker).block(blk)
+}
+
+fn stepEdge(ctx: *u8, blk: *BasicBlock, k: usize) {
+    (ctx as *Walker).edge(blk, k)
+}
+
+/// Solves the states, then walks each reached block once more from its entry state to report. A
+/// body with no `new` is not scanned.
 export fn checkLeaks(b: *Body, findings: *Findings) {
+    local n = b.blocks.length()
+    local nl = b.locals.length()
+    local siteBlock = Vec<*BasicBlock>()
+    local siteAt = Vec<Span>()
+    local taken = Vec<u8>()
+    local defs = Vec<u32>()
+    local allocTemp = Vec<u8>()
+    for i in 0..nl {
+        taken.push(0)
+        defs.push(0)
+        allocTemp.push(0)
+    }
+    for bi in 0..n {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local v = &s.value
+            if (v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE) && exposesLocal(&v.place) {
+                taken.set(v.place.localId as usize, 1)
+            }
+            if s.place.isLocal() {
+                defs.set(s.place.localId as usize, *defs.get(s.place.localId as usize) + 1)
+            }
+        }
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination && t.destination.isLocal() {
+            local d = t.destination.localId as usize
+            defs.set(d, *defs.get(d) + 1)
+            if t.callee.kind == CL_BUILTIN && t.callee.builtin == BI_ALLOC {
+                siteBlock.push(blk)
+                siteAt.push(t.span)
+                allocTemp.set(d, 1)
+            }
+        }
+    }
+    if siteAt.length() == 0 {
+        return
+    }
+    local track = Vec<i32>()
+    local ids = Vec<u32>()
+    local user = Vec<u8>()
+    for i in 0..nl {
+        local l = b.locals.get(i)
+        local name = l.name.asStr()
+        local isUser = l.kind == LK_USER && name.len > 0 && name.ptr[0] != b'$' && isPointer(l.typeName.asStr())
+        local isTemp = l.kind == LK_TEMP && *allocTemp.get(i) != 0
+        if (isUser || isTemp) && *taken.get(i) == 0 {
+            track.push(ids.length() as i32)
+            ids.push(i as u32)
+            user.push(isUser ? 1 : 0)
+        } else {
+            track.push(-1)
+        }
+    }
+    if ids.length() == 0 {
+        return
+    }
+    // A temporary stored once from a user local, or from such a temporary, is a copy of it.
+    local alias = Vec<i32>()
+    for i in 0..nl {
+        alias.push(-1)
+    }
+    local changed = true
+    local rounds = 0
+    while changed && rounds < 4 {
+        changed = false
+        rounds++
+        for bi in 0..n {
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                local v = &s.value
+                if !s.place.isLocal() || v.kind != RK_USE || v.operands.length() != 1 {
+                    continue
+                }
+                local d = s.place.localId as usize
+                local x = wholeLocal(v.operands.get(0))
+                if x < 0 || *track.get(d) >= 0 || *alias.get(d) >= 0 || *defs.get(d) != 1 ||
+                    b.locals.get(d).kind != LK_TEMP {
+                    continue
+                }
+                local xc = *track.get(x as usize)
+                if xc >= 0 && *user.get(xc as usize) != 0 {
+                    alias.set(d, xc)
+                    changed = true
+                } else if *alias.get(x as usize) >= 0 {
+                    alias.set(d, *alias.get(x as usize))
+                    changed = true
+                }
+            }
+        }
+    }
+    local rows = Rows(n, ids.length(), 0)
+    local w = Walker(b, &rows, track, ids, user, alias, siteBlock, siteAt)
+    solveEdges(b, &rows, joinState, &w as *u8, stepBlock, stepEdge)
+    w.reporting = true
+    for id in 0..n {
+        if rows.isReached(id) {
+            rows.enter(id)
+            w.block(b.blocks.get(id))
+        }
+    }
+    w.report(findings)
 }
