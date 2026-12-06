@@ -1,0 +1,427 @@
+// E0785: a dereference of a pointer that is nil on every path.
+//
+// A forward dataflow over the MIR of one function (src/analysis/flow.xl) keeps one state per
+// tracked pointer: unknown, nil on every path, or non-nil. A tracked local is a pointer (its type
+// spelling starts with `*`) that the user declared or the function takes as a parameter, and whose
+// address is never taken (`&p`, `p[a..b]`): what is done through an address is not followed, so
+// such a local is not tracked at all.
+//
+// A store of the constant `nil` into the whole local makes it nil. A store of anything else (a
+// call result, `new`, which may return nil, an arithmetic result) makes it unknown; a copy `q = p`
+// gives `q` the state of `p`. Parameters start unknown. Two edges that disagree merge to unknown.
+// A branch that tests the pointer against `nil` (`p == nil`, `p != nil`, through `!` and the
+// copies lowering makes in the block) refines each edge: nil on the edge where it is nil,
+// non-nil on the other.
+//
+// `local p: *T` declared without a value holds zero, and W0772 already reports its use, so that
+// state is kept apart: it is not reported here, and it merges with nil to itself.
+//
+// Reported, once per local at its first use in source order: a read or a write through a pointer
+// that is nil on every path, `*p`, `p[i]` and `p.f`. Passing the pointer, returning it, comparing
+// it or copying it is not a dereference. `&*p` and `&p.f` only compute an address and are not
+// reported either.
+//
+// Only nil on every path is an error; an unknown pointer is never reported. Not followed: a
+// condition that was stored in a `bool` local in another block and tested later, and a store of
+// nil through an alias.
+from "std" import String, Vec, format
+from "../util/source" import Span
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, LK_USER,
+    LK_PARAM, PK_DEREF, PK_INDEX, OK_CONSTANT, CK_NIL, RK_USE, RK_UNARY, RK_BINARY, RK_ZERO,
+    RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, CL_INDIRECT, CL_INTERFACE
+from "findings" import Finding, Findings
+from "flow" import Rows, solveEdges
+
+const UNKNOWN: u8 = 0
+const NIL: u8 = 1
+const NONNIL: u8 = 2
+const ZNIL: u8 = 3 ///< zero from a declaration without a value; W0772 owns it
+
+fn joinState(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a
+    }
+    if (a == NIL && b == ZNIL) || (a == ZNIL && b == NIL) {
+        return ZNIL
+    }
+    return UNKNOWN
+}
+
+fn earlier(a: *Span, b: *Span) -> bool {
+    return a.line < b.line || (a.line == b.line && a.column < b.column)
+}
+
+fn isPointer(t: str) -> bool {
+    return t.len > 0 && t.ptr[0] == b'*'
+}
+
+/// The local an operand reads as a whole, or -1.
+fn wholeLocal(o: *Operand) -> i64 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() {
+        return -1
+    }
+    return o.place.localId as i64
+}
+
+fn isNilConstant(o: *Operand) -> bool {
+    return o.kind == OK_CONSTANT && o.constant.kind == CK_NIL
+}
+
+/// Applies the effect of statements and terminators to the working row; when `reporting`, it also
+/// keeps the first dereference of each pointer that is nil.
+class Walker {
+    b: *Body
+    rows: *Rows
+    track: Vec<i32>  ///< per local: its column in the rows, or -1
+    ids: Vec<u32>    ///< per column: the local
+    nilCol: Vec<i32> ///< the column of each store of `nil`
+    nilAt: Vec<Span> ///< where that store is
+    reporting: bool
+    hit: Vec<u8>     ///< per column: 1 when a dereference was found
+    hitAt: Vec<Span> ///< per column: where the first one is
+
+    fn init(self, b: *Body, rows: *Rows, track: Vec<i32>, ids: Vec<u32>, nilCol: Vec<i32>, nilAt: Vec<Span>) {
+        self.b = b
+        self.rows = rows
+        self.track = track
+        self.ids = ids
+        self.nilCol = nilCol
+        self.nilAt = nilAt
+        self.reporting = false
+        self.hit = Vec<u8>()
+        self.hitAt = Vec<Span>()
+        for i in 0..self.ids.length() {
+            self.hit.push(0)
+            self.hitAt.push(b.span)
+        }
+    }
+
+    fn block(self, blk: *BasicBlock) {
+        for i in 0..blk.statements.length() {
+            self.statement(blk.statements.get(i))
+        }
+        self.terminator(&blk.terminator)
+    }
+
+    fn statement(self, s: *Statement) {
+        for i in 0..s.value.operands.length() {
+            self.operand(s.value.operands.get(i), &s.span)
+        }
+        if s.place.isLocal() {
+            self.store(s.place.localId, self.newState(s))
+        } else {
+            self.touch(&s.place, &s.span)
+        }
+    }
+
+    /// The state the whole local `s.place` gets from statement `s`.
+    fn newState(self, s: *Statement) -> u8 {
+        local v = &s.value
+        if s.declares && v.kind == RK_ZERO {
+            return ZNIL
+        }
+        if v.kind == RK_USE && v.operands.length() == 1 {
+            local o = v.operands.get(0)
+            if o.kind == OK_CONSTANT {
+                return isNilConstant(o) ? NIL : UNKNOWN
+            }
+            if o.place.isLocal() {
+                local c = *self.track.get(o.place.localId as usize)
+                if c >= 0 {
+                    return self.rows.at(self.rows.work(), c as usize)
+                }
+            }
+        }
+        return UNKNOWN
+    }
+
+    fn terminator(self, t: *Terminator) {
+        switch {
+            case t.kind == TK_BRANCH || t.kind == TK_RETURN {
+                self.operand(&t.operand, &t.span)
+            }
+            case t.kind == TK_CALL {
+                if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                    self.operand(&t.callee.value, &t.span)
+                }
+                for i in 0..t.args.length() {
+                    self.operand(t.args.get(i), &t.span)
+                }
+                if t.hasDestination {
+                    if t.destination.isLocal() {
+                        self.store(t.destination.localId, UNKNOWN)
+                    } else {
+                        self.touch(&t.destination, &t.span)
+                    }
+                }
+            }
+            default {}
+        }
+    }
+
+    fn operand(self, o: *Operand, at: *Span) {
+        if o.kind != OK_CONSTANT {
+            self.touch(&o.place, at)
+        }
+    }
+
+    fn store(self, id: u32, state: u8) {
+        local c = *self.track.get(id as usize)
+        if c >= 0 {
+            self.rows.put(self.rows.work(), c as usize, state)
+        }
+    }
+
+    /// A use of place `p`: a dereference of a pointer that is nil is the first projection being a
+    /// `*` or an element.
+    fn touch(self, p: *Place, at: *Span) {
+        if !self.reporting || p.projections.length() == 0 {
+            return
+        }
+        local c = *self.track.get(p.localId as usize)
+        if c < 0 {
+            return
+        }
+        local k = p.projections.get(0).kind
+        if k != PK_DEREF && k != PK_INDEX {
+            return
+        }
+        local col = c as usize
+        if self.rows.at(self.rows.work(), col) != NIL {
+            return
+        }
+        if *self.hit.get(col) == 0 || earlier(at, self.hitAt.get(col)) {
+            self.hit.set(col, 1)
+            self.hitAt.set(col, *at)
+        }
+    }
+
+    /// Whether a statement of `blk` from index `start` on stores into local `id`.
+    fn storedAfter(self, blk: *BasicBlock, start: usize, id: u32) -> bool {
+        for i in start..blk.statements.length() {
+            if blk.statements.get(i).place.localId == id {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The pointer a branch at the end of `blk` tests against `nil`, as `column * 2 + nilOnTrue`:
+    /// the operand is the result of `==` or `!=` with `nil`, maybe under `!`, with copies between.
+    /// -1 when it is none, or when the pointer is stored again after the test was computed.
+    fn tested(self, blk: *BasicBlock) -> i32 {
+        local ns = blk.statements.length()
+        local cur = wholeLocal(&blk.terminator.operand)
+        local negated = false
+        local end = ns
+        while cur >= 0 {
+            local i = self.definition(blk, end, cur)
+            if i < 0 {
+                return -1
+            }
+            end = i as usize
+            local v = &blk.statements.get(end).value
+            if v.kind == RK_UNARY && v.op.asStr() == "!" && v.operands.length() == 1 {
+                negated = !negated
+                cur = wholeLocal(v.operands.get(0))
+            } else if v.kind == RK_USE && v.operands.length() == 1 {
+                cur = wholeLocal(v.operands.get(0))
+            } else if v.kind == RK_BINARY && v.operands.length() == 2 {
+                local op = v.op.asStr()
+                if op != "==" && op != "!=" {
+                    return -1
+                }
+                local x: i64 = -1
+                if isNilConstant(v.operands.get(1)) {
+                    x = wholeLocal(v.operands.get(0))
+                } else if isNilConstant(v.operands.get(0)) {
+                    x = wholeLocal(v.operands.get(1))
+                }
+                local pos = end
+                while x >= 0 {
+                    local c = *self.track.get(x as usize)
+                    if c >= 0 {
+                        if self.storedAfter(blk, pos + 1, x as u32) {
+                            return -1
+                        }
+                        local nilOnTrue = (op == "==") != negated
+                        return c * 2 + (nilOnTrue ? 1 : 0)
+                    }
+                    local j = self.definition(blk, pos, x)
+                    if j < 0 {
+                        return -1
+                    }
+                    pos = j as usize
+                    local sv = &blk.statements.get(pos).value
+                    if sv.kind != RK_USE || sv.operands.length() != 1 {
+                        return -1
+                    }
+                    x = wholeLocal(sv.operands.get(0))
+                }
+                return -1
+            } else {
+                return -1
+            }
+        }
+        return -1
+    }
+
+    /// The index of the last statement before `end` that stores the whole local `id`, or -1.
+    fn definition(self, blk: *BasicBlock, end: usize, id: i64) -> i64 {
+        local i = end
+        while i > 0 {
+            i--
+            local s = blk.statements.get(i)
+            if s.place.isLocal() && s.place.localId as i64 == id {
+                return i as i64
+            }
+        }
+        return -1
+    }
+
+    /// Refines the working row for the edge to successor `k` of `blk`.
+    fn edge(self, blk: *BasicBlock, k: usize) {
+        if blk.terminator.kind != TK_BRANCH || k > 1 {
+            return
+        }
+        local t = self.tested(blk)
+        if t < 0 {
+            return
+        }
+        local col = (t / 2) as usize
+        local nilOnTrue = t % 2 == 1
+        local nilEdge = (k == 0) == nilOnTrue
+        local cur = self.rows.at(self.rows.work(), col)
+        if !nilEdge {
+            self.rows.put(self.rows.work(), col, NONNIL)
+        } else if cur == UNKNOWN {
+            self.rows.put(self.rows.work(), col, NIL)
+        }
+    }
+
+    /// One finding per pointer that has a dereference.
+    fn report(self, findings: *Findings) {
+        for k in 0..self.ids.length() {
+            if *self.hit.get(k) == 0 {
+                continue
+            }
+            local at = self.hitAt.get(k)
+            local l = self.b.locals.get(*self.ids.get(k) as usize)
+            local name = l.name.asStr()
+            local f = new Finding("E0785", format("`{}` is dereferenced and it is nil on every path here", name))
+            f.label(*at, "dereferenced here")
+            // The last store of nil before the use, in source order.
+            local best: i32 = -1
+            for i in 0..self.nilCol.length() {
+                local ns = self.nilAt.get(i)
+                if *self.nilCol.get(i) == (k as i32) && earlier(ns, at) {
+                    if best < 0 || earlier(self.nilAt.get(best as usize), ns) {
+                        best = i as i32
+                    }
+                }
+            }
+            if best >= 0 {
+                f.label(*self.nilAt.get(best as usize), "assigned nil here")
+            }
+            f.detail = format("`{}` holds `nil` on every path that reaches this use, either from an assignment or from a test that found it nil",
+                name)
+            f.reason = String("reading or writing through a nil pointer touches address zero and faults at run time")
+            f.fix = format("assign `{}` a valid pointer before this use, or test `{} != nil` first and leave when it is nil",
+                name, name)
+            findings.add(f)
+        }
+    }
+}
+
+fn stepBlock(ctx: *u8, blk: *BasicBlock) {
+    (ctx as *Walker).block(blk)
+}
+
+fn stepEdge(ctx: *u8, blk: *BasicBlock, k: usize) {
+    (ctx as *Walker).edge(blk, k)
+}
+
+/// Whether `p`, the place an address or a slice is made of, may expose the address of its local.
+fn exposesLocal(p: *Place) -> bool {
+    return p.projections.length() == 0 || p.projections.get(0).kind != PK_DEREF
+}
+
+/// Solves the states, then walks each reached block once more from its entry state to report.
+export fn checkNil(b: *Body, findings: *Findings) {
+    local n = b.blocks.length()
+    local track = Vec<i32>()
+    local eligible = Vec<u8>()
+    for i in 0..b.locals.length() {
+        local l = b.locals.get(i)
+        track.push(-1)
+        eligible.push((l.kind == LK_USER || l.kind == LK_PARAM) && isPointer(l.typeName.asStr()) ? 1 : 0)
+    }
+    // A pointer whose address is taken is not tracked.
+    for bi in 0..n {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local v = &blk.statements.get(si).value
+            if (v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE) && exposesLocal(&v.place) {
+                eligible.set(v.place.localId as usize, 0)
+            }
+        }
+    }
+    // A body that names `nil` nowhere and declares no pointer without a value has nothing to
+    // report: no pointer in it is ever nil or tested against nil.
+    local interesting = false
+    local nilCol = Vec<i32>() // filled below, once the columns are known
+    local nilAt = Vec<Span>()
+    for bi in 0..n {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local v = &s.value
+            if s.declares && v.kind == RK_ZERO {
+                interesting = true
+            }
+            for k in 0..v.operands.length() {
+                if isNilConstant(v.operands.get(k)) {
+                    interesting = true
+                }
+            }
+        }
+    }
+    if !interesting {
+        return
+    }
+    local ids = Vec<u32>()
+    for i in 0..b.locals.length() {
+        if *eligible.get(i) != 0 {
+            track.set(i, ids.length() as i32)
+            ids.push(i as u32)
+        }
+    }
+    if ids.length() == 0 {
+        return
+    }
+    for bi in 0..n {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local v = &s.value
+            if !s.place.isLocal() || *track.get(s.place.localId as usize) < 0 {
+                continue
+            }
+            if v.kind == RK_USE && v.operands.length() == 1 && isNilConstant(v.operands.get(0)) {
+                nilCol.push(*track.get(s.place.localId as usize))
+                nilAt.push(s.span)
+            }
+        }
+    }
+    local rows = Rows(n, ids.length(), UNKNOWN)
+    local w = Walker(b, &rows, track, ids, nilCol, nilAt)
+    solveEdges(b, &rows, joinState, &w as *u8, stepBlock, stepEdge)
+    w.reporting = true
+    for id in 0..n {
+        if rows.isReached(id) {
+            rows.enter(id)
+            w.block(b.blocks.get(id))
+        }
+    }
+    w.report(findings)
+}

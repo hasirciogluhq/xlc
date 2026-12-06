@@ -143,7 +143,8 @@ What a closure is depends on what it uses from the function around it:
 - By default a captured variable is **borrowed**: the field is a pointer to it, the closure sees
   later changes and its assignments change the variable. `move` copies the value at the point
   where the closure is written (`E0774` for a type that needs drop). A borrowing closure must not
-  outlive the function that made it; the compiler does not check that.
+  outlive the function that made it: returning it, or storing it where the function does not own
+  the memory, is `E0767`; passing it to a call is not checked.
 - A closure inside a closure captures through the outer one. A name the closure declares itself
   (parameter, `local`, loop variable) shadows the outer variable and is never captured.
 - `move` is a keyword only when a `|` follows; `a || b` and `a | b` stay operators.
@@ -206,6 +207,23 @@ or element (`x.f = v`, `x[i] = v`). A call that fills the local through `&x` is 
 assignment. When zero is the value meant, it is written: `local p = P { }`,
 `local buf: [u8; 64] = [0; 64]`, `local q: *T = nil`. Each local is reported once, at its first
 use. The local still holds zero bytes there; the warning will become an error.
+
+## Pointer checks inside one function
+
+The analyses follow a pointer local of one function whose address is never taken. They do not
+follow a copy of the pointer, a pointer held in a field, or what a called function does.
+
+- `E0785` a dereference (`*p`, `p.f`, `p[i]`) of a pointer that is nil on every path: after
+  `p = nil`, or on the branch where `p == nil` holds.
+- `E0786` a use through a pointer, or the pointer passed to a call, after `delete p`. `E0787` a
+  second `delete p`. When only some paths deleted it (an `if` arm, an earlier iteration of a
+  loop) they are the warnings `W0773` and `W0774`: the paths are not told apart by what a branch
+  tests.
+- `E0788` a `delete` of an address `new` did not return: `&x`, `&x.f`, `&g`, `&p.f`.
+- `E0767` an address of the function's frame that leaves it: returned, stored in a global, or
+  stored through a pointer into memory the function does not own. It covers a slice of a local
+  array, a borrowing closure and a struct that holds such an address in a field. An address
+  passed to a call is not followed.
 
 ## Build
 

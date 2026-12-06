@@ -1,15 +1,32 @@
 // E0767: an address of the function's own frame leaves the function (the forward dataflow and the
 // check in one file).
 //
-// A forward dataflow over the MIR of one function with one bit per local: the local may hold an
-// address into this frame. A source is `&x`, `&x.f`, `&x[i]` or a slice of a local array, where
-// `x` is a local of this body (a parameter, a user local or a temporary), and the same of a place
-// reached through a pointer local that is itself marked. The bit follows copies, casts, interface
-// conversions, aggregates and repeats that read a marked local without a dereference; a read
-// through a dereference, an arithmetic result, a constant and the result of a call are not
-// marked. A store of a marked value into a whole local replaces its bit; a store into a part of a
-// local only adds to it; a store through a marked pointer changes nothing. A local is marked at a
-// merge when it is marked on any incoming edge.
+// A forward dataflow over the MIR of one function. At every program point it keeps two facts per
+// local:
+//   - the mask: where the value may hold an address into this frame. One bit per field of the
+//     local (fields from 62 on share one bit) and one bit for any part. A fixed array keeps one
+//     mask for all its elements: the union of what each element may hold.
+//   - the target: the local of this frame a pointer, a slice or a `str` surely points into when
+//     every path agrees, and which part of it: the whole local, a field, an element, or a part not
+//     known.
+//
+// A source is `&x`, `&x.f`, `&x[i]` or a slice of a local array, where `x` is a local of this body
+// (a parameter, a user local or a temporary), and the same of a place reached through a pointer
+// whose value is marked. A copy keeps both facts. A cast keeps the mask, and its target becomes a
+// part not known. A struct or tuple literal sets the bit of each field given a marked value; an
+// array literal or a repeat takes the union of its elements; an interface value of a marked value
+// is marked. A read of a field is marked when the bit of that field is. A read through a pointer
+// with a target reads that local the same way. A read through any other pointer, a value of a
+// scalar type, an arithmetic result, a constant and the result of a call are not marked.
+//
+// A store into a whole local replaces both facts; a store into one field of a local replaces the
+// bit of that field; a deeper store only adds. A store through a pointer with a target is a store
+// into that local: it replaces when the pointer points at the whole local, and only adds when it
+// points into a part. A store through a pointer that is not marked goes to memory this function
+// does not own and changes no fact. A call, and a store through a marked pointer with no target,
+// may change any local whose address is taken: every target is dropped there, so no later read
+// through a pointer trusts a mask that change may have made wrong. At a merge, a mask is the union
+// of the incoming masks, and a target is kept only when every incoming edge has the same one.
 //
 // Three places are reported, each at the statement or terminator:
 //   - a return of a marked value;
@@ -17,38 +34,136 @@
 //   - a store of a marked value through a pointer that is not marked, so into memory this
 //     function does not own.
 //
-// A call is the limit of the pass: its result is never marked and an argument may be marked.
+// A call is the limit of the pass: its result is never marked, an argument may be marked, and the
+// marks of the locals it could write through a pointer stay as they were. An address made by
+// arithmetic is not followed. The end of a block is not a source: every code generator gives each
+// local its own frame slot for the whole function, so the address of a local of an ended block
+// still points at that slot until the function returns.
+//
+// Only the locals a flow-insensitive bound finds able to hold a frame address get a column in the
+// rows; every other local is never marked and has no target.
 from "std" import String, Vec, format
+from "std/mem" import memcpy, memset
 from "../util/source" import Span
-from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
-    PK_DEREF, PK_INDEX, OK_CONSTANT, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_CAST, RK_AGGREGATE, RK_REPEAT,
-    RK_SLICE, RK_TO_INTERFACE, TK_RETURN, TK_CALL, LK_TEMP
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Projection,
+    PK_FIELD, PK_DEREF, PK_INDEX, OK_CONSTANT, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_CAST, RK_AGGREGATE,
+    RK_REPEAT, RK_SLICE, RK_TO_INTERFACE, TK_RETURN, TK_CALL, LK_TEMP
 from "findings" import Finding, Findings
-from "flow" import Rows, solve
 
-/// The marks at every program point: `rows` (flow.xl) holds one cell per local, 1 when the local
-/// may hold a frame address. `at` and `obj` are one per local, not per row: where the address a
-/// local was last marked with was taken, and the local it was taken of. They only word the report.
+/// The mask bit of any part of a value.
+const ANY: u64 = 0x8000000000000000
+
+/// The part of a local a target designates; a field `f` is `SEL_FIELD + f`.
+const SEL_WHOLE: u32 = 0
+const SEL_PART: u32 = 1  ///< a part not known
+const SEL_ELEM: u32 = 2  ///< an element of a local array
+const SEL_FIELD: u32 = 3
+
+/// The mask bit of field `f`.
+fn fieldBit(f: u32) -> u64 {
+    local i: u64 = f < 62 ? f as u64 : 62
+    return (1 as u64) << i
+}
+
+/// A target: local `k`, part `sel`. 0 is no target.
+fn target(k: u32, sel: u32) -> u64 {
+    return ((sel as u64) << 32) | (k as u64 + 1)
+}
+
+fn targetLocal(t: u64) -> u32 {
+    return ((t & 0xffffffff) - 1) as u32
+}
+
+fn targetSel(t: u64) -> u32 {
+    return (t >> 32) as u32
+}
+
+/// The same target with part `sel`.
+fn retarget(t: u64, sel: u32) -> u64 {
+    return t == 0 ? 0 : target(targetLocal(t), sel)
+}
+
+/// The facts at every program point, as rows of `nl` columns, one per local that may ever hold a
+/// frame address (`col`: the column of each local, -1 for one that never does). Row `b` is the
+/// state on entry to block `b`; the last row is the working copy a block's effect is applied to. A
+/// row nothing reached yet is `bottom`. `at` and `obj` are one per local, not per row: where the
+/// address a local was last marked with was taken, and the local it was taken of. They only word
+/// the report.
 class Marks {
-    rows: Rows
+    nl: usize
+    col: Vec<i32>
+    reached: Vec<u8>
+    mask: Vec<u64>
+    pt: Vec<u64>
     at: Vec<Span>
     obj: Vec<u32>
 
-    fn init(self, blocks: usize, nl: usize) {
-        self.rows = Rows(blocks, nl, 0)
+    fn init(self, rows: usize, col: Vec<i32>, nl: usize) {
+        self.nl = nl
+        self.col = col
+        self.reached = Vec<u8>()
+        self.mask = Vec<u64>()
+        self.pt = Vec<u64>()
         self.at = Vec<Span>()
         self.obj = Vec<u32>()
         local none: Span = Span { }
-        for i in 0..nl {
+        for r in 0..rows {
+            self.reached.push(0)
+        }
+        self.mask.reserve(rows * nl)
+        self.pt.reserve(rows * nl)
+        for i in 0..rows * nl {
+            self.mask.push(0)
+            self.pt.push(0)
+        }
+        for i in 0..self.col.length() {
             self.at.push(none)
             self.obj.push(0)
         }
     }
-}
 
-/// A local is marked at a merge when it is marked on any incoming edge.
-fn joinMark(d: u8, s: u8) -> u8 {
-    return d == 0 && s != 0 ? 1 : d
+    fn copy(self, dst: usize, src: usize) {
+        self.reached.set(dst, *self.reached.get(src))
+        if self.nl == 0 || dst == src {
+            return
+        }
+        memcpy(self.mask.slot(dst * self.nl) as *void, self.mask.slot(src * self.nl) as *void, self.nl * 8)
+        memcpy(self.pt.slot(dst * self.nl) as *void, self.pt.slot(src * self.nl) as *void, self.nl * 8)
+    }
+
+    /// Merges an incoming edge. True when row `dst` changed.
+    fn join(self, dst: usize, src: usize) -> bool {
+        if *self.reached.get(src) == 0 {
+            return false
+        }
+        if *self.reached.get(dst) == 0 {
+            self.copy(dst, src)
+            return true
+        }
+        local changed = false
+        local nl = self.nl
+        if nl == 0 {
+            return false
+        }
+        local dm = self.mask.slot(dst * nl)
+        local sm = self.mask.slot(src * nl)
+        local dp = self.pt.slot(dst * nl)
+        local sp = self.pt.slot(src * nl)
+        for i in 0..nl {
+            local a = dm[i]
+            local both = a | sm[i]
+            if both != a {
+                dm[i] = both
+                changed = true
+            }
+            local t = dp[i]
+            if t != 0 && t != sp[i] {
+                dp[i] = 0
+                changed = true
+            }
+        }
+        return changed
+    }
 }
 
 /// Whether the type spelling `t` is a fixed array, whose elements lie in the place of the array
@@ -57,13 +172,36 @@ fn isArray(t: str) -> bool {
     return t.len > 1 && t.ptr[0] == b'[' && t.ptr[1] != b']'
 }
 
-/// The index of the first step of `p` that goes through a pointer, or -1: a dereference, or an
+/// Whether the type spelling `t` is a scalar that cannot hold an address.
+fn isScalar(t: str) -> bool {
+    if t.len < 2 || t.len > 5 {
+        return false
+    }
+    return t == "bool" || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+        t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32" ||
+        t == "f64"
+}
+
+/// The spelling of the type of `p` before step `i`.
+fn typeBefore(b: *Body, p: *Place, i: usize) -> str {
+    if i == 0 {
+        return b.locals.get(p.localId as usize).typeName.asStr()
+    }
+    return p.projections.get(i - 1).typeName.asStr()
+}
+
+/// Whether step `pr`, taken from a place of type `t`, goes through a pointer: a dereference, or an
 /// element of a pointer, a slice or a `str` (`p[i]` reads through the address `p` holds).
-fn derefAt(b: *Body, p: *Place) -> i64 {
-    local t = b.locals.get(p.localId as usize).typeName.asStr()
-    for i in 0..p.projections.length() {
+fn isThrough(pr: *Projection, t: str) -> bool {
+    return pr.kind == PK_DEREF || (pr.kind == PK_INDEX && !isArray(t))
+}
+
+/// The index of the first step of `p` from step `lo` on that goes through a pointer, or -1.
+fn throughStep(b: *Body, p: *Place, lo: usize) -> i64 {
+    local t = typeBefore(b, p, lo)
+    for i in lo..p.projections.length() {
         local pr = p.projections.get(i)
-        if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && !isArray(t)) {
+        if isThrough(pr, t) {
             return i as i64
         }
         t = pr.typeName.asStr()
@@ -71,11 +209,66 @@ fn derefAt(b: *Body, p: *Place) -> i64 {
     return -1
 }
 
-/// Whether the type spelling `t` is a scalar that cannot hold an address.
-fn isScalar(t: str) -> bool {
-    return t == "bool" || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
-        t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32" ||
-        t == "f64"
+/// The index of the last step of `p` that goes through a pointer, or -1.
+fn lastThrough(b: *Body, p: *Place) -> i64 {
+    local t = typeBefore(b, p, 0)
+    local last: i64 = -1
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if isThrough(pr, t) {
+            last = i as i64
+        }
+        t = pr.typeName.asStr()
+    }
+    return last
+}
+
+/// The mask of the value reached by steps `lo..hi` of `p` inside an object of type `t` with mask
+/// `m`. None of the steps goes through a pointer. An element of an array has the array's mask; a
+/// field is marked when its bit or the bit of any part is set.
+fn partRead(m: u64, t: str, p: *Place, lo: usize, hi: usize) -> u64 {
+    local ty = t
+    for i in lo..hi {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_FIELD && !isArray(ty) {
+            return (m & (fieldBit(pr.field) | ANY)) != 0 ? ANY : 0
+        }
+        if pr.kind != PK_INDEX || !isArray(ty) {
+            return m != 0 ? ANY : 0
+        }
+        ty = pr.typeName.asStr()
+    }
+    return m
+}
+
+/// The bits a store of a value with mask `v` into steps `lo..hi` of `p`, inside an object of type
+/// `t`, adds to the object's mask. None of the steps goes through a pointer.
+fn writeBits(v: u64, t: str, p: *Place, lo: usize, hi: usize) -> u64 {
+    local ty = t
+    for i in lo..hi {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_FIELD && !isArray(ty) {
+            return fieldBit(pr.field)
+        }
+        if pr.kind != PK_INDEX || !isArray(ty) {
+            return ANY
+        }
+        ty = pr.typeName.asStr()
+    }
+    return v
+}
+
+/// The part of a local that steps `start..` of `p` designate, when none goes through a pointer.
+fn selInside(p: *Place, start: usize) -> u32 {
+    local n = p.projections.length()
+    if start == n {
+        return SEL_WHOLE
+    }
+    local pr = p.projections.get(start)
+    if pr.kind == PK_FIELD {
+        return SEL_FIELD + pr.field
+    }
+    return start + 1 == n ? SEL_ELEM : SEL_PART
 }
 
 /// Applies the effect of statements and terminators to one row of `Marks`; with `findings` set it
@@ -88,6 +281,7 @@ class Walker {
     globals: *Vec<u8> ///< per local: 1 when it only ever holds the address of a global
     curAt: Span       ///< where the address of the value last judged marked was taken
     curObj: u32       ///< the local it was taken of
+    curPt: u64        ///< the target of the value last read, 0 for none
 
     fn init(self, b: *Body, m: *Marks, row: usize, findings: *Findings, globals: *Vec<u8>) {
         self.b = b
@@ -95,18 +289,52 @@ class Walker {
         self.row = row
         self.findings = findings
         self.globals = globals
-        self.restart()
-    }
-
-    /// Forgets the origin of the last value judged, as at the start of a block.
-    fn restart(self) {
         local none: Span = Span { }
         self.curAt = none
         self.curObj = 0
+        self.curPt = 0
     }
 
-    fn marked(self, id: u32) -> bool {
-        return self.m.rows.at(self.row, id as usize) != 0
+    /// The cell of local `id` in the working row, -1 for a local that never holds a frame address.
+    fn cell(self, id: u32) -> i64 {
+        local c = *self.m.col.get(id as usize)
+        if c < 0 {
+            return -1
+        }
+        return (self.row * self.m.nl + c as usize) as i64
+    }
+
+    fn maskOf(self, id: u32) -> u64 {
+        local c = self.cell(id)
+        return c < 0 ? 0 : *self.m.mask.get(c as usize)
+    }
+
+    fn ptOf(self, id: u32) -> u64 {
+        local c = self.cell(id)
+        return c < 0 ? 0 : *self.m.pt.get(c as usize)
+    }
+
+    fn putMask(self, id: u32, v: u64) {
+        local c = self.cell(id)
+        if c >= 0 {
+            self.m.mask.set(c as usize, v)
+        }
+    }
+
+    fn putPt(self, id: u32, v: u64) {
+        local c = self.cell(id)
+        if c >= 0 {
+            self.m.pt.set(c as usize, v)
+        }
+    }
+
+    fn localType(self, id: u32) -> str {
+        return self.b.locals.get(id as usize).typeName.asStr()
+    }
+
+    /// The spelling of the type of place `p`.
+    fn typeOf(self, p: *Place) -> str {
+        return typeBefore(self.b, p, p.projections.length())
     }
 
     /// Takes the origin of local `id` as the origin of the value being judged.
@@ -115,68 +343,295 @@ class Walker {
         self.curObj = *self.m.obj.get(id as usize)
     }
 
-    /// Whether the value `o` reads may hold a frame address: a marked local, or a part of one
-    /// read without a dereference.
-    fn operandMarked(self, o: *Operand) -> bool {
-        if o.kind == OK_CONSTANT || derefAt(self.b, &o.place) >= 0 || !self.marked(o.place.localId) {
-            return false
-        }
-        self.takeOrigin(o.place.localId)
-        return true
+    /// Records the origin of the value being judged as the origin of local `id`.
+    fn giveOrigin(self, id: u32) {
+        self.m.at.set(id as usize, self.curAt)
+        self.m.obj.set(id as usize, self.curObj)
     }
 
-    /// Whether `&p` or, with `slice`, a slice of `p` is an address into this frame. A slice of a
-    /// slice, a `str` or a pointer views memory the value points to, not the place itself.
-    fn source(self, p: *Place, at: *Span, slice: bool) -> bool {
-        local k = derefAt(self.b, p)
-        if k < 0 && slice && !isArray(self.typeOf(p)) {
-            k = 0
+    /// Drops every target of the row. Something not followed may have stored into a local whose
+    /// address is taken: into a pointer, or into what a pointer points at, whose mask a read
+    /// through the pointer would then trust.
+    fn forget(self) {
+        if self.m.nl > 0 {
+            memset(self.m.pt.slot(self.row * self.m.nl) as *void, 0, self.m.nl * 8)
         }
-        if k < 0 {
+    }
+
+    /// The part target `t` designates, read through step `pr`. A pointer at a whole local of
+    /// another type than the step reaches (a conversion the pass does not see) points at a part
+    /// not known.
+    fn selThrough(self, t: u64, pr: *Projection) -> u32 {
+        local sel = targetSel(t)
+        if sel == SEL_WHOLE && !(pr.kind == PK_DEREF && pr.typeName.asStr() == self.localType(targetLocal(t))) {
+            return SEL_PART
+        }
+        return sel
+    }
+
+    /// The mask of the value of the first `upto` steps of `p`; `curPt` becomes its target.
+    fn readPlace(self, p: *Place, upto: usize) -> u64 {
+        self.curPt = 0
+        local root = p.localId
+        local j = throughStep(self.b, p, 0)
+        if j < 0 || j as usize >= upto {
+            local r = partRead(self.maskOf(root), self.localType(root), p, 0, upto)
+            if upto == 0 {
+                self.curPt = self.ptOf(root)
+            }
+            if r != 0 {
+                self.takeOrigin(root)
+            }
+            return r
+        }
+        if j > 0 {
+            return 0
+        }
+        local j2 = throughStep(self.b, p, 1)
+        if j2 >= 0 && (j2 as usize) < upto {
+            return 0
+        }
+        local t = self.ptOf(root)
+        if t == 0 {
+            return 0
+        }
+        local k = targetLocal(t)
+        local pr0 = p.projections.get(0)
+        local sel = self.selThrough(t, pr0)
+        local km = self.maskOf(k)
+        local r: u64 = 0
+        switch {
+            case sel == SEL_WHOLE {
+                r = partRead(km, self.localType(k), p, 1, upto)
+                if upto == 1 {
+                    self.curPt = self.ptOf(k)
+                }
+            }
+            case sel == SEL_ELEM {
+                r = partRead(km, pr0.typeName.asStr(), p, 1, upto)
+            }
+            case sel == SEL_PART {
+                r = km != 0 ? ANY : 0
+            }
+            default {
+                r = (km & (fieldBit(sel - SEL_FIELD) | ANY)) != 0 ? ANY : 0
+            }
+        }
+        if r != 0 {
+            self.takeOrigin(k)
+        }
+        return r
+    }
+
+    /// The mask of the value `o` reads; `curPt` becomes its target. A scalar is never marked.
+    fn operandValue(self, o: *Operand) -> u64 {
+        self.curPt = 0
+        if o.kind == OK_CONSTANT || isScalar(self.typeOf(&o.place)) {
+            return 0
+        }
+        return self.readPlace(&o.place, o.place.projections.length())
+    }
+
+    /// The target of `&p`, where step `j` is the last that goes through a pointer and `t` is the
+    /// target of the pointer it goes through.
+    fn derive(self, t: u64, p: *Place, j: usize) -> u64 {
+        local sel = self.selThrough(t, p.projections.get(j))
+        local out = sel
+        if sel == SEL_WHOLE {
+            out = selInside(p, j + 1)
+        } else if sel == SEL_ELEM && j + 1 != p.projections.length() {
+            out = SEL_PART
+        }
+        return retarget(t, out)
+    }
+
+    /// The mask of `&p` or, with `slice`, of a slice of `p`; `curPt` becomes its target. A slice of
+    /// a slice, a `str` or a pointer views memory the value points to, not the place itself.
+    fn addressOf(self, p: *Place, at: *Span, slice: bool) -> u64 {
+        if slice && !isArray(self.typeOf(p)) {
+            local r = self.readPlace(p, p.projections.length())
+            local t = self.curPt
+            self.curPt = targetSel(t) == SEL_WHOLE ? retarget(t, SEL_PART) : t
+            return r != 0 ? ANY : 0
+        }
+        local last = lastThrough(self.b, p)
+        if last < 0 {
             self.curAt = *at
             self.curObj = p.localId
-            return true
+            self.curPt = target(p.localId, selInside(p, 0))
+        } else {
+            local base = self.readPlace(p, last as usize)
+            local t = self.curPt
+            self.curPt = 0
+            if base == 0 {
+                return 0
+            }
+            if t != 0 {
+                self.curPt = self.derive(t, p, last as usize)
+            }
         }
-        if self.marked(p.localId) {
-            self.takeOrigin(p.localId)
-            return true
+        if slice && self.curPt != 0 {
+            local sel = targetSel(self.curPt)
+            if sel == SEL_WHOLE {
+                self.curPt = retarget(self.curPt, SEL_ELEM)
+            } else if sel == SEL_ELEM {
+                self.curPt = retarget(self.curPt, SEL_PART)
+            }
         }
-        return false
+        return ANY
     }
 
-    /// Whether the value of `v` may hold a frame address.
-    fn rvalueMarked(self, v: *Rvalue, at: *Span) -> bool {
+    /// The mask of `v`, stored into `dest`; `curPt` becomes its target.
+    fn rvalueValue(self, v: *Rvalue, at: *Span, dest: *Place) -> u64 {
         switch {
             case v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
-                return self.source(&v.place, at, v.kind == RK_SLICE)
+                return self.addressOf(&v.place, at, v.kind == RK_SLICE)
             }
-            case v.kind == RK_USE || v.kind == RK_CAST || v.kind == RK_TO_INTERFACE ||
-                v.kind == RK_AGGREGATE || v.kind == RK_REPEAT {
+            case v.kind == RK_USE {
+                return self.operandValue(v.operands.get(0))
+            }
+            case v.kind == RK_CAST {
+                local r = self.operandValue(v.operands.get(0))
+                self.curPt = retarget(self.curPt, SEL_PART)
+                return r
+            }
+            case v.kind == RK_TO_INTERFACE || v.kind == RK_REPEAT {
+                local r = self.operandValue(v.operands.get(0))
+                self.curPt = 0
+                if v.kind == RK_TO_INTERFACE && r != 0 {
+                    return ANY
+                }
+                return r
+            }
+            case v.kind == RK_AGGREGATE {
+                local arr = isArray(self.typeOf(dest))
+                local out: u64 = 0
+                local at0 = self.curAt
+                local obj0 = self.curObj
                 for i in 0..v.operands.length() {
-                    if self.operandMarked(v.operands.get(i)) {
-                        return true
+                    local r = self.operandValue(v.operands.get(i))
+                    if r == 0 {
+                        continue
+                    }
+                    if out == 0 {
+                        at0 = self.curAt
+                        obj0 = self.curObj
+                    }
+                    if arr {
+                        out |= r
+                    } else {
+                        out |= fieldBit(v.fields.length() > 0 ? *v.fields.get(i) : i as u32)
                     }
                 }
+                self.curAt = at0
+                self.curObj = obj0
+                self.curPt = 0
+                return out
+            }
+            default {
+                self.curPt = 0
+                return 0
+            }
+        }
+    }
+
+    /// Adds `bits` to the mask of local `k`, whose whole value is no longer known.
+    fn addInto(self, k: u32, bits: u64) {
+        self.putPt(k, 0)
+        if bits != 0 {
+            self.putMask(k, self.maskOf(k) | bits)
+            self.giveOrigin(k)
+        }
+    }
+
+    /// Stores a value with mask `v` and target `vp` into steps `start..` of `p`, which lie inside
+    /// local `k`.
+    fn writeInto(self, k: u32, p: *Place, start: usize, v: u64, vp: u64) {
+        if *self.m.col.get(k as usize) < 0 {
+            return
+        }
+        local n = p.projections.length()
+        if start == n {
+            self.putMask(k, v)
+            self.putPt(k, vp)
+            if v != 0 {
+                self.giveOrigin(k)
+            }
+            return
+        }
+        self.putPt(k, 0)
+        local t = typeBefore(self.b, p, start)
+        local pr = p.projections.get(start)
+        if start + 1 == n && pr.kind == PK_FIELD && !isArray(t) && pr.field < 62 {
+            local bit = fieldBit(pr.field)
+            local m = self.maskOf(k) & ~bit
+            if v != 0 {
+                m |= bit
+                self.giveOrigin(k)
+            }
+            self.putMask(k, m)
+            return
+        }
+        if v != 0 {
+            self.putMask(k, self.maskOf(k) | writeBits(v, t, p, start, n))
+            self.giveOrigin(k)
+        }
+    }
+
+    /// Stores a value with mask `v` and target `vp` into place `q`, and reports a marked value
+    /// stored into memory this function does not own.
+    fn store(self, q: *Place, v: u64, vp: u64, at: *Span) {
+        local root = q.localId
+        local n = q.projections.length()
+        local j = throughStep(self.b, q, 0)
+        if j < 0 {
+            self.writeInto(root, q, 0, v, vp)
+            return
+        }
+        if j == 0 && throughStep(self.b, q, 1) < 0 && self.ptOf(root) != 0 {
+            local t = self.ptOf(root)
+            local k = targetLocal(t)
+            local pr0 = q.projections.get(0)
+            local sel = self.selThrough(t, pr0)
+            switch {
+                case sel == SEL_WHOLE { self.writeInto(k, q, 1, v, vp) }
+                case sel == SEL_ELEM { self.addInto(k, v == 0 ? 0 : writeBits(v, pr0.typeName.asStr(), q, 1, n)) }
+                case sel == SEL_PART { self.addInto(k, v == 0 ? 0 : ANY) }
+                default { self.addInto(k, v == 0 ? 0 : fieldBit(sel - SEL_FIELD)) }
+            }
+            return
+        }
+        // Through a pointer with no target: the pointer read before the first dereference. When
+        // it may point into this frame, the store may change any local whose address is taken.
+        local at0 = self.curAt
+        local obj0 = self.curObj
+        local base = self.readPlace(q, j as usize)
+        self.curAt = at0
+        self.curObj = obj0
+        if base != 0 {
+            self.forget()
+        } else if v != 0 {
+            self.reportStore(root, at)
+        }
+    }
+
+    /// Whether `v` is surely not marked: it reads no local with a column and takes no address of
+    /// a local.
+    fn cold(self, v: *Rvalue) -> bool {
+        if v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
+            return *self.m.col.get(v.place.localId as usize) < 0 && throughStep(self.b, &v.place, 0) >= 0
+        }
+        if v.kind != RK_USE && v.kind != RK_CAST && v.kind != RK_TO_INTERFACE && v.kind != RK_REPEAT &&
+            v.kind != RK_AGGREGATE {
+            return true
+        }
+        for i in 0..v.operands.length() {
+            local o = v.operands.get(i)
+            if o.kind != OK_CONSTANT && *self.m.col.get(o.place.localId as usize) >= 0 {
                 return false
             }
-            default { return false }
         }
-    }
-
-    /// The spelling of the type of place `p`.
-    fn typeOf(self, p: *Place) -> str {
-        if p.projections.length() == 0 {
-            return self.b.locals.get(p.localId as usize).typeName.asStr()
-        }
-        return p.projections.get(p.projections.length() - 1).typeName.asStr()
-    }
-
-    fn setMark(self, id: u32, on: bool) {
-        self.m.rows.put(self.row, id as usize, on ? 1 : 0)
-        if on {
-            self.m.at.set(id as usize, self.curAt)
-            self.m.obj.set(id as usize, self.curObj)
-        }
+        return true
     }
 
     fn block(self, blk: *BasicBlock) {
@@ -187,34 +642,33 @@ class Walker {
     }
 
     fn statement(self, s: *Statement) {
-        local on = self.rvalueMarked(&s.value, &s.span)
-        if on && isScalar(self.typeOf(&s.place)) {
-            on = false
-        }
-        if derefAt(self.b, &s.place) >= 0 {
-            if on && !self.marked(s.place.localId) {
-                self.reportStore(s.place.localId, &s.span)
+        local v: u64 = 0
+        local vp: u64 = 0
+        if !self.cold(&s.value) {
+            v = self.rvalueValue(&s.value, &s.span, &s.place)
+            vp = self.curPt
+            if isScalar(self.typeOf(&s.place)) {
+                v = 0
+                vp = 0
             }
+        } else if s.place.projections.length() == 0 && *self.m.col.get(s.place.localId as usize) < 0 {
             return
         }
-        if s.place.isLocal() {
-            self.setMark(s.place.localId, on)
-        } else if on {
-            self.setMark(s.place.localId, true)
-        }
+        self.store(&s.place, v, vp, &s.span)
     }
 
     fn terminator(self, t: *Terminator) {
         switch {
             case t.kind == TK_RETURN {
-                if self.operandMarked(&t.operand) {
-                    self.reportReturn(t.operand.place.localId, &t.span)
+                if !isScalar(self.b.ret.asStr()) && self.operandValue(&t.operand) != 0 {
+                    self.reportReturn(&t.span)
                 }
             }
             case t.kind == TK_CALL {
-                if t.hasDestination && t.destination.isLocal() {
+                self.forget()
+                if t.hasDestination {
                     self.curAt = t.span
-                    self.setMark(t.destination.localId, false)
+                    self.store(&t.destination, 0, 0, &t.span)
                 }
             }
             default {}
@@ -235,7 +689,7 @@ class Walker {
         f.label(self.curAt, format("the address of {} is taken here", self.describe(self.curObj)).asStr())
     }
 
-    fn reportReturn(self, id: u32, at: *Span) {
+    fn reportReturn(self, at: *Span) {
         if self.findings == nil {
             return
         }
@@ -303,45 +757,153 @@ fn findGlobals(b: *Body, globals: *Vec<u8>) {
     }
 }
 
-/// Whether the body takes an address or a slice anywhere. Without one no local is ever marked, so
-/// the body is not solved.
-fn takesAddress(b: *Body) -> bool {
+/// Collects the locals whose address is taken: the root of `&p` or of a slice of `p` where no step
+/// of `p` goes through a pointer. True when the body takes an address or a slice anywhere; without
+/// one no local is ever marked, so the body is not solved.
+fn findTaken(b: *Body, taken: *Vec<u32>) -> bool {
+    local seen = Vec<u8>()
+    for i in 0..b.locals.length() {
+        seen.push(0)
+    }
+    local any = false
     for bi in 0..b.blocks.length() {
         local blk = b.blocks.get(bi)
         for si in 0..blk.statements.length() {
-            local k = blk.statements.get(si).value.kind
-            if k == RK_ADDRESS_OF || k == RK_SLICE {
-                return true
+            local v = &blk.statements.get(si).value
+            if v.kind != RK_ADDRESS_OF && v.kind != RK_SLICE {
+                continue
+            }
+            any = true
+            local id = v.place.localId
+            if throughStep(b, &v.place, 0) < 0 && *seen.get(id as usize) == 0 {
+                seen.set(id as usize, 1)
+                taken.push(id)
             }
         }
     }
-    return false
+    return any
 }
 
-/// Applies block `blk` to the working row while the marks are solved; each block starts with no
-/// origin, as the report walk does.
-fn stepBlock(ctx: *u8, blk: *BasicBlock) {
-    local w = ctx as *Walker
-    w.restart()
-    w.block(blk)
+/// Whether statement `s` may store a marked value, when only the locals set in `may` can hold a
+/// frame address.
+fn mayMark(b: *Body, s: *Statement, may: *Vec<u8>) -> bool {
+    local v = &s.value
+    if isScalar(typeBefore(b, &s.place, s.place.projections.length())) {
+        return false
+    }
+    switch {
+        case v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
+            return throughStep(b, &v.place, 0) < 0 || *may.get(v.place.localId as usize) != 0
+        }
+        case v.kind == RK_USE || v.kind == RK_CAST || v.kind == RK_TO_INTERFACE || v.kind == RK_REPEAT ||
+            v.kind == RK_AGGREGATE {
+            for i in 0..v.operands.length() {
+                local o = v.operands.get(i)
+                if o.kind != OK_CONSTANT && *may.get(o.place.localId as usize) != 0 {
+                    return true
+                }
+            }
+            return false
+        }
+        default { return false }
+    }
 }
 
-/// Solves the marks with flow.xl `solve` (FIFO worklist from block 0, so the result depends only
-/// on the body), then walks each reached block once more from its entry state to report.
+/// The column of every local that may ever hold a frame address, -1 for the others, and in `nl`
+/// their count. A flow-insensitive bound of the dataflow, found by iterating to a fixed point: a
+/// local the marked value of a statement is stored into; every local whose address is taken, once
+/// a marked value may be stored through a pointer that may hold a frame address.
+fn findColumns(b: *Body, taken: *Vec<u32>, nl: *usize) -> Vec<i32> {
+    local may = Vec<u8>()
+    for i in 0..b.locals.length() {
+        may.push(0)
+    }
+    local changed = true
+    while changed {
+        changed = false
+        for bi in 0..b.blocks.length() {
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                if !mayMark(b, s, &may) {
+                    continue
+                }
+                local root = s.place.localId as usize
+                if throughStep(b, &s.place, 0) < 0 {
+                    if *may.get(root) == 0 {
+                        may.set(root, 1)
+                        changed = true
+                    }
+                } else if *may.get(root) != 0 {
+                    for i in 0..taken.length() {
+                        local k = *taken.get(i) as usize
+                        if *may.get(k) == 0 {
+                            may.set(k, 1)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    local col = Vec<i32>()
+    local count: usize = 0
+    for i in 0..b.locals.length() {
+        if *may.get(i) != 0 {
+            col.push(count as i32)
+            count++
+        } else {
+            col.push(-1)
+        }
+    }
+    *nl = count
+    return col
+}
+
+/// Solves the marks (FIFO worklist from block 0, so the result depends only on the body), then
+/// walks each reached block once more from its entry state to report.
 export fn checkEscapes(b: *Body, findings: *Findings) {
     local n = b.blocks.length()
-    if n == 0 || !takesAddress(b) {
+    local taken = Vec<u32>()
+    if n == 0 || !findTaken(b, &taken) {
         return
     }
-    local m = Marks(n, b.locals.length())
+    local nl: usize = 0
+    local col = findColumns(b, &taken, &nl)
+    local workRow = n
+    local m = Marks(n + 1, col, nl)
     local globals = Vec<u8>()
     findGlobals(b, &globals)
-    local solver = Walker(b, &m, m.rows.work(), nil, &globals)
-    solve(b, &m.rows, joinMark, &solver as *u8, stepBlock)
+    local work = Vec<u32>()
+    local queued = Vec<u8>()
+    for i in 0..n {
+        queued.push(0)
+    }
+    m.reached.set(0, 1)
+    work.push(0)
+    queued.set(0, 1)
+    local head: usize = 0
+    while head < work.length() {
+        local id = *work.get(head) as usize
+        head++
+        queued.set(id, 0)
+        m.copy(workRow, id)
+        local blk = b.blocks.get(id)
+        local w = Walker(b, &m, workRow, nil, &globals)
+        w.block(blk)
+        local succ = blk.terminator.successors()
+        for k in 0..succ.length() {
+            local next = *succ.get(k) as usize
+            if m.join(next, workRow) && *queued.get(next) == 0 {
+                queued.set(next, 1)
+                work.push(next as u32)
+            }
+        }
+    }
     for id in 0..n {
-        if m.rows.isReached(id) {
-            m.rows.enter(id)
-            local w = Walker(b, &m, m.rows.work(), findings, &globals)
+        if *m.reached.get(id) != 0 {
+            m.copy(workRow, id)
+            local w = Walker(b, &m, workRow, findings, &globals)
             w.block(b.blocks.get(id))
         }
     }
