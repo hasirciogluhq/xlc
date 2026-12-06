@@ -1,9 +1,579 @@
-// bce: bounds-check elimination (docs/plan.md, track O step 11). Not written yet: it leaves the
-// body as it is.
-from "../model" import Body
+// bce: bounds-check elimination (docs/plan.md, track O step 11), after Go's `prove` pass.
+//
+// A forward dataflow over the body collects facts that hold at each point, about locals whose
+// address is never taken (only a statement or a call destination changes them):
+//
+//   eq     a == b         `a = copy b`
+//   const  a == c         `a = const c`
+//   len    a == len(v)    `a = copy v.1` of a `str` or slice local `v`
+//   cond   a == (x op y)  `a = x op y`, a comparison of unsigned integers
+//   lt     a <u b, a <u c, a <u len(v): on the edge a branch on a `cond` local takes
+//
+// A write to a local ends every fact that names it; a copy `t = copy a` gives `t` the facts of
+// `a`; a join keeps the facts every incoming edge has. A checked element access `v[k]` (a
+// projection with `checked`, `--safety=checked`) whose index is known below the length of an
+// array (its type says it) or of the view `v` needs no check: its `checked` mark is cleared, and
+// the code generator emits no compare. Only unsigned comparisons make `lt` facts, the comparison
+// the check itself makes, so a negative signed index is never let through.
+from "std" import String, Vec
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
+    PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_BRANCH, TK_CALL, TK_DROP,
+    TK_TRY, TK_RETURN, CL_INDIRECT, CL_INTERFACE
+from "../../codegen/common/layout" import K_STR, K_SLICE, K_ARRAY, K_INT
+from "../../codegen/common/types" import KIND_INT
 from "context" import OptContext
+from "cfg" import buildCfg, countUses, Uses
+
+const F_EQ: u8 = 0
+const F_CONST: u8 = 1
+const F_LEN: u8 = 2
+const F_COND: u8 = 3
+const F_LT_LOCAL: u8 = 4
+const F_LT_CONST: u8 = 5
+const F_LT_LEN: u8 = 6
+
+/// Comparison operators of a `cond` fact.
+const OP_LT: u8 = 0
+const OP_LE: u8 = 1
+const OP_GT: u8 = 2
+const OP_GE: u8 = 3
+
+/// A side of a `cond`: a local, a constant, or the length of a view local.
+const S_LOCAL: u8 = 0
+const S_CONST: u8 = 1
+const S_LEN: u8 = 2
+
+/// The most facts one point keeps; more are dropped (only precision is lost).
+const MAX_FACTS: usize = 256
+
+struct Fact {
+    kind: u8
+    a: u32
+    b: u32      ///< eq, lt-local: the other local; len, lt-len: the view; cond: the left side
+    c: u64      ///< const, lt-const: the value; cond: the left constant
+    op: u8      ///< cond: the operator
+    ls: u8      ///< cond: the kind of the left side
+    rs: u8      ///< cond: the kind of the right side
+    r: u32      ///< cond: the right local or view
+    rc: u64     ///< cond: the right constant
+}
+
+fn fact(kind: u8, a: u32, b: u32, c: u64) -> Fact {
+    return Fact { kind: kind, a: a, b: b, c: c, op: 0, ls: 0, rs: 0, r: 0, rc: 0 }
+}
+
+fn sameFact(x: *Fact, y: *Fact) -> bool {
+    return x.kind == y.kind && x.a == y.a && x.b == y.b && x.c == y.c && x.op == y.op && x.ls == y.ls &&
+        x.rs == y.rs && x.r == y.r && x.rc == y.rc
+}
+
+/// Whether fact `f` names local `id` anywhere.
+fn names(f: *Fact, id: u32) -> bool {
+    if f.a == id {
+        return true
+    }
+    if f.kind == F_EQ || f.kind == F_LEN || f.kind == F_LT_LOCAL || f.kind == F_LT_LEN {
+        return f.b == id
+    }
+    if f.kind == F_COND {
+        return (f.ls != S_CONST && f.b == id) || (f.rs != S_CONST && f.r == id)
+    }
+    return false
+}
+
+/// The facts at one point.
+class State {
+    facts: Vec<Fact>
+    reached: bool
+
+    fn init(self) {
+        self.facts = Vec<Fact>()
+        self.reached = false
+    }
+
+    fn has(self, f: *Fact) -> bool {
+        for i in 0..self.facts.length() {
+            if sameFact(self.facts.get(i), f) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn add(self, f: Fact) {
+        if self.facts.length() < MAX_FACTS && !self.has(&f) {
+            self.facts.push(f)
+        }
+    }
+
+    fn kill(self, id: u32) {
+        local i: usize = 0
+        while i < self.facts.length() {
+            if names(self.facts.get(i), id) {
+                self.facts.swapRemove(i)
+            } else {
+                i++
+            }
+        }
+    }
+
+    fn copyFrom(self, o: *State) {
+        self.facts.clear()
+        for i in 0..o.facts.length() {
+            self.facts.push(*o.facts.get(i))
+        }
+        self.reached = o.reached
+    }
+
+    /// Keeps only the facts `o` has too; true when something was dropped.
+    fn meet(self, o: *State) -> bool {
+        local changed = false
+        local i: usize = 0
+        while i < self.facts.length() {
+            if !o.has(self.facts.get(i)) {
+                self.facts.swapRemove(i)
+                changed = true
+            } else {
+                i++
+            }
+        }
+        return changed
+    }
+}
+
+/// The walk of one body: what is known about locals, and the transfer of statements.
+class Prover {
+    b: *Body
+    cx: *OptContext
+    uses: Uses
+
+    fn init(self, b: *Body, cx: *OptContext) {
+        self.b = b
+        self.cx = cx
+        self.uses = countUses(b)
+    }
+
+    fn tracked(self, id: u32) -> bool {
+        return !self.uses.isTaken(id)
+    }
+
+    fn typeOf(self, id: u32) -> str {
+        return self.b.locals.get(id as usize).typeName.asStr()
+    }
+
+    fn isView(self, id: u32) -> bool {
+        local k = self.cx.lay.kind(self.typeOf(id))
+        return k == K_STR || k == K_SLICE
+    }
+
+    /// Whether `o` reads `v.1` of a view local `v`; `v` is set.
+    fn lenOperand(self, o: *Operand, v: *u32) -> bool {
+        if o.kind == OK_CONSTANT || o.place.projections.length() != 1 {
+            return false
+        }
+        local pr = o.place.projections.get(0)
+        if pr.kind != PK_FIELD || pr.field != 1 || !self.tracked(o.place.localId) || !self.isView(o.place.localId) {
+            return false
+        }
+        *v = o.place.localId
+        return true
+    }
+
+    /// One side of a comparison: its kind, local and constant; false when it is none of them.
+    fn side(self, o: *Operand, kind: *u8, id: *u32, c: *u64) -> bool {
+        if o.kind == OK_CONSTANT {
+            if o.constant.kind != CK_INT {
+                return false
+            }
+            *kind = S_CONST
+            *c = o.constant.intBits
+            return true
+        }
+        local v: u32 = 0
+        if self.lenOperand(o, &v) {
+            *kind = S_LEN
+            *id = v
+            return true
+        }
+        if !o.place.isLocal() || !self.tracked(o.place.localId) {
+            return false
+        }
+        *kind = S_LOCAL
+        *id = o.place.localId
+        return true
+    }
+
+    /// Whether `ty` is an unsigned integer (the comparison the bounds check makes).
+    fn unsigned(self, ty: str) -> bool {
+        local s = self.cx.lay.scalar(ty)
+        return s.kind == KIND_INT && !s.signed
+    }
+
+    /// The effect of statement `s` on `st`.
+    fn statement(self, st: *State, s: *Statement) {
+        local dest = s.place.localId
+        st.kill(dest)
+        if !s.place.isLocal() || !self.tracked(dest) {
+            return
+        }
+        local v = &s.value
+        if v.kind == RK_USE && v.operands.length() == 1 {
+            local o = v.operands.get(0)
+            if o.kind == OK_CONSTANT {
+                if o.constant.kind == CK_INT {
+                    st.add(fact(F_CONST, dest, 0, o.constant.intBits))
+                }
+                return
+            }
+            local view: u32 = 0
+            if self.lenOperand(o, &view) {
+                st.add(fact(F_LEN, dest, view, 0))
+                return
+            }
+            if o.place.isLocal() && self.tracked(o.place.localId) && o.place.localId != dest {
+                local src = o.place.localId
+                st.add(fact(F_EQ, dest, src, 0))
+                // `dest` knows what `src` knows.
+                local n = st.facts.length()
+                for i in 0..n {
+                    local f = *st.facts.get(i)
+                    if f.a == src && f.kind != F_EQ && f.kind != F_COND {
+                        f.a = dest
+                        st.add(f)
+                    }
+                }
+            }
+            return
+        }
+        if v.kind == RK_BINARY && v.operands.length() == 2 {
+            local opText = v.op.asStr()
+            local op: u8 = 255
+            if opText == "<" { op = OP_LT }
+            if opText == "<=" { op = OP_LE }
+            if opText == ">" { op = OP_GT }
+            if opText == ">=" { op = OP_GE }
+            if op == 255 {
+                return
+            }
+            local lhs = v.operands.get(0)
+            local rhs = v.operands.get(1)
+            local lty = lhs.kind == OK_CONSTANT ? lhs.constant.typeName.asStr()
+                : self.placeType(&lhs.place)
+            if !self.unsigned(lty) {
+                return
+            }
+            local f = fact(F_COND, dest, 0, 0)
+            f.op = op
+            if !self.side(lhs, &f.ls, &f.b, &f.c) || !self.side(rhs, &f.rs, &f.r, &f.rc) {
+                return
+            }
+            st.add(f)
+        }
+    }
+
+    fn placeType(self, p: *Place) -> str {
+        local n = p.projections.length()
+        if n > 0 {
+            return p.projections.get(n - 1).typeName.asStr()
+        }
+        return self.typeOf(p.localId)
+    }
+
+    /// The effect of the terminator on `st` (the state every edge starts from).
+    fn terminator(self, st: *State, t: *Terminator) {
+        if t.kind == TK_CALL && t.hasDestination {
+            st.kill(t.destination.localId)
+        } else if t.kind == TK_TRY {
+            st.kill(t.place.localId)
+            st.kill(t.message)
+        }
+    }
+
+    /// `x < y` is known: the `lt` facts it gives, about `x` and every local equal to it.
+    fn learnLess(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) {
+        if xs != S_LOCAL {
+            return
+        }
+        local subjects = Vec<u32>()
+        subjects.push(x)
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.kind == F_EQ && f.a == x {
+                subjects.push(f.b)
+            }
+            if f.kind == F_EQ && f.b == x {
+                subjects.push(f.a)
+            }
+        }
+        // The bound, in every form the state knows it.
+        local bounds = Vec<Fact>()
+        if ys == S_CONST {
+            bounds.push(fact(F_LT_CONST, 0, 0, yc))
+        } else if ys == S_LEN {
+            bounds.push(fact(F_LT_LEN, 0, y, 0))
+        } else {
+            bounds.push(fact(F_LT_LOCAL, 0, y, 0))
+            for i in 0..st.facts.length() {
+                local f = st.facts.get(i)
+                if f.a == y && f.kind == F_CONST {
+                    bounds.push(fact(F_LT_CONST, 0, 0, f.c))
+                } else if f.a == y && f.kind == F_LEN {
+                    bounds.push(fact(F_LT_LEN, 0, f.b, 0))
+                } else if f.a == y && f.kind == F_EQ {
+                    bounds.push(fact(F_LT_LOCAL, 0, f.b, 0))
+                }
+            }
+        }
+        for s in 0..subjects.length() {
+            for k in 0..bounds.length() {
+                local f = *bounds.get(k)
+                f.a = *subjects.get(s)
+                st.add(f)
+            }
+        }
+    }
+
+    /// The facts on the edge to `targets[k]` of a branch: the comparison it tests holds or fails.
+    fn edge(self, st: *State, t: *Terminator, k: usize) {
+        if t.kind != TK_BRANCH || k > 1 || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() {
+            return
+        }
+        local c = t.operand.place.localId
+        for i in 0..st.facts.length() {
+            local f = *st.facts.get(i)
+            if f.kind != F_COND || f.a != c {
+                continue
+            }
+            local taken = k == 0
+            // x < y, x <= y (as y >= x), x > y (as y < x), x >= y.
+            if (f.op == OP_LT && taken) || (f.op == OP_GE && !taken) {
+                self.learnLess(st, f.ls, f.b, f.c, f.rs, f.r, f.rc)
+            } else if (f.op == OP_GT && taken) || (f.op == OP_LE && !taken) {
+                self.learnLess(st, f.rs, f.r, f.rc, f.ls, f.b, f.c)
+            }
+            return
+        }
+    }
+
+    /// Whether index local `k` is known below `bound`: a constant (`isConst`) or the length of view
+    /// local `view`.
+    fn below(self, st: *State, k: u32, isConst: bool, n: u64, view: u32) -> bool {
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.a != k {
+                continue
+            }
+            if isConst && f.kind == F_LT_CONST && f.c <= n {
+                return true
+            }
+            if !isConst && f.kind == F_LT_LEN && f.b == view {
+                return true
+            }
+            if f.kind == F_LT_LOCAL {
+                // The bound local's own facts.
+                for j in 0..st.facts.length() {
+                    local g = st.facts.get(j)
+                    if g.a != f.b {
+                        continue
+                    }
+                    if isConst && g.kind == F_CONST && g.c <= n {
+                        return true
+                    }
+                    if !isConst && g.kind == F_LEN && g.b == view {
+                        return true
+                    }
+                }
+            }
+            if f.kind == F_CONST && isConst && f.c < n {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Clears the `checked` mark of each element step of `p` the state proves in bounds.
+    fn place(self, st: *State, p: *Place) -> bool {
+        local changed = false
+        local ty: str = self.typeOf(p.localId)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX && pr.checked && self.tracked(pr.index) {
+                local k = self.cx.lay.kind(ty)
+                if k == K_ARRAY {
+                    if self.below(st, pr.index, true, self.cx.lay.arrayLen(ty), 0) {
+                        pr.checked = false
+                        changed = true
+                    }
+                } else if (k == K_STR || k == K_SLICE) && i == 0 && self.tracked(p.localId) {
+                    if self.below(st, pr.index, false, 0, p.localId) {
+                        pr.checked = false
+                        changed = true
+                    }
+                }
+            }
+            ty = pr.typeName.asStr()
+        }
+        return changed
+    }
+
+    fn operand(self, st: *State, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT {
+            return false
+        }
+        return self.place(st, &o.place)
+    }
+
+    /// Clears the checks statement `s` makes that the state proves.
+    fn checkStatement(self, st: *State, s: *Statement) -> bool {
+        local changed = false
+        for i in 0..s.value.operands.length() {
+            if self.operand(st, s.value.operands.get(i)) { changed = true }
+        }
+        if self.place(st, &s.value.place) { changed = true }
+        if self.place(st, &s.place) { changed = true }
+        return changed
+    }
+
+    fn checkTerminator(self, st: *State, t: *Terminator) -> bool {
+        local changed = false
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            if self.operand(st, &t.operand) { changed = true }
+        } else if t.kind == TK_CALL {
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                if self.operand(st, &t.callee.value) { changed = true }
+            }
+            for i in 0..t.args.length() {
+                if self.operand(st, t.args.get(i)) { changed = true }
+            }
+            if t.hasDestination && self.place(st, &t.destination) { changed = true }
+        } else if t.kind == TK_DROP {
+            if self.place(st, &t.place) { changed = true }
+        }
+        return changed
+    }
+}
+
+/// Whether the body has a checked element access at all.
+fn hasChecks(b: *Body) -> bool {
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if placeChecked(&s.place) || placeChecked(&s.value.place) {
+                return true
+            }
+            for k in 0..s.value.operands.length() {
+                local o = s.value.operands.get(k)
+                if o.kind != OK_CONSTANT && placeChecked(&o.place) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn placeChecked(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.checked {
+            return true
+        }
+    }
+    return false
+}
 
 /// `bce`.
 export fn bce(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 || !hasChecks(b) {
+        return false
+    }
+    local g = buildCfg(b)
+    local pv = Prover(b, cx)
+    local n = b.blocks.length()
+    local entry = Vec<State>()
+    for i in 0..n {
+        entry.push(State())
+    }
+    // The unwinder enters the landing pad, a catch block and an unwind target from points the
+    // edges do not show (a failed check inside a `try` body, say): they start knowing nothing.
+    local landing = Vec<bool>()
+    for i in 0..n {
+        landing.push(false)
+    }
+    landing.set(0, true)
+    if b.hasPad {
+        landing.set(b.padBlock as usize, true)
+    }
+    for bi in 0..n {
+        local t = &b.blocks.get(bi).terminator
+        if t.kind == TK_TRY && t.targets.length() > 1 {
+            landing.set(*t.targets.get(1) as usize, true)
+        }
+        if t.hasUnwind {
+            landing.set(t.unwind as usize, true)
+        }
+    }
+    for i in 0..n {
+        if *landing.get(i) {
+            entry.get(i).reached = true
+        }
+    }
+    // Round-robin in reverse postorder until no entry state changes.
+    local changed = true
+    local rounds = 0
+    while changed && rounds < 20 {
+        changed = false
+        rounds++
+        for ri in 0..g.rpo.length() {
+            local bi = *g.rpo.get(ri)
+            local inState = entry.get(bi as usize)
+            if !inState.reached {
+                continue
+            }
+            local st = State()
+            st.copyFrom(inState)
+            local blk = b.blocks.get(bi as usize)
+            for si in 0..blk.statements.length() {
+                pv.statement(&st, blk.statements.get(si))
+            }
+            pv.terminator(&st, &blk.terminator)
+            local t = &blk.terminator
+            local succ = t.successors()
+            for k in 0..succ.length() {
+                local s = *succ.get(k) as usize
+                if *landing.get(s) {
+                    continue
+                }
+                local out = State()
+                out.copyFrom(&st)
+                pv.edge(&out, t, k)
+                local dst = entry.get(s)
+                if !dst.reached {
+                    dst.copyFrom(&out)
+                    dst.reached = true
+                    changed = true
+                } else if dst.meet(&out) {
+                    changed = true
+                }
+            }
+        }
+    }
+    local any = false
+    for bi in 0..n {
+        local inState = entry.get(bi)
+        if !inState.reached {
+            continue
+        }
+        local st = State()
+        st.copyFrom(inState)
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if pv.checkStatement(&st, s) { any = true }
+            pv.statement(&st, s)
+        }
+        if pv.checkTerminator(&st, &blk.terminator) { any = true }
+    }
+    return any
 }

@@ -1,14 +1,605 @@
-// licm and strength-reduce (docs/plan.md, track O step 12). Not written yet: both leave the body
-// as it is.
-from "../model" import Body
+// licm and strength-reduce (docs/plan.md, track O step 12). Both work on the natural loops of a
+// body (cfg.xl), innermost first, and put code in the loop's preheader: the one block outside the
+// loop that jumps to its header. A loop that has none gets a new one, unless an edge into its
+// header is an unwind or catch edge (then the loop is left alone).
+//
+//   licm             a statement in a loop that computes a scalar from values the loop never
+//                    changes, cannot trap and is the only definition of a local whose address is
+//                    never taken, moves to the preheader. Its uses are all after its old place,
+//                    so they see the same value. Division and remainder never move (they trap).
+//   strength-reduce  for an induction variable `i` (one definition in the loop, `i = i + c`),
+//                    a product `d = i * k` (or `i << k`) with a constant `k` becomes a copy of a new
+//                    local `j`: the preheader sets `j = i * k`, and `j = j + c * k` follows the step
+//                    of `i`. The arithmetic wraps the same way in the same width, so `j == i * k`
+//                    holds at every point of the loop.
+from "std" import String, Vec, format
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Local,
+    PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY,
+    RK_BINARY, RK_CAST, RK_ADDRESS_OF, RK_SLICE, TK_GOTO, TK_TRY, TK_CALL, LK_TEMP, LK_DROP_FLAG,
+    placeOf, placeOperand, constantOperand, Constant
+from "../../codegen/common/layout" import K_INT, K_FLOAT
+from "../../codegen/common/types" import KIND_INT, canonical
 from "context" import OptContext
+from "cfg" import Cfg, buildCfg, countUses, Uses, blocksOfLoop
+
+/// The loop headers of `g`, innermost first: the blocks that are the target of a back edge,
+/// ordered by loop depth, deepest first.
+fn headers(g: *Cfg) -> Vec<u32> {
+    local out = Vec<u32>()
+    for i in 0..g.n {
+        if !*g.reachable.get(i) {
+            continue
+        }
+        local ps = g.preds.get(i)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if *g.reachable.get(p as usize) && g.dominates(i as u32, p) {
+                out.push(i as u32)
+                break
+            }
+        }
+    }
+    for i in 0..out.length() {
+        for j in i + 1..out.length() {
+            if *g.depth.get(*out.get(j) as usize) > *g.depth.get(*out.get(i) as usize) {
+                out.swap(i, j)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether some unwind or catch edge enters block `h`.
+fn landsAt(b: *Body, h: u32) -> bool {
+    if b.hasPad && b.padBlock == h {
+        return true
+    }
+    for bi in 0..b.blocks.length() {
+        local t = &b.blocks.get(bi).terminator
+        if t.hasUnwind && t.unwind == h {
+            return true
+        }
+        if t.kind == TK_TRY && t.targets.length() > 1 && *t.targets.get(1) == h {
+            return true
+        }
+    }
+    return false
+}
+
+/// The preheader of the loop headed by `h` (blocks `inLoop`): an existing block outside the loop
+/// whose only edge is a `goto h` and which is the only way in, or a new block every outside edge
+/// into `h` is moved to. -1 when the loop cannot have one.
+fn preheader(b: *Body, g: *Cfg, h: u32, inLoop: *Vec<bool>) -> i64 {
+    if h == 0 || landsAt(b, h) {
+        return -1
+    }
+    local outside = Vec<u32>()
+    local ps = g.preds.get(h as usize)
+    for k in 0..ps.length() {
+        local p = *ps.get(k)
+        if !*inLoop.get(p as usize) && !outside.contains(&p) {
+            outside.push(p)
+        }
+    }
+    if outside.length() == 0 {
+        return -1
+    }
+    if outside.length() == 1 {
+        local p = *outside.get(0)
+        local t = &b.blocks.get(p as usize).terminator
+        if t.kind == TK_GOTO && !t.hasUnwind {
+            return p as i64
+        }
+    }
+    // A new block: `goto h`; every normal outside edge into `h` goes to it.
+    local ph = b.blocks.length() as u32
+    local blk = BasicBlock()
+    blk.terminator.kind = TK_GOTO
+    blk.terminator.targets.push(h)
+    blk.terminator.span = b.blocks.get(h as usize).terminator.span
+    b.blocks.push(blk)
+    for k in 0..outside.length() {
+        local t = &b.blocks.get(*outside.get(k) as usize).terminator
+        local n = t.kind == TK_TRY ? 1 : t.targets.length()
+        for i in 0..n {
+            if *t.targets.get(i) == h {
+                t.targets.set(i, ph)
+            }
+        }
+    }
+    return ph as i64
+}
+
+/// What the loop being worked on changes.
+class LoopFacts {
+    inLoop: Vec<bool>
+    defined: Vec<bool>   ///< per local: some statement or call of the loop writes it
+
+    fn init(self) {
+        self.inLoop = Vec<bool>()
+        self.defined = Vec<bool>()
+    }
+}
+
+fn loopFacts(b: *Body, inLoop: Vec<bool>) -> LoopFacts {
+    local f = LoopFacts()
+    f.inLoop = inLoop
+    for i in 0..b.locals.length() {
+        f.defined.push(false)
+    }
+    for bi in 0..b.blocks.length() {
+        if bi >= f.inLoop.length() || !*f.inLoop.get(bi) {
+            continue
+        }
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            f.defined.set(blk.statements.get(si).place.localId as usize, true)
+        }
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination {
+            f.defined.set(t.destination.localId as usize, true)
+        }
+        if t.kind == TK_TRY {
+            f.defined.set(t.place.localId as usize, true)
+            f.defined.set(t.message as usize, true)
+        }
+    }
+    return f
+}
+
+/// Whether operand `o` has the same value in every iteration of the loop.
+fn invariantOperand(o: *Operand, lf: *LoopFacts, u: *Uses) -> bool {
+    if o.kind == OK_CONSTANT {
+        return true
+    }
+    local p = &o.place
+    if *lf.defined.get(p.localId as usize) || u.isTaken(p.localId) {
+        return false
+    }
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).kind != PK_FIELD {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `ty` is held in one register.
+fn scalarType(cx: *OptContext, ty: str) -> bool {
+    local k = cx.lay.kind(ty)
+    return k == K_INT || k == K_FLOAT
+}
+
+/// Whether every read of local `id` comes after statement `si` of block `bi`, the local's only
+/// definition: in a later statement or the terminator of that block, or in a block it dominates.
+fn usesAfter(b: *Body, g: *Cfg, id: u32, bi: u32, si: usize) -> bool {
+    for xi in 0..b.blocks.length() {
+        local blk = b.blocks.get(xi)
+        for k in 0..blk.statements.length() {
+            local s = blk.statements.get(k)
+            if readsLocal(s, id) && !after(g, bi, si, xi as u32, k) {
+                return false
+            }
+        }
+        if terminatorReads(&blk.terminator, id) && !after(g, bi, si, xi as u32, blk.statements.length()) {
+            return false
+        }
+    }
+    return true
+}
+
+fn after(g: *Cfg, bi: u32, si: usize, xi: u32, k: usize) -> bool {
+    if xi == bi {
+        return k > si
+    }
+    return *g.reachable.get(xi as usize) && g.dominates(bi, xi)
+}
+
+fn placeReads(p: *Place, id: u32) -> bool {
+    if p.localId == id {
+        return true
+    }
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.index == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn operandReads(o: *Operand, id: u32) -> bool {
+    return o.kind != OK_CONSTANT && placeReads(&o.place, id)
+}
+
+fn readsLocal(s: *Statement, id: u32) -> bool {
+    for i in 0..s.value.operands.length() {
+        if operandReads(s.value.operands.get(i), id) {
+            return true
+        }
+    }
+    if (s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE) && placeReads(&s.value.place, id) {
+        return true
+    }
+    // A write into a part of the local reads the rest of it; an index local is read.
+    if s.place.projections.length() > 0 && placeReads(&s.place, id) {
+        return true
+    }
+    return false
+}
+
+fn terminatorReads(t: *Terminator, id: u32) -> bool {
+    if operandReads(&t.operand, id) || operandReads(&t.callee.value, id) {
+        return true
+    }
+    for i in 0..t.args.length() {
+        if operandReads(t.args.get(i), id) {
+            return true
+        }
+    }
+    if t.hasDestination && t.destination.projections.length() > 0 && placeReads(&t.destination, id) {
+        return true
+    }
+    return placeReads(&t.place, id) || t.message == id
+}
+
+/// Whether statement `s` may move out of the loop.
+fn hoistable(cx: *OptContext, b: *Body, s: *Statement, lf: *LoopFacts, u: *Uses) -> bool {
+    if !s.place.isLocal() {
+        return false
+    }
+    local id = s.place.localId
+    local l = b.locals.get(id as usize)
+    if l.kind == LK_DROP_FLAG || !u.singleDef(id) || !scalarType(cx, l.typeName.asStr()) {
+        return false
+    }
+    local v = &s.value
+    if v.kind == RK_ADDRESS_OF {
+        for i in 0..v.place.projections.length() {
+            if v.place.projections.get(i).kind != PK_FIELD {
+                return false
+            }
+        }
+        return true
+    }
+    if v.kind != RK_USE && v.kind != RK_UNARY && v.kind != RK_BINARY && v.kind != RK_CAST {
+        return false
+    }
+    if v.kind == RK_BINARY {
+        local op = v.op.asStr()
+        if op == "/" || op == "%" || v.checked {
+            return false
+        }
+    }
+    for i in 0..v.operands.length() {
+        local o = v.operands.get(i)
+        if !invariantOperand(o, lf, u) {
+            return false
+        }
+        if o.kind != OK_CONSTANT && !scalarType(cx, operandTypeOf(b, o)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn operandTypeOf(b: *Body, o: *Operand) -> str {
+    local n = o.place.projections.length()
+    if n > 0 {
+        return o.place.projections.get(n - 1).typeName.asStr()
+    }
+    return b.locals.get(o.place.localId as usize).typeName.asStr()
+}
+
+/// A `move` of a whole local becomes a `copy`: the moved value stays where the loop may read it.
+fn asCopy(s: *Statement) {
+    for i in 0..s.value.operands.length() {
+        local o = s.value.operands.get(i)
+        if o.kind == OK_MOVE {
+            o.kind = OK_COPY
+        }
+    }
+}
+
+/// Hoists the invariant statements of the loop headed by `h` into its preheader; true when one
+/// moved.
+fn hoistLoop(cx: *OptContext, b: *Body, h: u32) -> bool {
+    local g = buildCfg(b)
+    local inLoop = blocksOfLoop(b, &g, h)
+    local u = countUses(b)
+    // Find a candidate first, so a loop with none gets no preheader.
+    local lf = loopFacts(b, inLoop)
+    local any = false
+    for ri in 0..g.rpo.length() {
+        local bi = *g.rpo.get(ri)
+        if !*lf.inLoop.get(bi as usize) {
+            continue
+        }
+        local blk = b.blocks.get(bi as usize)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if hoistable(cx, b, s, &lf, &u) && usesAfter(b, &g, s.place.localId, bi, si) {
+                any = true
+            }
+        }
+    }
+    if !any {
+        return false
+    }
+    local phi = preheader(b, &g, h, &lf.inLoop)
+    if phi < 0 {
+        return false
+    }
+    local ph = phi as u32
+    local moved = false
+    local again = true
+    while again {
+        again = false
+        for ri in 0..g.rpo.length() {
+            local bi = *g.rpo.get(ri)
+            if !*lf.inLoop.get(bi as usize) {
+                continue
+            }
+            local si: usize = 0
+            while si < b.blocks.get(bi as usize).statements.length() {
+                local s = b.blocks.get(bi as usize).statements.get(si)
+                if hoistable(cx, b, s, &lf, &u) && usesAfter(b, &g, s.place.localId, bi, si) {
+                    local st = b.blocks.get(bi as usize).statements.remove(si)
+                    asCopy(&st)
+                    lf.defined.set(st.place.localId as usize, false)
+                    b.blocks.get(ph as usize).statements.push(st)
+                    moved = true
+                    again = true
+                } else {
+                    si++
+                }
+            }
+        }
+    }
+    return moved
+}
 
 /// `licm`.
 export fn licm(b: *Body, cx: *OptContext) -> bool {
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local g = buildCfg(b)
+    local hs = headers(&g)
+    local changed = false
+    for i in 0..hs.length() {
+        if hoistLoop(cx, b, *hs.get(i)) {
+            changed = true
+        }
+    }
+    return changed
+}
+
+// ---- strength reduction -------------------------------------------------------------------------
+
+/// The step of induction variable `iv` in the loop: the block and statement of its one in-loop
+/// definition `iv = x + c`, where `x` is `iv` itself or a copy of it made earlier in that block with
+/// no write to `iv` in between. False when `iv` is not one.
+fn stepOf(b: *Body, lf: *LoopFacts, iv: u32, sb: *u32, ss: *usize, c: *u64) -> bool {
+    local found = false
+    for bi in 0..b.blocks.length() {
+        if bi >= lf.inLoop.length() || !*lf.inLoop.get(bi) {
+            continue
+        }
+        local blk = b.blocks.get(bi)
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination && t.destination.localId == iv {
+            return false
+        }
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.localId != iv {
+                continue
+            }
+            if found || !s.place.isLocal() {
+                return false
+            }
+            local v = &s.value
+            if v.kind != RK_BINARY || v.op.asStr() != "+" || v.operands.length() != 2 {
+                return false
+            }
+            local k = v.operands.get(1)
+            if k.kind != OK_CONSTANT || k.constant.kind != CK_INT {
+                return false
+            }
+            if !copyOf(blk, si, v.operands.get(0), iv) {
+                return false
+            }
+            found = true
+            *sb = bi as u32
+            *ss = si
+            *c = k.constant.intBits
+        }
+    }
+    return found
+}
+
+/// Whether operand `o`, read by statement `si` of `blk`, holds the current value of `iv`: it is
+/// `iv` itself, or a temporary copied from `iv` earlier in the block with no write to `iv` (or to
+/// the temporary) in between.
+fn copyOf(blk: *BasicBlock, si: usize, o: *Operand, iv: u32) -> bool {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() {
+        return false
+    }
+    local t = o.place.localId
+    if t == iv {
+        return true
+    }
+    local k = si
+    while k > 0 {
+        k--
+        local s = blk.statements.get(k)
+        if s.place.localId == iv && t != iv {
+            return false
+        }
+        if s.place.localId == t {
+            if !s.place.isLocal() || s.value.kind != RK_USE {
+                return false
+            }
+            local src = s.value.operands.get(0)
+            return src.kind != OK_CONSTANT && src.place.isLocal() && src.place.localId == iv
+        }
+    }
     return false
+}
+
+/// Reduces the products of the induction variables of the loop headed by `h`; true when one
+/// changed.
+fn reduceLoop(cx: *OptContext, b: *Body, h: u32) -> bool {
+    local g = buildCfg(b)
+    local inLoop = blocksOfLoop(b, &g, h)
+    local u = countUses(b)
+    local lf = loopFacts(b, inLoop)
+    local changed = false
+    local ph: i64 = -1
+    for bi in 0..b.blocks.length() {
+        if bi >= lf.inLoop.length() || !*lf.inLoop.get(bi) {
+            continue
+        }
+        local si: usize = 0
+        while si < b.blocks.get(bi).statements.length() {
+            local s = b.blocks.get(bi).statements.get(si)
+            local v = &s.value
+            local isMul = v.kind == RK_BINARY && (v.op.asStr() == "*" || v.op.asStr() == "<<") && v.operands.length() == 2
+            if !isMul || !s.place.isLocal() || !u.singleDef(s.place.localId) {
+                si++
+                continue
+            }
+            local kop = v.operands.get(1)
+            local xop = v.operands.get(0)
+            if kop.kind != OK_CONSTANT || kop.constant.kind != CK_INT || xop.kind == OK_CONSTANT {
+                si++
+                continue
+            }
+            // The induction variable `xop` reads: itself or the source of its copy.
+            local iv = ivOf(b.blocks.get(bi), si, xop)
+            local ty = b.locals.get(s.place.localId as usize).typeName.clone()
+            local sc = cx.lay.scalar(ty.asStr())
+            if iv < 0 || u.isTaken(iv as u32) || sc.kind != KIND_INT ||
+                b.locals.get(iv as usize).typeName.asStr() != ty.asStr() {
+                si++
+                continue
+            }
+            local k = kop.constant.intBits
+            local shift = v.op.asStr() == "<<"
+            if shift && k >= sc.bits as u64 {
+                si++
+                continue
+            }
+            local sb: u32 = 0
+            local ss: usize = 0
+            local c: u64 = 0
+            if !stepOf(b, &lf, iv as u32, &sb, &ss, &c) {
+                si++
+                continue
+            }
+            if ph < 0 {
+                ph = preheader(b, &g, h, &lf.inLoop)
+                if ph < 0 {
+                    return changed
+                }
+            }
+            local mul = shift ? (1 as u64) << k : k
+            // j: the product kept up to date.
+            local j = b.locals.length() as u32
+            local jl = Local()
+            jl.kind = LK_TEMP
+            jl.typeName = ty.clone()
+            b.locals.push(jl)
+            local init = Statement()
+            init.place = placeOf(j)
+            init.value.kind = RK_BINARY
+            init.value.op = String("*")
+            init.value.typeName = ty.clone()
+            init.value.operands.push(placeOperand(OK_COPY, placeOf(iv as u32)))
+            init.value.operands.push(intConst(ty.asStr(), canonical(mul, sc)))
+            init.span = s.span
+            b.blocks.get(ph as usize).statements.push(init)
+            local bump = Statement()
+            bump.place = placeOf(j)
+            bump.value.kind = RK_BINARY
+            bump.value.op = String("+")
+            bump.value.typeName = ty.clone()
+            bump.value.operands.push(placeOperand(OK_COPY, placeOf(j)))
+            bump.value.operands.push(intConst(ty.asStr(), canonical(c * mul, sc)))
+            bump.span = s.span
+            // The product itself is now a copy of j.
+            local use = b.blocks.get(bi).statements.get(si)
+            use.value = Rvalue()
+            use.value.kind = RK_USE
+            use.value.typeName = ty.clone()
+            use.value.operands.push(placeOperand(OK_COPY, placeOf(j)))
+            b.blocks.get(sb as usize).statements.insert(ss + 1, bump)
+            if sb as usize == bi && ss < si {
+                si++
+            }
+            // j's definitions: the step changes it in the loop.
+            lf.defined.push(true)
+            u = countUses(b)
+            changed = true
+            si++
+        }
+    }
+    return changed
+}
+
+/// The induction variable operand `o` of statement `si` reads: the local itself, or the source of
+/// a copy made earlier in the block with no write in between; -1 when neither.
+fn ivOf(blk: *BasicBlock, si: usize, o: *Operand) -> i64 {
+    if !o.place.isLocal() {
+        return -1
+    }
+    local t = o.place.localId
+    local k = si
+    while k > 0 {
+        k--
+        local s = blk.statements.get(k)
+        if s.place.localId == t {
+            if !s.place.isLocal() || s.value.kind != RK_USE {
+                return -1
+            }
+            local src = s.value.operands.get(0)
+            if src.kind == OK_CONSTANT || !src.place.isLocal() {
+                return -1
+            }
+            // The source must not change between the copy and the product.
+            local iv = src.place.localId
+            for m in k + 1..si {
+                if blk.statements.get(m).place.localId == iv {
+                    return -1
+                }
+            }
+            return iv as i64
+        }
+    }
+    return t as i64
+}
+
+fn intConst(ty: str, v: u64) -> Operand {
+    local c = Constant()
+    c.kind = CK_INT
+    c.typeName = String(ty)
+    c.intBits = v
+    return constantOperand(c)
 }
 
 /// `strength-reduce`.
 export fn strengthReduce(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local g = buildCfg(b)
+    local hs = headers(&g)
+    local changed = false
+    for i in 0..hs.length() {
+        if reduceLoop(cx, b, *hs.get(i)) {
+            changed = true
+        }
+    }
+    return changed
 }
