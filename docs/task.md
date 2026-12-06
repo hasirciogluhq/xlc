@@ -31,6 +31,23 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
     calls between shares. One object per module does not fit: a body inlined from another
     module may name that module's file-local symbols, and every object pays the selector's
     setup over the whole program (tried: 0.8 s of code generation became 2.9 s).
+16. Compile speed, use counts: copy-prop, const-prop, facts, sroa and dead-stores each count
+    the uses of the whole body again (`cfg::countUses`, about 6 % of the self-build). Count
+    once per round and keep the counts right as a pass edits, or count only the locals a pass
+    asks about.
+17. Compile speed, allocation (about 5 % in `Heap.alloc` and `free`): Vecs the passes grow one
+    push at a time, `Terminator.init` and `Rvalue.init` per statement, and `Operand`, which
+    carries both a `Place` and a `Constant`; an operand that holds only the one it is.
+18. Compile speed, linear lookups of the lowering and sema: `ScopeStack.lookup`, `findField`,
+    `methodsNamed`, `lookupEntity`, `Sema.genericParamsOf`, `hir/prune::lookupName`. Each
+    becomes an index, as `implsWith` did for the impls.
+19. Compile speed, hashing (about 7 %: `siphash13`, `rapidhash`, `StrIndex.slotOf`): the
+    compiler's `HashMap<String, ...>` maps move to the src/util tables (swiss, idmap, textmap)
+    once they land, with a fixed seed so the output stays the same on every run.
+20. Struct methods: an overloaded method of a struct is not found (E0709 "has no field"), and
+    `&s` of a struct that implements `Display` does not convert to `*Display`, so
+    `format("{}", &s)` finds no `formatArg`. Seen on `Sym` (src/util/sym.xl), which avoids both.
+    Check against the language spec, then fix or give a diagnostic that says so.
 
 ## Cleanup
 

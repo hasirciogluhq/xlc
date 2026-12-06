@@ -142,6 +142,8 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
      targets in place instead of copying them (10 % fewer instructions, same output).
    - Done: the method lookup of the lowering finds the impls with a method of the name through
      an index per module (`implsWith`) instead of scanning every item of every module (3 %).
+     Self-build now: 59.5 G instructions, 1.99 GiB peak. The next compile-speed steps are
+     docs/task.md items 16 to 19.
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).
