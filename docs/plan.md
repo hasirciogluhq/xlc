@@ -147,8 +147,26 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).
-     2. Mandatory analyses on the unoptimized MIR (src/analysis: moves, flags). Diagnostics never
-        depend on optimization or on use: an unused function is checked like a used one.
+     2. Mandatory analyses on the unoptimized MIR (src/analysis: moves, escapes, assigned).
+        Diagnostics never depend on optimization or on use: an unused function is checked like a
+        used one. `assigned` runs on the forward dataflow solver in flow.xl, which later analyses
+        share: one small state per tracked local at every block entry, a worklist from block 0,
+        a join of the states of two edges. `moves` and `escapes` keep their own solvers. The
+        analyses only read the MIR; the session runs them once, before `optimize`, and only on a
+        program without errors.
+        - W0772, `assigned.xl`: `local x: T` without a value gives the MIR a zeroing store marked
+          `Statement.declares`. The state of the local is assigned, unassigned, or unassigned on
+          some paths; the declaration makes it unassigned again on every iteration of a loop that
+          holds it. A store into the whole local (an assignment, the result of a call) assigns
+          it. A use of a local that is not assigned is a warning: a read of it or of a part (a
+          move, a condition, a return), its address or a slice (`&x`, `x[a..b]`), or a store into
+          a part (`x.f = v`, `x[i] = v`). A call that fills the local through `&x` is not an
+          assignment: what is done through an address is not followed. A drop is not a use. A
+          place that goes through a pointer or an index of a pointer, slice or `str` only reads
+          the local. Only a user local is tracked, not a compiler temporary. One finding is
+          reported per local, at its first use in source order, with the declaration as the second
+          label. The fix is a value at the declaration (`T { }` or `[0; N]` when zero is meant),
+          or an assignment of the whole local on every path before the use.
      3. The optimization pipeline (src/mir/opt): per body, then the inliner over the call graph,
         then the per-body passes again. Runs only on a program without errors.
      4. The collector: reachability from the roots (entry, exports, `@init`, address-taken

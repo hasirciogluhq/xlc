@@ -122,7 +122,10 @@ codegen change.
   register (coalescing); when registers run out the lightest interval (uses weighted by loop
   depth) is spilled to a stack slot for its whole life. A statement whose value reads no local
   held in the destination's register is computed straight into it. A function with a `try` or a
-  landing pad keeps every local in memory. test/e2e/reg_alloc.xl, reg_locals.xl.
+  landing pad keeps every local in memory. A register local declared without a value
+  (`local n: i32`) is a zeroing store the selector lowers as a scalar: `n` gets 0, or 0.0 for a
+  float (genRvalueI, genRvalueF in isel/expr.xl); the W0772 analysis reports its use before an
+  assignment. test/e2e/reg_alloc.xl, reg_locals.xl, zero_reg_local.xl.
 - Instruction selection (arm64/isel/expr.xl, func.xl, emit.xl): an operand that is a register
   local is read in its home (`srcI`, `srcF`), so no operation, store, argument or return copies
   it first; a call result goes straight from x0 or d0 to a register local. An element access at a
