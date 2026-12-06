@@ -1,0 +1,554 @@
+// What the scalar passes (constprop.xl, copyprop.xl, gvn.xl) know about the values of a body
+// beyond the counts of cfg.xl: the dominator tree with constant-time queries, and the stable
+// locals.
+//
+// A local is stable when its address is never taken, it is never written in part, and either it
+// is a parameter that is never written, or it is written once as a whole and that write
+// dominates every read of it. A stable local behaves like an SSA value: when a point X reads it
+// and a point Y is dominated by X, the local holds the same value at X and at Y, because a new
+// run of its write between X and Y would need a path that reaches Y without passing X again. The
+// landing pad is a root of the graph, so a local the pad reads is never stable unless it is a
+// parameter nobody writes.
+//
+// Reads in a block no root reaches are ignored: they never run.
+//
+// The graph here is a lean form of cfg.xl's `Cfg`: the edges in flat arrays, the reverse
+// postorder and the immediate dominators, with no loop facts. These passes run several times
+// per body, so it is built with no allocation per block.
+from "std" import Vec
+from "../model" import Body, Place, Operand, Rvalue, Terminator, LK_PARAM, LK_DROP_FLAG, PK_INDEX,
+    PK_DEREF, OK_CONSTANT, RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY,
+    CL_INDIRECT, CL_INTERFACE
+from "cfg" import Uses, countUses
+
+/// The successor `k` of terminator `t`: its targets, then its unwind edge; -1 past the end.
+fn successor(t: *Terminator, k: usize) -> i64 {
+    local n = t.targets.length()
+    if k < n {
+        return *t.targets.get(k) as i64
+    }
+    if k == n && t.hasUnwind {
+        return t.unwind as i64
+    }
+    return -1
+}
+
+/// The control-flow graph of a body: predecessors in flat arrays, the blocks a root reaches in
+/// reverse postorder, and the immediate dominators (Cooper, Harvey and Kennedy, as cfg.xl).
+export class Graph {
+    n: usize
+    predStart: Vec<u32>  ///< per block, and one past the last: where its predecessors start
+    preds: Vec<u32>
+    reachable: Vec<bool>
+    rpo: Vec<u32>
+    order: Vec<i32>      ///< per block: its index in `rpo`, -1 when unreachable
+    idom: Vec<i32>       ///< per block: its immediate dominator, -1 for a root or unreachable
+
+    fn init(self) {
+        self.n = 0
+        self.predStart = Vec<u32>()
+        self.preds = Vec<u32>()
+        self.reachable = Vec<bool>()
+        self.rpo = Vec<u32>()
+        self.order = Vec<i32>()
+        self.idom = Vec<i32>()
+    }
+
+    fn predCount(self, v: u32) -> u32 {
+        return *self.predStart.get(v as usize + 1) - *self.predStart.get(v as usize)
+    }
+}
+
+/// The graph of `b`.
+export fn buildGraph(b: *Body) -> Graph {
+    local g = Graph()
+    local n = b.blocks.length()
+    g.n = n
+    for i in 0..n + 1 {
+        g.predStart.push(0)
+    }
+    for i in 0..n {
+        g.reachable.push(false)
+        g.order.push(-1)
+        g.idom.push(-1)
+    }
+    // Predecessors: count, prefix sums, fill.
+    local total: u32 = 0
+    for i in 0..n {
+        local t = &b.blocks.get(i).terminator
+        local k: usize = 0
+        while true {
+            local s = successor(t, k)
+            if s < 0 {
+                break
+            }
+            if (s as usize) < n {
+                g.predStart.set(s as usize + 1, *g.predStart.get(s as usize + 1) + 1)
+                total++
+            }
+            k++
+        }
+    }
+    for i in 0..n {
+        g.predStart.set(i + 1, *g.predStart.get(i + 1) + *g.predStart.get(i))
+    }
+    local fill = Vec<u32>()
+    for i in 0..n {
+        fill.push(*g.predStart.get(i))
+    }
+    for i in 0..total {
+        g.preds.push(0)
+    }
+    for i in 0..n {
+        local t = &b.blocks.get(i).terminator
+        local k: usize = 0
+        while true {
+            local s = successor(t, k)
+            if s < 0 {
+                break
+            }
+            if (s as usize) < n {
+                local at = *fill.get(s as usize)
+                g.preds.set(at as usize, i as u32)
+                fill.set(s as usize, at + 1)
+            }
+            k++
+        }
+    }
+    // Depth-first search from each root; the postorder reversed is the RPO.
+    local post = Vec<u32>()
+    local state = Vec<bool>()
+    for i in 0..n {
+        state.push(false)
+    }
+    local roots = Vec<u32>()
+    if n > 0 {
+        roots.push(0)
+    }
+    if b.hasPad && (b.padBlock as usize) < n && b.padBlock != 0 {
+        roots.push(b.padBlock)
+    }
+    local stack = Vec<u32>()
+    local next = Vec<usize>()
+    for r in 0..roots.length() {
+        local root = *roots.get(r)
+        if *state.get(root as usize) {
+            continue
+        }
+        stack.push(root)
+        next.push(0)
+        state.set(root as usize, true)
+        while stack.length() > 0 {
+            local top = stack.length() - 1
+            local v = *stack.get(top)
+            local k = *next.get(top)
+            local w = successor(&b.blocks.get(v as usize).terminator, k)
+            if w < 0 {
+                post.push(v)
+                stack.pop()
+                next.pop()
+                continue
+            }
+            next.set(top, k + 1)
+            if (w as usize) < n && !*state.get(w as usize) {
+                state.set(w as usize, true)
+                stack.push(w as u32)
+                next.push(0)
+            }
+        }
+    }
+    local k = post.length()
+    while k > 0 {
+        k--
+        local v = *post.get(k)
+        g.order.set(v as usize, g.rpo.length() as i32)
+        g.rpo.push(v)
+        g.reachable.set(v as usize, true)
+    }
+    // Dominators; -2: not computed yet, -1: a root.
+    local dom = Vec<i32>()
+    for i in 0..n {
+        dom.push(-2)
+        state.set(i, false)
+    }
+    for r in 0..roots.length() {
+        dom.set(*roots.get(r) as usize, -1)
+        state.set(*roots.get(r) as usize, true)
+    }
+    local changed = true
+    while changed {
+        changed = false
+        for i in 0..g.rpo.length() {
+            local v = *g.rpo.get(i)
+            if *state.get(v as usize) {
+                continue
+            }
+            local newIdom: i32 = -2
+            local lo = *g.predStart.get(v as usize) as usize
+            local hi = *g.predStart.get(v as usize + 1) as usize
+            for p in lo..hi {
+                local pred = *g.preds.get(p)
+                if !*g.reachable.get(pred as usize) || *dom.get(pred as usize) == -2 {
+                    continue
+                }
+                if newIdom == -2 {
+                    newIdom = pred as i32
+                } else {
+                    newIdom = intersect(&g, &dom, pred as i32, newIdom)
+                }
+            }
+            if newIdom != *dom.get(v as usize) {
+                dom.set(v as usize, newIdom)
+                changed = true
+            }
+        }
+    }
+    for i in 0..n {
+        local d = *dom.get(i)
+        g.idom.set(i, d < 0 ? -1 : d)
+    }
+    return g
+}
+
+/// The nearest common dominator of `a` and `b`, -1 for the virtual root above the roots.
+fn intersect(g: *Graph, dom: *Vec<i32>, a: i32, b: i32) -> i32 {
+    local x = a
+    local y = b
+    while x != y {
+        while x >= 0 && y >= 0 && *g.order.get(x as usize) > *g.order.get(y as usize) {
+            x = *dom.get(x as usize)
+        }
+        while x >= 0 && y >= 0 && *g.order.get(y as usize) > *g.order.get(x as usize) {
+            y = *dom.get(y as usize)
+        }
+        if x < 0 || y < 0 {
+            return -1
+        }
+    }
+    return x
+}
+
+/// The dominator tree of a `Graph`, numbered so that `dominates` is two comparisons. The
+/// children of each block are in flat arrays.
+export class DomTree {
+    pre: Vec<i32>          ///< per block: its preorder number, -1 when unreachable
+    post: Vec<i32>         ///< per block: its postorder number
+    childStart: Vec<u32>   ///< per block, and one past the last: where its children start
+    children: Vec<u32>
+    roots: Vec<u32>        ///< the reachable blocks without an immediate dominator
+
+    fn init(self) {
+        self.pre = Vec<i32>()
+        self.post = Vec<i32>()
+        self.childStart = Vec<u32>()
+        self.children = Vec<u32>()
+        self.roots = Vec<u32>()
+    }
+
+    fn childCount(self, v: u32) -> usize {
+        return (*self.childStart.get(v as usize + 1) - *self.childStart.get(v as usize)) as usize
+    }
+
+    fn child(self, v: u32, k: usize) -> u32 {
+        return *self.children.get(*self.childStart.get(v as usize) as usize + k)
+    }
+
+    /// Whether block `a` dominates block `b` (a block dominates itself). False when either is
+    /// unreachable.
+    fn dominates(self, a: u32, b: u32) -> bool {
+        local pa = *self.pre.get(a as usize)
+        local pb = *self.pre.get(b as usize)
+        if pa < 0 || pb < 0 {
+            return false
+        }
+        return pa <= pb && *self.post.get(b as usize) <= *self.post.get(a as usize)
+    }
+}
+
+/// The dominator tree of `g`.
+export fn buildDomTree(g: *Graph) -> DomTree {
+    local t = DomTree()
+    local n = g.n
+    for i in 0..n + 1 {
+        t.childStart.push(0)
+    }
+    for i in 0..n {
+        t.pre.push(-1)
+        t.post.push(-1)
+    }
+    for k in 0..g.rpo.length() {
+        local v = *g.rpo.get(k)
+        local d = *g.idom.get(v as usize)
+        if d < 0 {
+            t.roots.push(v)
+        } else {
+            t.childStart.set(d as usize + 1, *t.childStart.get(d as usize + 1) + 1)
+            t.children.push(0)
+        }
+    }
+    for i in 0..n {
+        t.childStart.set(i + 1, *t.childStart.get(i + 1) + *t.childStart.get(i))
+    }
+    local fill = Vec<u32>()
+    for i in 0..n {
+        fill.push(*t.childStart.get(i))
+    }
+    for k in 0..g.rpo.length() {
+        local v = *g.rpo.get(k)
+        local d = *g.idom.get(v as usize)
+        if d >= 0 {
+            local at = *fill.get(d as usize)
+            t.children.set(at as usize, v)
+            fill.set(d as usize, at + 1)
+        }
+    }
+    local preN: i32 = 0
+    local postN: i32 = 0
+    local stack = Vec<u32>()
+    local next = Vec<usize>()
+    for r in 0..t.roots.length() {
+        local root = *t.roots.get(r)
+        stack.push(root)
+        next.push(0)
+        t.pre.set(root as usize, preN)
+        preN++
+        while stack.length() > 0 {
+            local top = stack.length() - 1
+            local v = *stack.get(top)
+            local k = *next.get(top)
+            if k >= t.childCount(v) {
+                t.post.set(v as usize, postN)
+                postN++
+                stack.pop()
+                next.pop()
+                continue
+            }
+            next.set(top, k + 1)
+            local w = t.child(v, k)
+            t.pre.set(w as usize, preN)
+            preN++
+            stack.push(w)
+            next.push(0)
+        }
+    }
+    return t
+}
+
+/// The facts of one body: its graph, dominator tree, use counts and stable locals.
+export class Facts {
+    g: Graph
+    dt: DomTree
+    u: Uses
+    stable: Vec<bool>
+    defBlock: Vec<i32>  ///< per stable local: the block of its write, -1 for a parameter
+    defPos: Vec<i32>    ///< per stable local: the statement of its write, -1 at the block start
+
+    fn init(self) {
+        self.g = Graph()
+        self.dt = DomTree()
+        self.u = Uses()
+        self.stable = Vec<bool>()
+        self.defBlock = Vec<i32>()
+        self.defPos = Vec<i32>()
+    }
+
+    fn isStable(self, id: u32) -> bool {
+        return *self.stable.get(id as usize)
+    }
+
+    /// Whether the value of stable local `id` is available at position `pos` of block `bi` (a
+    /// statement index; the terminator is the statement count).
+    fn availableAt(self, id: u32, bi: u32, pos: i32) -> bool {
+        local db = *self.defBlock.get(id as usize)
+        if db < 0 {
+            return true
+        }
+        if db as u32 == bi {
+            return pos > *self.defPos.get(id as usize)
+        }
+        return self.dt.dominates(db as u32, bi)
+    }
+
+    /// A read of local `id` at position `pos` of block `bi`: a stable local read where its write
+    /// is not available stops being stable.
+    fn read(self, id: u32, bi: u32, pos: i32) {
+        if !*self.stable.get(id as usize) || *self.dt.pre.get(bi as usize) < 0 {
+            return
+        }
+        if !self.availableAt(id, bi, pos) {
+            self.stable.set(id as usize, false)
+        }
+    }
+
+    fn readPlace(self, p: *Place, bi: u32, pos: i32) {
+        self.read(p.localId, bi, pos)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.read(pr.index, bi, pos)
+            }
+        }
+    }
+
+    fn readOperand(self, o: *Operand, bi: u32, pos: i32) {
+        if o.kind != OK_CONSTANT {
+            self.readPlace(&o.place, bi, pos)
+        }
+    }
+
+    /// A write to `p`: a write into a part reads the root and the index locals.
+    fn writePlace(self, p: *Place, bi: u32, pos: i32) {
+        if p.projections.length() > 0 {
+            self.readPlace(p, bi, pos)
+        }
+    }
+}
+
+/// The facts of `b`; the stable locals only when `wantStable` (else none is stable).
+export fn computeFacts(b: *Body, wantStable: bool) -> Facts {
+    local f = Facts()
+    f.g = buildGraph(b)
+    f.dt = buildDomTree(&f.g)
+    f.u = countUses(b)
+    local n = b.locals.length()
+    if !wantStable {
+        for i in 0..n {
+            f.stable.push(false)
+            f.defBlock.push(-1)
+            f.defPos.push(-1)
+        }
+        return f
+    }
+    for i in 0..n {
+        local l = b.locals.get(i)
+        local ok = !f.u.isTaken(i as u32) && *f.u.partial.get(i) == 0 && l.kind != LK_DROP_FLAG
+        local defs = f.u.defCount(i as u32)
+        if l.kind == LK_PARAM {
+            ok = ok && defs == 0
+        } else {
+            ok = ok && defs == 1
+        }
+        f.stable.push(ok)
+        f.defBlock.push(-1)
+        f.defPos.push(-1)
+    }
+    // The single write of each candidate; one in an unreachable block, or a call result that
+    // does not reach its one successor alone, is not stable.
+    local seen = Vec<bool>()
+    for i in 0..n {
+        seen.push(b.locals.get(i).kind == LK_PARAM)
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local reach = *f.g.reachable.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() == 0 {
+                local id = s.place.localId as usize
+                seen.set(id, true)
+                f.defBlock.set(id, bi as i32)
+                f.defPos.set(id, si as i32)
+                if !reach {
+                    f.stable.set(id, false)
+                }
+            }
+        }
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination && t.destination.projections.length() == 0 {
+            local id = t.destination.localId as usize
+            seen.set(id, true)
+            local ok = reach && t.targets.length() == 1
+            if ok {
+                local next = *t.targets.get(0)
+                ok = f.g.predCount(next) == 1 && !(t.hasUnwind && t.unwind == next)
+                f.defBlock.set(id, next as i32)
+                f.defPos.set(id, -1)
+            }
+            if !ok {
+                f.stable.set(id, false)
+            }
+        }
+    }
+    for i in 0..n {
+        if !*seen.get(i) {
+            f.stable.set(i, false)
+        }
+    }
+    // Every read must see the write.
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local id = bi as u32
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            readRvalue(&f, &s.value, id, si as i32)
+            f.writePlace(&s.place, id, si as i32)
+        }
+        local pos = blk.statements.length() as i32
+        local t = &blk.terminator
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            f.readOperand(&t.operand, id, pos)
+        } else if t.kind == TK_CALL {
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                f.readOperand(&t.callee.value, id, pos)
+            }
+            for i in 0..t.args.length() {
+                f.readOperand(t.args.get(i), id, pos)
+            }
+            if t.hasDestination {
+                f.writePlace(&t.destination, id, pos)
+            }
+        } else if t.kind == TK_DROP || t.kind == TK_TRY {
+            f.readPlace(&t.place, id, pos)
+            if t.kind == TK_TRY {
+                f.read(t.message, id, pos)
+            }
+        }
+    }
+    return f
+}
+
+fn readRvalue(f: *Facts, r: *Rvalue, bi: u32, pos: i32) {
+    if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+        f.readPlace(&r.place, bi, pos)
+    }
+    for i in 0..r.operands.length() {
+        f.readOperand(r.operands.get(i), bi, pos)
+    }
+}
+
+/// Whether `p` names local `id`: as its root or as an index.
+export fn placeNames(p: *Place, id: u32) -> bool {
+    if p.localId == id {
+        return true
+    }
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.index == id {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `p` has a bounds-checked index step.
+export fn hasCheckedIndex(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.checked {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether reading or writing `p` can fault or panic: a step through a pointer, or an index (a
+/// checked one panics, an unchecked one may read through a pointer).
+export fn placeMayTrap(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        local k = p.projections.get(i).kind
+        if k == PK_DEREF || k == PK_INDEX {
+            return true
+        }
+    }
+    return false
+}

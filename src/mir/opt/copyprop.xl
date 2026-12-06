@@ -1,14 +1,659 @@
-// copy-prop and dead-stores (docs/plan.md, track O step 6). Not written yet: both leave the body
-// as it is.
-from "../model" import Body
+// copy-prop and dead-stores (docs/plan.md, track O step 6).
+//
+//   copy-prop    First, a stable local (facts.xl) written once as a copy of another stable local
+//                of the same type is replaced by that local at every read. Then a temporary or
+//                user local written once as `copy P` or `move P` and read once, later in the same
+//                block, is replaced at that read by `P`, and its write goes, when nothing in
+//                between can change `P`: no write to its root or to a local one of its index
+//                steps names, and when `P` reads memory (a dereference, an index, a root whose
+//                address is taken) no store to memory. Statements never call, so in one block
+//                only the terminator calls, and it reads its operands before it runs.
+//   dead-stores  A statement that writes a whole local nothing reads and whose address is not
+//                taken goes when its rvalue cannot trap. Inside one block, a whole-local write
+//                that a later write of the same local replaces, with no read of it and nothing
+//                that can trap in between, goes the same way. A call whose result nothing reads
+//                stays a call.
+//
+// An aggregate passed as `copy P` to a call is copied by the caller into a frame slot of its own
+// (src/codegen/arm64/isel/call.xl, src/codegen/x86_64/isel/call.xl): the callee never writes into
+// `P`, so replacing a temporary copy by `P` keeps the meaning and saves a memory copy.
+//
+// A pass that removes a store must keep every value the landing pad or a `catch` block can read:
+// countUses counts the reads in every block, so a local those blocks read is never dead, and the
+// in-block rule stops at anything that can unwind (a trapping statement; a terminator ends the
+// block).
+from "std" import Vec
+from "../model" import Body, BasicBlock, Place, Projection, Operand, Rvalue, Statement, Terminator,
+    LK_TEMP, LK_USER, PK_DEREF, PK_INDEX, OK_COPY, OK_MOVE, OK_CONSTANT, RK_USE, RK_ADDRESS_OF,
+    RK_BINARY, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, CL_INDIRECT, CL_INTERFACE, CL_BUILTIN,
+    CL_SYSCALL
+from "../../codegen/common/mirinfo" import placeType
 from "context" import OptContext
+from "cfg" import Uses, countUses
+from "facts" import Facts, computeFacts, placeNames, placeMayTrap
+from "constprop" import intConst
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+/// Removes the statements `dead` marks from `blk`, keeping the order of the rest.
+export fn removeStatements(blk: *BasicBlock, dead: *Vec<bool>) {
+    local kept = Vec<Statement>()
+    local i = blk.statements.length()
+    while i > 0 {
+        i--
+        local s = blk.statements.pop()
+        if !*dead.get(i) {
+            kept.push(s)
+        }
+    }
+    while kept.length() > 0 {
+        blk.statements.push(kept.pop())
+    }
+}
+
+/// Whether reading `p` reads memory another write could change: a step through a pointer or an
+/// index, or a root whose address is taken.
+fn readsMemory(u: *Uses, p: *Place) -> bool {
+    if u.isTaken(p.localId) {
+        return true
+    }
+    for i in 0..p.projections.length() {
+        local k = p.projections.get(i).kind
+        if k == PK_DEREF || k == PK_INDEX {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether writing `p` may write memory a pointer reaches.
+fn writesMemory(u: *Uses, p: *Place) -> bool {
+    return readsMemory(u, p)
+}
+
+// ---- copy-prop, part 1: stable copies ----------------------------------------------------------
+
+/// Renames the reads of the locals `map` sends elsewhere; a renamed operand becomes a copy.
+class Renamer {
+    map: *Vec<u32>
+    changed: bool
+
+    fn init(self, map: *Vec<u32>) {
+        self.map = map
+        self.changed = false
+    }
+
+    fn local_(self, id: u32) -> u32 {
+        return *self.map.get(id as usize)
+    }
+
+    fn place(self, p: *Place) -> bool {
+        local any = false
+        local to = self.local_(p.localId)
+        if to != p.localId {
+            p.localId = to
+            any = true
+        }
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                local j = self.local_(pr.index)
+                if j != pr.index {
+                    pr.index = j
+                    any = true
+                }
+            }
+        }
+        if any {
+            self.changed = true
+        }
+        return any
+    }
+
+    fn operand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT && self.place(&o.place) {
+            o.kind = OK_COPY
+        }
+    }
+
+    /// The places of a write: only a write into a part reads the root.
+    fn target(self, p: *Place) {
+        if p.projections.length() > 0 {
+            self.place(p)
+        }
+    }
+
+    fn rvalue(self, r: *Rvalue) {
+        if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+            self.place(&r.place)
+        }
+        for i in 0..r.operands.length() {
+            self.operand(r.operands.get(i))
+        }
+    }
+
+    fn terminator(self, t: *Terminator) {
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand)
+        } else if t.kind == TK_CALL {
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                self.operand(&t.callee.value)
+            }
+            for i in 0..t.args.length() {
+                self.operand(t.args.get(i))
+            }
+            if t.hasDestination {
+                self.target(&t.destination)
+            }
+        }
+        // A dropped place and a `try` buffer are taken, so they are never renamed.
+    }
+}
+
+/// Whether `b` has a whole-local copy of a whole local that could both be stable, by the counts
+/// alone.
+fn hasStableCopy(b: *Body, u: *Uses) -> bool {
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() != 0 || s.value.kind != RK_USE {
+                continue
+            }
+            local o = s.value.operands.get(0)
+            if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
+                continue
+            }
+            local src = o.place.localId
+            local dst = s.place.localId
+            local srcOk = u.singleDef(src) || (u.defCount(src) == 0 && !u.isTaken(src) && *u.partial.get(src as usize) == 0)
+            // A temporary read once is left to the cheaper rule of `propagateTemps`.
+            local wanted = u.readCount(dst) >= 2 || b.locals.get(dst as usize).kind == LK_USER
+            if srcOk && wanted && u.singleDef(dst) && dst != src {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Stable locals that are copies of stable locals are read as the original.
+fn propagateStable(b: *Body) -> bool {
+    local f = computeFacts(b, true)
+    local n = b.locals.length()
+    local map = Vec<u32>()
+    for i in 0..n {
+        map.push(i as u32)
+    }
+    local any = false
+    for k in 0..f.g.rpo.length() {
+        local blk = b.blocks.get(*f.g.rpo.get(k) as usize)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() != 0 || s.value.kind != RK_USE {
+                continue
+            }
+            local o = s.value.operands.get(0)
+            if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
+                continue
+            }
+            local dst = s.place.localId
+            local src = o.place.localId
+            if dst == src || !f.isStable(dst) || !f.isStable(src) {
+                continue
+            }
+            local kind = b.locals.get(dst as usize).kind
+            if kind != LK_TEMP && kind != LK_USER {
+                continue
+            }
+            if !b.locals.get(dst as usize).typeName.equals(&b.locals.get(src as usize).typeName) {
+                continue
+            }
+            // The source's write dominates this one, so in reverse postorder it was mapped first.
+            map.set(dst as usize, *map.get(src as usize))
+            any = true
+        }
+    }
+    if !any {
+        return false
+    }
+    local r = Renamer(&map)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            r.rvalue(&s.value)
+            r.target(&s.place)
+        }
+        r.terminator(&blk.terminator)
+    }
+    return r.changed
+}
+
+// ---- copy-prop, part 2: one-read temporaries ---------------------------------------------------
+
+/// Whether `p` names local `id` anywhere: root or index.
+fn operandNames(o: *Operand, id: u32) -> bool {
+    return o.kind != OK_CONSTANT && placeNames(&o.place, id)
+}
+
+/// Whether statement `s` reads local `id`.
+fn statementReads(s: *Statement, id: u32) -> bool {
+    local r = &s.value
+    if (r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE) && placeNames(&r.place, id) {
+        return true
+    }
+    for i in 0..r.operands.length() {
+        if operandNames(r.operands.get(i), id) {
+            return true
+        }
+    }
+    if s.place.projections.length() > 0 && placeNames(&s.place, id) {
+        return true
+    }
+    for i in 0..s.place.projections.length() {
+        local pr = s.place.projections.get(i)
+        if pr.kind == PK_INDEX && pr.index == id {
+            return true
+        }
+    }
+    return false
+}
+
+/// Replaces the read of `id` in `p` by `src`: as the root, `src` followed by the rest of the
+/// path; as an index, only a whole local fits. False when it does not fit.
+fn substitutePlace(p: *Place, id: u32, src: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.index == id {
+            if src.projections.length() != 0 {
+                return false
+            }
+            pr.index = src.localId
+        }
+    }
+    if p.localId == id {
+        local q = src.clone()
+        for i in 0..p.projections.length() {
+            q.projections.push(p.projections.get(i).clone())
+        }
+        *p = q
+    }
+    return true
+}
+
+/// Replaces the read of `id` in operand `o` by `src`; a move stays a move only when both were.
+fn substituteOperand(o: *Operand, id: u32, src: *Operand) -> bool {
+    if !operandNames(o, id) {
+        return true
+    }
+    local whole = o.place.localId == id && o.place.projections.length() == 0
+    if !substitutePlace(&o.place, id, &src.place) {
+        return false
+    }
+    if !(whole && o.kind == OK_MOVE && src.kind == OK_MOVE) {
+        o.kind = OK_COPY
+    }
+    return true
+}
+
+/// Whether the read of `id` in statement `s` can take `src`; checked before changing anything.
+fn fitsStatement(s: *Statement, id: u32, src: *Place) -> bool {
+    if src.projections.length() == 0 {
+        return true
+    }
+    local r = &s.value
+    for i in 0..r.operands.length() {
+        local o = r.operands.get(i)
+        if o.kind != OK_CONSTANT && indexNames(&o.place, id) {
+            return false
+        }
+    }
+    if (r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE) && indexNames(&r.place, id) {
+        return false
+    }
+    return !indexNames(&s.place, id)
+}
+
+/// Whether an index step of `p` names `id`.
+fn indexNames(p: *Place, id: u32) -> bool {
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && pr.index == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn substituteStatement(s: *Statement, id: u32, src: *Operand) {
+    local r = &s.value
+    if (r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE) && placeNames(&r.place, id) {
+        substitutePlace(&r.place, id, &src.place)
+    }
+    for i in 0..r.operands.length() {
+        substituteOperand(r.operands.get(i), id, src)
+    }
+    if s.place.projections.length() > 0 && placeNames(&s.place, id) {
+        substitutePlace(&s.place, id, &src.place)
+    }
+}
+
+/// The operand of terminator `t` that reads `id`, when it is one an operand can replace: a
+/// branch or return operand or a call argument. Nil otherwise.
+fn terminatorUse(t: *Terminator, id: u32) -> *Operand {
+    if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+        if operandNames(&t.operand, id) {
+            return &t.operand
+        }
+        return nil
+    }
+    if t.kind != TK_CALL || t.callee.kind == CL_BUILTIN || t.callee.kind == CL_SYSCALL {
+        return nil
+    }
+    if (t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE) && operandNames(&t.callee.value, id) {
+        return nil
+    }
+    if t.hasDestination && placeNames(&t.destination, id) {
+        return nil
+    }
+    for i in 0..t.args.length() {
+        if operandNames(t.args.get(i), id) {
+            return t.args.get(i)
+        }
+    }
+    return nil
+}
+
+/// How far a one-read temporary is followed in its block.
+const SCAN_LIMIT: usize = 64
+
+fn propagateTemps(b: *Body, u: *Uses) -> bool {
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local n = blk.statements.length()
+        local dead = Vec<bool>()
+        for i in 0..n {
+            dead.push(false)
+        }
+        local any = false
+        for si in 0..n {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() != 0 || s.value.kind != RK_USE {
+                continue
+            }
+            local src = s.value.operands.get(0)
+            local id = s.place.localId
+            if src.kind == OK_CONSTANT || placeNames(&src.place, id) {
+                continue
+            }
+            local kind = b.locals.get(id as usize).kind
+            if (kind != LK_TEMP && kind != LK_USER) || !u.singleDef(id) || u.readCount(id) != 1 {
+                continue
+            }
+            if placeType(b, &src.place) != b.locals.get(id as usize).typeName.asStr() {
+                continue
+            }
+            local mem = readsMemory(u, &src.place)
+            local j = si + 1
+            local found = false
+            local steps: usize = 0
+            while j < n && steps < SCAN_LIMIT {
+                local st = blk.statements.get(j)
+                if *dead.get(j) {
+                    j++
+                    continue
+                }
+                if statementReads(st, id) {
+                    if fitsStatement(st, id, &src.place) {
+                        substituteStatement(st, id, src)
+                        found = true
+                    }
+                    break
+                }
+                local w = &st.place
+                if placeNames(&src.place, w.localId) || (mem && writesMemory(u, w)) {
+                    break
+                }
+                j++
+                steps++
+            }
+            if !found && j == n {
+                local o = terminatorUse(&blk.terminator, id)
+                if o != nil && (src.place.projections.length() == 0 || !indexNames(&o.place, id)) {
+                    substituteOperand(o, id, src)
+                    found = true
+                }
+            }
+            if found {
+                dead.set(si, true)
+                any = true
+            }
+        }
+        if any {
+            removeStatements(blk, &dead)
+            changed = true
+        }
+    }
+    return changed
+}
 
 /// `copy-prop`.
 export fn copyProp(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local u = countUses(b)
+    local a = false
+    if hasStableCopy(b, &u) && propagateStable(b) {
+        a = true
+        u = countUses(b)
+    }
+    local c = propagateTemps(b, &u)
+    return a || c
+}
+
+// ---- dead-stores -------------------------------------------------------------------------------
+
+/// Whether evaluating `r` cannot trap or fault: no checked or unknown division, no read through
+/// a pointer or an index, no checked slice.
+fn rvalueRemovable(cx: *OptContext, r: *Rvalue) -> bool {
+    if r.kind == RK_BINARY && (r.op.equals("/") || r.op.equals("%")) {
+        local cv: u64 = 0
+        local rhs = r.operands.get(1)
+        if rhs.kind != OK_CONSTANT || !intConst(cx, &rhs.constant, &cv) || cv == 0 {
+            return false
+        }
+    }
+    if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+        if placeMayTrap(&r.place) || (r.kind == RK_SLICE && r.checked) {
+            return false
+        }
+    }
+    for i in 0..r.operands.length() {
+        local o = r.operands.get(i)
+        if o.kind != OK_CONSTANT && placeMayTrap(&o.place) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether statement `s` can unwind or fault.
+fn statementMayTrap(cx: *OptContext, s: *Statement) -> bool {
+    return !rvalueRemovable(cx, &s.value) || placeMayTrap(&s.place)
+}
+
+class Unread {
+    u: *Uses
+
+    fn init(self, u: *Uses) {
+        self.u = u
+    }
+
+    fn unread(self, id: u32) {
+        local i = id as usize
+        local n = *self.u.reads.get(i)
+        if n > 0 {
+            self.u.reads.set(i, n - 1)
+        }
+    }
+
+    fn place(self, p: *Place) {
+        self.unread(p.localId)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.unread(pr.index)
+            }
+        }
+    }
+
+    /// The reads of a removed statement whose destination is a whole local.
+    fn statement(self, s: *Statement) {
+        local r = &s.value
+        if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+            self.place(&r.place)
+        }
+        for i in 0..r.operands.length() {
+            local o = r.operands.get(i)
+            if o.kind != OK_CONSTANT {
+                self.place(&o.place)
+            }
+        }
+    }
+}
+
+/// Removes the writes nothing reads, the blocks and statements walked backwards so a chain of
+/// dead temporaries goes in one walk.
+fn removeUnread(b: *Body, cx: *OptContext, u: *Uses) -> bool {
+    local un = Unread(u)
+    local changed = false
+    local bi = b.blocks.length()
+    while bi > 0 {
+        bi--
+        local blk = b.blocks.get(bi)
+        local n = blk.statements.length()
+        local dead = Vec<bool>()
+        for i in 0..n {
+            dead.push(false)
+        }
+        local any = false
+        local si = n
+        while si > 0 {
+            si--
+            local s = blk.statements.get(si)
+            if s.place.projections.length() != 0 {
+                continue
+            }
+            local id = s.place.localId
+            if u.readCount(id) != 0 || u.isTaken(id) || !rvalueRemovable(cx, &s.value) {
+                continue
+            }
+            dead.set(si, true)
+            un.statement(s)
+            any = true
+        }
+        if any {
+            removeStatements(blk, &dead)
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// Removes, in each block, a whole-local write the next write of the same local replaces.
+fn removeOverwritten(b: *Body, cx: *OptContext, u: *Uses) -> bool {
+    local un = Unread(u)
+    local nl = b.locals.length()
+    local last = Vec<i32>()   // per local: the statement of its pending write, -1 none
+    local gen = Vec<u32>()    // per local: the trap count when that write happened
+    for i in 0..nl {
+        last.push(-1)
+        gen.push(0)
+    }
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local n = blk.statements.length()
+        local dead = Vec<bool>()
+        for i in 0..n {
+            dead.push(false)
+        }
+        local pending = Vec<u32>()  // the locals with a pending write, to reset at the block end
+        local traps: u32 = 0
+        local any = false
+        for si in 0..n {
+            local s = blk.statements.get(si)
+            // The reads come first: they see the pending write.
+            local r = &s.value
+            if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+                clearPlace(&last, &r.place)
+            }
+            for k in 0..r.operands.length() {
+                local o = r.operands.get(k)
+                if o.kind != OK_CONSTANT {
+                    clearPlace(&last, &o.place)
+                }
+            }
+            if s.place.projections.length() > 0 {
+                clearPlace(&last, &s.place)
+            }
+            if statementMayTrap(cx, s) {
+                traps++
+            }
+            if s.place.projections.length() != 0 {
+                continue
+            }
+            local id = s.place.localId
+            if u.isTaken(id) {
+                continue
+            }
+            local prev = *last.get(id as usize)
+            if prev >= 0 && *gen.get(id as usize) == traps &&
+                rvalueRemovable(cx, &blk.statements.get(prev as usize).value) {
+                dead.set(prev as usize, true)
+                un.statement(blk.statements.get(prev as usize))
+                any = true
+            }
+            last.set(id as usize, si as i32)
+            gen.set(id as usize, traps)
+            pending.push(id)
+        }
+        for k in 0..pending.length() {
+            last.set(*pending.get(k) as usize, -1)
+        }
+        if any {
+            removeStatements(blk, &dead)
+            changed = true
+        }
+    }
+    return changed
+}
+
+fn clearPlace(last: *Vec<i32>, p: *Place) {
+    last.set(p.localId as usize, -1)
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX {
+            last.set(pr.index as usize, -1)
+        }
+    }
 }
 
 /// `dead-stores`.
 export fn deadStores(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 {
+        return false
+    }
+    // The counts stay exact: each removal takes its reads off.
+    local u = countUses(b)
+    local changed = removeOverwritten(b, cx, &u)
+    local rounds = 0
+    while rounds < 4 && removeUnread(b, cx, &u) {
+        changed = true
+        rounds++
+    }
+    return changed
 }

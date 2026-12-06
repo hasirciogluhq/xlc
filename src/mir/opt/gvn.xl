@@ -1,9 +1,386 @@
-// gvn: global value numbering (docs/plan.md, track O step 10). Not written yet: it leaves the body
-// as it is.
-from "../model" import Body
+// gvn: global value numbering (docs/plan.md, track O step 10).
+//
+// The dominator tree is walked depth first with a scoped table from expressions to the stable
+// local (facts.xl) that holds their value. An expression is a pure rvalue: a use, a unary
+// operator, a binary operator that is not a checked division, a cast, the address of a place
+// with no index step and at most a leading dereference, or a read of a field path of a stable
+// local; its operands are constants or stable locals. Two expressions with the same operator,
+// types and operands compute the same value, so a later one that the earlier one dominates
+// becomes `_b = copy _a`. Every stable local has a value number: its own id, or the number of the
+// local it was found equal to, so equal values are found through copies.
+//
+// Inside one block, a load through a pointer (a dereference or an index step) whose locals are
+// stable is also an expression, until a statement writes memory a pointer can reach (a store
+// through a pointer or an index, or into a local whose address is taken). Calls and drops end a
+// block, so a load is never reused across one.
+//
+// Why a stable local is enough: when a point X reads stable locals and computes a value into
+// stable `_a`, and a point Y is dominated by X, every local X read holds the same value at Y,
+// and so does `_a` (facts.xl).
+//
+// The table is keyed by a hash of the expression; a hit is compared field by field with the
+// statement that holds the earlier expression, so a collision is only a missed match.
+from "std" import Vec, String
+from "std/collections/hashmap" import HashMap
+from "std/collections/hash" import U64Key
+from "std/math/float" import f64Bits
+from "../model" import Body, Place, Constant, Operand, Rvalue, Statement, useRvalue, placeOperand,
+    placeOf, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_CONSTANT, CK_NONE, CK_INT, CK_FLOAT,
+    CK_BOOL, CK_NIL, CK_FUNCTION, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST
 from "context" import OptContext
+from "facts" import Facts, computeFacts
+
+const FNV_PRIME: u64 = 1099511628211
+const FNV_BASIS: u64 = 1469598103934665603
+
+fn mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) * FNV_PRIME
+}
+
+fn mixStr(h: u64, s: *String) -> u64 {
+    local x = h
+    local t = s.asStr()
+    for i in 0..t.len {
+        x = (x ^ t.ptr[i] as u64) * FNV_PRIME
+    }
+    return mix(x, 0xff)
+}
+
+class Numbering {
+    b: *Body
+    f: *Facts
+    vn: Vec<u32>               ///< per stable local: its value number
+    table: HashMap<U64Key, u32>   ///< expression hash -> entry
+    loads: HashMap<U64Key, u32>   ///< in the current block: load hash -> entry
+    loadCount: usize
+    entryBlock: Vec<u32>       ///< per entry: the statement that computes it
+    entryStmt: Vec<u32>
+    undo: Vec<u64>             ///< the hashes added to `table`, in order, for leaving a subtree
+    changed: bool
+
+    fn init(self, b: *Body, f: *Facts) {
+        self.b = b
+        self.f = f
+        self.vn = Vec<u32>()
+        for i in 0..b.locals.length() {
+            self.vn.push(i as u32)
+        }
+        self.table = HashMap<U64Key, u32>()
+        self.loads = HashMap<U64Key, u32>()
+        self.loadCount = 0
+        self.entryBlock = Vec<u32>()
+        self.entryStmt = Vec<u32>()
+        self.undo = Vec<u64>()
+        self.changed = false
+    }
+
+    fn num(self, id: u32) -> u64 {
+        return *self.vn.get(id as usize) as u64
+    }
+
+    /// Whether `p` reads through a pointer or an index.
+    fn isLoad(self, p: *Place) -> bool {
+        for i in 0..p.projections.length() {
+            local k = p.projections.get(i).kind
+            if k == PK_DEREF || k == PK_INDEX {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether a place can be part of an expression: a stable root, and indexes by stable locals
+    /// (`loads`) or no dereference and no index at all.
+    fn placeOk(self, p: *Place, loads: bool) -> bool {
+        if !self.f.isStable(p.localId) {
+            return false
+        }
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_FIELD {
+                continue
+            }
+            if !loads {
+                return false
+            }
+            if pr.kind == PK_INDEX && !self.f.isStable(pr.index) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn operandOk(self, o: *Operand, loads: bool) -> bool {
+        if o.kind == OK_CONSTANT {
+            local k = o.constant.kind
+            return k == CK_INT || k == CK_FLOAT || k == CK_BOOL || k == CK_NIL || k == CK_NONE ||
+                k == CK_FUNCTION || k == CK_GLOBAL
+        }
+        return self.placeOk(&o.place, loads)
+    }
+
+    /// Whether `r` is an expression; `load` says whether it reads through a pointer.
+    fn eligible(self, r: *Rvalue, load: *bool) -> bool {
+        local k = r.kind
+        *load = false
+        if k == RK_USE {
+            local o = r.operands.get(0)
+            // A constant is better than a copy of a local that holds it.
+            if o.kind == OK_CONSTANT {
+                return false
+            }
+            *load = self.isLoad(&o.place)
+            return self.placeOk(&o.place, *load)
+        }
+        if k == RK_UNARY || k == RK_CAST {
+            return self.operandOk(r.operands.get(0), false)
+        }
+        if k == RK_BINARY {
+            return !r.checked && self.operandOk(r.operands.get(0), false) && self.operandOk(r.operands.get(1), false)
+        }
+        if k == RK_ADDRESS_OF {
+            local p = &r.place
+            for i in 0..p.projections.length() {
+                local pk = p.projections.get(i).kind
+                if pk == PK_INDEX || (pk == PK_DEREF && i > 0) {
+                    return false
+                }
+            }
+            // Through a pointer, the pointer must be stable; the address of a local is the same
+            // for the whole call.
+            return !self.isLoad(p) || self.f.isStable(p.localId)
+        }
+        return false
+    }
+
+    fn hashPlacePath(self, h: u64, p: *Place) -> u64 {
+        local x = h
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            x = mix(x, pr.kind as u64 + 1)
+            if pr.kind == PK_FIELD {
+                x = mix(x, pr.field as u64)
+            } else if pr.kind == PK_INDEX {
+                x = mix(x, self.num(pr.index))
+            }
+            x = mixStr(x, &pr.typeName)
+        }
+        return x
+    }
+
+    fn hashOperand(self, h: u64, o: *Operand) -> u64 {
+        if o.kind == OK_CONSTANT {
+            local c = &o.constant
+            local x = mixStr(mix(h, 0x100 + c.kind as u64), &c.typeName)
+            switch {
+                case c.kind == CK_INT { x = mix(x, c.intBits) }
+                case c.kind == CK_FLOAT { x = mix(x, f64Bits(c.floatValue)) }
+                case c.kind == CK_BOOL { x = mix(x, c.boolValue ? 1 : 0) }
+                case c.kind == CK_FUNCTION || c.kind == CK_GLOBAL { x = mixStr(x, &c.text) }
+                default {}
+            }
+            return x
+        }
+        return self.hashPlacePath(mix(h, 0x200 + self.num(o.place.localId)), &o.place)
+    }
+
+    fn hash(self, r: *Rvalue, ty: *String) -> u64 {
+        local h = mixStr(FNV_BASIS, ty)
+        h = mix(h, r.kind as u64)
+        h = mixStr(h, &r.op)
+        h = mixStr(h, &r.typeName)
+        if r.kind == RK_ADDRESS_OF {
+            local p = &r.place
+            if self.isLoad(p) {
+                return self.hashPlacePath(mix(h, 0x300 + self.num(p.localId)), p)
+            }
+            return self.hashPlacePath(mix(h, 0x400 + p.localId as u64), p)
+        }
+        for i in 0..r.operands.length() {
+            h = self.hashOperand(h, r.operands.get(i))
+        }
+        return h
+    }
+
+    fn samePath(self, a: *Place, b: *Place) -> bool {
+        local n = a.projections.length()
+        if n != b.projections.length() {
+            return false
+        }
+        for i in 0..n {
+            local x = a.projections.get(i)
+            local y = b.projections.get(i)
+            if x.kind != y.kind || !x.typeName.equals(&y.typeName) {
+                return false
+            }
+            if x.kind == PK_FIELD && x.field != y.field {
+                return false
+            }
+            if x.kind == PK_INDEX && self.num(x.index) != self.num(y.index) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn sameOperand(self, a: *Operand, b: *Operand) -> bool {
+        if (a.kind == OK_CONSTANT) != (b.kind == OK_CONSTANT) {
+            return false
+        }
+        if a.kind == OK_CONSTANT {
+            local x = &a.constant
+            local y = &b.constant
+            if x.kind != y.kind || !x.typeName.equals(&y.typeName) {
+                return false
+            }
+            switch {
+                case x.kind == CK_INT { return x.intBits == y.intBits }
+                case x.kind == CK_FLOAT { return f64Bits(x.floatValue) == f64Bits(y.floatValue) }
+                case x.kind == CK_BOOL { return x.boolValue == y.boolValue }
+                case x.kind == CK_FUNCTION || x.kind == CK_GLOBAL { return x.text.equals(&y.text) }
+                default { return true }
+            }
+        }
+        return self.num(a.place.localId) == self.num(b.place.localId) && self.samePath(&a.place, &b.place)
+    }
+
+    /// Whether `r` written into a local of type `ty` is the expression `s` computes.
+    fn same(self, r: *Rvalue, ty: *String, s: *Statement) -> bool {
+        local q = &s.value
+        local qty = &self.b.locals.get(s.place.localId as usize).typeName
+        if q.kind != r.kind || !qty.equals(ty) || !q.op.equals(&r.op) || !q.typeName.equals(&r.typeName) ||
+            q.operands.length() != r.operands.length() {
+            return false
+        }
+        if r.kind == RK_ADDRESS_OF {
+            local a = &r.place
+            local c = &q.place
+            if self.isLoad(a) != self.isLoad(c) {
+                return false
+            }
+            local root = self.isLoad(a) ? self.num(a.localId) == self.num(c.localId) : a.localId == c.localId
+            return root && self.samePath(a, c)
+        }
+        for i in 0..r.operands.length() {
+            if !self.sameOperand(r.operands.get(i), q.operands.get(i)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Statement `si` of block `bi`.
+    fn statement(self, bi: u32, si: u32) {
+        local s = self.b.blocks.get(bi as usize).statements.get(si as usize)
+        local p = &s.place
+        if self.loadCount > 0 && (self.f.u.isTaken(p.localId) || self.isLoad(p)) {
+            // A store that may reach memory a load reads.
+            self.loads.clear()
+            self.loadCount = 0
+        }
+        if p.projections.length() != 0 {
+            return
+        }
+        local id = p.localId
+        if !self.f.isStable(id) {
+            return
+        }
+        local ty = &self.b.locals.get(id as usize).typeName
+        local r = &s.value
+        // A copy of a stable local takes its number.
+        if r.kind == RK_USE {
+            local o = r.operands.get(0)
+            if o.kind != OK_CONSTANT && o.place.projections.length() == 0 && self.f.isStable(o.place.localId) &&
+                self.b.locals.get(o.place.localId as usize).typeName.equals(ty) {
+                self.vn.set(id as usize, *self.vn.get(o.place.localId as usize))
+                return
+            }
+        }
+        local load = false
+        if !self.eligible(r, &load) {
+            return
+        }
+        local h = self.hash(r, ty)
+        local map = load ? &self.loads : &self.table
+        local hit = map.get(U64Key { v: h })
+        if hit.isSome() {
+            local e = *hit.unwrap() as usize
+            local leader = self.b.blocks.get(*self.entryBlock.get(e) as usize).statements.get(*self.entryStmt.get(e) as usize)
+            if self.same(r, ty, leader) {
+                local a = leader.place.localId
+                s.value = useRvalue(placeOperand(OK_COPY, placeOf(a)))
+                self.vn.set(id as usize, *self.vn.get(a as usize))
+                self.changed = true
+            }
+            // A collision with another expression keeps the first.
+            return
+        }
+        local e = self.entryBlock.length() as u32
+        self.entryBlock.push(bi)
+        self.entryStmt.push(si)
+        if load {
+            self.loads.put(U64Key { v: h }, e)
+            self.loadCount++
+        } else {
+            self.table.put(U64Key { v: h }, e)
+            self.undo.push(h)
+        }
+    }
+
+    fn block(self, bi: u32) {
+        if self.loadCount > 0 {
+            self.loads.clear()
+            self.loadCount = 0
+        }
+        local n = self.b.blocks.get(bi as usize).statements.length()
+        for si in 0..n {
+            self.statement(bi, si as u32)
+        }
+    }
+
+    /// Walks the dominator tree from `root`; a subtree's expressions leave the table with it.
+    fn walk(self, root: u32) {
+        local stack = Vec<u32>()
+        local next = Vec<usize>()
+        local mark = Vec<usize>()
+        stack.push(root)
+        next.push(0)
+        mark.push(self.undo.length())
+        self.block(root)
+        while stack.length() > 0 {
+            local top = stack.length() - 1
+            local v = *stack.get(top)
+            local k = *next.get(top)
+            if k >= self.f.dt.childCount(v) {
+                local m = *mark.get(top)
+                while self.undo.length() > m {
+                    local h = self.undo.pop()
+                    self.table.remove(U64Key { v: h })
+                }
+                stack.pop()
+                next.pop()
+                mark.pop()
+                continue
+            }
+            next.set(top, k + 1)
+            local w = self.f.dt.child(v, k)
+            stack.push(w)
+            next.push(0)
+            mark.push(self.undo.length())
+            self.block(w)
+        }
+    }
+}
 
 /// `gvn`.
 export fn gvn(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local f = computeFacts(b, true)
+    local n = Numbering(b, &f)
+    for r in 0..f.dt.roots.length() {
+        n.walk(*f.dt.roots.get(r))
+    }
+    return n.changed
 }
