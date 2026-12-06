@@ -1,4 +1,7 @@
 // Runs one command several times and measures it.
+import { basename, dirname, join } from "pathe";
+import { go } from "../../../lib/cmd";
+import { mkdirs, readText, write } from "../../../lib/fs";
 import { cpuMs, type Stats, stats, type Usage } from "../../../lib/metrics";
 import { capture, type CapturedResult, type SpawnOptions } from "../../../lib/process";
 
@@ -49,3 +52,40 @@ export async function measure(argv: readonly string[], { runs, warmup, ...spawn 
 }
 
 export const isSeries = (r: Series | CapturedResult): r is Series => "samples" in r;
+
+/** Runs each command line of `argvs` once, measured; stops at the first failure. */
+export async function measureEach(argvs: readonly (readonly string[])[], spawn: SpawnOptions): Promise<Series | CapturedResult> {
+  const one: Series[] = [];
+  for (const argv of argvs) {
+    const r = await measure(argv, { runs: 1, warmup: 0, ...spawn });
+    if (!isSeries(r)) return r;
+    one.push(r);
+  }
+  const samples = one.flatMap((r) => r.samples);
+  return {
+    samples,
+    wall: stats(samples.map((s) => s.wallMs)),
+    cpu: stats(samples.map(cpuMs)),
+    user: stats(samples.map((s) => s.userMs)),
+    system: stats(samples.map((s) => s.systemMs)),
+    maxRss: Math.max(...samples.map((s) => s.maxRss)),
+    first: one[0]!.first,
+    stdouts: one.flatMap((r) => r.stdouts),
+  };
+}
+
+/**
+ * `runs` command lines that build the Go program `file` into `out`. Go keeps a cache of what it
+ * compiled; each build gets a copy of the source in `dir` with its own last line, so the program
+ * is compiled again every time while the standard library stays cached, as it is for rustc.
+ */
+export async function goBuilds(goPath: string, file: string, out: string, dir: string, runs: number): Promise<string[][]> {
+  const all: string[][] = [];
+  for (let i = 0; i < runs; i++) {
+    const src = join(dir, "go", `${basename(file, ".go")}-${crypto.randomUUID().slice(0, 8)}`, "main.go");
+    await mkdirs(dirname(src));
+    await write(src, `${await readText(file)}\n// build ${i}\n`);
+    all.push(go.argv(goPath, src, out));
+  }
+  return all;
+}

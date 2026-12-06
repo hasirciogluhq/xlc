@@ -1,5 +1,5 @@
-// One bench program: built by xlc (and its twin by rustc) several times, each binary run several
-// times, the case lines of every run read back.
+// One bench program: built by xlc (and its twins by rustc and go) several times, each binary run
+// several times, the case lines of every run read back.
 import { join } from "pathe";
 import type { Xlc } from "../../../lib/cmd";
 import { rustc } from "../../../lib/cmd";
@@ -7,8 +7,8 @@ import { size } from "../../../lib/fs";
 import { host } from "../../../lib/host";
 import { type Stats, stats } from "../../../lib/metrics";
 import type { CapturedResult } from "../../../lib/process";
-import { isSeries, measure, type Series } from "../shared/measure";
-import type { BenchProgram } from "./discover";
+import { goBuilds, isSeries, measure, measureEach, type Series } from "../shared/measure";
+import type { BenchProgram } from "../shared/discover";
 
 /** One case of a program: the line `case NAME NANOSECONDS CHECKSUM` (docs/bench.md). */
 export interface Case {
@@ -33,15 +33,18 @@ export interface ProgramResult {
   name: string;
   xlc: Side;
   rust?: Side;
-  /** Whether both printed the same text and checksums; undefined without a twin. */
+  go?: Side;
+  /** Whether every twin printed the same text and checksums as xlc; undefined without a twin. */
   same?: boolean;
 }
 
 export interface MeasureSetup {
   xlc: Xlc;
   stdFlags: readonly string[];
-  /** rustc, or null for no twins. */
+  /** rustc, or null for no Rust twins. */
   rustc: string | null;
+  /** go, or null for no Go twins. */
+  go: string | null;
   dir: string;
   runs: number;
   warmup: number;
@@ -78,13 +81,16 @@ export function parseCases(stdouts: readonly string[]): { cases: Case[]; text: s
   return { cases: [...times].map(([name, ms]) => ({ name, ms: stats(ms), sum: sums.get(name)! })), text };
 }
 
-async function side(p: BenchProgram, what: string, argv: string[], bin: string, s: MeasureSetup): Promise<Side> {
-  const build = await measure(argv, { runs: s.buildRuns, warmup: 0, label: `${p.name} (${what} build)` });
+/** Builds with each of `builds`, then runs the binary. A program runs in `s.dir`, the temp directory. */
+async function side(p: BenchProgram, what: string, builds: string[][], bin: string, s: MeasureSetup): Promise<Side> {
+  const build = await measureEach(builds, { label: `${p.name} (${what} build)` });
   if (!isSeries(build)) throw new BenchFailure(p.name, `${what} build`, build);
-  const run = await measure([bin], { runs: s.runs, warmup: s.warmup, label: `${p.name} (${what})` });
+  const run = await measure([bin], { runs: s.runs, warmup: s.warmup, cwd: s.dir, label: `${p.name} (${what})` });
   if (!isSeries(run)) throw new BenchFailure(p.name, `${what} run`, run);
   return { build, binary: await size(bin), run, ...parseCases(run.stdouts) };
 }
+
+const times = (n: number, argv: string[]): string[][] => Array.from({ length: n }, () => argv);
 
 /** Same text, and the same case names with the same checksums. */
 function sameOutput(a: Side, b: Side): boolean {
@@ -95,9 +101,18 @@ function sameOutput(a: Side, b: Side): boolean {
 export async function measureProgram(p: BenchProgram, s: MeasureSetup): Promise<ProgramResult> {
   const stem = p.name.replaceAll("/", "-");
   const xlBin = join(s.dir, `${stem}-xl${host.exe}`);
-  const xlc = await side(p, "xlc", s.xlc.compileArgv(p.xl, { flags: s.stdFlags, out: xlBin }), xlBin, s);
-  if (!p.rs || !s.rustc) return { name: p.name, xlc };
-  const rsBin = join(s.dir, `${stem}-rs${host.exe}`);
-  const rust = await side(p, "rustc", rustc.argv(s.rustc, p.rs, rsBin), rsBin, s);
-  return { name: p.name, xlc, rust, same: sameOutput(xlc, rust) };
+  const xlArgv = s.xlc.compileArgv(p.xl, { flags: s.stdFlags, out: xlBin });
+  const xlc = await side(p, "xlc", times(s.buildRuns, xlArgv), xlBin, s);
+  const result: ProgramResult = { name: p.name, xlc };
+  if (p.rs && s.rustc) {
+    const rsBin = join(s.dir, `${stem}-rs${host.exe}`);
+    result.rust = await side(p, "rustc", times(s.buildRuns, rustc.argv(s.rustc, p.rs, rsBin)), rsBin, s);
+  }
+  if (p.go && s.go) {
+    const goBin = join(s.dir, `${stem}-go${host.exe}`);
+    result.go = await side(p, "go", await goBuilds(s.go, p.go, goBin, s.dir, s.buildRuns), goBin, s);
+  }
+  const twins = [result.rust, result.go].filter((t) => t !== undefined);
+  if (twins.length > 0) result.same = twins.every((t) => sameOutput(xlc, t));
+  return result;
 }

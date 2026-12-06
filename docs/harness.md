@@ -90,7 +90,7 @@ When a new release breaks the build, put an older version in toolchain.json, or 
 off it without a commit: CI reads the repository variables HARNESS_XLC_VERSION, HARNESS_STD_TAG
 and HARNESS_STD_COMMIT and passes them to every job.
 
-    gh variable set HARNESS_XLC_VERSION --body 1.0.0-rc.12
+    gh variable set HARNESS_XLC_VERSION --body 1.0.0-rc.13
     gh variable delete HARNESS_XLC_VERSION
 
 To move to a new stdlib, change its tag and commit in toolchain.json. With the variables unset,
@@ -119,7 +119,7 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   case runs on Apple silicon only; off macOS nothing runs. One result line per case, as `unit`.
 - `selfhost [options] [XLC]`: the self-host check of XLC (default: XLC, else build/xlc), below.
 - `cross [-k DIR] [XLC] [TARGET...]`: the self-host chain for the other targets, on a Mac, below.
-- `bench self`, `bench programs`: measurements (below).
+- `bench self`, `bench programs`, `bench compare`: measurements (below).
 
 Global options, before or after the command: `--time` reports, after the command, the wall
 time, the CPU time (user and system), the parallelism and the peak memory of all processes it
@@ -248,13 +248,24 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
   median wall time and its deviation, the fastest run, the CPU time, the peak memory, the output
   size and the time against the first compiler. With `--budget` the command fails when a median
   is over it.
-- `bench programs [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--no-rust] [--json FILE]
-  [patterns]`: every bench/GROUP/NAME.xl (docs/bench.md) is built B times (default 3) with the
-  stdlib by the compiler under test, and its twin NAME.rs by `rustc -O` when rustc is on PATH.
-  Both binaries run WARMUP times unmeasured, then RUNS times. The first table gives the build
-  times, the binary size, the median run times and their ratio; the second the median time of
-  each case the programs measured themselves. Both must print the same text and checksums; the
-  command fails when they differ. A pattern keeps the programs whose GROUP/NAME holds it.
+- `bench programs [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--no-rust] [--no-go]
+  [--json FILE] [patterns]`: every bench/GROUP/NAME/NAME.xl (docs/bench.md) but those of
+  bench/cmp is built B times (default 3) with the stdlib by the compiler under test, its twin
+  NAME.rs by `rustc -O` when rustc is on PATH and NAME.go by `go build` when go is. Every binary
+  runs WARMUP times unmeasured, then RUNS times, in a temp directory. The first table gives the
+  build times, the binary size, the median run times and their ratios; the second the median
+  time of each case the programs measured themselves. The twins must print the same text and
+  checksums as xlc; the command fails when they differ. A pattern keeps the programs whose
+  GROUP/NAME holds it.
+- `bench compare [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--json FILE] [--markdown
+  FILE] [--record NAME] [patterns]`: every bench/cmp/NAME/NAME.xl is built B times in release mode (xlc `-O3`)
+  with its twins NAME.rs (`rustc -C opt-level=3`) and NAME.go (`go build -trimpath`). Each case
+  then runs alone in a temp directory, WARMUP times unmeasured and RUNS times. The tables give
+  the build time, the binary size and its size after `strip` of each program; the time each case
+  measured itself and its ratios; and the wall time, CPU time and peak memory of each case's
+  process. `--markdown FILE` also writes the tables as Markdown. `--record NAME` keeps the
+  results and what made them in bench/history/NAME (docs/bench.md). The languages must print the
+  same checksums; the command fails when they differ.
 
 `--json FILE` also writes the numbers of a measurement as JSON.
 
