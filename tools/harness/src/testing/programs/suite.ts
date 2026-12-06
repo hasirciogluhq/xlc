@@ -4,11 +4,11 @@ import { join, relative } from "pathe";
 import type { Xlc } from "../../lib/cmd";
 import { glob, remove, tempDir } from "../../lib/fs";
 import { host } from "../../lib/host";
-import { Stopwatch } from "../../lib/metrics";
+import { Stopwatch, step } from "../../lib/metrics";
 import { repo } from "../../lib/paths";
 import { capture } from "../../lib/process";
 import type { Toolchain } from "../../toolchain";
-import { failed, passed, phases } from "../outcome";
+import { failed, passed } from "../outcome";
 import type { Outcome, Suite } from "../types";
 
 const DEFINES = ["-DxlTestNoColor"];
@@ -51,16 +51,18 @@ export class ProgramSuite implements Suite {
     if (this.#work) await remove(this.#work);
   }
 
+  idOf(file: string): string {
+    return `unit/${relative(this.#dir, file).replace(/\.test\.xl$/, "")}`;
+  }
+
   async run(file: string, index: number): Promise<Outcome> {
-    const id = `unit/${relative(this.#dir, file).replace(/\.test\.xl$/, "")}`;
+    const id = this.idOf(file);
     const bin = join(this.#work, `t${index}${host.exe}`);
     const clock = new Stopwatch();
-    const b = await this.xlc.compile(file, { flags: this.#flags, out: bin });
-    const buildMs = clock.ms;
-    if (b.code !== 0) return failed(id, buildMs, b.output, "build");
-    const r = await capture([bin], { cwd: repo.root, timeoutMs: RUN_TIMEOUT_MS, label: `${id} (run)` });
+    const b = await step("build", () => this.xlc.compile(file, { flags: this.#flags, out: bin }));
+    if (b.code !== 0) return failed(id, clock.ms, b.output, "build");
+    const r = await step("run", () => capture([bin], { cwd: repo.root, timeoutMs: RUN_TIMEOUT_MS, label: `${id} (run)` }));
     await remove(bin);
-    const note = phases(buildMs, clock.ms - buildMs);
-    return r.code === 0 ? passed(id, clock.ms, note) : failed(id, clock.ms, r.output, `exit ${r.code} ${note}`);
+    return r.code === 0 ? passed(id, clock.ms) : failed(id, clock.ms, r.output, `exit ${r.code}`);
   }
 }

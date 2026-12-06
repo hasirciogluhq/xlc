@@ -2,7 +2,7 @@
 import { basename, relative } from "pathe";
 import type { Xlc } from "../../lib/cmd";
 import { glob, readText } from "../../lib/fs";
-import { Stopwatch } from "../../lib/metrics";
+import { Stopwatch, step } from "../../lib/metrics";
 import { repo } from "../../lib/paths";
 import { failed, passed } from "../outcome";
 import type { Outcome, Suite } from "../types";
@@ -21,12 +21,16 @@ export class DiagSuite implements Suite {
     return (await glob(this.#dir, "**/*.xl")).filter((f) => !f.endsWith("_helper.xl"));
   }
 
+  idOf(file: string): string {
+    return `unit/diag/${relative(this.#dir, file).replace(/\.xl$/, "")}`;
+  }
+
   async run(file: string): Promise<Outcome> {
     const clock = new Stopwatch();
-    const id = `unit/diag/${relative(this.#dir, file).replace(/\.xl$/, "")}`;
-    const [r, text] = await Promise.all([this.xlc.check(file), readText(file)]);
+    const id = this.idOf(file);
+    const [r, text] = await Promise.all([step("check", () => this.xlc.check(file)), readText(file)]);
     const want = parseExpectations(text);
-    const problems = judge(want, parseReported(basename(file), r.output), r.output);
+    const problems = await step("compare", async () => judge(want, parseReported(basename(file), r.output), r.output));
     if (problems.length > 0) return failed(id, clock.ms, `${problems.join("\n")}\n${r.output}`);
     const status = want.error ? 1 : 0;
     if (r.code !== status) return failed(id, clock.ms, r.output, `exit ${r.code}, want ${status}`);

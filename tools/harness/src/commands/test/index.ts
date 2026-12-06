@@ -1,6 +1,6 @@
 import { defineCommand, groups } from "../../cli";
-import { bashScript } from "../../lib/cmd";
 import { host } from "../../lib/host";
+import { runE2e } from "../e2e/action";
 import { unit } from "../unit/action";
 
 export const test = defineCommand({
@@ -11,7 +11,7 @@ export const test = defineCommand({
   async action(ctx) {
     const xlc = await ctx.toolchain.compilerUnderTest(ctx.args[0] as string | undefined);
     const u = await unit({ ...ctx, opts: { jobs: host.cpus, xlc: xlc.path }, args: [[]] });
-    const e = await bashScript("test/e2e/run.sh", [xlc.path], await ctx.toolchain.scriptEnv());
+    const e = await runE2e({ xlc, toolchain: ctx.toolchain, jobs: host.cpus });
     return u || e;
   },
 });

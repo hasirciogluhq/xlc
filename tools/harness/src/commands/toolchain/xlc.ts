@@ -6,7 +6,7 @@ export const xlc = defineCommand({
   summary: "print the path of the released xlc",
   group: groups.toolchain,
   async action({ toolchain }) {
-    await log.print(`${(await toolchain.releasedXlc()).path}\n`);
+    await log.raw(`${(await toolchain.releasedXlc()).path}\n`);
     return 0;
   },
 });

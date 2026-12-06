@@ -31,8 +31,8 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    and `test/selfhost/diff.sh` runs it and stage 3 on every test input, which must give the same
    exit, messages and bytes. `-o <file>` keeps stage 3; the release ships it. CI also compares
    the objects every host's stage 3 makes of the tree for every target (`--digests`).
-   `test/e2e/run.sh` also cross-builds Linux programs and runs them in Docker when `docker` and
-   `ld.lld` are present, and links Windows executables when `lld-link` is present.
+   `h e2e` also cross-builds Linux programs and runs them in Docker when `docker` and `ld.lld`
+   are present, and links Windows executables when `lld-link` is present.
    On a Mac, `h cross build/xlc` runs the self-host chain for the other targets:
    x86-64 macOS under Rosetta, Linux x86-64 and arm64 in Docker, Windows x86-64 under CrossOver
    (its header says what each needs). CI does not run it.
@@ -42,8 +42,8 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    each diagnostic it expects in a comment on the line that gets it (`// expect: error[E0716]`,
    `// expect: warning[W0770]`); `h unit` runs every file there, so a new test is one new file.
    What depends on the OS, the CPU or a real toolchain is a small program in `test/e2e/` with a
-   row in `test/e2e/run.sh` (its exit code names the failed check). Both use the compiler you
-   pass.
+   check in `tools/harness/src/testing/e2e/cases/` (its exit code names the failed check). Both
+   use the compiler you pass.
 4. Language behavior is also exercised by the tests of
    [xl-std](https://github.com/hasirciogluhq/xl-std); run them against your build for a semantic
    change.

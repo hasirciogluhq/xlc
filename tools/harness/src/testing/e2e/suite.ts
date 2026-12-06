@@ -1,0 +1,87 @@
+// test/e2e: the compiler binary itself on the host it runs on, everything that depends on the
+// operating system, the CPU or a real toolchain:
+//   1. the binary starts, reports XLC_VERSION, and links only against the OS (cases/binary.ts);
+//   2. it builds, links and runs native programs with no stdlib (programs, units, incremental,
+//      host, macos);
+//   3. it writes an object file for every target, and links and reads back PE, ELF and Mach-O
+//      programs and libraries of every target, running them where the host can: natively, under
+//      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker);
+//   4. `-o -` streams every output to stdout; 5. `--dump-layout` prints the layouts (objects).
+// Each named check prints one line, `ok   [e2e/NAME]`, `FAIL [e2e/NAME] WHY` or
+// `skip [e2e/NAME] WHY`. Cases run in parallel; a sequence that must keep its order is one case.
+import type { Xlc } from "../../lib/cmd";
+import { remove, tempDir } from "../../lib/fs";
+import type { Outcome, Suite } from "../types";
+import { binaryCases } from "./cases/binary";
+import { cAbiCases, headerCases, linuxCrtCases, stdArgsCases } from "./cases/host";
+import { incrementalCases } from "./cases/incremental";
+import { dockerCAbiCases, dockerNeeded, dockerProbeCases, dockerProgramCases, dockerSharedCases } from "./cases/linux-docker";
+import { macCases, macDylibCases } from "./cases/macos";
+import { objectCases, outputCases } from "./cases/objects";
+import { programCases } from "./cases/programs";
+import { hostSharedCases } from "./cases/shared";
+import { unitCases } from "./cases/units";
+import { windowsCases, windowsSharedCases, winSyscallCases } from "./cases/windows";
+import type { E2eCase } from "./check";
+import { E2eEnv } from "./env";
+
+/** Every case of this host, in the order of the sections above. */
+async function plan(env: E2eEnv): Promise<E2eCase[]> {
+  await env.findWinArm();
+  const docker = await dockerNeeded(env);
+  return [
+    ...binaryCases(),
+    ...programCases(env.os === "windows"),
+    ...unitCases(),
+    ...incrementalCases(),
+    ...stdArgsCases(),
+    ...macCases(env),
+    ...linuxCrtCases(env),
+    ...cAbiCases(env),
+    ...(docker ? dockerProbeCases() : []),
+    ...(await dockerCAbiCases(env)),
+    ...headerCases(env),
+    ...objectCases(env),
+    ...windowsCases(env),
+    ...winSyscallCases(),
+    ...hostSharedCases(env),
+    ...macDylibCases(env),
+    ...(await dockerSharedCases(env)),
+    ...windowsSharedCases(env),
+    ...(await dockerProgramCases(env)),
+    ...outputCases(),
+  ];
+}
+
+export class E2eSuite implements Suite {
+  readonly name = "e2e";
+  readonly #env: E2eEnv;
+  #cases = new Map<string, E2eCase>();
+
+  constructor(xlc: Xlc, std: string | undefined) {
+    this.#env = new E2eEnv(xlc, std);
+  }
+
+  async discover(): Promise<string[]> {
+    const cases = await plan(this.#env);
+    this.#cases = new Map(cases.map((c) => [c.key, c]));
+    if (this.#cases.size !== cases.length) throw new Error("e2e: two cases of one key");
+    return cases.map((c) => c.key);
+  }
+
+  label(key: string): string {
+    return key;
+  }
+
+  async prepare(): Promise<void> {
+    this.#env.work = await tempDir("e2e");
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#env.work) await remove(this.#env.work);
+  }
+
+  run(key: string): Promise<Outcome[]> {
+    return this.#cases.get(key)!.run(this.#env);
+  }
+}

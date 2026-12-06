@@ -18,7 +18,7 @@ export interface UnitOptions {
  * The compiler and the patterns of the operands: the first operand that is a file, not a .xl, is
  * the compiler (`h unit build/xlc` as well as `h unit --xlc build/xlc`).
  */
-async function splitOperands(operands: readonly string[], xlc?: string): Promise<{ xlc?: string; patterns: string[] }> {
+export async function splitOperands(operands: readonly string[], xlc?: string): Promise<{ xlc?: string; patterns: string[] }> {
   const patterns: string[] = [];
   for (const a of operands) {
     if (xlc === undefined && !a.endsWith(".xl") && (await exists(hostPath(a)))) xlc = a;

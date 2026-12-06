@@ -7,7 +7,7 @@ export const flags = defineCommand({
   group: groups.toolchain,
   details: "The test scripts read them: test/selfhost/run.sh, cross.sh and diff.sh.",
   async action({ toolchain }) {
-    await log.print(`${(await toolchain.stdFlags()).join("\n")}\n`);
+    await log.raw(`${(await toolchain.stdFlags()).join("\n")}\n`);
     return 0;
   },
 });

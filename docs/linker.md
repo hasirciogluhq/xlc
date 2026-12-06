@@ -325,7 +325,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   writer: the header and LC_MAIN, a call through a stub, an `adrp`/`add` pair, a rebase, a bind
   and the import's name in the chained fixups, the signature's place; the export trie of several
   names that share prefixes; a dylib (its id, its exports); a duplicate definition; an x86-64
-  object whose SIGNED, SIGNED_4 and BRANCH entries name a section. test/e2e/run.sh links
+  object whose SIGNED, SIGNED_4 and BRANCH entries name a section. The e2e suite links
   c_abi.xl with a clang x86-64 peer and runs it under Rosetta on an arm64 Mac.
 - test/unit/link_pe.test.xl: an x86-64 executable linked from an object of the compiler's own
   writer: the headers, a call through a thunk and the import address table, the import
@@ -342,10 +342,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   of a used and not of an unused as-needed object, JUMP_SLOT, COPY, DT_FLAGS_1).
 - test/unit/link_args.test.xl: the `--link-arg` options taken and refused per OS, and the
   inputs of a GNU linker script.
-- test/e2e/run.sh: crt_cxx.xl links C++ with exceptions and a static constructor under `--crt`
+- The e2e suite: crt_cxx.xl links C++ with exceptions and a static constructor under `--crt`
   on macOS (arm64, x86-64 under Rosetta) and on a Linux host (with `-lstdc++`); exit.xl links
   with `--crt` on a Linux host and, with the MSVC CRT, for the three Windows machines.
-- The Linux rows of test/e2e/run.sh link their programs with the own linker and run them, and
+- The Linux rows of the e2e suite link their programs with the own linker and run them, and
   the shared rows load libraries it linked (shared/, two_libs-shared/ on the five targets); so do
   the macOS rows with the Mach-O linker.
 - Checked by hand: xlc linked by the Mach-O linker builds itself to the same bytes (stages 2, 3

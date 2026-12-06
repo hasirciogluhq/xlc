@@ -5,7 +5,7 @@
 //
 // src/cli        the command line: commands, options, help, --time
 // src/commands   one folder per command; `action.ts` does the work, `index.ts` declares it
-// src/testing    the unit test suites (mir, diag, programs) and their runner
+// src/testing    the test suites (mir, diag, programs, native, e2e) and their runner
 // src/toolchain  the released xlc and the stdlib of toolchain.json, and the std unit
 // src/lib        files, processes, external tools, output, metrics, parallel work
 import { runCli } from "./src/cli";

@@ -1,0 +1,419 @@
+// Windows PE programs, objects and DLLs from any host. `lld-link` links the programs without the
+// CRT (`mainCRTStartup`, kernel32 `ExitProcess` through an import library made by
+// `llvm-dlltool`). They run where the CPU and the OS allow; elsewhere they are only linked and
+// read back with llvm-readobj and llvm-objdump.
+import { readdir } from "node:fs/promises";
+import { join } from "pathe";
+import { exists, readText } from "../../../lib/fs";
+import { bad, type E2eCase, head, ok, single, skipCase, type Verdict } from "../check";
+import { type E2eEnv, exec, isDir, runProgram } from "../env";
+
+const WIN_PROGRAMS: readonly [string, number][] = [
+  ["exit", 42],
+  ["packs", 0],
+  ["many_args", 0],
+  ["try_leave", 0],
+  ["try_panic", 0],
+  ["entry_args", 0],
+  ["win_api", 0],
+];
+
+const ARM64 = "aarch64-pc-windows-msvc";
+const X64 = "x86_64-pc-windows-msvc";
+const X86 = "i686-pc-windows-msvc";
+
+/** The stdout of a tool that reads a file, as text with Unix line ends. */
+async function read(tool: string, args: string[], file: string): Promise<string> {
+  return (await exec("inspect", [tool, ...args, file])).stdout.replace(/\r/g, "");
+}
+
+const readobj = (args: string[], file: string) => read("llvm-readobj", args, file);
+const objdump = (args: string[], file: string) => read("llvm-objdump", args, file);
+
+/** Whether a program of `target` runs here: arm64 on Windows on Arm, x86 on any Windows. */
+const runsHere = (env: E2eEnv, target: string): boolean => (target.startsWith("aarch64-") ? env.winArm : env.os === "windows");
+
+/** Builds and runs c_abi.xl for a PE target with a clang-cl peer (exit 0, or the number of the call that came back wrong). */
+function winCabi(target: string): E2eCase {
+  return single(`c_abi/${target}`, async (env) => {
+    const dir = await env.dir(`cabi-${target}`);
+    const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("c_abi.c")], { cwd: dir });
+    if (c.code !== 0) return bad("C peer", c.output);
+    const bin = join(dir, "c_abi.exe");
+    const b = await env.build([env.src("c_abi.xl"), join(dir, "peer.obj"), "--allow", "W0301", "--target", target, "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    const r = await runProgram([bin]);
+    return r.code === 0 ? ok() : bad(`call ${r.code} came back wrong`, r.output);
+  });
+}
+
+/** Section 3c: the arm64 programs; they run on Windows on Arm. */
+function arm64Program([name, code]: [string, number]): E2eCase {
+  return single(`aarch64-windows/${name}`, async (env) => {
+    const dir = await env.dir(`win-arm64-${name}`);
+    const bin = join(dir, `win-${name}.exe`);
+    const b = await env.build([env.src(`${name}.xl`), "--target", ARM64, "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    if (env.has("llvm-readobj")) {
+      const pe =
+        (await readobj(["--file-headers"], bin)).includes("IMAGE_FILE_MACHINE_ARM64") &&
+        (await readobj(["--coff-imports"], bin)).includes("ExitProcess");
+      if (!pe) return bad("not an ARM64 PE importing ExitProcess");
+      // The functions have .pdata/.xdata unwind records that llvm-readobj decodes without a complaint.
+      const uw = (await exec("inspect", ["llvm-readobj", "--unwind", bin])).output;
+      const complaints = uw.split("\n").filter((l) => /warning|error/i.test(l));
+      if (!uw.includes("RuntimeFunction") || complaints.length > 0) return bad("no readable unwind data", head(complaints.join("\n"), 3));
+    }
+    if (!env.winArm) return ok(" (linked; run skipped: needs Windows on Arm)");
+    const r = await runProgram([bin]);
+    return r.code === code ? ok() : bad(`exit ${r.code}, want ${code}`, r.output);
+  });
+}
+
+/** Section 3c-x86: the x86-64 and i386 PE programs; they run on Windows (i686 through WOW64). */
+function x86Program(target: string, machine: string, [name, code]: [string, number]): E2eCase {
+  return single(`${target}/${name}`, async (env) => {
+    const dir = await env.dir(`win-${target}-${name}`);
+    const bin = join(dir, `win-${target}-${name}.exe`);
+    const b = await env.build([env.src(`${name}.xl`), "--target", target, "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    if (env.has("llvm-readobj")) {
+      const pe =
+        (await readobj(["--file-headers"], bin)).includes(`IMAGE_FILE_MACHINE_${machine}`) &&
+        (await readobj(["--coff-imports"], bin)).includes("ExitProcess");
+      if (!pe) return bad(`not a ${machine} PE importing ExitProcess`);
+    }
+    if (env.os !== "windows") return ok(" (linked; run skipped: needs Windows)");
+    const r = await runProgram([bin]);
+    return r.code === code ? ok() : bad(`exit ${r.code}, want ${code}`, r.output);
+  });
+}
+
+/** Builds every argument list in turn; the verdict of the first that fails, or null. */
+async function buildAll(env: E2eEnv, lists: string[][], env2: Record<string, string> = {}): Promise<Verdict | null> {
+  for (const args of lists) {
+    const b = await env.build(args, { env: env2 });
+    if (b.code !== 0) return bad("build", b.output);
+  }
+  return null;
+}
+
+/**
+ * Two objects of xlc in one link: each defines the same weak names, and their defaults must not
+ * collide. The x86 programs run on Windows, the arm64 one on Windows on Arm.
+ */
+function twoObjects(target: string): E2eCase {
+  return single(`${target}/two_objects`, async (env) => {
+    const dir = await env.dir(`two-objects-${target}`);
+    const obj = join(dir, `two-${target}.obj`);
+    const bin = join(dir, `two-${target}.exe`);
+    const v = await buildAll(env, [
+      [env.src("two_objects_lib.xl"), "--emit=obj", "--target", target, "-o", obj],
+      [env.src("two_objects.xl"), obj, "--allow", "W0301", "--target", target, "-o", bin],
+    ]);
+    if (v) return v;
+    if (!runsHere(env, target)) return ok(" (linked; run skipped: needs Windows)");
+    const r = await runProgram([bin]);
+    return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+  });
+}
+
+/** `--start-address` and the address of the entry of a PE image: ImageBase + AddressOfEntryPoint. */
+async function entryAddress(dll: string): Promise<number> {
+  const hdr = await readobj(["--file-headers"], dll);
+  const field = (name: string) => Number(new RegExp(`${name}:\\s*(\\S+)`).exec(hdr)?.[1] ?? "0");
+  return field("ImageBase") + field("AddressOfEntryPoint");
+}
+
+/**
+ * The arm64 DLL entry is the COMDAT thunk of the weak `_DllMainCRTStartup` (coff/index.xl), one
+ * `b` that must reach the body, whose third instruction compares the reason with 1. lld-link
+ * ORs a BRANCH26 distance into the field, and a thunk that carried the offset there jumped into
+ * the middle of a hook walker.
+ */
+async function armDllEntryOk(dll: string): Promise<boolean> {
+  const at = await entryAddress(dll);
+  const thunk = await objdump(["-d", `--start-address=${at}`, `--stop-address=${at + 4}`], dll);
+  let target = "";
+  for (const line of thunk.split("\n")) {
+    const m = /^.*\sb\s*0x([0-9a-f]*)/.exec(line);
+    if (m) {
+      target = m[1]!;
+      break;
+    }
+  }
+  if (!target) return false;
+  const body = Number.parseInt(target, 16);
+  const text = await objdump(["-d", `--start-address=${body}`, `--stop-address=${body + 16}`], dll);
+  return /cmp\s*x1, #0x1/.test(text);
+}
+
+/**
+ * Two library objects of xlc, neither with an `@entry`, in a program and in a DLL: both define
+ * the weak `_xl_initAll`, `_xl_finiAll` and `_DllMainCRTStartup`, and the `@init` hooks of every
+ * object must run (two_libs.xl, two_libs_host.xl). The DLL exports the `export(c)` functions of
+ * the added object too (`/EXPORT` directives of its object), checked on every host.
+ */
+function twoLibs(target: string): E2eCase {
+  return single(`${target}/two_libs`, async (env) => {
+    const dir = await env.dir(`two-libs-${target}`);
+    const t = ["--target", target];
+    const v = await buildAll(env, [
+      [env.src("two_libs_a.xl"), "--emit=obj", "--allow", "W0301", ...t, "-o", join(dir, "a.obj")],
+      [env.src("two_libs_b.xl"), "--emit=obj", ...t, "-o", join(dir, "b.obj")],
+      [env.src("two_libs.xl"), join(dir, "a.obj"), join(dir, "b.obj"), "--allow", "W0301", ...t, "-o", join(dir, "two_libs.exe")],
+      [env.src("two_libs_a.xl"), join(dir, "b.obj"), "--emit=shared", "--allow", "W0301", ...t, "-o", join(dir, "two_libs.dll")],
+      [env.src("two_libs_host.xl"), ...t, "-o", join(dir, "host.exe")],
+    ]);
+    if (v) return v;
+    const dll = join(dir, "two_libs.dll");
+    if (env.has("llvm-readobj") && !/Name: twoLibsB$/m.test(await readobj(["--coff-exports"], dll))) {
+      return bad("the DLL does not export twoLibsB of the added object");
+    }
+    if (target === ARM64 && env.hasAll("llvm-readobj", "llvm-objdump") && !(await armDllEntryOk(dll))) {
+      return bad("the DLL entry does not reach _DllMainCRTStartup");
+    }
+    if (!runsHere(env, target)) return ok(" (linked; run skipped: needs Windows)");
+    const r1 = await runProgram([join(dir, "two_libs.exe")]);
+    const r2 = await runProgram([join(dir, "host.exe")]);
+    if (r1.code === 0 && r2.code === 0) return ok();
+    return bad(`exit ${r1.code} (program), ${r2.code} (DLL host), want 0 and 0`, `${r1.output}${r2.output}`);
+  });
+}
+
+/**
+ * Imported data: win_data.xl reads `winDataAnswer`, a global the DLL win_data_lib.xl exports
+ * (`/EXPORT:winDataAnswer,DATA`). The program's object must reach it through the import address
+ * slot `__imp_winDataAnswer` (`__imp__winDataAnswer` on i386), the image must import it from the
+ * DLL, and the program exits 42 where it runs. No relocation may name `winDataAnswer` itself: a
+ * global initializer holding its address was a plain ADDR64/DIR32 against it, which our linker
+ * resolved to the import's code thunk.
+ */
+function winData(target: string): E2eCase {
+  return single(`${target}/win_data`, async (env) => {
+    const dir = await env.dir(`win-data-${target}`);
+    const t = ["--target", target];
+    const v = await buildAll(env, [
+      [env.src("win_data_lib.xl"), "--emit=shared", ...t, "-o", join(dir, "win_data_lib.dll")],
+      [env.src("win_data.xl"), "--emit=obj", "--allow", "W0301", ...t, "-o", join(dir, "win_data.obj")],
+      [env.src("win_data.xl"), join(dir, "win_data_lib.lib"), "--allow", "W0301", ...t, "-o", join(dir, "win_data.exe")],
+    ]);
+    if (v) return v;
+    if (env.has("llvm-readobj")) {
+      const relocs = await readobj(["-r"], join(dir, "win_data.obj"));
+      if (!/__imp__?winDataAnswer/.test(relocs)) return bad("the object does not load winDataAnswer through __imp_");
+      if (/ _?winDataAnswer \(/.test(relocs)) return bad("the object relocates against winDataAnswer, not __imp_");
+      const exported = /Name: winDataAnswer$/m.test(await readobj(["--coff-exports"], join(dir, "win_data_lib.dll")));
+      const imported = (await readobj(["--coff-imports"], join(dir, "win_data.exe"))).includes("Symbol: winDataAnswer ");
+      if (!exported || !imported) return bad("the DLL does not export winDataAnswer or the program does not import it");
+    }
+    if (!runsHere(env, target)) return ok(" (linked; run skipped: needs Windows)");
+    const r = await runProgram([join(dir, "win_data.exe")], { cwd: dir });
+    return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+  });
+}
+
+/** The libraries of the static MSVC C runtime of Visual Studio and the Windows SDK, on Windows. */
+interface MsvcLibs {
+  vsLib?: string;
+  sdkLib?: string;
+}
+
+const winPath = (p: string): string => p.replace(/\//g, "\\");
+
+async function findMsvc(env: E2eEnv): Promise<MsvcLibs> {
+  if (env.os !== "windows") return {};
+  const pf86 = "C:/Program Files (x86)";
+  const libs: MsvcLibs = {};
+  const vswhere = `${pf86}/Microsoft Visual Studio/Installer/vswhere.exe`;
+  if (await exists(vswhere)) {
+    const r = await exec("probe", [
+      vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+    ]);
+    const vs = r.stdout.replace(/[\r\n]/g, "").replace(/\\/g, "/");
+    if (vs) {
+      const ver = (await readText(`${vs}/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt`).catch(() => "")).replace(/\s/g, "");
+      if (ver && (await isDir(`${vs}/VC/Tools/MSVC/${ver}/lib`))) libs.vsLib = `${vs}/VC/Tools/MSVC/${ver}/lib`;
+    }
+  }
+  const kits = `${pf86}/Windows Kits/10/Lib`;
+  const versions = (await readdir(kits).catch(() => [] as string[])).filter((d) => d.startsWith("10."));
+  const key = (d: string) => d.split(".").map((x) => Number.parseInt(x, 10) || 0);
+  versions.sort((a, b) => {
+    const [ka, kb] = [key(a), key(b)];
+    return (kb[2]! - ka[2]!) || (kb[3]! - ka[3]!);
+  });
+  for (const d of versions) {
+    if (await isDir(`${kits}/${d}/ucrt`)) {
+      libs.sdkLib = `${kits}/${d}`;
+      break;
+    }
+  }
+  return libs;
+}
+
+/** LIB for --crt of one target: XLC_WIN_CRT, else Visual Studio and the SDK, else (x64 only) LIB. */
+async function crtLib(env: E2eEnv, dir: string, msdir: string): Promise<string> {
+  const splat = Bun.env.XLC_WIN_CRT;
+  if (splat) return [`${splat}/crt/lib/${dir}`, `${splat}/sdk/lib/ucrt/${dir}`, `${splat}/sdk/lib/um/${dir}`].join(";");
+  const { vsLib, sdkLib } = await env.once("msvc", () => findMsvc(env));
+  if (
+    vsLib &&
+    sdkLib &&
+    (await exists(`${vsLib}/${msdir}/libcmt.lib`)) &&
+    (await exists(`${sdkLib}/ucrt/${msdir}/libucrt.lib`)) &&
+    (await exists(`${sdkLib}/um/${msdir}/kernel32.lib`))
+  ) {
+    return [`${vsLib}/${msdir}`, `${sdkLib}/ucrt/${msdir}`, `${sdkLib}/um/${msdir}`].map(winPath).join(";");
+  }
+  return dir === "x86_64" ? (Bun.env.LIB ?? "") : "";
+}
+
+/**
+ * --crt: the static MSVC C runtime, linked by xlc's own PE linker. The image's entry is the
+ * CRT's mainCRTStartup (libcmt), which calls the object's C `main`; the object defines no
+ * mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42 through the CRT's
+ * `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
+ */
+function crt(target: string, dir: string, msdir: string): E2eCase {
+  return single(`${target}/crt`, async (env) => {
+    const lib = await crtLib(env, dir, msdir);
+    if (!lib) return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
+    const work = await env.dir(`crt-${target}`);
+    const bin = join(work, `crt-${target}.exe`);
+    const b = await env.build([env.src("exit.xl"), "--crt", "--target", target, "-o", bin], { env: { LIB: lib } });
+    if (b.code !== 0) return bad("build", b.output);
+    // The object has no mainCRTStartup under --crt, so a link that succeeds took libcmt's.
+    // Without the CRT the image imports only ExitProcess; the CRT imports much more of kernel32.
+    if (env.has("llvm-readobj")) {
+      const imports = await readobj(["--coff-imports"], bin);
+      if (imports.split("\n").filter((l) => l.includes("Symbol:")).length < 10) {
+        return bad("the image does not import what the C runtime needs", head(imports, 20));
+      }
+    }
+    if (!runsHere(env, target)) return ok(` (linked; run skipped: needs ${target.startsWith("aarch64-") ? "Windows on Arm" : "Windows"})`);
+    const r = await runProgram([bin]);
+    return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+  });
+}
+
+/**
+ * Section 3e: win_syscall_args.xl makes NT system calls of six and eight arguments whose results
+ * show where the kernel found each one. Linked from any host; run on Windows x64 (not under the
+ * x64 emulation of Windows on Arm) and on Windows on Arm for arm64.
+ */
+function winSyscallArgs(target: string, machine: string): E2eCase {
+  return single(`${target}/win_syscall_args`, async (env) => {
+    const dir = await env.dir(`wsa-${target}`);
+    const bin = join(dir, `wsa-${target}.exe`);
+    const b = await env.build([env.src("win_syscall_args.xl"), "--target", target, "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    if (env.has("llvm-readobj") && !(await readobj(["--file-headers"], bin)).includes(`IMAGE_FILE_MACHINE_${machine}`)) {
+      return bad(`not a ${machine} PE`);
+    }
+    const runs = target.startsWith("aarch64-") ? env.winArm : env.os === "windows" && !env.winArm;
+    if (!runs) return ok(` (linked; run skipped: needs ${machine === "ARM64" ? "Windows on Arm" : "x64 Windows"})`);
+    const r = await runProgram([bin]);
+    return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+  });
+}
+
+/** Sections 3c and 3c-x86. */
+export function windowsCases(env: E2eEnv): E2eCase[] {
+  const cases: E2eCase[] = [];
+  if (!env.hasAll("lld-link", "llvm-dlltool")) {
+    cases.push(skipCase("windows-arm64", "no lld-link or llvm-dlltool"));
+  } else {
+    cases.push(...WIN_PROGRAMS.map(arm64Program));
+    if (env.winArm && env.has("clang-cl")) cases.push(winCabi(ARM64));
+  }
+  if (!env.hasAll("lld-link", "llvm-dlltool")) {
+    cases.push(skipCase("windows-x86", "no lld-link or llvm-dlltool"));
+    return cases;
+  }
+  const x86Rows: [string, string][] = [
+    [X64, "AMD64"],
+    [X86, "I386"],
+  ];
+  for (const [target, machine] of x86Rows) {
+    for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
+  }
+  // The host's own C convention is section 2b; i686 runs through WOW64.
+  if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
+  const all = [X64, X86, ARM64];
+  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
+  cases.push(crt(X64, "x86_64", "x64"), crt(ARM64, "aarch64", "arm64"), crt(X86, "x86", "x86"));
+  return cases;
+}
+
+/** Section 3e. */
+export const winSyscallCases = (): E2eCase[] => [winSyscallArgs(X64, "AMD64"), winSyscallArgs(ARM64, "ARM64")];
+
+/**
+ * Section 3d on Windows: shared_init.xl as a DLL, checked statically. arm64: a DLL with an entry
+ * that exports `libReady` and holds `svc #0xf` for the constant `syscall` number.
+ */
+const sharedArm64 = single("shared/aarch64-windows", async (env) => {
+  const dir = await env.dir("shared-arm64-windows");
+  const dll = join(dir, "si.dll");
+  const b = await env.build([env.src("shared_init.xl"), "--emit=shared", "--target", ARM64, "-o", dll]);
+  if (b.code !== 0) return bad("build", b.output);
+  if (!(await readobj(["--coff-exports"], dll)).includes("Name: libReady")) return bad("the DLL does not export libReady");
+  if (/AddressOfEntryPoint: 0x0$/m.test(await readobj(["--file-headers"], dll))) return bad("the DLL has no entry");
+  if (!/svc.*#0xf/.test(await objdump(["-d"], dll))) return bad("no svc #0xf for syscall(0xf, ...)");
+  return ok(" (linked; run skipped: needs Windows on Arm)");
+});
+
+/**
+ * The first instructions of the entry of an x86-64 DLL, up to its first call. The entry is weak:
+ * its address is the COMDAT thunk (coff/index.xl), one `jmp` to the body.
+ */
+async function entryHead(dll: string): Promise<string> {
+  let at = await entryAddress(dll);
+  const code = /^ *[0-9a-f]+:/;
+  const intel = "--x86-asm-syntax=intel";
+  const first = (await objdump(["-d", intel, `--start-address=${at}`, `--stop-address=${at + 16}`], dll)).split("\n").find((l) => code.test(l)) ?? "";
+  const jmp = /jmp\s+0x([0-9a-f]+)/.exec(first);
+  if (jmp) at = Number.parseInt(jmp[1]!, 16);
+  const out: string[] = [];
+  for (const l of (await objdump(["-d", intel, `--start-address=${at}`, `--stop-address=${at + 64}`], dll)).split("\n")) {
+    if (code.test(l)) out.push(l);
+    if (l.includes("\tcall\t")) break;
+  }
+  return out.join("\n");
+}
+
+/**
+ * The x86 PE DLLs: x86-64 keeps `libRawClose` (its NT syscall stub holds `syscall`); i686 has no
+ * `syscall` (E0714, WOW64 has no direct interface), so shared_init.xl leaves `libRawClose` out
+ * there. The x86-64 DLL entry is called by the loader under Win64, where rdi and rsi are
+ * callee-saved; the hooks it calls use them as xlang argument registers, so it must save both
+ * before its first call.
+ */
+function sharedX86(target: string): E2eCase {
+  return single(`shared/${target}`, async (env) => {
+    const dir = await env.dir(`shared-${target}`);
+    const dll = join(dir, `si-${target}.dll`);
+    const b = await env.build([env.src("shared_init.xl"), "--emit=shared", "--target", target, "-o", dll]);
+    if (b.code !== 0) return bad("build", b.output);
+    const exports = await readobj(["--coff-exports"], dll);
+    if (!exports.includes("Name: libReady")) return bad("the DLL does not export libReady");
+    if (/AddressOfEntryPoint: 0x0$/m.test(await readobj(["--file-headers"], dll))) return bad("the DLL has no entry");
+    if (target === X64) {
+      if (!/syscall$/m.test(await objdump(["-d"], dll))) return bad("no syscall stub for libRawClose");
+      const entry = await entryHead(dll);
+      if (!/push\s*rdi/.test(entry) || !/push\s*rsi/.test(entry)) return bad("the DLL entry does not save rdi and rsi (callee-saved on Win64)");
+    }
+    if (target === X86 && exports.includes("Name: libRawClose")) return bad("the i686 DLL exports libRawClose, which has no syscall on WOW64");
+    return ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
+export function windowsSharedCases(env: E2eEnv): E2eCase[] {
+  const cases: E2eCase[] = [];
+  if (env.hasAll("lld-link", "llvm-dlltool", "llvm-readobj", "llvm-objdump")) cases.push(sharedArm64);
+  else cases.push(skipCase("shared/aarch64-windows", "needs lld-link, llvm-dlltool, llvm-readobj and llvm-objdump"));
+  if (env.hasAll("lld-link", "llvm-readobj", "llvm-objdump")) cases.push(sharedX86(X64), sharedX86(X86));
+  else cases.push(skipCase("shared/x86-windows", "needs lld-link, llvm-readobj and llvm-objdump"));
+  return cases;
+}

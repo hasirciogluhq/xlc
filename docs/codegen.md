@@ -205,7 +205,7 @@ codegen change.
   register when 8-aligned), split with the stack while no argument is there yet (C.5), else the
   stack. Results: a composite of at most 4 bytes in r0, an HFA in s0-s3/d0-d3, the rest through
   r0. The caller extends a narrow integer argument to a word. test/e2e/c_abi.xl runs on arm32 in
-  Docker (run.sh 2b).
+  Docker (the e2e suite 2b).
 
 ## arm32 selector
 
@@ -233,7 +233,7 @@ codegen change.
 - Every address is pc-relative (gen.xl `symAddr`): `movw`/`movt` of the distance with
   MOVW_PREL_NC/MOVT_PREL (addends -16 and -12 in the immediates), then `add rd, pc, rd`. The same
   code links into a static program and a `-shared` library (`-Bsymbolic`, no text relocations);
-  test/e2e/run.sh 3d loads one with glibc's loader. The address of a symbol that may live in
+  the e2e suite 3d loads one with glibc's loader. The address of a symbol that may live in
   another shared object (a declared function without a body, a declared global of another
   module) is loaded from its GOT slot: `ldr rd, [pc, #0]; b +0; .word A; add rd, pc, rd;
   ldr rd, [rd]`, the word R_ARM_GOT_PREL (A = -12, -8 in T32). test/e2e/got_lib.xl.
@@ -248,7 +248,7 @@ codegen change.
   move (encode `orrShifted`), a negative load/store offset reaches 255, and `modImm` refuses a
   value T32 cannot encode. The object gets `$t`, odd STT_FUNC values, Tag_THUMB_ISA_use 2 and
   R_ARM_THM_CALL 10, THM_JUMP24 30, THM_MOVW_PREL_NC 49, THM_MOVT_PREL 50.
-  test/native/thumb.xl checks the words against llvm; test/e2e/run.sh runs the arm32 programs
+  test/native/thumb.xl checks the words against llvm; the e2e suite runs the arm32 programs
   as thumbv7 in Docker.
 - Atomics: `ldrex`/`strex` loops for 4 bytes, the `b`/`h` forms for 1 and 2 bytes (a narrow
   CAS compares the zero-extended value), `ldrexd`/`strexd` on r0:r1 for 8 bytes (call.xl
@@ -319,7 +319,7 @@ codegen change.
   `_xl_finiAll` with `__cxa_atexit(fn, NULL, &__dso_handle)`, since Mach-O has no fini entry;
   dyld runs it at unload, `exit` at process end), Windows through
   `_DllMainCRTStartup`. Each runs the hooks of every object in that library, and only those: its
-  walkers read its own table. test/e2e/run.sh section 3d checks both hooks on the host OS, and
+  walkers read its own table. The e2e suite section 3d checks both hooks on the host OS, and
   two_libs_host.xl a library made of two objects.
 - The boot symbols `_xl_initAll`, `_xl_finiAll` and (Mach-O) `_xl_dylibInit` are hidden (obj
   `Sym.hidden`; Mach-O N_PEXT, ELF STV_HIDDEN): the objects of one link share them, the image does
@@ -449,7 +449,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
   so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`
-  calls a `DllMain` the objects lack). test/e2e/run.sh 3c-x86 links exit.xl with `--crt` for
+  calls a `DllMain` the objects lack). The e2e suite 3c-x86 links exit.xl with `--crt` for
   x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
   i686 on Windows, arm64
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
@@ -476,7 +476,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
   many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
   right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
-  that exports its functions and has an entry. CI runs test/e2e/run.sh on windows-11-arm, where 3c
+  that exports its functions and has an entry. CI runs the e2e suite on windows-11-arm, where 3c
   runs exit, packs, many_args, try_leave, try_panic, entry_args, win_api and c_abi natively (the
   first seven passed on the first run there, 2026-12-02); the DLL is only linked and checked.
 
@@ -578,7 +578,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   argc there and returns argv; then it calls the entry with argc and argv, `_xl_finiAll`, and
   `ExitProcess` with the entry's result. `_DllMainCRTStartup`: reason 1 (attach) runs
   `_xl_initAll`, reason 0 (detach) runs `_xl_finiAll`; it returns TRUE, and saves rdi and rsi
-  around the hooks (callee-saved under Win64; run.sh 3d checks it). Every frame is probed by
+  around the hooks (callee-saved under Win64; the e2e suite 3d checks it). Every frame is probed by
   `xl$chkstk` (rax = frame size; it touches each page from the top) before rsp moves, so the
   guard page grows the stack in order.
 - **syscall on Windows (x86-64):** the NT stub sequence, `mov r10, rcx; mov eax, N; syscall`.
@@ -618,13 +618,13 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 ## Status
 
 - Done: macOS arm64 as before; Linux arm64 and the generic OS (ELF writer, Linux syscalls,
-  `_start`, static link), verified in Docker by test/e2e/run.sh section 3b; Linux arm32
+  `_start`, static link), verified in Docker by the e2e suite section 3b; Linux arm32
   and the generic OS (A32 selector, ELF32, `_start` with exit_group 248), verified the same way
   (exit, write, packs; lazy_methods and impl_calls also pass by hand). layout_queries.xl takes
   the pointer width from `sizeOf(*u8)` and runs on every Linux target of section 3b.
 - Windows arm64 (COFF): objects and linked images verified statically, not run (see
   "Windows arm64"). Mach-O fix: the segment file image now mirrors its memory image, so
-  filesize == vmsize (nm rejected objects where the file padding differed); run.sh section 3
+  filesize == vmsize (nm rejected objects where the file padding differed); the e2e suite section 3
   checks every object with llvm-readobj and the Mach-O one with nm.
 - Layout attributes: `@repr(c)`, `@packed`, `@align(N)` and `@layout(shuffle)` reach the codegen
   through the flat HIR (XlcHirAggregate reprC, packed, minAlign, shuffled, seed) and

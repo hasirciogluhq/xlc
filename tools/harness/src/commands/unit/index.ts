@@ -10,7 +10,7 @@ export const unit = defineCommand<UnitOptions>({
   details:
     "The compiler is the first operand that is a file, else --xlc, else $XLC, else build/xlc. " +
     "The other operands are patterns: a program runs when its path holds one. Each suite runs " +
-    "`jobs` programs at a time and prints one `ok` or `FAIL` line per program, in file order. " +
+    "`jobs` programs at a time; each prints a start line, its steps and one `ok` or `FAIL` line when it ends. " +
     "The test programs read the stdlib from its unit (written once per compiler) unless --source " +
     "is given; --verify-mir is passed when the compiler has it.",
   notes: [

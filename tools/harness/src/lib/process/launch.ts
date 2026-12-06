@@ -11,13 +11,18 @@ export interface Launched<Out extends Stdio> {
   finish(): Promise<ProcessResult>;
 }
 
-export function launch<Out extends Stdio>(argv: readonly string[], opts: SpawnOptions, out: Out): Launched<Out> {
+export function launch<Out extends Stdio>(
+  argv: readonly string[],
+  opts: SpawnOptions,
+  out: Out,
+  stdin: "inherit" | "ignore" = out === "inherit" ? "inherit" : "ignore",
+): Launched<Out> {
   log.command(argv, opts.cwd);
   const clock = new Stopwatch();
   const process = Bun.spawn([...argv], {
     cwd: opts.cwd,
     env: opts.env ? { ...Bun.env, ...opts.env } : undefined,
-    stdin: out === "inherit" ? "inherit" : "ignore",
+    stdin,
     stdout: out,
     stderr: out,
     timeout: opts.timeoutMs,

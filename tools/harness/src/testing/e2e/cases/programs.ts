@@ -1,0 +1,102 @@
+// Native programs of the host: each is compiled with no stdlib, started, and its exit code and
+// output checked. Then a lowering error in an executable build, and compile-time evaluation on a
+// 1 MB stack.
+import { join } from "pathe";
+import { exists } from "../../../lib/fs";
+import { bad, type E2eCase, ok, single, skipCase, tail } from "../check";
+import { exec, runProgram } from "../env";
+
+interface Program {
+  name: string;
+  code: number;
+  /** A text the output must hold. */
+  want?: string;
+  /** Runs on Windows too. */
+  windows: boolean;
+  flags?: string[];
+}
+
+const p = (name: string, code = 0, more: Partial<Program> = {}): Program => ({ name, code, windows: true, ...more });
+
+export const HOST_PROGRAMS: readonly Program[] = [
+  p("exit", 42),
+  p("write", 0, { want: "xlc e2e write", windows: false }),
+  p("syscall_registers", 0, { want: "xlc e2e registers", windows: false, flags: ["-O2"] }),
+  p("packs"),
+  p("layout_queries"),
+  p("layout_attrs"),
+  p("many_args"),
+  p("atomics"),
+  p("float_to_int64"),
+  p("int64_to_float"),
+  p("const_globals"),
+  p("f32_ops"),
+  p("init_hooks"),
+  p("inline_asm"),
+  p("asm_widths"),
+  p("try_leave"),
+  p("try_panic"),
+  p("entry_args"),
+  p("new_init"),
+  p("nested_literals"),
+  p("syscall_shadow"),
+  p("literal_bitnot"),
+  p("c_names"),
+  p("asm_clobbers"),
+  p("reg_locals"),
+  p("reg_alloc"),
+  p("isel_forms"),
+  p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
+  p("incremental", 42, { flags: ["--incremental"] }),
+];
+
+function hostProgram(row: Program): E2eCase {
+  return single(row.name, async (env) => {
+    const dir = await env.dir(`host-${row.name}`);
+    const bin = join(dir, `${row.name}${env.exe}`);
+    const b = await env.build([env.src(`${row.name}.xl`), ...(row.flags ?? []), "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    const r = await runProgram([bin]);
+    if (r.code !== row.code) return bad(`exit ${r.code}, want ${row.code}`, r.output);
+    if (row.want && !r.output.includes(row.want)) return bad(`stdout lacks '${row.want}'`, r.output);
+    return ok();
+  });
+}
+
+/** The build prints the diagnostic, exits 1 and writes no executable (lower_error.xl). */
+const lowerError = single("lower_error", async (env) => {
+  const dir = await env.dir("lower_error");
+  const bin = join(dir, `lower_error${env.exe}`);
+  const r = await env.build([env.src("lower_error.xl"), "-o", bin]);
+  if (r.code !== 1) return bad(`exit ${r.code}, want 1`, r.output);
+  if (!r.output.includes("error[E0709]")) return bad("no E0709 diagnostic", r.output);
+  if (await exists(bin)) return bad("an executable was written");
+  return ok();
+});
+
+/**
+ * The interpreter recursed on the host stack, so `deep()` in ct_failed.xl crashed the compiler
+ * on Windows (a 1 MB main stack) before its 512-call limit. With a 1 MB stack the check exits 1
+ * with every E0783. Where `ulimit -s` cannot be set the check runs on the default stack; Windows
+ * has the 1 MB stack by default.
+ */
+const ctStack = single("ct_stack", async (env) => {
+  const file = env.src("..", "unit", "diag", "ct_failed.xl");
+  const argv =
+    env.os === "windows"
+      ? [env.xlc.path, "--check", file]
+      : ["/bin/sh", "-c", 'ulimit -s 1024 2>/dev/null; exec "$@"', "sh", env.xlc.path, "--check", file];
+  const r = await exec("check", argv, { label: "xlc --check ct_failed.xl" });
+  const n = r.output.split("\n").filter((l) => l.startsWith("error[E0783]")).length;
+  if (r.code !== 1) return bad(`exit ${r.code}, want 1`, tail(r.output, 5));
+  if (n !== 7) return bad(`${n} E0783 diagnostics, want 7`);
+  return ok();
+});
+
+export function programCases(windows: boolean): E2eCase[] {
+  return [
+    ...HOST_PROGRAMS.map((row) => (windows && !row.windows ? skipCase(row.name, "not on Windows") : hostProgram(row))),
+    lowerError,
+    ctStack,
+  ];
+}

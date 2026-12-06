@@ -1,0 +1,56 @@
+// Units: `--emit=unit` of a module root, a program built with `--unit`, and `--previous`.
+import { cp } from "node:fs/promises";
+import { join } from "pathe";
+import { readBytes, readText, write } from "../../../lib/fs";
+import { step } from "../../../lib/metrics";
+import { bad, type E2eCase, ok, single } from "../check";
+import { runProgram } from "../env";
+
+/**
+ * unit_main.xl reads test/e2e/unitlib from its unit and links the unit's objects (the library's
+ * hook, a generic instance made by the program, a method and an interface call; exit 0). A unit
+ * built with other defines is refused.
+ */
+const unit = single("unit", async (env) => {
+  const dir = await env.dir("unit");
+  const xlu = join(dir, "unitlib.xlu");
+  const lib = await env.build(["--emit=unit", "unitlib", "--module-root", `unitlib=${env.src("unitlib")}`, "-o", xlu]);
+  if (lib.code !== 0) return bad("build", lib.output);
+  const main = join(dir, `main${env.exe}`);
+  const b = await env.build([env.src("unit_main.xl"), "--unit", `unitlib=${xlu}`, "-o", main]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([main]);
+  if (r.code !== 0) return bad(`exit ${r.code}, want 0`, r.output);
+  const other = await env.build([env.src("unit_main.xl"), "--unit", `unitlib=${xlu}`, "-DunitOther=1", "-o", join(dir, `other${env.exe}`)]);
+  if (other.code === 0) return bad("a unit of another configuration was accepted");
+  if (!other.output.includes("another configuration")) return bad("no configuration error", other.output);
+  return ok();
+});
+
+/**
+ * After a change to one module of a copy of unitlib, a unit built with the old unit as
+ * `--previous` is the same file as one built without it. The change is to the body of `twice`,
+ * so the compile-time result `CUBE2` the old unit holds must not be taken.
+ */
+const unitPrevious = single("unit-previous", async (env) => {
+  const dir = await env.dir("unit-previous");
+  const lib = join(dir, "lib");
+  await cp(env.src("unitlib"), lib, { recursive: true });
+  const root = ["--emit=unit", "unitlib", "--module-root", `unitlib=${lib}`];
+  const old = await env.build([...root, "-o", join(dir, "old.xlu")]);
+  if (old.code !== 0) return bad("build", old.output);
+  const part = await readText(env.src("unitlib", "part.xl"));
+  const changed = part.replace(/return x \* 2/g, "return x + x + 1");
+  await write(join(lib, "part.xl"), `${changed}\nexport fn unitExtra() -> i32 { return 1 }\n`);
+  const fresh = await env.build([...root, "-o", join(dir, "fresh.xlu")]);
+  if (fresh.code !== 0) return bad("build", fresh.output);
+  const next = await env.build([...root, "--previous", join(dir, "old.xlu"), "-o", join(dir, "new.xlu")]);
+  if (next.code !== 0) return bad("build", next.output);
+  const same = await step("compare", async () => {
+    const [a, b] = await Promise.all([readBytes(join(dir, "fresh.xlu")), readBytes(join(dir, "new.xlu"))]);
+    return Buffer.from(a).equals(Buffer.from(b));
+  });
+  return same ? ok() : bad("differs from a unit built without --previous");
+});
+
+export const unitCases = (): E2eCase[] => [unit, unitPrevious];

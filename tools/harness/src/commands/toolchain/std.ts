@@ -7,7 +7,7 @@ export const std = defineCommand({
   group: groups.toolchain,
   examples: [{ command: "std", what: "for XLANG_STD=$(h std)" }],
   async action({ toolchain }) {
-    await log.print(`${await toolchain.std()}\n`);
+    await log.raw(`${await toolchain.std()}\n`);
     return 0;
   },
 });

@@ -9,7 +9,7 @@ import { basename, join } from "pathe";
 import type { Xlc } from "../../lib/cmd";
 import { remove, tempDir } from "../../lib/fs";
 import { host } from "../../lib/host";
-import { Stopwatch } from "../../lib/metrics";
+import { Stopwatch, step } from "../../lib/metrics";
 import { repo } from "../../lib/paths";
 import { capture } from "../../lib/process";
 import type { Toolchain } from "../../toolchain";
@@ -107,28 +107,34 @@ export class NativeSuite implements Suite {
     if (this.#work) await remove(this.#work);
   }
 
+  idOf(file: string): string {
+    return `native/${basename(file, ".xl")}`;
+  }
+
   async run(file: string, index: number): Promise<Outcome> {
     const name = basename(file, ".xl");
     const c = CASES[name]!;
-    const id = `native/${name}`;
+    const id = this.idOf(file);
     const clock = new Stopwatch();
     const obj = join(this.#work, `${name}.o`);
     const bin = join(this.#work, `${name}${index}${host.exe}`);
     const [asm, build] = await Promise.all([
-      capture(["clang", "-c", ...c.target, join(this.#dir, `${name}.s`), "-o", obj], { label: `clang ${name}.s` }),
-      this.xlc.compile(file, { flags: this.#flags, out: bin }),
+      step("asm", () => capture(["clang", "-c", ...c.target, join(this.#dir, `${name}.s`), "-o", obj], { label: `clang ${name}.s` })),
+      step("build", () => this.xlc.compile(file, { flags: this.#flags, out: bin })),
     ]);
     if (asm.code !== 0) return failed(id, clock.ms, asm.output, "clang");
     if (build.code !== 0) return failed(id, clock.ms, build.output, "build");
     const [listing, run] = await Promise.all([
-      capture([...c.list, obj], { label: `${c.list.join(" ")} ${name}.o` }),
-      capture([bin], { label: `${id} (run)` }),
+      step("list", () => capture([...c.list, obj], { label: `${c.list.join(" ")} ${name}.o` })),
+      step("run", () => capture([bin], { label: `${id} (run)` })),
     ]);
     if (listing.code !== 0) return failed(id, clock.ms, listing.output, "listing");
     if (run.code !== 0) return failed(id, clock.ms, run.output, `exit ${run.code}`);
-    const want = c.reference(listing.stdout);
-    const got = c.mine(run.stdout);
-    const same = want.length === got.length && want.every((v, i) => v === got[i]);
+    const { want, got, same } = await step("compare", async () => {
+      const want = c.reference(listing.stdout);
+      const got = c.mine(run.stdout);
+      return { want, got, same: want.length === got.length && want.every((v, i) => v === got[i]) };
+    });
     const note = `(${want.length} values)`;
     return same ? passed(id, clock.ms, note) : failed(id, clock.ms, firstDifference(want, got), note);
   }

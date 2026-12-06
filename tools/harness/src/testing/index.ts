@@ -1,4 +1,5 @@
 export { DiagSuite } from "./diag";
+export { E2eSuite } from "./e2e";
 export { MirSuite } from "./mir";
 export { NativeSuite } from "./native";
 export { ProgramSuite } from "./programs";

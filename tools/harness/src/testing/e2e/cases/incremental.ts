@@ -1,0 +1,149 @@
+// --incremental: one object per module, reused while its module and the compiler are the same.
+// Each sequence builds one program again and again, so its checks run in order in one case.
+import { appendFile, chmod, copyFile, readdir, stat, utimes } from "node:fs/promises";
+import { basename, join } from "pathe";
+import { readText, write } from "../../../lib/fs";
+import { bad, check, type E2eCase, ok, type Verdict } from "../check";
+import { type E2eEnv, exec, runProgram } from "../env";
+
+/** Every file below `dir`, full paths. */
+async function filesBelow(dir: string): Promise<string[]> {
+  const names = await readdir(dir, { recursive: true });
+  const all = await Promise.all(
+    names.map(async (n) => {
+      const p = join(dir, n);
+      return (await stat(p)).isFile() ? p : null;
+    }),
+  );
+  return all.filter((p): p is string => p !== null);
+}
+
+/** 2000-01-01: the time stamp `touch -t 200001010000` gives. */
+const OLD = new Date(2000, 0, 1, 0, 0);
+/** A file written after this was written again by the build. */
+const SINCE = new Date(2001, 0, 1);
+
+async function touchOld(dir: string): Promise<void> {
+  await Promise.all((await filesBelow(dir)).map((f) => utimes(f, OLD, OLD)));
+}
+
+/** The files below `dir` whose name starts with `prefix` and that were written after SINCE. */
+async function newer(dir: string, prefix = ""): Promise<string[]> {
+  const files = (await filesBelow(dir)).filter((f) => basename(f).startsWith(prefix));
+  const late = await Promise.all(files.map(async (f) => (await stat(f)).mtime > SINCE));
+  return files.filter((_, i) => late[i]);
+}
+
+/** One program built again and again with its cache. */
+class Sequence {
+  constructor(
+    readonly env: E2eEnv,
+    readonly main: string,
+    readonly cache: string,
+    readonly out: string,
+  ) {}
+
+  /**
+   * Builds the program with `xlc`, runs it (exit 42) and counts the objects in the cache: the
+   * verdict of a failure, or null.
+   */
+  async build(count: number, xlc = this.env.xlc.path): Promise<Verdict | null> {
+    const b = await exec("build", [xlc, this.main, "--incremental", "--cache-dir", this.cache, "-o", this.out]);
+    if (b.code !== 0) return bad("build", b.output);
+    const r = await runProgram([this.out]);
+    if (r.code !== 42) return bad(`exit ${r.code}, want 42`, r.output);
+    const files = await filesBelow(this.cache);
+    if (files.length !== count) {
+      return bad(`${files.length} objects in the cache, want ${count}`, files.map((f) => basename(f)).join("\n"));
+    }
+    return null;
+  }
+}
+
+/**
+ * The HIR builder set no module on functions and globals, so the root object held the whole
+ * program; and the cache key did not name the compiler build, so an object another build wrote
+ * was reused. A copy of the compiler with one more byte is another build.
+ */
+const modules: E2eCase = {
+  key: "incremental/modules",
+  async run(env) {
+    const inc = await env.dir("inc");
+    const src = await env.dir("inc/src");
+    await env.dir("inc/src/lib");
+    const cache = await env.dir("inc/cache");
+    await copyFile(env.src("incremental.xl"), join(src, "incremental.xl"));
+    await copyFile(env.src("lib", "counter.xl"), join(src, "lib", "counter.xl"));
+    const seq = new Sequence(env, join(src, "incremental.xl"), cache, join(inc, `p${env.exe}`));
+
+    const first = await check("incremental/modules", async () => (await seq.build(2)) ?? ok());
+    if (!first.ok) return [first];
+    // Unchanged: nothing is written again (the objects keep the old time stamp).
+    const reuse = await check("incremental/reuse", async () => {
+      await touchOld(cache);
+      const v = await seq.build(2);
+      if (v) return v;
+      return (await newer(cache)).length > 0 ? bad("an object was written again") : ok();
+    });
+    // The root changed: its object is new, the library's object is reused.
+    const rootChange = await check("incremental/root-change", async () => {
+      await appendFile(seq.main, "// changed\n");
+      const v = await seq.build(3);
+      if (v) return v;
+      return (await newer(cache, "lib.counter-")).length > 0 ? bad("the library object was written again") : ok();
+    });
+    // Another build of the compiler writes its own objects.
+    const other = await check("incremental/other-compiler", async () => {
+      const copy = join(inc, `xlc-other${env.exe}`);
+      await copyFile(env.xlc.path, copy);
+      await appendFile(copy, "x");
+      await chmod(copy, 0o755);
+      return (await seq.build(5, copy)) ?? ok();
+    });
+    return [first, reuse, rootChange, other];
+  },
+};
+
+/**
+ * A change to a body writes the objects of its module and of the root again, not those of the
+ * modules that import it; a change to a declaration writes them too (src/cli/incremental.xl).
+ * The first build has no line of its own: a failure of it is reported as `incremental/body`.
+ */
+const body: E2eCase = {
+  key: "incremental/body",
+  async run(env) {
+    const dir = await env.dir("incbody");
+    const src = await env.dir("incbody/src");
+    const lib = await env.dir("incbody/src/lib");
+    const cache = await env.dir("incbody/cache");
+    await copyFile(env.src("inc_body.xl"), join(src, "inc_body.xl"));
+    await copyFile(env.src("lib", "body_user.xl"), join(lib, "body_user.xl"));
+    await copyFile(env.src("lib", "body_leaf.xl"), join(lib, "body_leaf.xl"));
+    const seq = new Sequence(env, join(src, "inc_body.xl"), cache, join(dir, `p${env.exe}`));
+    const leaf = join(lib, "body_leaf.xl");
+
+    let firstFailed = false;
+    const change = await check("incremental/body-change", async () => {
+      const v = await seq.build(3);
+      if (v && v.kind === "fail") {
+        firstFailed = true;
+        return { ...v, id: "incremental/body" };
+      }
+      await touchOld(cache);
+      await write(leaf, (await readText(env.src("lib", "body_leaf.xl"))).replace(/return 41/g, "return 40 + 1"));
+      const w = await seq.build(5);
+      if (w) return w;
+      return (await newer(cache, "lib.body_user-")).length > 0 ? bad("the object of the importer was written again") : ok();
+    });
+    if (firstFailed) return [change];
+    const declaration = await check("incremental/declaration-change", async () => {
+      await appendFile(leaf, "\nexport fn extra() -> i32 {\n    return 0\n}\n");
+      const v = await seq.build(8);
+      if (v) return v;
+      return (await newer(cache, "lib.body_user-")).length === 0 ? bad("the object of the importer was not written again") : ok();
+    });
+    return [change, declaration];
+  },
+};
+
+export const incrementalCases = (): E2eCase[] => [modules, body];

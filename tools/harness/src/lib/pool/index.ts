@@ -1,6 +1,8 @@
 // Parallel work, through p-map.
 import pMap from "p-map";
 
+export { Locks } from "./lock";
+
 /**
  * Maps the items through `task`, `jobs` at a time, and hands each result to `onResult` in item
  * order, as soon as every result before it is in.
