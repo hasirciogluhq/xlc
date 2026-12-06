@@ -272,13 +272,10 @@ fi
 # --- 2n. argv on a real command line, with the stdlib ---------------------------------------------------
 # std_args.xl is built with `--import std` and started with four arguments a shell must quote. On Windows
 # the stdlib's `register(args)` role splits GetCommandLineW; elsewhere the kernel passes the vector. The
-# stdlib is XLANG_STD (CI sets it), else the one `xl env` names for this project; with neither it skips.
+# stdlib is XLANG_STD (the harness sets it, docs/harness.md); without it the check skips.
 stdDir=${XLANG_STD:-}
-if [ -z "$stdDir" ] && command -v xl >/dev/null 2>&1; then
-  stdDir=$(cd "$here/../.." && xl env --json 2>/dev/null | sed -n 's/.*"std":"\([^"]*\)".*/\1/p')
-fi
 if [ -z "$stdDir" ] || [ ! -d "$stdDir" ]; then
-  echo "skip [e2e/std_args] no stdlib (XLANG_STD or xl env)"
+  echo "skip [e2e/std_args] no stdlib (XLANG_STD; run through \`harness e2e\`)"
 else
   bin="$work/std_args$exe"
   if ! "$xlc" "$here/std_args.xl" -M "std=$stdDir" --import std -DfeatureDefaultAllocator=true -o "$bin" \

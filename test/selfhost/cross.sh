@@ -23,7 +23,7 @@
 #   windows-x86_64  x86_64-pc-windows-msvc under CrossOver: `cxrun EXE -- ARGS` runs a 64-bit Windows
 #                   program in the bottle, where a Mac path P is Z:P.
 # No stage needs a system tool: xlc links with its own linkers. The stdlib and module flags are the
-# ones `xl build` passes for this project (`xl env --json`).
+# ones of the harness (`bun tools/harness/main.ts flags`, docs/harness.md).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd -P)
@@ -51,21 +51,11 @@ ok()   { echo "ok   [cross/$1]"; pass=$((pass + 1)); }
 bad()  { echo "FAIL [cross/$1] $2"; fail=$((fail + 1)); }
 skip() { echo "skip [cross/$1] $2"; skip=$((skip + 1)); }
 
-# The "arguments" array of `xl env --json`, as in run.sh. The directory of every `-M NAME=DIR` is
-# made physical (no symlink): Docker mounts it and CrossOver names it as Z:DIR.
-json=$(cd "$root" && xl env --json src/main.xl) || { echo "FAIL [cross] xl env"; exit 1; }
-list=${json#*\"arguments\":[}
-list=${list%%]*}
+# The stdlib flags of the harness, one per line. The directory of every `-M NAME=DIR` is made
+# physical (no symlink): Docker mounts it and CrossOver names it as Z:DIR.
+flags=$(bun "$root/tools/harness/main.ts" flags) || { echo "FAIL [cross] harness flags"; exit 1; }
 args=()
-rest=${list#\"}
-rest=${rest%\"}
-while [ -n "$rest" ]; do
-  case "$rest" in
-    *'","'*) a=${rest%%'","'*}; rest=${rest#*'","'} ;;
-    *) a=$rest; rest= ;;
-  esac
-  args+=("${a//\\\\/\\}")
-done
+while IFS= read -r a; do args+=("$a"); done <<<"$flags"
 dirs=()        # the module roots, physical
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [ "${args[i]}" = -M ] && [ $((i + 1)) -lt ${#args[@]} ]; then

@@ -8,8 +8,8 @@
 # The inputs, each run by A and by B in a directory of its own with the same relative output name:
 #   e2e       every test/e2e/*.xl, no stdlib, `--emit obj` for every target in TARGETS
 #   diag      every test/unit/diag program, `--check` (the diagnostics must be the same text)
-#   unit      every test/unit/*.test.xl with the project's stdlib, `--emit obj` for the host
-# With --digests, B also compiles src/main.xl with the project's stdlib for every target in
+#   unit      every test/unit/*.test.xl with the pinned stdlib, `--emit obj` for the host
+# With --digests, B also compiles src/main.xl with the pinned stdlib for every target in
 # COMPILER_TARGETS and the digests of the objects are written to FILE, one "<target> <sha256>" per
 # line. CI compares the files of every
 # runner: the same tree must compile to the same bytes for a target whatever host, CPU and code
@@ -127,20 +127,9 @@ DIFF_WORK=$(mktemp -d)
 trap 'rm -rf "$DIFF_WORK"' EXIT
 export DIFF_A DIFF_B DIFF_WORK
 
-# The stdlib and module flags `xl build` passes for this project, one per line.
-json=$(cd "$root" && xl env --json src/main.xl) || { echo "FAIL [selfhost/diff] xl env"; exit 1; }
-list=${json#*\"arguments\":[}
-list=${list%%]*}
-rest=${list#\"}
-rest=${rest%\"}
-: >"$DIFF_WORK/std-args"
-while [ -n "$rest" ]; do
-  case "$rest" in
-    *'","'*) a=${rest%%'","'*}; rest=${rest#*'","'} ;;
-    *) a=$rest; rest= ;;
-  esac
-  printf '%s\n' "${a//\\\\/\\}" >>"$DIFF_WORK/std-args"
-done
+# The stdlib flags of the harness (docs/harness.md), one per line.
+bun "$root/tools/harness/main.ts" flags | tr -d '\r' >"$DIFF_WORK/std-args" ||
+  { echo "FAIL [selfhost/diff] harness flags"; exit 1; }
 
 # The inputs, "KIND FILE" per line; the slow ones first so that they do not end the run alone.
 {

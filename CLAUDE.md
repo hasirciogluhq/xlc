@@ -33,27 +33,32 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 ## Code
 
 - The compiler MUST be written in xlang, including its code generator.
-- The source MUST build with the released xlc that CI uses.
-- Build from the repository root with `xl build src/main.xl -o <dir>/xlc`. The installed xlc MUST
-  NOT be called directly.
+- The source MUST build with the released xlc that tools/harness/toolchain.json pins.
+- The `xl` tool MUST NOT be used in this repository. Build, test and fetch the toolchain only
+  through the harness: `bun tools/harness/main.ts <command>` (docs/harness.md). Build with
+  `bun tools/harness/main.ts build -o <dir>/xlc`.
+- The harness is the only code not written in xlang: a test driver in TypeScript on Bun. It MUST
+  NOT hold compiler logic.
 
 ## Tests
 
-- Tests MUST be written in xlang. Shell scripts MAY drive them.
+- Tests MUST be written in xlang. The harness and shell scripts MAY drive them.
 - A unit test checks a result that is the same on every OS and CPU. It lives in test/unit: a
   `*.test.xl` program on std/testing, or a program in test/unit/diag the compiler must refuse or
   warn about. Such a program names each diagnostic it expects on the line that gets it, as
   `// expect: error[E0716]` or `// expect: warning[W0770]`; a diagnostic it does not name fails
-  the test. `test/unit/run.sh <xlc>` runs both. Unit tests SHOULD be the bulk.
+  the test. `bun tools/harness/main.ts unit <xlc>` runs both. Unit tests SHOULD be the bulk.
 - An e2e test checks what depends on the OS, the CPU or a real toolchain. The e2e set SHOULD stay
   small.
 - Every compiler bug fix MUST add a test that fails without it. A bug seen on one OS only MUST
   also add an e2e test.
 - Run the tests of what changed while working, and each full suite once at the end.
 - A release MUST be built only from a tree whose tests pass on the OS being built.
-- Temporary, may be removed later: Windows tests SHOULD NOT be run locally (CrossOver/Wine,
-  `cxrun`), in this repository or in xl-std. CI tests Windows on Windows runners. When a
-  script runs Windows legs because `cxrun` is on PATH, run it with `cxrun` off PATH.
+- Local tests run on the Mac only: macOS arm64 natively and macOS x86-64 under Rosetta. Windows
+  (CrossOver, `cxrun`), MSVC, Linux in Docker and the full e2e suite MUST NOT be run locally;
+  CI runs them. When a script runs such legs because `cxrun` or `docker` is on PATH, run it with
+  them off PATH. One targeted test MAY be run on Windows (`cxrun`) to check a single feature.
+  This holds in this repository and in xl-std.
 
 ## Grammar and tags
 

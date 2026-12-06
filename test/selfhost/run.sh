@@ -13,11 +13,9 @@
 # writes the digests of stage 3's objects of the tree for every target (diff.sh); CI compares them
 # across runners.
 #
-# With the source of the `xl` tool (a checkout of github.com/hasirciogluhq/xlang) the chain is
-# closed through it: stage 3 builds `xl` (`xl build` of its src/main.xl), that `xl` builds xlc from
-# this tree with stage 3 as its compiler, and the result must be stage 3 byte for byte. Then the new
-# `xl` must pass the xl tool's own tests (test/run.sh of the checkout: no network, no secrets).
-# Without the source these steps print a "skip" line.
+# With the source of the `xl` tool (a checkout of github.com/hasirciogluhq/xlang), stage 3 builds
+# `xl` from its src/main.xl with the stdlib, and the program must start and print its version: a
+# large real program the compiler did not grow up with. Without the source this prints a "skip".
 #
 # The checks after the fixpoint run at the same time; the output of each is printed when it ends.
 #
@@ -26,22 +24,23 @@
 #   stage1  the unit and e2e tests of stage 1 (needs --stage1)
 #   stage3  the unit and e2e tests of stage 3
 #   diff    stage 1 against stage 3 on every test input, and --digests (needs --stage1)
-#   xl      the chain through the xl tool (needs --xl)
+#   xl      stage 3 builds the xl tool (needs --xl)
 # Without chain, --stage3 names the stage 3 a run of chain made, and nothing is built.
 #
 #   test/selfhost/run.sh [-o <file>] [--xl <dir>] [--stage1] [--digests <file>] [-j N]
 #                        [--only <part,...>] [--stage3 <file>] [path/to/xlc]
 #     path/to/xlc      the compiler under test (default: $XLC, else `xlc` on PATH)
 #     -o <file>        copy stage 3 to <file> when every check passed (CI ships it)
-#     --xl <dir>       the xlang checkout (default: $XL_SOURCE; none: the xl steps are skipped)
+#     --xl <dir>       the xlang checkout (default: $XL_SOURCE; none: the xl step is skipped)
 #     --stage1         the compiler under test is stage 1 of this tree: test it and diff it
 #     --digests <file> with --stage1: the digests of stage 3's objects of the tree (diff.sh)
 #     -j N             the parallelism of the unit tests and diff.sh (default: one per CPU)
 #     --only <parts>   the parts to run, separated by commas (default: every part that applies)
 #     --stage3 <file>  the stage 3 to check when chain is not run
 #
-# The stdlib and module flags are the ones `xl build` passes for this project (`xl env --json`).
-# CI runs it on every runner that has the `xl` tool. The byte comparison needs a linker that does
+# The stdlib flags come from the harness (`bun tools/harness/main.ts flags`, docs/harness.md),
+# which fetches the pinned stdlib on first use; the unit tests run through it too. CI runs this
+# through `harness selfhost` on every release host. The byte comparison needs a linker that does
 # not stamp the time into the image: xlc's own PE linker writes a hash of the image as its stamp.
 # This is the chain of the host's own target. test/selfhost/cross.sh runs the same chain on a Mac
 # for the targets the Mac is not (x86-64 macOS under Rosetta, Linux x86-64 and arm64 in Docker,
@@ -135,30 +134,16 @@ finish() {
   pids=()
 }
 
-# A JSON string with `\\` unescaped (`xl env` escapes nothing else in a path).
-unescape() { printf '%s' "${1//\\\\/\\}"; }
-
-# The "arguments" array of `xl env --json`: "a","b",... split at `","`.
-json=$(cd "$root" && xl env --json src/main.xl) || { echo "FAIL [selfhost] xl env"; exit 1; }
-list=${json#*\"arguments\":[}
-list=${list%%]*}
+# The harness (docs/harness.md): the stdlib flags, one per line, and the unit tests.
+harness() { bun "$root/tools/harness/main.ts" "$@"; }
+flags=$(harness flags) || { echo "FAIL [selfhost] harness flags"; exit 1; }
 args=()
-rest=${list#\"}
-rest=${rest%\"}
-while [ -n "$rest" ]; do
-  case "$rest" in
-    *'","'*) a=${rest%%'","'*}; rest=${rest#*'","'} ;;
-    *) a=$rest; rest= ;;
-  esac
-  args+=("$(unescape "$a")")
-done
-# The stdlib import root of the same output, for the xl tool's tests.
-std=${json#*\"std\":\"}
-std=$(unescape "${std%%\"*}")
+while IFS= read -r a; do args+=("${a%$'\r'}"); done <<<"$flags"
+export XLANG_STD=${XLANG_STD:-$(harness std)}
 
 # Stage 1 is tested while the chain is built.
 if want stage1; then
-  start "stage 1 unit tests" "$root/test/unit/run.sh" "$xlc" -j "$jobs"
+  start "stage 1 unit tests" harness unit "$(native "$xlc")" -j "$jobs"
   start "stage 1 e2e tests" "$root/test/e2e/run.sh" "$xlc"
 fi
 
@@ -202,44 +187,26 @@ i686() {
   fi
 }
 
-# The chain closed through the xl tool.
+# Stage 3 builds the xl tool from its source, and the program starts.
 xlchain() {
-  # `xl` takes the nearest xlang.toml upward as the project, so a checkout inside this tree (CI puts
-  # it in build/xlang) would be built as part of xlc. A copy in the work directory is not.
-  local src=$work/xlang xl=$work/xl/xl$exe
-  mkdir -p "$work/xl" "$src"
-  cp -R "$xlsrc/src" "$xlsrc/test" "$src/" || { echo "FAIL [selfhost/xl] cannot copy $xlsrc"; return 1; }
-  for f in xlang.toml xlang.lock; do [ ! -f "$xlsrc/$f" ] || cp "$xlsrc/$f" "$src/"; done
-  if ! (cd "$src/src" && XLC=$(native "$stage3") xl build main.xl -o "$(native "$xl")") >"$work/xl.log" 2>&1; then
+  local xl=$work/xl/xl$exe
+  mkdir -p "$work/xl"
+  if ! (cd "$xlsrc" && "$stage3" src/main.xl "${args[@]}" -o "$(native "$xl")") >"$work/xl.log" 2>&1; then
     echo "FAIL [selfhost/xl] stage 3 does not build xl"
     sed -n 1,40p "$work/xl.log"
     return 1
   fi
-  echo "ok   [selfhost/xl] stage 3 builds xl"
-  if ! (cd "$root" && XLC=$(native "$stage3") "$xl" build src/main.xl -o "$(native "$work/xl/xlc$exe")") \
-       >"$work/xl-xlc.log" 2>&1; then
-    echo "FAIL [selfhost/xl-build] the new xl does not build xlc"
-    sed -n 1,40p "$work/xl-xlc.log"
+  local v
+  if ! v=$("$xl" version 2>&1); then
+    echo "FAIL [selfhost/xl] the xl stage 3 built does not start: $v"
     return 1
   fi
-  if cmp -s "$work/xl/xlc$exe" "$stage3"; then
-    echo "ok   [selfhost/xl-build] the new xl builds stage 3"
-  else
-    echo "FAIL [selfhost/xl-build] the xlc the new xl builds differs from stage 3"
-    return 1
-  fi
-  if bash "$src/test/run.sh" "$xl" "$stage3" "$std" >"$work/xl-test.log" 2>&1; then
-    echo "ok   [selfhost/xl-test] $(tail -n 1 "$work/xl-test.log")"
-  else
-    grep -v '^ok ' "$work/xl-test.log"
-    echo "FAIL [selfhost/xl-test] the new xl fails its tests"
-    return 1
-  fi
+  echo "ok   [selfhost/xl] stage 3 builds xl ($v)"
 }
 
 if want chain; then start "i686" i686; fi
 if want stage3; then
-  start "stage 3 unit tests" "$root/test/unit/run.sh" "$stage3" -j "$jobs"
+  start "stage 3 unit tests" harness unit "$(native "$stage3")" -j "$jobs"
   start "stage 3 e2e tests" "$root/test/e2e/run.sh" "$stage3"
 fi
 if want diff; then

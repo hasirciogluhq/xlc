@@ -190,15 +190,15 @@ Warnings: `W0770` `next` takes `self` by value (every call works on a copy, the 
 
 ## Build
 
-The repository is an [xl](https://github.com/hasirciogluhq/xlang) package (`xlang.toml`) and needs
-only `xl`, a released `xlc` and the stdlib it pins (`xl lc install`, `xl std install`, `xl pkg
-install`) on a Mac with Apple silicon; xlc links with its own linkers. Docker adds the Linux runs
-to the tests.
+The repository needs only [Bun](https://bun.sh) and git. The harness (`tools/harness`,
+[docs/harness.md](docs/harness.md)) fetches the released `xlc` and the stdlib that
+`tools/harness/toolchain.json` pins into `build/harness/`, builds the compiler and runs the
+tests; xlc links with its own linkers. Docker adds the Linux runs to the tests.
 
 ```
-xl build src/main.xl -o build/xlc         # the compiler
-test/native/run.sh                        # the encoders against the system assembler
-test/e2e/run.sh build/xlc                 # programs built, linked and run per target
+bun tools/harness/main.ts build           # the compiler, build/xlc
+bun tools/harness/main.ts test            # unit and e2e tests of build/xlc
+bun tools/harness/main.ts selfhost build/xlc   # xlc builds itself to the same bytes
 ```
 
 ## Releases
