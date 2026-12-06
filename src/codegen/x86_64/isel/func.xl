@@ -18,15 +18,20 @@
 // (or register) holds the address of the caller's copy (`byRef`) in the xlang convention, or its
 // words by value in the C convention.
 // Stack parameters are read at [rbp + 16 + offset]. The blocks reached from the entry are laid out
-// in block order; a jump to the block laid out next is left out. The pad table gets one (function,
-// pad or 0) pair for every function (data.xl).
+// in block order; a jump to the block laid out next is left out, and so is the jump of a `return`
+// in the last block to the epilog. The pad table gets one (function, pad or 0) pair for every
+// function (data.xl).
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
-from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
-    TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, BI_ASM
+from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, BI_ASM, OK_CONSTANT, CK_INT,
+    CK_BOOL, CK_NIL
 from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, allocate
-from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R10, R12, R13, R14, R15, Mem, mem, movRR, movRM,
-    movMR, movRI, movqMX, movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ud2, ALU_SUB, CC_E
+from "../../common/select" import Arm, SelectPlan, findSelects, selectDest
+from "../../common/layout" import K_INT
+from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
+    movRM, movMR, movRI, movqMX, movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ud2, cmov,
+    ALU_SUB, CC_E
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
     resultClass, slotSize, sretReg, wordIsInt, winC
 from "gen" import Gen, Cold, PadRec, RT_CHKSTK
@@ -34,7 +39,7 @@ from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
 from "../../common/mirinfo" import analyzeBody
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop
-from "expr" import norm, genCond, localType
+from "expr" import norm, genCond, localType, flagsOf, setBool, simpleInto, simpleLocalInto, storeToPlace
 
 /// Stores rax, the canonical form of parameter `i`, in its home: its register or its slot.
 fn toHome(g: *Gen, i: u32) {
@@ -233,8 +238,102 @@ fn jumpTo(g: *Gen, target: u32, next: i32) {
     g.jump(*g.blockLabel.get(target as usize))
 }
 
-/// The terminator of a block; `next` is the block laid out after it (-1 = none).
-fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
+// ---------------------------------------------------------------------------------------------
+// Selects
+//
+// A branch that only picks the value of one integer-class local (common/select.xl) becomes
+// `cmov` (or `setcc` for 1 and 0) and a jump to the join. The flags come first; the values are
+// then read into r10 and r11 by `mov`, `movzx`/`movsx` and constant moves, none of which sets the
+// flags.
+
+/// The locals a select may read and write: integer-class scalars not held by address.
+fn selectEligible(g: *Gen) -> Vec<bool> {
+    local e = Vec<bool>()
+    for i in 0..g.body.locals.length() {
+        local ty: str = localType(g, i as u32)
+        e.push(!*g.byRef.get(i) && !g.isMem(ty) && g.lay.kind(ty) == K_INT && g.scalar(ty).kind != KIND_OTHER)
+    }
+    return e
+}
+
+/// The 0/1 value of an arm when it is that constant; -1 otherwise.
+fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm) -> i32 {
+    local s: *Statement = plan.copyOf(g.body, a)
+    if s == nil {
+        return -1
+    }
+    local o: *Operand = s.value.operands.get(0)
+    if o.kind != OK_CONSTANT {
+        return -1
+    }
+    local c = &o.constant
+    if c.kind == CK_NIL || (c.kind == CK_BOOL && !c.boolValue) || (c.kind == CK_INT && c.intBits == 0) {
+        return 0
+    }
+    if (c.kind == CK_BOOL && c.boolValue) || (c.kind == CK_INT && c.intBits == 1) {
+        return 1
+    }
+    return -1
+}
+
+/// The register holding the value an arm gives local `dest`: its copy's operand loaded into `d`,
+/// or the local itself (its register, or its slot loaded into `d`).
+fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
+    local s: *Statement = plan.copyOf(g.body, a)
+    if s == nil {
+        local h: i32 = *g.reg.get(dest as usize)
+        if h >= 0 {
+            return h as u32
+        }
+        simpleLocalInto(g, dest, d)
+        return d
+    }
+    simpleInto(g, s.value.operands.get(0), d)
+    return d
+}
+
+/// The select that ends block `bi`: the flags, both values, `cmov` into the local, the jump.
+fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
+    local t: *Terminator = &g.body.blocks.get(bi as usize).terminator
+    local yes: *Arm = plan.arms.get(2 * bi as usize)
+    local no: *Arm = plan.arms.get(2 * bi as usize + 1)
+    local dest: u32 = selectDest(plan, g.body, bi)
+    local h: i32 = *g.reg.get(dest as usize)
+    local d: u32 = h >= 0 ? h as u32 : RAX
+    local cc: u32 = flagsOf(g, &t.operand)
+    local by: i32 = armBit(g, plan, yes)
+    local bn: i32 = armBit(g, plan, no)
+    if by >= 0 && bn >= 0 && by != bn {
+        setBool(g, by == 1 ? cc : cc ^ 1)
+        if h >= 0 {
+            movRR(&g.code, 8, d, RAX)
+        }
+    } else {
+        local a: u32 = armValue(g, plan, yes, dest, R10)
+        local b: u32 = armValue(g, plan, no, dest, R11)
+        if a == d {
+            // The taken arm keeps the local: only the other one moves.
+            cmov(&g.code, 8, cc ^ 1, d, b)
+        } else {
+            if b != d {
+                movRR(&g.code, 8, d, b)
+            }
+            cmov(&g.code, 8, cc, d, a)
+        }
+    }
+    if h < 0 {
+        local s: *Statement = plan.copyOf(g.body, yes)
+        if s == nil {
+            s = plan.copyOf(g.body, no)
+        }
+        storeToPlace(g, &s.place, localType(g, dest))
+    }
+    jumpTo(g, yes.join, next)
+}
+
+/// The terminator of a block; `next` is the block laid out after it (-1 = none), `last` says the
+/// epilog comes right after it.
+fn genTerminator(g: *Gen, t: *Terminator, next: i32, last: bool) {
     local top: u32 = g.tempTop
     local k = t.kind
     if k == TK_GOTO {
@@ -262,7 +361,7 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
         genTry(g, t, *g.blockLabel.get(*t.targets.get(1) as usize))
         jumpTo(g, *t.targets.get(0), next)
     } else if k == TK_RETURN {
-        genReturn(g, t)
+        genReturn(g, t, last)
     } else if k == TK_RESUME {
         callUnwind(g, 2, -1, -1)
         ud2(&g.code)
@@ -272,11 +371,13 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32) {
     g.tempTop = top
 }
 
-/// Emits the blocks marked `mark` in `seen`, in block order.
+/// Emits the blocks marked `mark` in `seen`, in block order; the arm blocks of selects are left out.
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+    local eligible: Vec<bool> = selectEligible(g)
+    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible)
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
-        if *seen.get(i) == mark {
+        if *seen.get(i) == mark && !*plan.skip.get(i) {
             order.push(i as u32)
         }
     }
@@ -288,7 +389,14 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
             genStatement(g, blk.statements.get(si))
         }
         local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
-        genTerminator(g, &blk.terminator, next)
+        if *plan.isSel.get(bi as usize) {
+            local top: u32 = g.tempTop
+            genSelect(g, &plan, bi, next)
+            g.tempTop = top
+            continue
+        }
+        // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
+        genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
 }
 
