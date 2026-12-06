@@ -1,23 +1,39 @@
-// One bench program: built by xlc (and its twin by rustc), each binary run and measured.
+// One bench program: built by xlc (and its twin by rustc) several times, each binary run several
+// times, the case lines of every run read back.
 import { join } from "pathe";
 import type { Xlc } from "../../../lib/cmd";
 import { rustc } from "../../../lib/cmd";
+import { size } from "../../../lib/fs";
 import { host } from "../../../lib/host";
-import type { Usage } from "../../../lib/metrics";
+import { type Stats, stats } from "../../../lib/metrics";
 import type { CapturedResult } from "../../../lib/process";
 import { isSeries, measure, type Series } from "../shared/measure";
 import type { BenchProgram } from "./discover";
 
+/** One case of a program: the line `case NAME NANOSECONDS CHECKSUM` (docs/bench.md). */
+export interface Case {
+  name: string;
+  /** The time the program measured, in milliseconds, over the runs. */
+  ms: Stats;
+  /** The checksum of the first run. */
+  sum: string;
+}
+
 export interface Side {
-  build: Usage;
+  build: Series;
+  /** The size of the binary in bytes. */
+  binary: number;
   run: Series;
+  cases: Case[];
+  /** The stdout of the first run without its case lines. */
+  text: string;
 }
 
 export interface ProgramResult {
   name: string;
   xlc: Side;
   rust?: Side;
-  /** Whether both printed the same; undefined without a twin. */
+  /** Whether both printed the same text and checksums; undefined without a twin. */
   same?: boolean;
 }
 
@@ -29,6 +45,7 @@ export interface MeasureSetup {
   dir: string;
   runs: number;
   warmup: number;
+  buildRuns: number;
 }
 
 export class BenchFailure extends Error {
@@ -37,19 +54,50 @@ export class BenchFailure extends Error {
   }
 }
 
-async function side(name: string, build: () => Promise<CapturedResult>, bin: string, s: MeasureSetup, what: string): Promise<Side> {
-  const b = await build();
-  if (b.code !== 0) throw new BenchFailure(name, `${what} build`, b);
-  const run = await measure([bin], { runs: s.runs, warmup: s.warmup, label: `${name} (${what})` });
-  if (!isSeries(run)) throw new BenchFailure(name, `${what} run`, run);
-  return { build: b.usage, run };
+const CASE = /^case (\S+) (\d+) (\S+)$/;
+
+/** The case lines of every run, by name in the order of the first run, and the other text. */
+export function parseCases(stdouts: readonly string[]): { cases: Case[]; text: string } {
+  const times = new Map<string, number[]>();
+  const sums = new Map<string, string>();
+  for (const out of stdouts) {
+    for (const line of out.split("\n")) {
+      const m = CASE.exec(line.trim());
+      if (!m) continue;
+      const [, name, ns, sum] = m as unknown as [string, string, string, string];
+      if (!times.has(name)) times.set(name, []);
+      times.get(name)!.push(Number(ns) / 1e6);
+      if (!sums.has(name)) sums.set(name, sum);
+    }
+  }
+  const text = (stdouts[0] ?? "")
+    .split("\n")
+    .filter((l) => !CASE.test(l.trim()))
+    .join("\n")
+    .trim();
+  return { cases: [...times].map(([name, ms]) => ({ name, ms: stats(ms), sum: sums.get(name)! })), text };
+}
+
+async function side(p: BenchProgram, what: string, argv: string[], bin: string, s: MeasureSetup): Promise<Side> {
+  const build = await measure(argv, { runs: s.buildRuns, warmup: 0, label: `${p.name} (${what} build)` });
+  if (!isSeries(build)) throw new BenchFailure(p.name, `${what} build`, build);
+  const run = await measure([bin], { runs: s.runs, warmup: s.warmup, label: `${p.name} (${what})` });
+  if (!isSeries(run)) throw new BenchFailure(p.name, `${what} run`, run);
+  return { build, binary: await size(bin), run, ...parseCases(run.stdouts) };
+}
+
+/** Same text, and the same case names with the same checksums. */
+function sameOutput(a: Side, b: Side): boolean {
+  if (a.text !== b.text || a.cases.length !== b.cases.length) return false;
+  return a.cases.every((c, i) => c.name === b.cases[i]!.name && c.sum === b.cases[i]!.sum);
 }
 
 export async function measureProgram(p: BenchProgram, s: MeasureSetup): Promise<ProgramResult> {
-  const xlBin = join(s.dir, `${p.name}-xl${host.exe}`);
-  const xlc = await side(p.name, () => s.xlc.compile(p.xl, { flags: s.stdFlags, out: xlBin }), xlBin, s, "xlc");
+  const stem = p.name.replaceAll("/", "-");
+  const xlBin = join(s.dir, `${stem}-xl${host.exe}`);
+  const xlc = await side(p, "xlc", s.xlc.compileArgv(p.xl, { flags: s.stdFlags, out: xlBin }), xlBin, s);
   if (!p.rs || !s.rustc) return { name: p.name, xlc };
-  const rsBin = join(s.dir, `${p.name}-rs${host.exe}`);
-  const rust = await side(p.name, () => rustc.compile(s.rustc!, p.rs!, rsBin), rsBin, s, "rustc");
-  return { name: p.name, xlc, rust, same: xlc.run.first.stdout.trim() === rust.run.first.stdout.trim() };
+  const rsBin = join(s.dir, `${stem}-rs${host.exe}`);
+  const rust = await side(p, "rustc", rustc.argv(s.rustc, p.rs, rsBin), rsBin, s);
+  return { name: p.name, xlc, rust, same: sameOutput(xlc, rust) };
 }

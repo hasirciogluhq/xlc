@@ -30,9 +30,14 @@ export class Xlc {
     return run([this.path, file, ...flags, "-o", out], { cwd }).then((r) => r.code);
   }
 
+  /** The command line that builds `file` to `out`. */
+  compileArgv(file: string, { flags = [], out }: CompileOptions): string[] {
+    return [this.path, file, ...flags, "-o", out];
+  }
+
   /** Builds `file` to `out`, the output kept. */
   compile(file: string, { flags = [], out, cwd }: CompileOptions, opts: SpawnOptions = {}): Promise<CapturedResult> {
-    return capture([this.path, file, ...flags, "-o", out], { cwd, ...opts });
+    return capture(this.compileArgv(file, { flags, out }), { cwd, ...opts });
   }
 
   /** `xlc FILE --check`: front end only, the diagnostics. */

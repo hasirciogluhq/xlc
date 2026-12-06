@@ -13,6 +13,8 @@ export interface Series {
   maxRss: number;
   /** The first run, kept for its output. */
   first: CapturedResult;
+  /** The stdout of every measured run. */
+  stdouts: string[];
 }
 
 export interface SeriesOptions extends SpawnOptions {
@@ -24,11 +26,15 @@ export interface SeriesOptions extends SpawnOptions {
 export async function measure(argv: readonly string[], { runs, warmup, ...spawn }: SeriesOptions): Promise<Series | CapturedResult> {
   let first: CapturedResult | undefined;
   const samples: Usage[] = [];
+  const stdouts: string[] = [];
   for (let i = 0; i < warmup + runs; i++) {
     const r = await capture(argv, spawn);
     if (r.code !== 0) return r;
     first ??= r;
-    if (i >= warmup) samples.push(r.usage);
+    if (i >= warmup) {
+      samples.push(r.usage);
+      stdouts.push(r.stdout);
+    }
   }
   return {
     samples,
@@ -38,6 +44,7 @@ export async function measure(argv: readonly string[], { runs, warmup, ...spawn 
     system: stats(samples.map((s) => s.systemMs)),
     maxRss: Math.max(...samples.map((s) => s.maxRss)),
     first: first!,
+    stdouts,
   };
 }
 

@@ -211,11 +211,13 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
   median wall time and its deviation, the fastest run, the CPU time, the peak memory, the output
   size and the time against the first compiler. With `--budget` the command fails when a median
   is over it.
-- `bench programs [-n RUNS] [-w WARMUP] [--xlc XLC] [--no-rust] [--json FILE] [patterns]`: every
-  test/bench/NAME.xl is built with the stdlib by the compiler under test, and its twin NAME.rs by
-  `rustc -O` when rustc is on PATH. Both binaries run WARMUP times unmeasured, then RUNS times.
-  The table gives the build times, the median run times and their ratio. Both must print the
-  same; the command fails when they differ.
+- `bench programs [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--no-rust] [--json FILE]
+  [patterns]`: every bench/GROUP/NAME.xl (docs/bench.md) is built B times (default 3) with the
+  stdlib by the compiler under test, and its twin NAME.rs by `rustc -O` when rustc is on PATH.
+  Both binaries run WARMUP times unmeasured, then RUNS times. The first table gives the build
+  times, the binary size, the median run times and their ratio; the second the median time of
+  each case the programs measured themselves. Both must print the same text and checksums; the
+  command fails when they differ. A pattern keeps the programs whose GROUP/NAME holds it.
 
 `--json FILE` also writes the numbers of a measurement as JSON.
 

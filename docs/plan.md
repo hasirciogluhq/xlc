@@ -148,7 +148,7 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
    - Every pass keeps the MIR valid: a validator runs after each pass in the tests. Every pass
      has a unit test whose program changes behavior or MIR without it, and a `--dump-mir=PASS`
      view. `-O0` runs only the cheap cleanups that speed up code generation.
-   - Benchmarks: test/bench holds xlang programs with a Rust twin; the harness builds both,
+   - Benchmarks: bench/ holds xlang programs with a Rust twin (docs/bench.md); the harness builds both,
      runs them and reports compile and run times. A pass lands only when the benchmarks do not
      get slower.
 
