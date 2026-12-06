@@ -4,10 +4,12 @@
 //
 // `impl<T> Name<T> { fn name(self: *Name<T>, ...) }` is the generic function `Name.name<T>`: a call
 // on an instance (`Name<i32>`) binds `T` from the receiver and calls the instance
-// (generics.xl `inherentInstance`). `self` written alone takes the receiver by value; a receiver
+// (generics.xl `inherentInstanceOf`). `self` written alone takes the receiver by value; a receiver
 // that needs drop and is behind a pointer cannot move in (E0781).
 //
-// An overloaded method is left to the caller (-2).
+// A method name with several declarations (in one `impl` or in several) is chosen like an
+// overloaded function with the receiver as the first argument; no fit is E0404, a tie E0403.
+// A struct without the name is left to the caller (-2).
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XE_NAME, XE_FIELD, XE_INDEX, XE_UNARY, XU_DEREF
 from "../sema/types" import T_STRUCT, T_CLASS, T_POINTER
@@ -17,10 +19,12 @@ from "../sema/sema" import Sema, EntityRef
 from "../util/source" import Span
 from "./state" import Lowerer, ScopeEntry, SE_FUNCTION
 from "./typing" import exprTypeName, typeNameOf, functionDecls, entryOwner, declParamsIn, declRetIn,
-    isPlace
+    isPlace, argSpecs, ArgSpecs, chooseOverload
 from "./function" import lowerExpr, hiddenLocal
-from "./call" import lowerArgs
-from "./generics" import inherentInstance
+from "./call" import lowerArgs, reportNoPick
+from "./generics" import inherentInstanceOf
+from "./overload" import ARG_EXPR, mangledParams
+from "./helpers" import overloadKey
 from "./own" import moveOut, materializeTemp, needsDrop
 
 /// The struct or class a receiver of type `recvTy` is (through one pointer), -1 for any other type.
@@ -49,7 +53,7 @@ fn inherentQName(l: *Lowerer, base: i32, name: str) -> String {
 }
 
 /// The scope entry of the function `T.name` a call on a struct value names, nil when the struct
-/// has none or the name has several declarations.
+/// has none. A name with several declarations is an overload set: `inherentTarget` chooses.
 fn inherentFunction(l: *Lowerer, recvTy: i32, name: str) -> *ScopeEntry {
     local base = receiverBase(l, recvTy)
     if base < 0 { return nil }
@@ -59,7 +63,8 @@ fn inherentFunction(l: *Lowerer, recvTy: i32, name: str) -> *ScopeEntry {
     local at = Span { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
     local entry = l.entryOf(ref, qname.asStr(), at)
     if (*entry).kind != SE_FUNCTION { return nil }
-    if functionDecls(l, entry).length() != 1 { return nil }
+    if (*entry).overloads.length() == 0 { return nil }
+    if (*entry).overloads.length() == 1 && functionDecls(l, entry).length() != 1 { return nil }
     return entry
 }
 
@@ -99,35 +104,81 @@ export fn inherentByValue(l: *Lowerer, recvTy: i32, name: str) -> bool {
 }
 
 /// The callee of `recv.name(...)`: the declaration's owner and SDecl index (-1 when there is
-/// none); for a generic impl the instance's (`generic`, named `inst` in `owner`).
+/// none); for a generic impl the instance's (`generic`, named `inst` in `owner`). `overloaded`:
+/// the name has several declarations and the arguments chose this one; when they chose none,
+/// `pick` is PICK_NONE or PICK_AMBIGUOUS (else 0).
 struct InherentTarget {
     owner: *Sema
     decl: i32
     generic: bool
+    overloaded: bool
+    pick: i32
     inst: EntityRef
 }
 
-/// Resolves the callee of call `e` on a receiver of type `recvTy`.
+/// The arguments of call `e` with the receiver in front, as the overload choice weighs them: the
+/// receiver by value (the value a pointer receiver points to), or with `byAddress` its address,
+/// which an overload with `self: *T` takes.
+fn receiverSpecs(l: *Lowerer, e: *XExpr, recvTy: i32, byAddress: bool) -> *ArgSpecs {
+    local base = recvTy
+    if l.s.types.get(base).kind == T_POINTER { base = l.s.types.get(base).elem }
+    local first = byAddress ? l.s.types.makePointer(base) : base
+    local rest = argSpecs(l, e)
+    local out = new ArgSpecs()
+    (*out).kinds.push(ARG_EXPR)
+    (*out).types.push(first)
+    (*out).pre.push(first)
+    for i in 0..(*rest).kinds.length() {
+        (*out).kinds.push(*(*rest).kinds.get(i))
+        (*out).types.push(*(*rest).types.get(i))
+        (*out).pre.push(*(*rest).pre.get(i))
+    }
+    return out
+}
+
+/// Resolves the callee of call `e` on a receiver of type `recvTy`. A name with several
+/// declarations is chosen like an overloaded function, with the receiver as the first argument
+/// (`self` is the first parameter of `T.name`); a generic one is then instantiated.
 fn inherentTarget(l: *Lowerer, e: *XExpr, recvTy: i32, entry: *ScopeEntry) -> InherentTarget {
     local owner = entryOwner(l, entry)
-    local decls = functionDecls(l, entry)
-    local d = *decls.get(0)
     local none: EntityRef
     none.owner = nil
     none.sym = -1
-    if (*owner.declAt(d as usize)).genericCount == 0 {
-        return InherentTarget { owner: owner, decl: d, generic: false, inst: none }
+    local overloaded = (*entry).overloads.length() > 1
+    local d = -1
+    local picked = -1
+    if overloaded {
+        local c = chooseOverload(l, entry, receiverSpecs(l, e, recvTy, false), receiverSpecs(l, e, recvTy, true))
+        if c.decl < 0 && c.item < 0 {
+            return InherentTarget { owner: owner, decl: -1, generic: false, overloaded: true, pick: c.pick, inst: none }
+        }
+        d = c.decl
+        picked = c.item
+    } else {
+        d = *functionDecls(l, entry).get(0)
     }
-    local inst = inherentInstance(l, e, entry, recvTy)
-    if inst.sym < 0 { return InherentTarget { owner: owner, decl: -1, generic: true, inst: none } }
+    if picked < 0 && (*owner.declAt(d as usize)).genericCount == 0 {
+        return InherentTarget { owner: owner, decl: d, generic: false, overloaded: overloaded, pick: 0, inst: none }
+    }
+    local inst = inherentInstanceOf(l, e, entry, recvTy, picked)
+    if inst.sym < 0 {
+        return InherentTarget { owner: owner, decl: -1, generic: true, overloaded: overloaded, pick: 0, inst: none }
+    }
     local io = inst.owner != nil ? inst.owner : l.s
-    return InherentTarget { owner: io, decl: io.declOfItem(io.itemOf(inst.sym)), generic: true, inst: inst }
+    return InherentTarget { owner: io, decl: io.declOfItem(io.itemOf(inst.sym)), generic: true,
+        overloaded: overloaded, pick: 0, inst: inst }
 }
 
-/// The symbol a call of `t` names: the function's qualified name, or its instance's.
-fn targetKey(t: *InherentTarget, entry: *ScopeEntry) -> String {
-    if !(*t).generic { return (*entry).qname.clone() }
-    return (*t).owner.qualify((*t).owner.text((*t).inst.name))
+/// The symbol a call of `t` names: the function's qualified name, or its instance's. A plain
+/// overload is named by its qualified name and the types of all its parameters, `self` included
+/// (`params`), the key its definition was lowered under.
+fn targetKey(l: *Lowerer, t: *InherentTarget, entry: *ScopeEntry, params: *Vec<i32>) -> String {
+    if (*t).generic { return (*t).owner.qualify((*t).owner.text((*t).inst.name)) }
+    if (*t).overloaded {
+        local mangled = mangledParams(l.s, params)
+        return overloadKey((*entry).qname.asStr(), &mangled)
+    }
+    return (*entry).qname.clone()
 }
 
 /// The result type of `recv.name(...)` (call `e`) on a struct, -1 when it is not a struct function.
@@ -147,7 +198,20 @@ export fn lowerInherentCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, recv
     local entry = inherentFunction(l, recvTy, name)
     if entry == nil { return -2 }
     local t = inherentTarget(l, e, recvTy, entry)
+    if t.pick < 0 { return reportNoPick(l, e, name, t.pick) }
     if t.decl < 0 {
+        // A generic method with one declaration and the wrong argument count is E0710, as for
+        // a plain method; any other failure to instantiate it is E0404.
+        if t.generic && !t.overloaded {
+            // The parameters are counted, not resolved: their types name the impl's `T`.
+            local declared = (*t.owner.declAt(*functionDecls(l, entry).get(0) as usize)).paramsCount as usize
+            if declared > 0 && (*e).argsCount as usize != declared - 1 {
+                l.err("E0710", (*e).span,
+                    format("`{}` takes {} argument(s), {} given", name, declared - 1, (*e).argsCount).asStr(),
+                    "wrong number of arguments")
+                return -1
+            }
+        }
         l.err("E0404", (*e).span, format("no `{}` fits this call", name).asStr(), "check the arguments")
         return -1
     }
@@ -194,6 +258,6 @@ export fn lowerInherentCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, recv
     if !lowerArgs(l, e, &rest, &tail, name) { return -1 }
     for i in 0..tail.length() { args.push(*tail.get(i)) }
     local range = l.b.args(args)
-    local key = targetKey(&t, entry)
+    local key = targetKey(l, &t, entry, &params)
     return l.b.call(key.asStr(), range.0, range.1, exprTypeName(l, idx))
 }
