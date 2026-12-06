@@ -16,14 +16,8 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
    for powers of two, comparisons of known values).
 6. Copy propagation and dead store elimination: a temporary assigned once and read once is
    replaced by its value; a store nothing reads goes.
-7. Scalar replacement of aggregates: a struct or tuple local whose address is not taken becomes
-   one local per field, so it lives in registers and is not copied with memcpy.
-8. Inliner: bottom-up over the call graph; inline `@inline`, small bodies (a cost limit) and
-   functions with one call site; then steps 4 to 7 again. Units store the optimized MIR of the
-   inline candidates (docs/units.md), so std's `Vec.get` inlines into the importer.
-9. Collector: reachability over the optimized MIR from the roots replaces the HIR prune
-   (src/hir/prune.xl, src/cli/program.xl); items only mentioned in removed code are still
-   checked.
+8. Inliner: an `@inline` attribute it honors. The language has none; it is a language change
+   (the xlang repository) before the inliner can read it.
 10. Global value numbering: equal expressions and loads with no store in between are computed
     once.
 11. Bounds-check elimination: a range analysis (Go's `prove`) removes the checks of `--safety`

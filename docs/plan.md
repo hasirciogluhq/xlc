@@ -142,8 +142,9 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
         (rustc's "mentioned items").
      5. Code generation of the reachable bodies; the unit objects are linked; the linker drops
         what no relocation reaches.
-   - Units store the optimized MIR of `@inline` and small functions, so the inliner works across
-     packages; generic templates stay AST (track U).
+   - Units store the optimized MIR of small functions (`inline:KEY`, docs/units.md), so the
+     inliner works across packages; generic templates stay AST (track U), and the importer
+     inlines the instances it makes itself. The language has no `@inline` attribute yet.
    - Every pass keeps the MIR valid: a validator runs after each pass in the tests. Every pass
      has a unit test whose program changes behavior or MIR without it, and a `--dump-mir=PASS`
      view. `-O0` runs only the cheap cleanups that speed up code generation.

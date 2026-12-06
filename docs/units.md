@@ -51,6 +51,17 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   AST. A body that names a generic instance or a generic type is left out (the importer may not
   have made that instance); such a function is lowered from the AST as before. For std v1.6.5
   the sections hold 1856 bodies in 2.7 MB.
+- `inline:KEY`: the optimized MIR of the functions of each module with code that the
+  importer's inliner may copy (src/mir/opt/inline.xl `inlineCandidate`): a body with no landing
+  pad, `try`, `resume`, `asm` or unwind-pad builtin that costs at most 30 statements and
+  terminators; never a hook, an entry, an init or fini function or a `declare`d one. Unlike
+  `mir:KEY`, a body that names a generic instance is kept. The importer copies a body only into
+  a function of its root object, and only when it fits the program: every type spelling it names
+  has a layout there, every function and global it names is in the program's HIR (the unit's
+  functions and globals are, as declarations its objects define), and it builds no interface
+  value and no object with a vtable. A generic instance needs no entry: the importer lowers
+  every instance it uses from the template and inlines it like its own code. With these
+  sections and the inliner's work in `mir:KEY`, the std v1.6.5 unit is 9.8 MB (8.3 MB without).
 - `ct`: the results of the compile-time calls the unit build evaluated (see "Compile-time
   results").
 
@@ -109,6 +120,6 @@ used: the program lowers that unit's bodies and makes its instances itself, so n
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
 Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
-instead of 1.6 s; the std unit is 8.3 MB (23.5 MB when the AST arenas were stored raw). xlc
+instead of 1.6 s; the std unit is 9.8 MB (23.5 MB when the AST arenas were stored raw). xlc
 itself builds faster too. An xlc built with the std unit compiles xlc to the same executable as
 one built without it.
