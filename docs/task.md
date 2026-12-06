@@ -8,10 +8,6 @@ file; git history keeps it.
 Design and the place of each stage: docs/plan.md, track O. One step per commit or a few; each
 step adds the tests that fail without it and keeps the self-host fixpoint.
 
-1. Measure. test/bench: a few xlang programs with a Rust twin each (integer loops, `Vec` and
-   `String` work, struct-heavy code, a hash map, recursion). `harness bench` builds both
-   (`rustc -O`), runs them and prints compile and run times. `--time-passes` in xlc prints the
-   time of each stage (parse, sema, HIR, MIR, analysis, opt, codegen, link).
 5. Constant propagation and folding, and instruction simplification (`x + 0`, `x * 1`, shifts
    for powers of two, comparisons of known values).
 6. Copy propagation and dead store elimination: a temporary assigned once and read once is
@@ -20,15 +16,20 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
    (the xlang repository) before the inliner can read it.
 10. Global value numbering: equal expressions and loads with no store in between are computed
     once.
-11. Bounds-check elimination: a range analysis (Go's `prove`) removes the checks of `--safety`
-    modes whose index is known to be in range, loop induction variables first.
-12. Loop passes: loop-invariant code motion and strength reduction of induction variables.
+11. Bounds-check elimination beyond loops: the pass (src/mir/opt/bce.xl) proves an index below
+    an array's length or a view's length from the conditions on the way; a range analysis
+    (Go's `prove`) would also prove indexes that are sums and indexes into fields.
 13. Register allocation: liveness and linear scan for arm64 and x86-64 (then arm32 and i686) in
     place of the use-count plan; values stay in registers across blocks, copies are coalesced,
     caller-saved registers are used with spills around calls.
 14. Instruction selection: addressing modes (base + scaled index), `madd`/`msub`, `csel`/`cmov`,
     compare-and-branch fusion, wider immediates; then a peephole pass over the machine code.
-15. Parallel code generation: the bodies of different modules are generated on several threads.
+15. Parallel code generation: the bodies are generated on several threads into one object.
+    Each thread selects a share of the functions into its own code buffer; one pass then joins
+    the buffers, moves the labels and relocations by the offset of each buffer and resolves the
+    calls between shares. One object per module does not fit: a body inlined from another
+    module may name that module's file-local symbols, and every object pays the selector's
+    setup over the whole program (tried: 0.8 s of code generation became 2.9 s).
 
 ## Cleanup
 
