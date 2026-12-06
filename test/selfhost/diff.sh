@@ -3,7 +3,7 @@
 # stage 1 (built by the released xlc) and stage 3 (built by this tree's own code generator). The two
 # run the same source, so for every input they must exit the same, print the same and write the same
 # bytes. A miscompile that only one code generator makes shows here, also one that the fixpoint of
-# stages 2, 3 and 4 cannot see because it reproduces itself.
+# stages 2 and 3 cannot see because it reproduces itself.
 #
 # The inputs, each run by A and by B in a directory of its own with the same relative output name:
 #   e2e       every test/e2e/*.xl, no stdlib, `--emit obj` for every target in TARGETS
