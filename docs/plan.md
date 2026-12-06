@@ -12,8 +12,8 @@ Reached on 2026-12-02:
 Reached on 2026-12-05: no form the docs describe is known to be lowered wrong, and every check
 of the diagnostic table is made.
 
-Now: the backend gaps (docs/codegen.md), then the open parts of the tracks below
-(docs/task.md).
+Now: track O (MIR optimizations and backend quality), then the backend gaps
+(docs/codegen.md) and the open parts of the other tracks (docs/task.md).
 
 ## Tracks
 
@@ -117,6 +117,37 @@ C. Compile-time functions and attributes (libraries extend the language without 
      array or tuple result becomes a literal; a class result stays E0715. std `String`, `Vec`
      and `Box` run at compile time (xl-std v1.6.5); a `HashMap` stays refused, as it draws its
      hash key from OS entropy. Units store the MIR and the results (docs/units.md).
+
+O. MIR optimizations and backend quality (user request 2026-12-06).
+   - Goal: programs xlc builds run faster than the same programs built by rustc -O, and xlc
+     compiles faster than rustc. xlc has no LLVM step, so the compile time is ours to win; the
+     run time is won only by the passes below, because rustc's run time comes from LLVM's.
+     xlc itself is built by xlc, so every pass also speeds up the compiler.
+   - Measured 2026-12-06 (M3, closures.test.xl): the LLVM-built rc.12 compiles it from source in
+     0.31 s, xlc built by xlc in 1.45 s; xlc builds itself in 3.0 s and 19 s. The hot spots are
+     calls to small functions (`Vec.get`, `slot`, `set`) and memcpy of aggregates: no inlining,
+     no scalar replacement, a register plan by use counts (src/codegen/arm64/isel/regs.xl).
+   - Where things go, as rustc, Swift and Go do it:
+     1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
+        that comes as a unit is not compiled again (track U, as a Rust rlib).
+     2. Mandatory analyses on the unoptimized MIR (src/analysis: moves, flags). Diagnostics never
+        depend on optimization or on use: an unused function is checked like a used one.
+     3. The optimization pipeline (src/mir/opt): per body, then the inliner over the call graph,
+        then the per-body passes again. Runs only on a program without errors.
+     4. The collector: reachability from the roots (entry, exports, `@init`, address-taken
+        functions, vtables) over the optimized MIR, so an inlined or folded call leaves nothing
+        behind. It replaces the HIR prune (src/hir/prune.xl, src/cli/program.xl). An item only
+        mentioned in code the optimizer removed is still checked (rustc's "mentioned items").
+     5. Code generation of the reachable bodies; the unit objects are linked; the linker drops
+        what no relocation reaches.
+   - Units store the optimized MIR of `@inline` and small functions, so the inliner works across
+     packages; generic templates stay AST (track U).
+   - Every pass keeps the MIR valid: a validator runs after each pass in the tests. Every pass
+     has a unit test whose program changes behavior or MIR without it, and a `--dump-mir=PASS`
+     view. `-O0` runs only the cheap cleanups that speed up code generation.
+   - Benchmarks: test/bench holds xlang programs with a Rust twin; the harness builds both,
+     runs them and reports compile and run times. A pass lands only when the benchmarks do not
+     get slower.
 
 ## Codegen
 
