@@ -1,5 +1,5 @@
 // Go twin of sort.xl: slices.Sort (pdqsort) for plain keys and slices.SortStableFunc for the
-// argsorts.
+// argsorts, the records and the name entries.
 package main
 
 import (
@@ -30,6 +30,36 @@ func (r *Rng) next() uint64 {
 
 const N = 1000000
 const NT = 200000
+const ND = 500000
+
+type Diag struct{ file, line, column, tag uint32 }
+
+func diags(n int, seed uint64) []Diag {
+	r := newRng(seed)
+	v := make([]Diag, n)
+	for i := range v {
+		f := uint32(r.next() % 8)
+		l := uint32(r.next() % 5000)
+		c := uint32(r.next() % 120)
+		v[i] = Diag{f, l, c, uint32(i)}
+	}
+	return v
+}
+
+func cmpDiag(a, b Diag) int {
+	if c := cmp.Compare(a.file, b.file); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.line, b.line); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.column, b.column)
+}
+
+type NameEntry struct {
+	name string
+	idx  uint32
+}
 
 func words(n int, seed uint64, m uint64) []uint64 {
 	r := newRng(seed)
@@ -118,5 +148,34 @@ func main() {
 		}
 		slices.SortStableFunc(order, func(a, b uint32) int { return strings.Compare(owned[a], owned[b]) })
 		reportMark("argsort-names", t0, weighOrder(order))
+	}
+	// Cases 6 to 8 are one job in Go: the stable sort by the three fields.
+	names := []string{"structs-compare", "structs-keys", "structs-key-then"}
+	for k := uint64(6); k <= 8; k++ {
+		if want(k) {
+			v := diags(ND, k)
+			t0 := markNow()
+			slices.SortStableFunc(v, cmpDiag)
+			var s uint64
+			for i := range v {
+				s += uint64(v[i].tag) * uint64(i+1)
+			}
+			reportMark(names[k-6], t0, s)
+		}
+	}
+	if want(9) {
+		r := newRng(9)
+		v := make([]NameEntry, NT)
+		for i := range v {
+			x := r.next()
+			v[i] = NameEntry{"sym_" + strconv.FormatUint(x%97, 10) + "_" + strconv.FormatUint((x>>8)%50000, 10), uint32(i)}
+		}
+		t0 := markNow()
+		slices.SortStableFunc(v, func(a, b NameEntry) int { return strings.Compare(a.name, b.name) })
+		var s uint64
+		for i := range v {
+			s += uint64(v[i].idx) * uint64(i+1)
+		}
+		reportMark("entries-by-name", t0, s)
 	}
 }

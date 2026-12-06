@@ -323,14 +323,16 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-### @cost (18)
+### @cost (20)
 
 ```
 src/util/algo/graph.xl:76:/// @cost two passes over the edges and one over the nodes.
 src/util/algo/graph.xl:254:/// @cost one DFS, the predecessor graph, and near-linear work over the edges.
 src/util/algo/graph.xl:508:/// @cost one pass over the nodes and edges; six arrays of n words.
-src/util/algo/sort.xl:41:/// @cost one pass counts all 8 bytes, then one move of every key (and value) per byte that
-src/util/algo/sort.xl:42:/// @cost varies; n * 12 bytes of scratch for the pairs, n * 8 for keys alone.
+src/util/algo/sort.xl:42:/// @cost one pass counts all 8 bytes, then one move of every key (and value) per byte that
+src/util/algo/sort.xl:43:/// @cost varies; n * 12 bytes of scratch for the pairs, n * 8 for keys alone.
+src/util/algo/sort.xl:598:/// @cost `hi` and `lo` are each called once per element.
+src/util/algo/sort.xl:741:/// @cost n - 1 compares when `v` is in order; n log2 n at most. n * 4 bytes of scratch.
 src/util/bits/bits.xl:20:/// @cost 12 ALU operations and one multiply, no branch, no table.
 src/util/bits/bits.xl:42:/// @cost one multiply and one load from a 64-byte table that stays in L1, where a popcount of
 src/util/bits/bits.xl:43:/// @cost `~x & (x - 1)` is a chain of about ten operations.
@@ -346,5 +348,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 178 tag lines.
+Total: 180 tag lines.
 <!-- END COLLECTED TAGS -->

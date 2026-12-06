@@ -123,7 +123,39 @@ the slot.
   only the runs still tied go 8 bytes deeper. Names that differ early cost one round.
 - `sortByKey<T>(v, key)`: calls `key` once per element, then the radix argsort and one move of
   every element. `permute<T>` moves elements bitwise.
+- `sortByKeys2<T>(v, hi, lo)`: a key wider than 64 bits (a file, then a line and a column) as two
+  radix sorts, the minor key first.
+- `sortUsize`; `sortIdsByKey(ids, keys)` and `sortIndicesByKey` (usize ids): a list of ids, all or
+  a part of them, by `keys[id]`.
+- Text: `sortByText<T>(v, text)` for elements that hold a name, `sortTexts` (views),
+  `sortStrings` and `argsortStrings` (owned names), `sortIdsByText` and `sortIdsByString` (a list
+  of ids by the names they stand for). All run `argsortTexts` on an array of (pointer, length)
+  made once per sort, read by index with no call.
+- `sortBy<T>(v, cmp)`, `argsortBy`, `sortIdsBy`: a stable merge sort by a compare function, for
+  an order no key gives. It sorts 4-byte ids over insertion-sorted runs of 16 and moves the
+  elements once at the end. Input in order costs n - 1 compares, strictly falling input is
+  reversed, and two runs already in order are copied without a compare per id. Every compare is
+  a call through a function pointer, which xlc does not inline: on random records it is about 5
+  times slower than Rust's `sort_by` and faster than Go's `SortStableFunc`, so a key sort is used
+  wherever a key exists. Merging the elements themselves (16 bytes) and a merge step with
+  selects for its branch were measured and were not faster.
+- `sortByKeyThen<T>(v, key, cmp)`: the radix sort by `key`, then `cmp` only inside each run of
+  equal keys: a position packed in a u64 first, a code or a message after it.
 - `lowerBound` (branch-free halving), `dedupSorted`.
+- Every sort is stable and none clones or drops an element.
+
+Which sort for which job in the compiler:
+
+```
+ids, addresses, offsets, line numbers          sortU64, sortU32, sortI64, sortUsize
+indices by an address table                    sortIdsByKey, sortIndicesByKey
+records by file, line and column               sortByKey (packed), sortByKeys2
+records by a position, then by texts           sortByKeyThen
+name entries (a borrowed name and an index)    sortByText
+owned names, parallel lists                    argsortStrings, then permute on each list
+section or symbol ids by name                  sortIdsByString, sortIdsByText
+any other order                                sortBy, argsortBy, sortIdsBy
+```
 
 ## Graphs (algo/graph.xl)
 

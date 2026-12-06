@@ -43,10 +43,10 @@ folder and a new group a new directory; the harness finds them.
   selector. Each case runs in a process of its own, so its CPU time and peak memory are its own.
 - bench/util: the compiler's own data structures and algorithms (src/util, docs/util.md) against
   what the Rust and Go standard libraries offer for the same job: intmap (IdMap), textmap
-  (TextMap, TextIndex), sets (BitSet, SparseSet) and sort (radix sorts and argsorts). The xlang
-  programs import src/util directly. `bench compare` measures this group only when a pattern
-  names it (`util/`, `util/sort`); without a pattern it runs bench/cmp alone. `bench programs`
-  never runs it.
+  (TextMap, TextIndex), sets (BitSet, SparseSet) and sort (radix sorts, argsorts, and records
+  by a compare function, by keys and by a name). The xlang programs import src/util directly.
+  `bench compare` measures this group only when a pattern names it (`util/`, `util/sort`);
+  without a pattern it runs bench/cmp alone. `bench programs` never runs it.
 
 ## What is measured
 
