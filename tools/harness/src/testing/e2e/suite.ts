@@ -11,6 +11,7 @@
 // `skip [e2e/NAME] WHY`. Cases run in parallel; a sequence that must keep its order is one case.
 import type { Xlc } from "../../lib/cmd";
 import { remove, tempDir } from "../../lib/fs";
+import { log } from "../../lib/output";
 import type { Outcome, Suite } from "../types";
 import { binaryCases } from "./cases/binary";
 import { cAbiCases, headerCases, linuxCrtCases, stdArgsCases } from "./cases/host";
@@ -77,8 +78,14 @@ export class E2eSuite implements Suite {
     this.#env.work = await tempDir("e2e");
   }
 
+  /** A work directory left behind is not a failed test: it is in build/harness/tmp. */
   async dispose(): Promise<void> {
-    if (this.#env.work) await remove(this.#env.work);
+    if (!this.#env.work) return;
+    try {
+      await remove(this.#env.work);
+    } catch (e) {
+      log.note(`cannot remove ${this.#env.work}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   run(key: string): Promise<Outcome[]> {
