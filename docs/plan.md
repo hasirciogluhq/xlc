@@ -120,13 +120,20 @@ C. Compile-time functions and attributes (libraries extend the language without 
 
 O. MIR optimizations and backend quality (user request 2026-12-06).
    - Goal: programs xlc builds run faster than the same programs built by rustc -O, and xlc
-     compiles faster than rustc. xlc has no LLVM step, so the compile time is ours to win; the
-     run time is won only by the passes below, because rustc's run time comes from LLVM's.
-     xlc itself is built by xlc, so every pass also speeds up the compiler.
-   - Measured 2026-12-06 (M3, closures.test.xl): the LLVM-built rc.12 compiles it from source in
-     0.31 s, xlc built by xlc in 1.45 s; xlc builds itself in 3.0 s and 19 s. The hot spots are
-     calls to small functions (`Vec.get`, `slot`, `set`) and memcpy of aggregates: no inlining,
-     no scalar replacement, a register plan by use counts (src/codegen/arm64/isel/regs.xl).
+     compiles faster than rustc. The compile time is ours to win; the run time is won by the
+     passes below. xlc itself is built by xlc, so every pass also speeds up the compiler.
+   - Measured 2026-12-06 (M3, stage 1 of rc.13 builds src/main.xl): 81k lines of compiler and
+     39k of std in 5.7 s user time, 73 G instructions, 1.66 GiB peak. CI: 11 s on linux-amd64,
+     14 s on darwin-arm64, 18 s on darwin-amd64. `--time-passes`: opt 47 %, hir 21 %, load
+     12 %, codegen and link 13 %, mir 5 %. A sampling profile puts about 29 % of the samples in
+     allocation (`Heap.alloc`, `free`, `Vec.reserve`, `String.append`, drop glue, clones of
+     MIR values), about 7 % in hashing (`siphash13`, `rapidhash`, `StrIndex.slotOf`), about 7 %
+     in the use counts the MIR passes rebuild (`cfg::countUses`, `Uses.*`), and about 4 % in
+     linear lookups of the lowering (`searchImpls`, `methodsNamed`, `findField`); licm alone
+     takes 0.33 s. The MIR holds type names, names and operators as `String`s, so every copy of
+     a statement allocates and every type query hashes a string.
+   - Done: the inliner moves the body of a callee called once instead of copying it, and the
+     second round skips that body (3 % fewer instructions in the self-build).
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).

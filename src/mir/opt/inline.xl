@@ -16,13 +16,17 @@
 //     landing pad or a `try` keeps every local in memory, so it gets only the small callees.
 // The language has no `@inline` attribute, so no callee is inlined because it asks to be.
 //
-// Inlining one call `dest = f(args) -> next [unwind u]`: the callee's body is cloned, its locals
+// Inlining one call `dest = f(args) -> next [unwind u]`: the callee's body is copied, its locals
 // are appended to the caller's (its parameters become user locals) and its blocks too; the call
 // block assigns each parameter local from its argument (a parameter of an aggregate type holds
 // the value, as a local does) and jumps to the callee's entry; each `return v` becomes
 // `dest = v` and a `goto next` (a call that never returns has no `next`: `unreachable`); with an
 // unwind edge on the call, every inlined call or drop gets that edge, as the builder gives every
-// call inside a `try` the innermost `catch`. The statements keep the callee's spans.
+// call inside a `try` the innermost `catch`. The statements keep the callee's spans. A callee
+// whose one call site is inlined goes away (the collector drops it): its locals and blocks move
+// into the caller instead of being copied, it is left empty, and the second round of per-body
+// passes skips it (with units or one object per module it is copied, as a unit may still lend
+// or keep it). The glue a drop names is pinned, as the drop calls it without a call site.
 //
 // One object per module (`OptOptions.splitObjects`: `--incremental`, a unit build): an object is
 // reused while its module's text and the signatures it imports are unchanged
@@ -42,7 +46,7 @@
 // the second round clean up the rest. The cost of a body leaves out its `goto`s, so the blocks an
 // inlined call leaves do not count against its callers.
 from "std" import String, Vec, HashMap
-from "../model" import Body, BasicBlock, Statement, Terminator, Operand, Place, Rvalue, placeOf,
+from "../model" import Body, BasicBlock, Local, Statement, Terminator, Operand, Place, Rvalue, placeOf,
     useRvalue, LK_PARAM, LK_USER, OK_CONSTANT, CK_NONE, CK_FUNCTION, CK_GLOBAL, RK_ADDRESS_OF,
     RK_SLICE, RK_AGGREGATE, RK_ZERO, RK_TO_INTERFACE, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_DIRECT, CL_VIRTUAL, CL_INDIRECT,
@@ -421,6 +425,10 @@ class CallGraph {
                 for k in 0..t.args.length() {
                     self.pinOperand(t.args.get(k))
                 }
+                if t.kind == TK_DROP {
+                    // A drop calls its glue without a call site: the glue stays.
+                    self.pin(t.glue.asStr())
+                }
                 if t.kind != TK_CALL || t.callee.kind != CL_DIRECT {
                     continue
                 }
@@ -574,7 +582,7 @@ class CallGraph {
                 local lent = self.lentBody(t.callee.name.asStr())
                 if lent != nil && lent.paramCount as usize == t.args.length() {
                     size += costOf(lent)
-                    inlineCall(b, bi as u32, lent)
+                    inlineCall(b, bi as u32, lent, false)
                     changed = true
                 }
                 continue
@@ -584,8 +592,17 @@ class CallGraph {
             }
             local callee = self.cx.module.bodies.get(j as usize)
             size += *self.cost.get(j as usize) as u32
-            inlineCall(b, bi as u32, callee)
+            // A callee whose one call site is this one goes away with the copy: the collector
+            // drops it. Its body then moves instead of being copied, and the second round does
+            // not optimize what is left. Not with units or one object per module, whose bodies a
+            // unit may still lend or keep.
+            local gone = *self.sites.get(j as usize) == 1 && !*self.pinned.get(j as usize)
+            local take = gone && !self.cx.opts.splitObjects && self.cx.opts.units == nil
+            inlineCall(b, bi as u32, callee, take)
             changed = true
+            if gone {
+                self.cx.active.set(j as usize, false)
+            }
         }
         return changed
     }
@@ -623,30 +640,51 @@ fn mapTerminatorUsed(t: *Terminator, map: *Vec<u32>) {
 }
 
 /// Inlines the call that ends block `at` of `b`: a copy of `callee` takes its place (see the
-/// header).
-export fn inlineCall(b: *Body, at: u32, callee: *Body) {
+/// header). With `take` the callee's locals and blocks move into `b` instead, and it is left
+/// without any: for a callee that goes away with this call.
+export fn inlineCall(b: *Body, at: u32, callee: *Body, take: bool) {
     local call = b.blocks.get(at as usize).terminator.clone()
-    local c = callee.clone()
+    local paramCount = callee.paramCount
     local locOff = b.locals.length() as u32
     local blkOff = b.blocks.length() as u32
+    // The callee's locals and blocks, last first, so that popping them gives them in order.
+    local locals = Vec<Local>()
+    local moved = Vec<BasicBlock>()
+    if take {
+        while callee.locals.length() > 0 {
+            locals.push(callee.locals.pop())
+        }
+        while callee.blocks.length() > 0 {
+            moved.push(callee.blocks.pop())
+        }
+    } else {
+        local li = callee.locals.length()
+        while li > 0 {
+            li--
+            locals.push(callee.locals.get(li).clone())
+        }
+        local bi = callee.blocks.length()
+        while bi > 0 {
+            bi--
+            moved.push(callee.blocks.get(bi).clone())
+        }
+    }
     local lmap = Vec<u32>()
-    for i in 0..c.locals.length() {
+    for i in 0..locals.length() {
         lmap.push(locOff + i as u32)
-        local l = c.locals.get(i).clone()
+    }
+    while locals.length() > 0 {
+        local l = locals.pop()
         if l.kind == LK_PARAM {
             l.kind = LK_USER
         }
         b.locals.push(l)
     }
     local bmap = Vec<u32>()
-    for i in 0..c.blocks.length() {
+    for i in 0..moved.length() {
         bmap.push(blkOff + i as u32)
     }
     // The callee's blocks, renumbered, its returns turned into jumps to the continuation.
-    local moved = Vec<BasicBlock>()
-    while c.blocks.length() > 0 {
-        moved.push(c.blocks.pop())
-    }
     while moved.length() > 0 {
         local blk = moved.pop()
         for si in 0..blk.statements.length() {
@@ -681,7 +719,7 @@ export fn inlineCall(b: *Body, at: u32, callee: *Body) {
     }
     // The call block: the arguments into the parameter locals, then the callee's entry.
     local site = b.blocks.get(at as usize)
-    for p in 0..c.paramCount as usize {
+    for p in 0..paramCount as usize {
         local s = Statement()
         s.place = placeOf(locOff + p as u32)
         s.value = useRvalue(call.args.get(p).clone())
