@@ -169,8 +169,9 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
           call that deletes its argument is a delete site (E0786, E0787, E0788, W0773, W0774
           across a call); `escapes` reports a frame address passed to a function that stores it
           into a global, marks the result of a call that may return a marked argument, and keeps
-          its pointer targets across a call that writes no memory. `leaks` does not read them
-          yet.
+          its pointer targets across a call that writes no memory. `leaks` uses them so a
+          call that neither keeps nor may delete its argument leaves the object owned by the
+          local.
         - W0772, `assigned.xl`: `local x: T` without a value gives the MIR a zeroing store marked
           `Statement.declares`. The state of the local is assigned, unassigned, or unassigned on
           some paths; the declaration makes it unassigned again on every iteration of a loop that

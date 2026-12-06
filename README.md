@@ -231,7 +231,8 @@ the program, through a function pointer, or virtual.
   argument, is followed; what a callee keeps in other memory is not.
 - `W0775` a local that holds the only pointer to an object from `new` on every path to a
   `return`, or when it is assigned over: nothing deleted the object, returned it, stored it or
-  passed it to a call.
+  passed it to a call that keeps it or may delete it. A call the compiler cannot see into
+  counts as one that may.
 
 ## Build
 
