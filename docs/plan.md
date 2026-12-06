@@ -136,8 +136,10 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
         then the per-body passes again. Runs only on a program without errors.
      4. The collector: reachability from the roots (entry, exports, `@init`, address-taken
         functions, vtables) over the optimized MIR, so an inlined or folded call leaves nothing
-        behind. It replaces the HIR prune (src/hir/prune.xl, src/cli/program.xl). An item only
-        mentioned in code the optimizer removed is still checked (rustc's "mentioned items").
+        behind (src/hir/prune.xl `collectReachable`, src/cli/program.xl). The HIR prune with the
+        same roots runs before the pipeline as the cheap first cut, so only what the HIR reaches
+        is optimized. An item only mentioned in code the optimizer removed is still checked
+        (rustc's "mentioned items").
      5. Code generation of the reachable bodies; the unit objects are linked; the linker drops
         what no relocation reaches.
    - Units store the optimized MIR of `@inline` and small functions, so the inliner works across

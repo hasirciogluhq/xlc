@@ -7,12 +7,21 @@
 // call in the program, and the exports the output kind keeps. Reachability then follows direct
 // calls, function values, constructors and globals through the bodies and cleanup bodies.
 //
-// Callers see `xlcHirPrune` and `xlcHirPruneFree` only; everything here is the
-// implementation behind them.
-from "std" import Vec
+// The collector (docs/plan.md track O step 9, `collectReachable`) runs the same marking after the
+// optimization pipeline, with the same roots, but follows a function through its optimized MIR
+// body when it has one: a call the inliner copied away or a branch it folded no longer reaches
+// its callee, so that function is not generated. A function without a MIR body (one a unit's
+// object defines) is followed through its HIR as before; the globals and their constant
+// initializers always come from the HIR.
+//
+// Callers see `xlcHirPrune`, `xlcHirPruneFree` and `collectReachable` only; everything here is
+// the implementation behind them.
+from "std" import Vec, String, HashMap
 from "std/str" import eq, compare
 from "abi" import XlcHirModule, XlcHirExpr, XlcHirStmt, XlcHirKeep, view,
     E_CALL, E_CALL_VIRTUAL, E_FUNC_REF, E_CONSTRUCT, E_NEW, E_GLOBAL_REF
+from "../mir/model" import Module as MirModule, Body, Operand, OK_CONSTANT, CK_FUNCTION, CK_GLOBAL,
+    TK_CALL, TK_DROP, CL_DIRECT, CL_VIRTUAL
 
 /// C-named functions LLVM may call without any call in the program: it lowers aggregate copies and
 /// zeroing to `memcpy`/`memmove`/`memset`/`bzero` (Darwin), and comparisons of aggregates to
@@ -66,6 +75,8 @@ class Reachability {
     fnIndex: Vec<NameEntry>
     gIndex: Vec<NameEntry>
     work: Vec<u32>
+    mir: *MirModule  ///< the collector's optimized MIR; nil for the HIR prune
+    mirOf: Vec<i32>  ///< per function: the index of its MIR body, -1 when it has none
 
     fn init(self, m: *XlcHirModule) {
         self.m = m
@@ -74,6 +85,8 @@ class Reachability {
         self.fnIndex = Vec<NameEntry>()
         self.gIndex = Vec<NameEntry>()
         self.work = Vec<u32>()
+        self.mir = nil
+        self.mirOf = Vec<i32>()
         for i in 0..m.functionCount as usize {
             self.fnLive.push(0)
             self.fnIndex.push(NameEntry { name: view(m.functions[i].name), idx: i as u32 })
@@ -117,11 +130,67 @@ class Reachability {
         }
     }
 
+    /// Follows functions through the bodies of `mir` from now on (see the header).
+    fn useMir(self, mir: *MirModule) {
+        self.mir = mir
+        local byName = HashMap<String, u32>()
+        for i in 0..mir.bodies.length() {
+            byName.put(mir.bodies.get(i).name.clone(), i as u32)
+        }
+        for i in 0..self.m.functionCount as usize {
+            local f = &self.m.functions[i]
+            local r = byName.get(String(view(f.name)))
+            self.mirOf.push(f.hasBody != 0 && r.isSome() ? *r.unwrap() as i32 : -1)
+        }
+    }
+
+    /// Marks what MIR operand `o` names: a function value or the address of a global.
+    fn mirOperand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT {
+            return
+        }
+        if o.constant.kind == CK_FUNCTION {
+            self.markFunction(o.constant.text.asStr())
+        } else if o.constant.kind == CK_GLOBAL {
+            self.markGlobal(o.constant.text.asStr())
+        }
+    }
+
+    /// Marks what a MIR body names: its direct and statically resolved callees, the drop glue of
+    /// its drops, its function values and the globals it addresses. Unused operand fields hold
+    /// no constant, so every operand field is read.
+    fn mirBody(self, b: *Body) {
+        for bi in 0..b.blocks.length() {
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local r = &blk.statements.get(si).value
+                for k in 0..r.operands.length() {
+                    self.mirOperand(r.operands.get(k))
+                }
+            }
+            local t = &blk.terminator
+            self.mirOperand(&t.operand)
+            self.mirOperand(&t.callee.value)
+            for k in 0..t.args.length() {
+                self.mirOperand(t.args.get(k))
+            }
+            if t.kind == TK_CALL && (t.callee.kind == CL_DIRECT || t.callee.kind == CL_VIRTUAL) {
+                self.markFunction(t.callee.name.asStr())
+            } else if t.kind == TK_DROP {
+                self.markFunction(t.glue.asStr())
+            }
+        }
+    }
+
     /// Drains the worklist: every function marked so far has its body and cleanup body walked.
     fn run(self) {
         while self.work.length() > 0 {
             local i = self.work.pop()
             local f = &self.m.functions[i as usize]
+            if self.mir != nil && *self.mirOf.get(i as usize) >= 0 {
+                self.mirBody(self.mir.bodies.get(*self.mirOf.get(i as usize) as usize))
+                continue
+            }
             for j in 0..f.bodyCount as usize {
                 self.stmt(&self.m.stmts[f.bodyFirst as usize + j])
             }
@@ -237,38 +306,7 @@ class KeepBlock {
 /// defines must not depend on what the other modules use.
 export(c) fn xlcHirPrune(m: *XlcHirModule, keep: i32, modules: bool) -> XlcHirKeep {
     local r = Reachability(m)
-
-    // Functions the program owns at run time, whether or not code calls them.
-    for i in 0..m.functionCount as usize {
-        local f = &m.functions[i]
-        if f.isEntry != 0 || f.isInit != 0 || f.isFini != 0 || f.registered != 0 ||
-            isImplicitLibcall(view(f.symbol)) || kept(f.exported, f.exportC, keep) ||
-            (modules && f.module.len > 0) {
-            r.markFunction(view(f.name))
-        }
-    }
-    for i in 0..m.globalCount as usize {
-        local g = &m.globals[i]
-        if g.registered != 0 || kept(g.exported, g.exportC, keep) || (modules && g.module.len > 0) {
-            r.markGlobal(view(g.name))
-        }
-    }
-    markNamedHooks(&r, m)
-
-    // Tables codegen writes for every class and impl name their functions, so those must exist.
-    for i in 0..m.aggregateCount as usize {
-        local a = &m.aggregates[i]
-        for k in 0..a.vtableCount as usize {
-            r.markFunction(view(a.vtable[k].function))
-        }
-    }
-    for i in 0..m.implCount as usize {
-        local im = &m.impls[i]
-        for k in 0..im.methodCount as usize {
-            r.markFunction(view(m.strings[im.methodFirst as usize + k]))
-        }
-    }
-
+    markRoots(&r, m, keep, modules)
     r.run()
 
     local block = new KeepBlock {
@@ -288,6 +326,53 @@ export(c) fn xlcHirPrune(m: *XlcHirModule, keep: i32, modules: bool) -> XlcHirKe
     block.result.globalCount = block.globals.length() as u32
     block.result.block = block as *u8
     return block.result
+}
+
+/// The collector: the marking of `xlcHirPrune` (same roots, `keep` and `modules`) that follows a
+/// function with a body in `mir` through that body (see the header). Appends the indices of the
+/// surviving functions and globals of `m`, in module order.
+export fn collectReachable(m: *XlcHirModule, mir: *MirModule, keep: i32, modules: bool, functions: *Vec<u32>,
+                           globals: *Vec<u32>) {
+    local r = Reachability(m)
+    r.useMir(mir)
+    markRoots(&r, m, keep, modules)
+    r.run()
+    r.liveFunctions(functions)
+    r.liveGlobals(globals)
+}
+
+/// Marks the roots of the program (see the header and `xlcHirPrune`).
+fn markRoots(r: *Reachability, m: *XlcHirModule, keep: i32, modules: bool) {
+    // Functions the program owns at run time, whether or not code calls them.
+    for i in 0..m.functionCount as usize {
+        local f = &m.functions[i]
+        if f.isEntry != 0 || f.isInit != 0 || f.isFini != 0 || f.registered != 0 ||
+            isImplicitLibcall(view(f.symbol)) || kept(f.exported, f.exportC, keep) ||
+            (modules && f.module.len > 0) {
+            r.markFunction(view(f.name))
+        }
+    }
+    for i in 0..m.globalCount as usize {
+        local g = &m.globals[i]
+        if g.registered != 0 || kept(g.exported, g.exportC, keep) || (modules && g.module.len > 0) {
+            r.markGlobal(view(g.name))
+        }
+    }
+    markNamedHooks(r, m)
+
+    // Tables codegen writes for every class and impl name their functions, so those must exist.
+    for i in 0..m.aggregateCount as usize {
+        local a = &m.aggregates[i]
+        for k in 0..a.vtableCount as usize {
+            r.markFunction(view(a.vtable[k].function))
+        }
+    }
+    for i in 0..m.implCount as usize {
+        local im = &m.impls[i]
+        for k in 0..im.methodCount as usize {
+            r.markFunction(view(m.strings[im.methodFirst as usize + k]))
+        }
+    }
 }
 
 /// `xlcHirPruneFree`: release what `xlcHirPrune` allocated. The block is dropped with its lists.

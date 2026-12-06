@@ -1,7 +1,500 @@
-// The inliner (docs/plan.md, track O step 8). Not written yet: it leaves every body as it is.
+// The inliner (docs/plan.md, track O step 8). It runs once over the active bodies, bottom-up over
+// the call graph: the strongly connected components (Tarjan, iterative) are visited callees
+// first, so a callee is final, its own calls inlined and cleaned up, before any caller copies
+// it. A call between two functions of one component (recursion, a cycle) is never inlined.
+//
+// A direct call is inlined when the callee has a body, is not the caller and is not of the
+// caller's component, has no landing pad, no `try`, no `resume`, no `asm` and no unwind-pad
+// builtin, is not `declare`d, not the entry, not an init or fini function and not a hook (a
+// `register(role)` function or one the code generator calls by name: the compile-time
+// interpreter serves a call of the `alloc`, `free` and `panic` hooks itself), takes as many
+// arguments as it has parameters, and either
+//   - costs at most SMALL (its statements plus its terminators), or
+//   - has exactly one call site in the program, is not pinned (exported, an entry, init or fini
+//     hook, registered, a hook codegen calls by name, a vtable or impl entry, or its address is
+//     taken) and costs at most ONCE_LIMIT. The collector then drops the callee. A caller with a
+//     landing pad or a `try` keeps every local in memory, so it gets only the small callees.
+// The language has no `@inline` attribute, so no callee is inlined because it asks to be.
+//
+// Inlining one call `dest = f(args) -> next [unwind u]`: the callee's body is cloned, its locals
+// are appended to the caller's (its parameters become user locals) and its blocks too; the call
+// block assigns each parameter local from its argument (a parameter of an aggregate type holds
+// the value, as a local does) and jumps to the callee's entry; each `return v` becomes
+// `dest = v` and a `goto next` (a call that never returns has no `next`: `unreachable`); with an
+// unwind edge on the call, every inlined call or drop gets that edge, as the builder gives every
+// call inside a `try` the innermost `catch`. The statements keep the callee's spans.
+//
+// One object per module (`OptOptions.splitObjects`: `--incremental`, a unit build): an object is
+// reused while its module's text and the signatures it imports are unchanged
+// (src/cli/incremental.xl), so a body may only take code from its own module. A function of the
+// root module ("": the root file, the generic instances and the drop glue) is regenerated with
+// any change and may take code from any module.
+//
+// After inlining into a body, dead-locals drops the locals left unnamed; the per-body passes of
+// the second round clean up the rest. The cost of a body leaves out its `goto`s, so the blocks an
+// inlined call leaves do not count against its callers.
+from "std" import String, Vec
+from "../model" import Body, BasicBlock, Statement, Terminator, Operand, placeOf, useRvalue,
+    LK_PARAM, LK_USER, OK_CONSTANT, CK_NONE, CK_FUNCTION, RK_ADDRESS_OF, RK_SLICE, TK_GOTO,
+    TK_BRANCH, TK_CALL, TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_DIRECT,
+    CL_INDIRECT, CL_INTERFACE, CL_BUILTIN, BI_ASM, BI_UNWIND_PADS, BI_UNWIND_PAD_COUNT
+from "../../hir/abi" import view, E_FUNC_REF
 from "context" import OptContext
+from "rewrite" import mapPlace, mapOperand, mapTargets
+from "simplify" import removeDeadLocals
+
+/// The cost limit of any callee.
+const SMALL: u32 = 30
+/// The cost limit of a callee with one call site.
+const ONCE_LIMIT: u32 = 1000
+/// A caller that costs more than this takes no more callees.
+const CALLER_LIMIT: u32 = 20000
 
 /// `inline`: true when a call was inlined.
 export fn inlineModule(cx: *OptContext) -> bool {
+    local g = CallGraph(cx)
+    g.build()
+    local changed = false
+    for k in 0..g.order.length() {
+        local i = *g.order.get(k)
+        if g.inlineInto(i) {
+            changed = true
+            removeDeadLocals(cx.module.bodies.get(i as usize))
+        }
+        g.measure(i)
+    }
+    return changed
+}
+
+/// The cost of a body: its statements plus its terminators, a `goto` not counted (simplify-cfg
+/// merges most of them away, and an inlined call leaves two).
+fn costOf(b: *Body) -> u32 {
+    local c: u32 = 0
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        c += blk.statements.length() as u32
+        if blk.terminator.kind != TK_GOTO {
+            c++
+        }
+    }
+    return c
+}
+
+/// Whether nothing in `b` keeps it from being copied into another body: no landing pad, no
+/// `try`, no `resume`, no `asm`, no unwind-pad builtin.
+fn copyable(b: *Body) -> bool {
+    if b.hasPad {
+        return false
+    }
+    for bi in 0..b.blocks.length() {
+        local t = &b.blocks.get(bi).terminator
+        if t.kind == TK_TRY || t.kind == TK_RESUME {
+            return false
+        }
+        if t.kind == TK_CALL && t.callee.kind == CL_BUILTIN &&
+            (t.callee.builtin == BI_ASM || t.callee.builtin == BI_UNWIND_PADS || t.callee.builtin == BI_UNWIND_PAD_COUNT) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `b` has a `try`.
+fn hasTry(b: *Body) -> bool {
+    for bi in 0..b.blocks.length() {
+        if b.blocks.get(bi).terminator.kind == TK_TRY {
+            return true
+        }
+    }
     return false
+}
+
+/// The C-named functions the code generator may call without a call in the program (as
+/// src/hir/prune.xl).
+fn isImplicitLibcall(symbol: str) -> bool {
+    return symbol == "memcpy" || symbol == "memmove" || symbol == "memset" || symbol == "memcmp" ||
+        symbol == "bcmp" || symbol == "bzero"
+}
+
+/// The call graph of the active bodies and what the inliner decides by.
+class CallGraph {
+    cx: *OptContext
+    n: usize
+    succ: Vec<Vec<u32>>   ///< per body: the bodies it calls directly
+    comp: Vec<i32>        ///< per body: its strongly connected component
+    order: Vec<u32>       ///< the active bodies, callees first
+    sites: Vec<u32>       ///< per body: its direct call sites in active bodies
+    pinned: Vec<bool>     ///< per body: kept whatever calls it (see the header)
+    module: Vec<String>   ///< per body: the module key of its function
+    cost: Vec<i64>        ///< per body: its cost once final, -1 when it cannot be inlined
+
+    fn init(self, cx: *OptContext) {
+        self.cx = cx
+        self.n = cx.module.bodies.length()
+        self.succ = Vec<Vec<u32>>()
+        self.comp = Vec<i32>()
+        self.order = Vec<u32>()
+        self.sites = Vec<u32>()
+        self.pinned = Vec<bool>()
+        self.module = Vec<String>()
+        self.cost = Vec<i64>()
+    }
+
+    fn active(self, i: usize) -> bool {
+        return *self.cx.active.get(i)
+    }
+
+    /// Pins the function `name` when it has a body.
+    fn pin(self, name: str) {
+        local j = self.cx.indexOf(name)
+        if j >= 0 {
+            self.pinned.set(j as usize, true)
+        }
+    }
+
+    /// A hook the code generator calls by name: pinned and never copied.
+    fn hook(self, name: str) {
+        local j = self.cx.indexOf(name)
+        if j >= 0 {
+            self.pinned.set(j as usize, true)
+            self.cost.set(j as usize, -2)
+        }
+    }
+
+    fn build(self) {
+        local m = self.cx.hir
+        for i in 0..self.n {
+            self.succ.push(Vec<u32>())
+            self.comp.push(-1)
+            self.sites.push(0)
+            self.pinned.push(false)
+            self.module.push(String())
+            self.cost.push(-1)
+        }
+        for i in 0..m.functionCount as usize {
+            local f = &m.functions[i]
+            local j = self.cx.indexOf(view(f.name))
+            if j < 0 {
+                continue
+            }
+            self.module.set(j as usize, String(view(f.module)))
+            if f.exported != 0 || f.exportC != 0 || f.isEntry != 0 || f.isInit != 0 || f.isFini != 0 ||
+                f.registered != 0 || f.declared != 0 || isImplicitLibcall(view(f.symbol)) {
+                self.pinned.set(j as usize, true)
+            }
+            if f.isEntry != 0 || f.declared != 0 || f.registered != 0 || f.isInit != 0 || f.isFini != 0 {
+                // Never copied: the entry is reached through the C `main` stub, and the
+                // compile-time interpreter serves a call of a `register(role)` function itself
+                // (src/interp/compile.xl), which a copied body would not be.
+                self.cost.set(j as usize, -2)
+            }
+        }
+        if m.panicFunction.len > 0 { self.hook(view(m.panicFunction)) }
+        if m.allocFunction.len > 0 { self.hook(view(m.allocFunction)) }
+        if m.freeFunction.len > 0 { self.hook(view(m.freeFunction)) }
+        if m.unwindFunction.len > 0 { self.hook(view(m.unwindFunction)) }
+        if m.argsFunction.len > 0 { self.hook(view(m.argsFunction)) }
+        for i in 0..m.initCount as usize {
+            self.pin(view(m.strings[m.initFirst as usize + i]))
+        }
+        for i in 0..m.finiCount as usize {
+            self.pin(view(m.strings[m.finiFirst as usize + i]))
+        }
+        for i in 0..m.aggregateCount as usize {
+            local a = &m.aggregates[i]
+            for k in 0..a.vtableCount as usize {
+                self.pin(view(a.vtable[k].function))
+            }
+        }
+        for i in 0..m.implCount as usize {
+            local im = &m.impls[i]
+            for k in 0..im.methodCount as usize {
+                self.pin(view(m.strings[im.methodFirst as usize + k]))
+            }
+        }
+        // A function named as a value anywhere in the HIR (a body, a global's initializer).
+        for i in 0..m.exprCount as usize {
+            if m.exprs[i].kind == E_FUNC_REF {
+                self.pin(view(m.exprs[i].text))
+            }
+        }
+        // The edges and call sites of the active bodies; a function value in MIR pins too.
+        for i in 0..self.n {
+            if !self.active(i) {
+                continue
+            }
+            local b = self.cx.module.bodies.get(i)
+            for bi in 0..b.blocks.length() {
+                local blk = b.blocks.get(bi)
+                for si in 0..blk.statements.length() {
+                    local r = &blk.statements.get(si).value
+                    for k in 0..r.operands.length() {
+                        self.pinOperand(r.operands.get(k))
+                    }
+                }
+                local t = &blk.terminator
+                self.pinOperand(&t.operand)
+                self.pinOperand(&t.callee.value)
+                for k in 0..t.args.length() {
+                    self.pinOperand(t.args.get(k))
+                }
+                if t.kind != TK_CALL || t.callee.kind != CL_DIRECT {
+                    continue
+                }
+                local j = self.cx.indexOf(t.callee.name.asStr())
+                if j < 0 || !self.active(j as usize) {
+                    continue
+                }
+                self.sites.set(j as usize, *self.sites.get(j as usize) + 1)
+                self.succ.get(i).push(j as u32)
+            }
+        }
+        self.components()
+    }
+
+    fn pinOperand(self, o: *Operand) {
+        if o.kind == OK_CONSTANT && o.constant.kind == CK_FUNCTION {
+            self.pin(o.constant.text.asStr())
+        }
+    }
+
+    /// Tarjan's strongly connected components, iteratively; `order` receives the bodies as their
+    /// components complete, which is callees first.
+    fn components(self) {
+        local index = Vec<i32>()
+        local low = Vec<i32>()
+        local onStack = Vec<bool>()
+        for i in 0..self.n {
+            index.push(-1)
+            low.push(0)
+            onStack.push(false)
+        }
+        local stack = Vec<u32>()
+        local counter: i32 = 0
+        local comps: i32 = 0
+        for root in 0..self.n {
+            if !self.active(root) || *index.get(root) >= 0 {
+                continue
+            }
+            local calls = Vec<u32>()
+            local edges = Vec<u32>()
+            index.set(root, counter)
+            low.set(root, counter)
+            counter++
+            stack.push(root as u32)
+            onStack.set(root, true)
+            calls.push(root as u32)
+            edges.push(0)
+            while calls.length() > 0 {
+                local top = calls.length() - 1
+                local v = *calls.get(top) as usize
+                local e = *edges.get(top) as usize
+                local out = self.succ.get(v)
+                if e < out.length() {
+                    edges.set(top, (e + 1) as u32)
+                    local w = *out.get(e) as usize
+                    if *index.get(w) < 0 {
+                        index.set(w, counter)
+                        low.set(w, counter)
+                        counter++
+                        stack.push(w as u32)
+                        onStack.set(w, true)
+                        calls.push(w as u32)
+                        edges.push(0)
+                    } else if *onStack.get(w) && *index.get(w) < *low.get(v) {
+                        low.set(v, *index.get(w))
+                    }
+                    continue
+                }
+                if *low.get(v) == *index.get(v) {
+                    while true {
+                        local w = stack.pop() as usize
+                        onStack.set(w, false)
+                        self.comp.set(w, comps)
+                        self.order.push(w as u32)
+                        if w == v {
+                            break
+                        }
+                    }
+                    comps++
+                }
+                calls.pop()
+                edges.pop()
+                if calls.length() > 0 {
+                    local u = *calls.get(calls.length() - 1) as usize
+                    if *low.get(v) < *low.get(u) {
+                        low.set(u, *low.get(v))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records the cost of body `i` once it is final, or -1 when it cannot be copied.
+    fn measure(self, i: u32) {
+        local j = i as usize
+        if *self.cost.get(j) == -2 {
+            self.cost.set(j, -1)
+            return
+        }
+        local b = self.cx.module.bodies.get(j)
+        self.cost.set(j, copyable(b) ? costOf(b) as i64 : -1)
+    }
+
+    /// Whether the call of body `j` from body `i` (whose landing pad or `try` is `memOnly`) is
+    /// inlined.
+    fn wants(self, i: u32, j: u32, args: usize, memOnly: bool) -> bool {
+        local ji = j as usize
+        if i == j || *self.comp.get(i as usize) == *self.comp.get(ji) {
+            return false
+        }
+        local c = *self.cost.get(ji)
+        if c < 0 || args != self.cx.module.bodies.get(ji).paramCount as usize {
+            return false
+        }
+        local split = self.cx.opts.splitObjects
+        local callee = self.module.get(ji).asStr()
+        if split && self.module.get(i as usize).length() > 0 && self.module.get(i as usize).asStr() != callee {
+            return false
+        }
+        if c <= SMALL as i64 {
+            return true
+        }
+        // One call site: the callee goes away with the copy, unless an object of its own module
+        // must keep it (`splitObjects`: every function of a module other than the root's is kept).
+        return !memOnly && *self.sites.get(ji) == 1 && !*self.pinned.get(ji) && c <= ONCE_LIMIT as i64 &&
+            !(split && callee.len > 0)
+    }
+
+    /// Inlines the calls of body `i` the inliner wants; true when one was.
+    fn inlineInto(self, i: u32) -> bool {
+        local b = self.cx.module.bodies.get(i as usize)
+        local memOnly = b.hasPad || hasTry(b)
+        local size = costOf(b)
+        local changed = false
+        // Only the caller's own blocks: an inlined body's calls were judged in its own body.
+        local count = b.blocks.length()
+        for bi in 0..count {
+            if size > CALLER_LIMIT {
+                break
+            }
+            local t = &b.blocks.get(bi).terminator
+            if t.kind != TK_CALL || t.callee.kind != CL_DIRECT {
+                continue
+            }
+            local j = self.cx.indexOf(t.callee.name.asStr())
+            if j < 0 || !self.active(j as usize) || !self.wants(i, j as u32, t.args.length(), memOnly) {
+                continue
+            }
+            local callee = self.cx.module.bodies.get(j as usize)
+            size += *self.cost.get(j as usize) as u32
+            inlineCall(b, bi as u32, callee)
+            changed = true
+        }
+        return changed
+    }
+}
+
+/// Renames the locals of the fields `s` uses through `map`.
+fn mapStatement(s: *Statement, map: *Vec<u32>) {
+    mapPlace(&s.place, map)
+    local r = &s.value
+    if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+        mapPlace(&r.place, map)
+    }
+    for i in 0..r.operands.length() {
+        mapOperand(r.operands.get(i), map)
+    }
+}
+
+/// Renames the locals of the fields `t` uses through `map`; the others keep local 0.
+fn mapTerminatorUsed(t: *Terminator, map: *Vec<u32>) {
+    if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+        mapOperand(&t.operand, map)
+    } else if t.kind == TK_CALL {
+        if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+            mapOperand(&t.callee.value, map)
+        }
+        for i in 0..t.args.length() {
+            mapOperand(t.args.get(i), map)
+        }
+        if t.hasDestination {
+            mapPlace(&t.destination, map)
+        }
+    } else if t.kind == TK_DROP {
+        mapPlace(&t.place, map)
+    }
+}
+
+/// Inlines the call that ends block `at` of `b`: a copy of `callee` takes its place (see the
+/// header).
+export fn inlineCall(b: *Body, at: u32, callee: *Body) {
+    local call = b.blocks.get(at as usize).terminator.clone()
+    local c = callee.clone()
+    local locOff = b.locals.length() as u32
+    local blkOff = b.blocks.length() as u32
+    local lmap = Vec<u32>()
+    for i in 0..c.locals.length() {
+        lmap.push(locOff + i as u32)
+        local l = c.locals.get(i).clone()
+        if l.kind == LK_PARAM {
+            l.kind = LK_USER
+        }
+        b.locals.push(l)
+    }
+    local bmap = Vec<u32>()
+    for i in 0..c.blocks.length() {
+        bmap.push(blkOff + i as u32)
+    }
+    // The callee's blocks, renumbered, its returns turned into jumps to the continuation.
+    local moved = Vec<BasicBlock>()
+    while c.blocks.length() > 0 {
+        moved.push(c.blocks.pop())
+    }
+    while moved.length() > 0 {
+        local blk = moved.pop()
+        for si in 0..blk.statements.length() {
+            mapStatement(blk.statements.get(si), &lmap)
+        }
+        local t = &blk.terminator
+        mapTerminatorUsed(t, &lmap)
+        mapTargets(t, &bmap)
+        if t.kind == TK_RETURN {
+            local isNone = t.operand.kind == OK_CONSTANT && t.operand.constant.kind == CK_NONE
+            if call.hasDestination && !isNone {
+                local s = Statement()
+                s.place = call.destination.clone()
+                s.value = useRvalue(t.operand.clone())
+                s.span = t.span
+                blk.statements.push(s)
+            }
+            local j = Terminator()
+            j.span = t.span
+            if call.targets.length() > 0 {
+                j.kind = TK_GOTO
+                j.targets.push(*call.targets.get(0))
+            } else {
+                j.kind = TK_UNREACHABLE
+            }
+            blk.terminator = j
+        } else if (t.kind == TK_CALL || t.kind == TK_DROP) && call.hasUnwind && !t.hasUnwind {
+            t.hasUnwind = true
+            t.unwind = call.unwind
+        }
+        b.blocks.push(blk)
+    }
+    // The call block: the arguments into the parameter locals, then the callee's entry.
+    local site = b.blocks.get(at as usize)
+    for p in 0..c.paramCount as usize {
+        local s = Statement()
+        s.place = placeOf(locOff + p as u32)
+        s.value = useRvalue(call.args.get(p).clone())
+        s.span = call.span
+        site.statements.push(s)
+    }
+    local enter = Terminator()
+    enter.kind = TK_GOTO
+    enter.targets.push(blkOff)
+    enter.span = call.span
+    site.terminator = enter
 }
