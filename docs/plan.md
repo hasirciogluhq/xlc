@@ -156,9 +156,21 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
         `moves` and `escapes` keep their own rows, whose state is more than one byte per local
         (`moves` refines it per edge by the flags, `escapes` keeps a field mask and a pointer
         target per local); `moves` drives the same worklist (flow.xl `blockWorklist`, a src/util
-        `Worklist`). The
-        analyses only read the MIR; the session runs them once, before `optimize`, and only on a
-        program without errors.
+        `Worklist`). The analyses only read the MIR; the session runs them once, before
+        `optimize`, and only on a program without errors.
+        - Function summaries, `summary.xl`: before the passes, every body of the module gets a
+          summary of what it does with each parameter: deleted on every path that returns or on
+          some path, may be deleted, may be kept (stored into a global, returned, stored
+          elsewhere), stored into a global or returned on some path, and whether the function may
+          write through a pointer. The direct-call graph is solved callees first by its strongly
+          connected components (src/util `scc`); a cycle is iterated on a worklist to a fixed
+          point. A function with no body in the module, and an indirect, virtual or interface
+          call, has the unknown summary, which claims nothing. `deletes` uses the summaries so a
+          call that deletes its argument is a delete site (E0786, E0787, E0788, W0773, W0774
+          across a call); `escapes` reports a frame address passed to a function that stores it
+          into a global, marks the result of a call that may return a marked argument, and keeps
+          its pointer targets across a call that writes no memory. `leaks` does not read them
+          yet.
         - W0772, `assigned.xl`: `local x: T` without a value gives the MIR a zeroing store marked
           `Statement.declares`. The state of the local is assigned, unassigned, or unassigned on
           some paths; the declaration makes it unassigned again on every iteration of a loop that

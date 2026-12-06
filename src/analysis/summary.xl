@@ -1,0 +1,1289 @@
+// Function summaries: what a function does with its parameters, as a caller sees it, so the
+// analyses of the caller can see across a call.
+//
+// One summary per body of the MIR module, computed once per run before the passes. Per parameter
+// (the first 64; a method receiver `self` is parameter 0 like any other) it holds:
+//   - deletes: the function gives the value of the parameter to `delete` on every path that
+//     returns normally, and some path returns normally;
+//   - mayDelete: it does so on some path that returns normally (deletes implies mayDelete);
+//   - freed: it may give the value, or a copy of it, to `delete` or to a function that may;
+//   - keepGlobal, keepReturn, keepOther: the value, or an address into what it points to, may
+//     outlive the call: stored into a global; returned; stored anywhere else (through a pointer,
+//     into a local whose address is taken, which a closure capture is), or given to a callee that
+//     keeps it or is not known. A parameter that is only read through (`p.f`, `*p`), compared,
+//     deleted, or given to callees that do not keep it, is not kept;
+//   - storesGlobal: some store puts the parameter, or an address into what it points to, into the
+//     storage of a global (`g = p`, `g.f = &p.x`), here or in a callee;
+//   - retWhole, retInterior: some return gives back the parameter itself, or an address into what
+//     it points to;
+// and per function:
+//   - writesMemory: the function or a callee may store through a pointer that is not the address
+//     of a global, so it may change a local of its caller whose address the caller gave away.
+//
+// Two kinds of fact. deletes, mayDelete, storesGlobal, retWhole and retInterior are claims: set
+// only when the body shows it, on a path of the graph (every path may run, as in every analysis
+// here). A consumer may report an error from a claim. freed, keep* and writesMemory are limits:
+// clear only when the function surely does not; a consumer may rely on a clear limit only.
+//
+// The summary of an unknown function makes no claim and sets every limit: a call of a function
+// with no body in this module (an imported unit, a `declare`d C function), an indirect call
+// through a function pointer, a virtual or interface call, a syscall, `asm`, and a builtin other
+// than the allocation, an atomic load and a fence. A consumer treats it as it treats any call.
+//
+// How a body is read. Each local gets, flow-insensitively, the set of parameters it surely holds
+// (`ex`: every write of the whole local is a copy or a cast of a local that surely holds that
+// parameter) and the set it may hold on some path (`may`: every write is a copy, a cast, an
+// address into what such a local points to (`&p.f`, `&p[i]`, a slice of it), or the result of a
+// call that may return such an argument). A parameter holds itself. A local whose address is
+// taken, or a part of which is written, holds nothing. `delete` is the store into the hidden
+// `$del<N>` local its lowering makes (deletes.xl); a delete of a local that surely holds parameter
+// i, or a call whose callee deletes the argument that surely holds i, deletes i. Two forward
+// dataflows over the blocks (flow.xl worklist; a bit per parameter) give deletes (join AND) and
+// mayDelete (join OR); an edge to the `catch` of a `try` carries "not deleted". The limits are a
+// flow-insensitive union over every statement: the parameters a local may carry, by any copy,
+// cast, aggregate, arithmetic that is not a comparison, or address into what it points to.
+//
+// Recursion. The direct calls make the call graph; its strongly connected components (Tarjan,
+// src/util/algo/graph.xl) come callees first. A component of one function that does not call
+// itself is summarized once. A component with a cycle is solved on a worklist: a member is
+// summarized again only when a callee in the component changed. First deletes alone, from set
+// for every pointer parameter of a member that may delete at all (a `delete` of its own, or a
+// call of a function that deletes) down to the greatest fixed point, which holds for every path
+// that returns, by induction on the depth of the recursion; then every other fact, from clear up
+// to the least fixed point. deletes is then cleared where mayDelete is clear, so a function whose
+// only returning paths run through itself claims nothing. Every summary is computed once per run:
+// the work is linear in the size of the module, times the rounds of a cycle.
+//
+// Not summarized: what a callee does to memory reached through a parameter (`delete p.next`,
+// `p.next = q`), parameters past the 64th, a parameter of a scalar type (every limit set), a
+// value that goes through arithmetic for the claims, aliases through memory, and whether a
+// returned value is fresh from `new`.
+from "std" import Vec
+from "std/mem" import memset
+from "../util/collections/textmap" import TextMap
+from "../util/collections/sparse" import Worklist
+from "../util/algo/graph" import Csr, csrFromEdges, reversed, scc
+from "../mir/model" import Module, Body, Statement, Terminator, Place, Operand, Rvalue, LK_TEMP, PK_DEREF,
+    PK_INDEX, OK_CONSTANT, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_CAST,
+    RK_AGGREGATE, RK_REPEAT, RK_SLICE, RK_TO_INTERFACE, RK_UNARY, RK_BINARY, TK_RETURN, TK_CALL,
+    TK_DROP, TK_TRY, CL_DIRECT, CL_INDIRECT, CL_INTERFACE, CL_BUILTIN, BI_ALLOC, BI_ATOMIC_LOAD,
+    BI_FENCE, BI_ASM, BI_UNWIND_PADS, BI_UNWIND_PAD_COUNT
+from "flow" import blockWorklist
+
+/// Parameters from this one on are not summarized: no claim, every limit set.
+export const SUMMARY_PARAMS: usize = 64
+
+const ALL: u64 = 0xffffffffffffffff
+const AMBIGUOUS: u32 = 0xffffffff
+
+const MODE_ALL: u8 = 0  ///< every fact, callees final
+const MODE_MUST: u8 = 1 ///< deletes only
+const MODE_REST: u8 = 2 ///< every fact but deletes
+
+/// The bit of parameter `i`, 0 past the last one summarized.
+export fn paramBit(i: usize) -> u64 {
+    if i >= SUMMARY_PARAMS {
+        return 0
+    }
+    return (1 as u64) << (i as u64)
+}
+
+/// The bits of parameters 0..n.
+fn paramMask(n: usize) -> u64 {
+    if n >= SUMMARY_PARAMS {
+        return ALL
+    }
+    return ((1 as u64) << (n as u64)) - 1
+}
+
+/// What a function does with its parameters; one bit per parameter (see the header).
+export struct Summary {
+    known: bool
+    pointers: u64     ///< the parameters of pointer type
+    deletes: u64
+    mayDelete: u64
+    freed: u64
+    keepGlobal: u64
+    keepReturn: u64
+    keepOther: u64
+    storesGlobal: u64
+    retWhole: u64
+    retInterior: u64
+    writesMemory: bool
+}
+
+impl Summary {
+    /// Whether argument `i` is given to `delete` on every path that returns normally.
+    fn deletesArg(self: *Summary, i: usize) -> bool {
+        return (self.deletes & paramBit(i)) != 0
+    }
+
+    /// Whether argument `i` is given to `delete` on some path that returns normally.
+    fn mayDeleteArg(self: *Summary, i: usize) -> bool {
+        return (self.mayDelete & paramBit(i)) != 0
+    }
+
+    /// Whether argument `i` may be given to `delete`; true when not known.
+    fn mayFreeArg(self: *Summary, i: usize) -> bool {
+        return !self.known || i >= SUMMARY_PARAMS || (self.freed & paramBit(i)) != 0
+    }
+
+    /// Whether argument `i`, or an address into what it points to, may outlive the call in a
+    /// global, in memory or in the result; true when not known.
+    fn keepsArg(self: *Summary, i: usize) -> bool {
+        return !self.known || i >= SUMMARY_PARAMS ||
+            ((self.keepGlobal | self.keepReturn | self.keepOther) & paramBit(i)) != 0
+    }
+
+    /// `keepsArg` without the result: argument `i` may outlive the call only in what the call
+    /// returns when this is false and `keepsArg` is true.
+    fn keepsArgBeyondResult(self: *Summary, i: usize) -> bool {
+        return !self.known || i >= SUMMARY_PARAMS || ((self.keepGlobal | self.keepOther) & paramBit(i)) != 0
+    }
+
+    /// Whether some path stores argument `i`, or an address into what it points to, into a global.
+    fn storesArgGlobal(self: *Summary, i: usize) -> bool {
+        return (self.storesGlobal & paramBit(i)) != 0
+    }
+
+    /// Whether some path returns argument `i` itself or an address into what it points to.
+    fn returnsArg(self: *Summary, i: usize) -> bool {
+        return ((self.retWhole | self.retInterior) & paramBit(i)) != 0
+    }
+
+    /// Whether the function may change memory outside its own frame other than globals.
+    fn mayWriteMemory(self: *Summary) -> bool {
+        return !self.known || self.writesMemory
+    }
+}
+
+fn unknownSummary() -> Summary {
+    return Summary { known: false, pointers: ALL, freed: ALL, keepGlobal: ALL, keepReturn: ALL, keepOther: ALL,
+        writesMemory: true }
+}
+
+fn sameSummary(a: *Summary, b: *Summary) -> bool {
+    return a.known == b.known && a.pointers == b.pointers && a.deletes == b.deletes &&
+        a.mayDelete == b.mayDelete && a.freed == b.freed && a.keepGlobal == b.keepGlobal &&
+        a.keepReturn == b.keepReturn && a.keepOther == b.keepOther && a.storesGlobal == b.storesGlobal &&
+        a.retWhole == b.retWhole && a.retInterior == b.retInterior && a.writesMemory == b.writesMemory
+}
+
+/// The summaries of every body of a module, and the callee of every call.
+export class Summaries {
+    sums: Vec<Summary>   ///< per body
+    callee: Vec<i32>     ///< per block of every body: the body the direct call ending it calls, or -1
+    first: Vec<u32>      ///< per body: the index in `callee` of its block 0
+    names: TextMap<u32>  ///< body name to body index; AMBIGUOUS for a name two bodies share
+    unknown: Summary
+
+    fn init(self) {
+        self.sums = Vec<Summary>()
+        self.callee = Vec<i32>()
+        self.first = Vec<u32>()
+        self.names = TextMap<u32>()
+        self.unknown = unknownSummary()
+    }
+
+    /// The summary of the callee of the terminator of block `block` of body `body`: the unknown
+    /// summary when it is not a direct call of a body of the module.
+    fn atCall(self, body: usize, block: usize) -> *Summary {
+        local c = *self.callee.get(*self.first.get(body) as usize + block)
+        if c < 0 {
+            return &self.unknown
+        }
+        return self.sums.get(c as usize)
+    }
+
+    /// The summary of the function named `name`: the unknown summary when no body has the name.
+    fn ofName(self, name: str) -> *Summary {
+        local p = self.names.get(name)
+        if p == nil || *p == AMBIGUOUS {
+            return &self.unknown
+        }
+        return self.sums.get(*p as usize)
+    }
+
+    /// Summarizes every body of `m`, callees first.
+    fn build(self, m: *Module) {
+        local n = m.bodies.length()
+        for i in 0..n {
+            local name = m.bodies.get(i).name.asStr()
+            local p = self.names.get(name)
+            if p != nil {
+                *p = AMBIGUOUS
+            } else {
+                self.names.put(name, i as u32)
+            }
+        }
+        local tails = Vec<u32>()
+        local heads = Vec<u32>()
+        local loops = Vec<u8>()
+        for i in 0..n {
+            local b = m.bodies.get(i)
+            self.first.push(self.callee.length() as u32)
+            loops.push(0)
+            for bk in 0..b.blocks.length() {
+                local t = &b.blocks.get(bk).terminator
+                local c: i32 = -1
+                if t.kind == TK_CALL && t.callee.kind == CL_DIRECT {
+                    local p = self.names.get(t.callee.name.asStr())
+                    if p != nil && *p != AMBIGUOUS {
+                        c = *p as i32
+                        tails.push(i as u32)
+                        heads.push(*p)
+                        if *p as usize == i {
+                            loops.set(i, 1)
+                        }
+                    }
+                }
+                self.callee.push(c)
+            }
+            self.sums.push(Summary { known: true })
+        }
+        self.first.push(self.callee.length() as u32)
+        local g = csrFromEdges(n, &tails, &heads)
+        local comp = Vec<u32>()
+        local count = scc(&g, &comp)
+        // The members of each component, in body order.
+        local start = Vec<u32>()
+        for c in 0..count + 1 {
+            start.push(0)
+        }
+        for v in 0..n {
+            local c = *comp.get(v) as usize
+            start.set(c + 1, *start.get(c + 1) + 1)
+        }
+        for c in 0..count {
+            start.set(c + 1, *start.get(c + 1) + *start.get(c))
+        }
+        local fill = Vec<u32>()
+        local order = Vec<u32>()
+        for c in 0..count {
+            fill.push(*start.get(c))
+        }
+        for v in 0..n {
+            order.push(0)
+        }
+        for v in 0..n {
+            local c = *comp.get(v) as usize
+            order.set(*fill.get(c) as usize, v as u32)
+            fill.set(c, *fill.get(c) + 1)
+        }
+        local w = Builder(m, self)
+        local callers = reversed(&g)
+        local queued = Vec<u8>()
+        for v in 0..n {
+            queued.push(0)
+        }
+        for c in 0..count {
+            local lo = *start.get(c) as usize
+            local hi = *start.get(c + 1) as usize
+            if hi - lo == 1 && *loops.get(*order.get(lo) as usize) == 0 {
+                local v = *order.get(lo) as usize
+                self.sums.set(v, w.summarize(v, MODE_ALL))
+                continue
+            }
+            self.solveCycle(&w, &order, lo, hi, &callers, &comp, c as u32, &queued)
+        }
+    }
+
+    /// Whether body `b` (index `v`) of component `c` has a `delete` or calls a function outside
+    /// the component that deletes an argument on some path.
+    fn deletesOwn(self, b: *Body, v: usize, comp: *Vec<u32>, c: u32) -> bool {
+        for i in 0..b.locals.length() {
+            local l = b.locals.get(i)
+            if l.kind == LK_TEMP && isDeleteName(l.name.asStr()) {
+                return true
+            }
+        }
+        local base = *self.first.get(v) as usize
+        for bk in 0..b.blocks.length() {
+            local ci = *self.callee.get(base + bk)
+            if ci < 0 || *comp.get(ci as usize) == c {
+                continue
+            }
+            local s = self.sums.get(ci as usize)
+            if (s.deletes | s.mayDelete) != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Queues every member of component `c`, `order[lo..hi]`.
+    fn queueAll(self, order: *Vec<u32>, lo: usize, hi: usize, work: *Vec<u32>, queued: *Vec<u8>) {
+        work.clear()
+        for k in lo..hi {
+            local v = *order.get(k)
+            work.push(v)
+            queued.set(v as usize, 1)
+        }
+    }
+
+    /// The summary of `v` changed: queues its callers in component `c`.
+    fn queueCallers(self, v: usize, callers: *Csr, comp: *Vec<u32>, c: u32, work: *Vec<u32>, queued: *Vec<u8>) {
+        for k in 0..callers.degree(v) {
+            local u = callers.edge(v, k)
+            if *comp.get(u as usize) == c && *queued.get(u as usize) == 0 {
+                queued.set(u as usize, 1)
+                work.push(u)
+            }
+        }
+    }
+
+    /// Summarizes the functions of component `c`, `order[lo..hi]`, which call each other. A
+    /// function is summarized again only when the summary of a callee in the component changed.
+    fn solveCycle(self, w: *Builder, order: *Vec<u32>, lo: usize, hi: usize, callers: *Csr, comp: *Vec<u32>,
+        c: u32, queued: *Vec<u8>) {
+        // The members that may delete at all: a `delete` of their own, a call of a function
+        // outside the component that deletes, or a call of such a member. Only they start from
+        // "deletes every pointer parameter"; the others cannot delete one.
+        local work = Vec<u32>()
+        for k in lo..hi {
+            local v = *order.get(k) as usize
+            local s = Summary { known: true }
+            s.pointers = w.pointerMask(v)
+            self.sums.set(v, s)
+            if s.pointers != 0 && self.deletesOwn(w.m.bodies.get(v), v, comp, c) {
+                queued.set(v, 1)
+                work.push(v as u32)
+            }
+        }
+        local head: usize = 0
+        while head < work.length() {
+            local v = *work.get(head) as usize
+            head++
+            local s = self.sums.get(v)
+            s.deletes = s.pointers
+            self.queueCallers(v, callers, comp, c, &work, queued)
+        }
+        for k in 0..work.length() {
+            queued.set(*work.get(k) as usize, 0)
+        }
+        for k in lo..hi {
+            local v = *order.get(k) as usize
+            if self.sums.get(v).deletes == 0 {
+                continue
+            }
+            queued.set(v, 1)
+        }
+        work.clear()
+        for k in lo..hi {
+            local v = *order.get(k)
+            if *queued.get(v as usize) != 0 {
+                work.push(v)
+            }
+        }
+        head = 0
+        while head < work.length() {
+            local v = *work.get(head) as usize
+            head++
+            queued.set(v, 0)
+            if self.sums.get(v).deletes == 0 {
+                continue
+            }
+            local d = w.summarize(v, MODE_MUST).deletes
+            if d != self.sums.get(v).deletes {
+                self.sums.get(v).deletes = d
+                self.queueCallers(v, callers, comp, c, &work, queued)
+            }
+        }
+        self.queueAll(order, lo, hi, &work, queued)
+        head = 0
+        while head < work.length() {
+            local v = *work.get(head) as usize
+            head++
+            queued.set(v, 0)
+            local s = w.summarize(v, MODE_REST)
+            s.deletes = self.sums.get(v).deletes
+            if !sameSummary(&s, self.sums.get(v)) {
+                self.sums.set(v, s)
+                self.queueCallers(v, callers, comp, c, &work, queued)
+            }
+        }
+        for k in lo..hi {
+            local s = self.sums.get(*order.get(k) as usize)
+            s.deletes = s.deletes & s.mayDelete
+        }
+    }
+}
+
+// ---- Places and types ----
+
+fn isArray(t: str) -> bool {
+    return t.len > 1 && t.ptr[0] == b'[' && t.ptr[1] != b']'
+}
+
+fn isPointer(t: str) -> bool {
+    return t.len > 1 && t.ptr[0] == b'*'
+}
+
+/// Whether the type spelling `t` is a scalar that cannot hold an address, or `void`.
+fn isScalar(t: str) -> bool {
+    if t.len < 2 || t.len > 5 {
+        return false
+    }
+    return t == "bool" || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+        t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32" ||
+        t == "f64" || t == "void"
+}
+
+/// Whether `n` is the name the lowering of `delete` gives its hidden local: `$del` and digits.
+fn isDeleteName(n: str) -> bool {
+    if n.len < 5 || n.ptr[0] != b'$' || n.ptr[1] != b'd' || n.ptr[2] != b'e' || n.ptr[3] != b'l' {
+        return false
+    }
+    for i in 4..n.len {
+        if n.ptr[i] < b'0' || n.ptr[i] > b'9' {
+            return false
+        }
+    }
+    return true
+}
+
+/// The whole local `o` reads, or -1.
+fn wholeLocal(o: *Operand) -> i64 {
+    if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
+        return -1
+    }
+    return o.place.localId as i64
+}
+
+/// The spelling of the type of `p` before step `i`.
+fn typeBefore(b: *Body, p: *Place, i: usize) -> str {
+    if i == 0 {
+        return b.locals.get(p.localId as usize).typeName.asStr()
+    }
+    return p.projections.get(i - 1).typeName.asStr()
+}
+
+fn placeType(b: *Body, p: *Place) -> str {
+    return typeBefore(b, p, p.projections.length())
+}
+
+/// The index of the first step of `p` from step `lo` on that goes through a pointer (a
+/// dereference, or an element of a pointer, a slice or a `str`), or -1.
+fn throughStep(b: *Body, p: *Place, lo: usize) -> i64 {
+    if lo >= p.projections.length() {
+        return -1
+    }
+    local t = typeBefore(b, p, lo)
+    for i in lo..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && !isArray(t)) {
+            return i as i64
+        }
+        t = pr.typeName.asStr()
+    }
+    return -1
+}
+
+/// Whether `p` lies in what its local points to, one step through it: `*p`, `p.f` for a pointer
+/// `p`, `p[i]`; a slice of `p` itself when `p` is a slice or a `str`.
+fn insideTarget(b: *Body, p: *Place, slice: bool) -> bool {
+    if slice && !isArray(placeType(b, p)) {
+        return p.projections.length() == 0
+    }
+    return throughStep(b, p, 0) == 0 && throughStep(b, p, 1) < 0
+}
+
+// ---- Tables sized per body ----
+
+/// `v` becomes `n` zero bytes.
+fn zeroU8(v: *Vec<u8>, n: usize) {
+    v.clear()
+    v.reserve(n + 1)
+    v.len = n
+    memset(v.data as *void, 0, n)
+}
+
+fn zeroU32(v: *Vec<u32>, n: usize) {
+    v.clear()
+    v.reserve(n + 1)
+    v.len = n
+    memset(v.data as *void, 0, n * 4)
+}
+
+fn zeroU64(v: *Vec<u64>, n: usize) {
+    v.clear()
+    v.reserve(n + 1)
+    v.len = n
+    memset(v.data as *void, 0, n * 8)
+}
+
+// ---- One body ----
+
+/// Computes the summary of one body from the summaries of its callees.
+class Builder {
+    m: *Module
+    s: *Summaries
+    b: *Body
+    bi: usize
+    np: usize          ///< the parameters summarized
+    taken: Vec<u8>     ///< per local: its address is taken
+    opaque: Vec<u8>    ///< per local: its address is taken, a part of it is written, or `try` writes it
+    del: Vec<u8>       ///< per local: a `$del` local of `delete`
+    gtemp: Vec<u8>     ///< per local: a temporary that only ever holds the address of a global
+    other: Vec<u8>
+    defs: Vec<u32>     ///< per local: how many statements and calls write the whole local
+    ex: Vec<u64>       ///< per local: the parameters it surely holds
+    may: Vec<u64>      ///< per local: the parameters it holds on some path, or an address inside
+    ins: Vec<u64>      ///< per local: of those, the ones it may hold an address inside
+    accEx: Vec<u64>
+    accMay: Vec<u64>
+    accIns: Vec<u64>
+    seen: Vec<u8>
+    carry: Vec<u64>    ///< per local: the parameters its value may carry
+    grew: bool
+    cEx: u64           ///< the sets of the write being judged
+    cMay: u64
+    cIns: u64
+    reached: Vec<u8>   ///< per block: reached from block 0
+    ev: Vec<u64>       ///< per block: the parameters it deletes
+    flowIn: Vec<u64>
+    flowReached: Vec<u8>
+    stack: Vec<u32>
+    readAt: Vec<u32>   ///< per local: the pass that last read its sets or its carry
+    pass: u32          ///< the current pass; a value that changes after a read in the same pass needs one more
+    hasDelete: bool    ///< the body has a `delete`
+    deletingCall: bool ///< the body calls a function that deletes an argument on some path
+    claimable: bool    ///< the body may make a claim: it returns a value, touches a global, or calls a claimer
+
+    fn init(self, m: *Module, s: *Summaries) {
+        self.readAt = Vec<u32>()
+        self.pass = 0
+        self.hasDelete = false
+        self.deletingCall = false
+        self.claimable = false
+        self.m = m
+        self.s = s
+        self.b = nil
+        self.bi = 0
+        self.np = 0
+        self.taken = Vec<u8>()
+        self.opaque = Vec<u8>()
+        self.del = Vec<u8>()
+        self.gtemp = Vec<u8>()
+        self.other = Vec<u8>()
+        self.defs = Vec<u32>()
+        self.ex = Vec<u64>()
+        self.may = Vec<u64>()
+        self.ins = Vec<u64>()
+        self.accEx = Vec<u64>()
+        self.accMay = Vec<u64>()
+        self.accIns = Vec<u64>()
+        self.seen = Vec<u8>()
+        self.carry = Vec<u64>()
+        self.grew = false
+        self.cEx = 0
+        self.cMay = 0
+        self.cIns = 0
+        self.reached = Vec<u8>()
+        self.ev = Vec<u64>()
+        self.flowIn = Vec<u64>()
+        self.flowReached = Vec<u8>()
+        self.stack = Vec<u32>()
+    }
+
+    /// The parameters of pointer type of body `bi`.
+    fn pointerMask(self, bi: usize) -> u64 {
+        local b = self.m.bodies.get(bi)
+        local out: u64 = 0
+        for i in 0..b.paramCount as usize {
+            if isPointer(b.locals.get(i).typeName.asStr()) {
+                out |= paramBit(i)
+            }
+        }
+        return out
+    }
+
+    /// The summary of body `bi`; `mode` says which facts.
+    fn summarize(self, bi: usize, mode: u8) -> Summary {
+        self.prepare(bi)
+        local s = Summary { known: true }
+        s.pointers = self.pointerMask(bi)
+        local deleting = s.pointers != 0 && (self.hasDelete || self.deletingCall)
+        if mode == MODE_MUST {
+            if deleting {
+                self.aliases()
+                s.deletes = self.deletions(true) & s.pointers
+            }
+            return s
+        }
+        s.writesMemory = self.writes()
+        if self.np == 0 {
+            return s
+        }
+        // A parameter of a scalar type is not followed: every limit about it is set.
+        local scalars: u64 = 0
+        for i in 0..self.np {
+            if isScalar(self.b.locals.get(i).typeName.asStr()) {
+                scalars |= paramBit(i)
+            }
+        }
+        s.keepOther = scalars
+        s.freed = scalars
+        if scalars == paramMask(self.np) {
+            // No parameter holds an address: no local can hold one, so no claim is possible.
+            return s
+        }
+        self.carries(&s, ~scalars)
+        if !deleting && !self.claimable {
+            return s
+        }
+        self.aliases()
+        if self.claimable {
+            self.claims(&s)
+        }
+        if deleting {
+            s.mayDelete = self.deletions(false) & s.pointers
+            if mode == MODE_ALL {
+                s.deletes = self.deletions(true) & s.mayDelete
+            }
+        }
+        return s
+    }
+
+    fn calleeAt(self, block: usize) -> *Summary {
+        return self.s.atCall(self.bi, block)
+    }
+
+    /// Whether `q` is the storage of a global: one step through a temporary that only ever holds
+    /// the address of a global.
+    fn globalStorage(self, q: *Place) -> bool {
+        return *self.gtemp.get(q.localId as usize) != 0 && throughStep(self.b, q, 0) == 0 &&
+            throughStep(self.b, q, 1) < 0
+    }
+
+    /// Sizes the per-local and per-block tables for body `bi` and finds the locals whose address
+    /// is taken, the `$del` locals, the temporaries of globals and the blocks reached.
+    fn prepare(self, bi: usize) {
+        local b = self.m.bodies.get(bi)
+        self.b = b
+        self.bi = bi
+        self.np = b.paramCount < SUMMARY_PARAMS as u32 ? b.paramCount as usize : SUMMARY_PARAMS
+        local nl = b.locals.length()
+        local nb = b.blocks.length()
+        zeroU8(&self.taken, nl)
+        zeroU8(&self.opaque, nl)
+        zeroU8(&self.del, nl)
+        zeroU8(&self.gtemp, nl)
+        zeroU8(&self.other, nl)
+        zeroU32(&self.defs, nl)
+        zeroU32(&self.readAt, nl)
+        self.hasDelete = false
+        self.deletingCall = false
+        self.claimable = !isScalar(b.ret.asStr())
+        for i in 0..nl {
+            local l = b.locals.get(i)
+            if l.kind == LK_TEMP && isDeleteName(l.name.asStr()) {
+                self.del.set(i, 1)
+                self.hasDelete = true
+            }
+        }
+        for bk in 0..nb {
+            local blk = b.blocks.get(bk)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                local v = &s.value
+                if v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
+                    if throughStep(b, &v.place, 0) < 0 && (v.kind == RK_ADDRESS_OF || isArray(placeType(b, &v.place))) {
+                        self.taken.set(v.place.localId as usize, 1)
+                        self.opaque.set(v.place.localId as usize, 1)
+                    }
+                }
+                local r = s.place.localId as usize
+                if s.place.projections.length() == 0 {
+                    self.defs.set(r, *self.defs.get(r) + 1)
+                    if v.kind == RK_USE && v.operands.length() == 1 && v.operands.get(0).kind == OK_CONSTANT &&
+                        v.operands.get(0).constant.kind == CK_GLOBAL {
+                        self.gtemp.set(r, 1)
+                    } else {
+                        self.other.set(r, 1)
+                    }
+                } else if throughStep(b, &s.place, 0) < 0 {
+                    self.opaque.set(r, 1)
+                    self.other.set(r, 1)
+                }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_CALL && t.callee.kind != CL_BUILTIN {
+                local cs = self.calleeAt(bk)
+                if cs.known && (cs.deletes | cs.mayDelete) != 0 {
+                    self.deletingCall = true
+                }
+                if cs.known && (cs.storesGlobal | cs.retWhole | cs.retInterior) != 0 {
+                    self.claimable = true
+                }
+            }
+            if t.kind == TK_CALL && t.hasDestination {
+                local r = t.destination.localId as usize
+                self.other.set(r, 1)
+                if t.destination.projections.length() == 0 {
+                    self.defs.set(r, *self.defs.get(r) + 1)
+                } else if throughStep(b, &t.destination, 0) < 0 {
+                    self.opaque.set(r, 1)
+                }
+            } else if t.kind == TK_TRY {
+                self.opaque.set(t.place.localId as usize, 1)
+                self.other.set(t.place.localId as usize, 1)
+                self.opaque.set(t.message as usize, 1)
+                self.other.set(t.message as usize, 1)
+            }
+        }
+        for i in 0..nl {
+            if *self.other.get(i) != 0 || b.locals.get(i).kind != LK_TEMP {
+                self.gtemp.set(i, 0)
+            } else if *self.gtemp.get(i) != 0 {
+                self.claimable = true
+            }
+        }
+        zeroU8(&self.reached, nb)
+        if nb == 0 {
+            return
+        }
+        self.stack.clear()
+        self.reached.set(0, 1)
+        self.stack.push(0)
+        while self.stack.length() > 0 {
+            local id = *self.stack.get(self.stack.length() - 1) as usize
+            self.stack.pop()
+            local succ = b.blocks.get(id).terminator.successors()
+            for k in 0..succ.length() {
+                local next = *succ.get(k) as usize
+                if *self.reached.get(next) == 0 {
+                    self.reached.set(next, 1)
+                    self.stack.push(next as u32)
+                }
+            }
+        }
+    }
+
+    // ---- Which parameter each local holds ----
+
+    /// The sets of the value `v` gives: `cEx`, `cMay`, `cIns`.
+    fn judge(self, v: *Rvalue) {
+        self.cEx = 0
+        self.cMay = 0
+        self.cIns = 0
+        if (v.kind == RK_USE || v.kind == RK_CAST) && v.operands.length() == 1 {
+            local x = wholeLocal(v.operands.get(0))
+            if x >= 0 {
+                self.readAt.set(x as usize, self.pass)
+                self.cEx = *self.ex.get(x as usize)
+                self.cMay = *self.may.get(x as usize)
+                self.cIns = *self.ins.get(x as usize)
+            }
+            return
+        }
+        if (v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE) && insideTarget(self.b, &v.place, v.kind == RK_SLICE) {
+            self.readAt.set(v.place.localId as usize, self.pass)
+            local m = *self.may.get(v.place.localId as usize)
+            self.cMay = m
+            self.cIns = m
+        }
+    }
+
+    /// Whether local `l`, which just changed, was read earlier in this pass.
+    fn stale(self, l: usize) -> bool {
+        return *self.readAt.get(l) == self.pass
+    }
+
+    /// The sets of the result of the call `t` ending block `block`: an argument the callee may
+    /// return.
+    fn judgeCall(self, block: usize, t: *Terminator) {
+        self.cEx = 0
+        self.cMay = 0
+        self.cIns = 0
+        local cs = self.calleeAt(block)
+        if !cs.known {
+            return
+        }
+        local r = cs.retWhole | cs.retInterior
+        if r == 0 {
+            return
+        }
+        for j in 0..t.args.length() {
+            local jb = paramBit(j)
+            if jb == 0 {
+                break
+            }
+            if (r & jb) == 0 {
+                continue
+            }
+            local x = wholeLocal(t.args.get(j))
+            if x < 0 {
+                continue
+            }
+            self.readAt.set(x as usize, self.pass)
+            local m = *self.may.get(x as usize)
+            self.cMay |= m
+            self.cIns |= (cs.retInterior & jb) != 0 ? m : *self.ins.get(x as usize)
+        }
+    }
+
+    /// Takes the write judged into local `l`. A local written once is updated here; the writes
+    /// of any other local are met in `acc*` and committed at the end of the pass. True when it
+    /// changed after a read in this pass, which then saw an old value.
+    fn written(self, l: usize) -> bool {
+        if *self.opaque.get(l) != 0 {
+            return false
+        }
+        if *self.defs.get(l) == 1 && l >= self.b.paramCount as usize {
+            if *self.ex.get(l) == self.cEx && *self.may.get(l) == self.cMay && *self.ins.get(l) == self.cIns {
+                return false
+            }
+            self.ex.set(l, self.cEx)
+            self.may.set(l, self.cMay)
+            self.ins.set(l, self.cIns)
+            return self.stale(l)
+        }
+        if *self.seen.get(l) == 0 {
+            self.seen.set(l, 1)
+            self.accEx.set(l, self.cEx)
+            self.accMay.set(l, self.cMay)
+            self.accIns.set(l, self.cIns)
+        } else {
+            self.accEx.set(l, *self.accEx.get(l) & self.cEx)
+            self.accMay.set(l, *self.accMay.get(l) & self.cMay)
+            self.accIns.set(l, *self.accIns.get(l) | self.cIns)
+        }
+        return false
+    }
+
+    /// Solves `ex`, `may` and `ins` from nothing up (least fixed point): a cycle of copies with
+    /// no other source holds nothing.
+    fn aliases(self) {
+        local b = self.b
+        local nl = b.locals.length()
+        zeroU64(&self.ex, nl)
+        zeroU64(&self.may, nl)
+        zeroU64(&self.ins, nl)
+        zeroU64(&self.accEx, nl)
+        zeroU64(&self.accMay, nl)
+        zeroU64(&self.accIns, nl)
+        for i in 0..self.np {
+            if *self.opaque.get(i) == 0 {
+                self.ex.set(i, paramBit(i))
+                self.may.set(i, paramBit(i))
+            }
+        }
+        local changed = true
+        while changed {
+            changed = false
+            self.pass = self.pass + 1
+            zeroU8(&self.seen, nl)
+            for bk in 0..b.blocks.length() {
+                local blk = b.blocks.get(bk)
+                for si in 0..blk.statements.length() {
+                    local s = blk.statements.get(si)
+                    if s.place.projections.length() != 0 {
+                        continue
+                    }
+                    self.judge(&s.value)
+                    if self.written(s.place.localId as usize) {
+                        changed = true
+                    }
+                }
+                local t = &blk.terminator
+                if t.kind == TK_CALL && t.hasDestination && t.destination.projections.length() == 0 {
+                    self.judgeCall(bk, t)
+                    if self.written(t.destination.localId as usize) {
+                        changed = true
+                    }
+                }
+            }
+            for l in 0..nl {
+                if *self.seen.get(l) == 0 {
+                    continue
+                }
+                local e = *self.accEx.get(l)
+                local m = *self.accMay.get(l)
+                local n = *self.accIns.get(l)
+                if l < b.paramCount as usize {
+                    // The value the caller passed is one more write of the parameter.
+                    e = e & paramBit(l)
+                    m = m & paramBit(l)
+                }
+                if e != *self.ex.get(l) || m != *self.may.get(l) || n != *self.ins.get(l) {
+                    self.ex.set(l, e)
+                    self.may.set(l, m)
+                    self.ins.set(l, n)
+                    if self.stale(l) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The limits: what may carry a parameter ----
+
+    /// The carry of local `l`, read in this pass.
+    fn carryOf(self, l: u32) -> u64 {
+        self.readAt.set(l as usize, self.pass)
+        return *self.carry.get(l as usize)
+    }
+
+    fn operandCarry(self, o: *Operand) -> u64 {
+        if o.kind == OK_CONSTANT || throughStep(self.b, &o.place, 0) >= 0 {
+            return 0
+        }
+        return self.carryOf(o.place.localId)
+    }
+
+    fn operandsCarry(self, v: *Rvalue) -> u64 {
+        local out: u64 = 0
+        for i in 0..v.operands.length() {
+            out |= self.operandCarry(v.operands.get(i))
+        }
+        return out
+    }
+
+    /// The parameters the value of statement `s` may carry. A value read through a pointer
+    /// carries none: a parameter put in memory is already kept.
+    fn valueCarry(self, s: *Statement) -> u64 {
+        local v = &s.value
+        local k = v.kind
+        if k == RK_USE || k == RK_CAST || k == RK_TO_INTERFACE || k == RK_REPEAT || k == RK_AGGREGATE {
+            return self.operandsCarry(v)
+        }
+        if k == RK_UNARY || k == RK_BINARY {
+            if placeType(self.b, &s.place) == "bool" {
+                return 0
+            }
+            return self.operandsCarry(v)
+        }
+        if k == RK_ADDRESS_OF || k == RK_SLICE {
+            if k == RK_SLICE && !isArray(placeType(self.b, &v.place)) {
+                if throughStep(self.b, &v.place, 0) < 0 {
+                    return self.carryOf(v.place.localId)
+                }
+                return 0
+            }
+            if insideTarget(self.b, &v.place, false) {
+                return self.carryOf(v.place.localId)
+            }
+            return 0
+        }
+        return 0
+    }
+
+    /// A value that may carry `v` is stored into `q`.
+    fn sink(self, q: *Place, v: u64, s: *Summary) {
+        if v == 0 {
+            return
+        }
+        local r = q.localId as usize
+        if throughStep(self.b, q, 0) < 0 {
+            if *self.del.get(r) != 0 && q.projections.length() == 0 {
+                s.freed |= v
+                return
+            }
+            local c = *self.carry.get(r)
+            if (c | v) != c {
+                self.carry.set(r, c | v)
+                if self.stale(r) {
+                    self.grew = true
+                }
+            }
+            return
+        }
+        if self.globalStorage(q) {
+            s.keepGlobal |= v
+        } else {
+            s.keepOther |= v
+        }
+    }
+
+    /// The parameters given to a function that is not known.
+    fn unknownArg(self, c: u64, s: *Summary) -> u64 {
+        s.keepGlobal |= c
+        s.keepOther |= c
+        s.freed |= c
+        return c
+    }
+
+    fn callCarry(self, block: usize, t: *Terminator, s: *Summary) {
+        local res: u64 = 0
+        if t.callee.kind == CL_BUILTIN {
+            local k = t.callee.builtin
+            if k != BI_ALLOC && k != BI_FENCE && k != BI_ATOMIC_LOAD && k != BI_UNWIND_PADS &&
+                k != BI_UNWIND_PAD_COUNT {
+                for j in 0..t.args.length() {
+                    local c = self.operandCarry(t.args.get(j))
+                    s.keepGlobal |= c
+                    s.keepOther |= c
+                    res |= c
+                }
+            }
+        } else {
+            local cs = self.calleeAt(block)
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                res |= self.unknownArg(self.operandCarry(&t.callee.value), s)
+            }
+            for j in 0..t.args.length() {
+                local c = self.operandCarry(t.args.get(j))
+                if c == 0 {
+                    continue
+                }
+                local jb = paramBit(j)
+                if !cs.known || jb == 0 {
+                    res |= self.unknownArg(c, s)
+                    continue
+                }
+                if (cs.keepGlobal & jb) != 0 {
+                    s.keepGlobal |= c
+                }
+                if (cs.keepOther & jb) != 0 {
+                    s.keepOther |= c
+                }
+                if (cs.freed & jb) != 0 {
+                    s.freed |= c
+                }
+                if (cs.keepReturn & jb) != 0 {
+                    res |= c
+                }
+            }
+        }
+        if t.hasDestination {
+            self.sink(&t.destination, res, s)
+        }
+    }
+
+    /// Solves `carry` (from nothing up) for the parameters in `followed` and sets freed and keep*.
+    fn carries(self, s: *Summary, followed: u64) {
+        local b = self.b
+        local nl = b.locals.length()
+        zeroU64(&self.carry, nl)
+        for i in 0..self.np {
+            self.carry.set(i, paramBit(i) & followed)
+        }
+        self.grew = true
+        while self.grew {
+            self.grew = false
+            self.pass = self.pass + 1
+            for bk in 0..b.blocks.length() {
+                local blk = b.blocks.get(bk)
+                for si in 0..blk.statements.length() {
+                    local st = blk.statements.get(si)
+                    self.sink(&st.place, self.valueCarry(st), s)
+                }
+                local t = &blk.terminator
+                switch {
+                    case t.kind == TK_RETURN {
+                        s.keepReturn |= self.operandCarry(&t.operand)
+                    }
+                    case t.kind == TK_CALL {
+                        self.callCarry(bk, t, s)
+                    }
+                    case t.kind == TK_DROP {
+                        // The drop glue gets the place: what it does with it is not known.
+                        s.keepOther |= self.carryOf(t.place.localId)
+                    }
+                    default {}
+                }
+            }
+        }
+        for i in 0..nl {
+            if *self.taken.get(i) != 0 {
+                s.keepOther |= *self.carry.get(i)
+            }
+        }
+    }
+
+    // ---- The claims: a store into a global, a return ----
+
+    /// The parameters a value stored into a global surely may hold, or hold an address inside.
+    fn storedMay(self, v: *Rvalue) -> u64 {
+        local k = v.kind
+        if k == RK_USE || k == RK_CAST || k == RK_TO_INTERFACE || k == RK_REPEAT || k == RK_AGGREGATE {
+            local out: u64 = 0
+            for i in 0..v.operands.length() {
+                local x = wholeLocal(v.operands.get(i))
+                if x >= 0 {
+                    out |= *self.may.get(x as usize)
+                }
+            }
+            return out
+        }
+        if (k == RK_ADDRESS_OF || k == RK_SLICE) && insideTarget(self.b, &v.place, k == RK_SLICE) {
+            return *self.may.get(v.place.localId as usize)
+        }
+        return 0
+    }
+
+    fn claims(self, s: *Summary) {
+        local b = self.b
+        for bk in 0..b.blocks.length() {
+            if *self.reached.get(bk) == 0 {
+                continue
+            }
+            local blk = b.blocks.get(bk)
+            for si in 0..blk.statements.length() {
+                local st = blk.statements.get(si)
+                if self.globalStorage(&st.place) {
+                    s.storesGlobal |= self.storedMay(&st.value)
+                }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_RETURN {
+                local x = wholeLocal(&t.operand)
+                if x >= 0 {
+                    local m = *self.may.get(x as usize)
+                    local n = *self.ins.get(x as usize) & m
+                    s.retInterior |= n
+                    s.retWhole |= m & ~n
+                }
+            } else if t.kind == TK_CALL && t.callee.kind != CL_BUILTIN {
+                local cs = self.calleeAt(bk)
+                if cs.known && cs.storesGlobal != 0 {
+                    for j in 0..t.args.length() {
+                        local x = wholeLocal(t.args.get(j))
+                        if x >= 0 && cs.storesArgGlobal(j) {
+                            s.storesGlobal |= *self.may.get(x as usize)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the body or a callee may store through a pointer that is not the address of a
+    /// global.
+    fn writes(self) -> bool {
+        local b = self.b
+        for bk in 0..b.blocks.length() {
+            local blk = b.blocks.get(bk)
+            for si in 0..blk.statements.length() {
+                local q = &blk.statements.get(si).place
+                if q.projections.length() != 0 && throughStep(b, q, 0) >= 0 && !self.globalStorage(q) {
+                    return true
+                }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_DROP {
+                return true
+            }
+            if t.kind != TK_CALL {
+                continue
+            }
+            local q = &t.destination
+            if t.hasDestination && q.projections.length() != 0 && throughStep(b, q, 0) >= 0 && !self.globalStorage(q) {
+                return true
+            }
+            if t.callee.kind == CL_BUILTIN {
+                local k = t.callee.builtin
+                if k == BI_ATOMIC_LOAD || k == BI_FENCE || k == BI_UNWIND_PADS || k == BI_UNWIND_PAD_COUNT ||
+                    (k == BI_ASM && t.callee.nomem) {
+                    continue
+                }
+                return true
+            }
+            if self.calleeAt(bk).mayWriteMemory() {
+                return true
+            }
+        }
+        return false
+    }
+
+    // ---- Deletion ----
+
+    /// Fills `ev`: per block, the parameters it deletes (`must`: surely, else on some path).
+    /// False when no block deletes one.
+    fn events(self, must: bool) -> bool {
+        local b = self.b
+        local any = false
+        self.ev.clear()
+        for bk in 0..b.blocks.length() {
+            local blk = b.blocks.get(bk)
+            local e: u64 = 0
+            for si in 0..blk.statements.length() {
+                local st = blk.statements.get(si)
+                if st.place.projections.length() != 0 || *self.del.get(st.place.localId as usize) == 0 {
+                    continue
+                }
+                local v = &st.value
+                if (v.kind == RK_USE || v.kind == RK_CAST) && v.operands.length() == 1 {
+                    local x = wholeLocal(v.operands.get(0))
+                    if x >= 0 {
+                        e |= *self.ex.get(x as usize)
+                    }
+                }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_CALL && t.callee.kind != CL_BUILTIN {
+                local cs = self.calleeAt(bk)
+                local d = must ? cs.deletes : cs.mayDelete
+                if cs.known && d != 0 {
+                    for j in 0..t.args.length() {
+                        local x = wholeLocal(t.args.get(j))
+                        if x >= 0 && (d & paramBit(j)) != 0 {
+                            e |= *self.ex.get(x as usize)
+                        }
+                    }
+                }
+            }
+            self.ev.push(e)
+            if e != 0 {
+                any = true
+            }
+        }
+        return any
+    }
+
+    fn flowMerge(self, next: usize, val: u64, must: bool, work: *Worklist) {
+        if *self.flowReached.get(next) == 0 {
+            self.flowReached.set(next, 1)
+            self.flowIn.set(next, val)
+            work.push(next as u32)
+            return
+        }
+        local cur = *self.flowIn.get(next)
+        local nv = must ? cur & val : cur | val
+        if nv != cur {
+            self.flowIn.set(next, nv)
+            work.push(next as u32)
+        }
+    }
+
+    /// The parameters deleted at every return (`must`, join AND) or at some return (join OR).
+    /// The edge a panic takes to a `catch` carries none.
+    fn deletions(self, must: bool) -> u64 {
+        if !self.events(must) {
+            return 0
+        }
+        local b = self.b
+        local nb = b.blocks.length()
+        self.flowIn.clear()
+        self.flowReached.clear()
+        for bk in 0..nb {
+            self.flowIn.push(0)
+            self.flowReached.push(0)
+        }
+        self.flowReached.set(0, 1)
+        local work = blockWorklist(nb)
+        while !work.isEmpty() {
+            local id = work.pop() as usize
+            local out = *self.flowIn.get(id) | *self.ev.get(id)
+            local t = &b.blocks.get(id).terminator
+            local nt = t.targets.length()
+            local succ = t.successors()
+            for k in 0..succ.length() {
+                self.flowMerge(*succ.get(k) as usize, k < nt ? out : 0, must, &work)
+            }
+        }
+        local acc: u64 = must ? ALL : 0
+        local any = false
+        for bk in 0..nb {
+            if *self.flowReached.get(bk) == 0 || b.blocks.get(bk).terminator.kind != TK_RETURN {
+                continue
+            }
+            local out = *self.flowIn.get(bk) | *self.ev.get(bk)
+            acc = must ? acc & out : acc | out
+            any = true
+        }
+        return any ? acc : 0
+    }
+}

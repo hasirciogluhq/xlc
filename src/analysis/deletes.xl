@@ -22,20 +22,30 @@
 // entered from every call in the `try`, the ones the compiler adds after the user's code
 // included, so a local deleted on some of those edges only is taken as live there.
 //
+// A call is a delete site too when the summary of its callee (summary.xl) says it gives an
+// argument to `delete`: the argument's local is deleted on the normal edge of the call when the
+// callee deletes it on every path that returns, and deleted on some paths when the callee does on
+// some paths. A call that may panic into a `catch` counts only when its normal edge is the one way
+// into the next block. A call of a function that is not known (no body in the module, through a
+// pointer, virtual, interface) deletes nothing.
+//
 // Three things are reported:
 //   - E0786: a read or write through a deleted local (`*p`, `p.f`, `p[i]`) or the deleted pointer
 //     passed to a call; one finding per local, at its first such use in source order;
-//   - E0787: a `delete` of a local that is already deleted; one finding per local, at its first
-//     such `delete`;
+//   - E0787: a `delete` of a local that is already deleted, or the local passed to a callee that
+//     deletes it; one finding per local, at its first such `delete`. The pointer deleted on every
+//     path passed to a callee that deletes on some paths only is a use (E0786);
 //   - W0773 and W0774: the same two when the local is deleted on some paths only. They are
 //     warnings because the paths are not told apart by what a branch tests (see below);
 //   - E0788: a `delete` of a value whose origin is the frame, a global or the inside of another
-//     object on every path; one finding per `delete`.
+//     object on every path, or such a value passed to a callee that deletes it on every path; one
+//     finding per `delete` or call.
 // A `delete` in a loop that does not assign the local again is caught on the next iteration.
 //
 // Deliberately not followed, so never reported: copies of the pointer into another user local or
 // a field (`q = p; delete p; *q`), aliases through memory, comparing a deleted pointer (`p == nil`),
-// taking an address inside it (`&p.f`), returning it, and anything a callee does. Temporaries the
+// taking an address inside it (`&p.f`), returning it, and what a callee does beyond the summary:
+// a delete of memory reached through an argument (`delete p.next`). Temporaries the
 // builder makes are followed only inside one block, from their store to the call or `delete` that
 // reads them. A local whose address is taken is not tracked at all. Paths are not told apart by
 // what a branch tests: a `delete` under `if c` followed by a use under the same `if c` is reported
@@ -48,6 +58,7 @@ from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Opera
     TK_DROP, TK_TRY, CL_DIRECT, CL_INDIRECT, CL_INTERFACE, CL_BUILTIN, BI_ALLOC
 from "findings" import Finding, Findings
 from "flow" import Rows, solve
+from "summary" import Summaries
 
 // The state cell: STATE | origin << 2 | deletion. The site cell: 0 for none, a site id from 1, or
 // SEVERAL. STATE tells the two kinds of cell apart in `joinCell`.
@@ -138,6 +149,13 @@ class Walker {
     siteAt: Vec<Span> ///< per site id - 1: where the `delete` is
     siteNext: Vec<*BasicBlock> ///< per site id - 1: the block the call of `free` returns to, or nil
     siteK: Vec<i32>   ///< per site id - 1: the tracked local it deletes, or -1
+    // The sites from `callFirst` on are calls whose callee deletes an argument (summary.xl), in
+    // block order, so `siteCall` grows with the address of the terminator.
+    callFirst: usize
+    siteCall: Vec<*Terminator> ///< per site id - 1: the call, nil for a `delete`
+    siteArg: Vec<u32>  ///< per site id - 1: the argument the call deletes
+    siteMust: Vec<u8>  ///< per site id - 1: 1 when it deletes on every path, 0 on some paths
+    dblCall: Vec<u8>   ///< per tracked local: 1 when its second `delete` is a call
     catches: Vec<*BasicBlock> ///< the blocks a panic enters: the `catch` of a `try`
     globals: Vec<u8>  ///< per local: 1 for a temporary that only ever holds the address of a global
     // What a temporary holds, from its store to the end of the block; `touched` lists the
@@ -158,7 +176,8 @@ class Walker {
     dblAt: Vec<Span>
 
     fn init(self, b: *Body, rows: *Rows, track: Vec<i32>, ids: Vec<u32>, site: Vec<i32>, siteAt: Vec<Span>,
-        siteNext: Vec<*BasicBlock>, catches: Vec<*BasicBlock>, globals: Vec<u8>) {
+        siteNext: Vec<*BasicBlock>, catches: Vec<*BasicBlock>, globals: Vec<u8>, callFirst: usize,
+        siteCall: Vec<*Terminator>, siteArg: Vec<u32>, siteMust: Vec<u8>) {
         self.b = b
         self.rows = rows
         self.track = track
@@ -170,6 +189,11 @@ class Walker {
         for s in 0..self.siteAt.length() {
             self.siteK.push(-1)
         }
+        self.callFirst = callFirst
+        self.siteCall = siteCall
+        self.siteArg = siteArg
+        self.siteMust = siteMust
+        self.dblCall = Vec<u8>()
         self.catches = catches
         self.globals = globals
         self.alias = Vec<i32>()
@@ -201,6 +225,7 @@ class Walker {
             self.dblState.push(LIVE)
             self.dblSite.push(0)
             self.dblAt.push(none)
+            self.dblCall.push(0)
         }
     }
 
@@ -364,7 +389,7 @@ class Walker {
         for s in 0..self.siteNext.length() {
             local k = *self.siteK.get(s)
             if *self.siteNext.get(s) == blk && k >= 0 {
-                self.setCells(k as usize, DELETED, self.originOfTracked(k as usize), siteByte(s as i32 + 1))
+                self.applySite(s, k as usize)
             }
         }
         for i in 0..blk.statements.length() {
@@ -445,6 +470,101 @@ class Walker {
         }
     }
 
+    /// Site `s` (0-based) deleted tracked local `k`: on every path it is deleted; on some paths it
+    /// is deleted on some paths unless it already is. A call that gives the local its result
+    /// gives it a new value.
+    fn applySite(self, s: usize, k: usize) {
+        local o = self.originOfTracked(k)
+        local site = siteByte(s as i32 + 1)
+        local t = *self.siteCall.get(s)
+        if t != nil && t.hasDestination && t.destination.isLocal() && t.destination.localId == *self.ids.get(k) {
+            return
+        }
+        if *self.siteMust.get(s) != 0 {
+            self.setCells(k, DELETED, o, site)
+            return
+        }
+        local d = self.deletion(k)
+        if d == DELETED {
+            return
+        }
+        if d == MAYBE && self.siteOf(k) != site {
+            site = SEVERAL
+        }
+        self.setCells(k, MAYBE, o, site)
+    }
+
+    /// The first site (0-based) of call `t`, or -1: a binary search, the call sites grow with the
+    /// address of their terminator.
+    fn firstSiteOf(self, t: *Terminator) -> i64 {
+        local lo = self.callFirst
+        local hi = self.siteCall.length()
+        local key = t as usize
+        while lo < hi {
+            local mid = lo + (hi - lo) / 2
+            if (*self.siteCall.get(mid) as usize) < key {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < self.siteCall.length() && *self.siteCall.get(lo) == t {
+            return lo as i64
+        }
+        return -1
+    }
+
+    /// The site (0-based) of call `t`, whose first site is `first`, that deletes argument `i`, or -1.
+    fn siteOfArg(self, first: i64, t: *Terminator, i: usize) -> i64 {
+        if first < 0 {
+            return -1
+        }
+        local s = first as usize
+        while s < self.siteCall.length() && *self.siteCall.get(s) == t {
+            if *self.siteArg.get(s) as usize == i {
+                return s as i64
+            }
+            s++
+        }
+        return -1
+    }
+
+    /// Argument `a` of the call at site `s` (0-based), which deletes it. Like a `delete`: a second
+    /// one is reported (a callee that deletes on some paths only gives a pointer deleted on every
+    /// path to a use), and one of an address that `new` did not return is E0788 when the callee
+    /// deletes on every path.
+    fn deleteByCall(self, s: usize, a: *Operand, at: *Span) {
+        local id = wholeLocal(a)
+        local k: i32 = -1
+        if id >= 0 {
+            k = self.aliasOfLocal(id as u32)
+        }
+        self.siteK.set(s, k)
+        local must = *self.siteMust.get(s) != 0
+        if self.reporting && must {
+            local o = self.originOfOperand(a)
+            if o == O_FRAME || o == O_GLOBAL || o == O_INTERIOR {
+                self.reportForeignCall(k, o, at, *self.siteCall.get(s))
+            }
+        }
+        if k < 0 {
+            return
+        }
+        local kk = k as usize
+        local d = self.deletion(kk)
+        if d == DELETED && !must {
+            self.used(kk, at, USE_CALL)
+            return
+        }
+        if self.reporting && d != LIVE && (*self.dblHit.get(kk) == 0 || earlier(at, self.dblAt.get(kk))) {
+            self.dblHit.set(kk, 1)
+            self.dblState.set(kk, d)
+            self.dblSite.set(kk, self.siteOf(kk))
+            self.dblAt.set(kk, *at)
+            self.dblCall.set(kk, 1)
+        }
+    }
+
     fn terminator(self, t: *Terminator) {
         switch {
             case t.kind == TK_BRANCH || t.kind == TK_RETURN {
@@ -458,9 +578,30 @@ class Walker {
                     self.through(&t.callee.value, &t.span)
                     self.passed(&t.callee.value, &t.span)
                 }
+                local first: i64 = -1
+                if self.siteCall.length() > self.callFirst {
+                    first = self.firstSiteOf(t)
+                }
                 for i in 0..t.args.length() {
                     self.through(t.args.get(i), &t.span)
-                    self.passed(t.args.get(i), &t.span)
+                    local s = self.siteOfArg(first, t, i)
+                    if s < 0 {
+                        self.passed(t.args.get(i), &t.span)
+                    } else {
+                        self.deleteByCall(s as usize, t.args.get(i), &t.span)
+                    }
+                }
+                // The arguments are judged before any of them is deleted: the callee may use one
+                // before it deletes another.
+                if first >= 0 {
+                    local s = first as usize
+                    while s < self.siteCall.length() && *self.siteCall.get(s) == t {
+                        local k = *self.siteK.get(s)
+                        if k >= 0 && *self.siteNext.get(s) == nil {
+                            self.applySite(s, k as usize)
+                        }
+                        s++
+                    }
                 }
                 if !t.hasDestination {
                     return
@@ -535,6 +676,14 @@ class Walker {
         return self.b.locals.get(*self.ids.get(k) as usize).name.asStr()
     }
 
+    /// The call of site cell `site` when the site is a call, else nil.
+    fn callOf(self, site: u8) -> *Terminator {
+        if site == 0 || site == SEVERAL {
+            return nil
+        }
+        return *self.siteCall.get(site as usize - 1)
+    }
+
     /// The label of the earlier `delete` at site cell `site`, when there is one.
     fn siteLabel(self, f: *Finding, site: u8, at: *Span) {
         if site == 0 || site == SEVERAL {
@@ -544,7 +693,35 @@ class Walker {
         if sameSpan(&where, at) {
             return
         }
-        f.label(where, earlier(&where, at) ? "deleted here" : "deleted here, in an earlier iteration of the loop")
+        local before = earlier(&where, at)
+        local t = self.callOf(site)
+        if t == nil {
+            f.label(where, before ? "deleted here" : "deleted here, in an earlier iteration of the loop")
+            return
+        }
+        local by = format("deleted by the call of `{}` here", t.callee.name.asStr())
+        if *self.siteMust.get(site as usize - 1) == 0 {
+            by = format("deleted on some paths by the call of `{}` here", t.callee.name.asStr())
+        }
+        if !before {
+            by = format("{}, in an earlier iteration of the loop", by)
+        }
+        f.label(where, by.asStr())
+    }
+
+    /// How local `name` was deleted at site cell `site`, for the detail of a finding about `what`
+    /// (this use, this `delete`).
+    fn detailOf(self, name: str, site: u8, some: bool, what: str) -> String {
+        local by = String("given to `delete`")
+        local t = self.callOf(site)
+        if t != nil {
+            local verb = *self.siteMust.get(site as usize - 1) != 0 ? "deletes" : "may delete"
+            by = format("passed to `{}`, which {} it,", t.callee.name.asStr(), verb)
+        }
+        if some {
+            return format("`{}` is {} on a path that reaches {} and not assigned again", name, by, what)
+        }
+        return format("`{}` was {} and not assigned again", name, by)
     }
 
     /// Whether the earlier `delete` at site cell `site` is `at` itself: a loop came round.
@@ -578,6 +755,32 @@ class Walker {
         self.findings.add(f)
     }
 
+    /// E0788 for an address `new` did not return, passed to the call `t`, which deletes it on
+    /// every path; `k` is the tracked local it is a copy of, or -1.
+    fn reportForeignCall(self, k: i32, o: u8, at: *Span, t: *Terminator) {
+        local what = "an address in the frame of this function"
+        local detail = "the address of a local, a parameter or a temporary of this function was not allocated by `new`"
+        if o == O_GLOBAL {
+            what = "the address of a global"
+            detail = "a global lives for the whole program and was not allocated by `new`"
+        } else if o == O_INTERIOR {
+            what = "an address inside another object"
+            detail = "the address of a field or an element points into an object, not at the start of one `new` returned"
+        }
+        local name = t.callee.name.asStr()
+        local f = new Finding("E0788", format("`delete` of {}", what))
+        if k >= 0 {
+            f.label(*at, format("`{}` holds {} and is passed here to `{}`, which deletes it", self.nameOf(k as usize),
+                what, name).asStr())
+        } else {
+            f.label(*at, format("passed here to `{}`, which deletes it", name).asStr())
+        }
+        f.detail = String(detail)
+        f.reason = String("`delete` drops the pointee and frees the memory through the registered `free`, which only takes memory `new` allocated")
+        f.fix = format("pass `{}` only a pointer `new` returned; a local or a global is released when its scope or the program ends", name)
+        self.findings.add(f)
+    }
+
     fn report(self) {
         for k in 0..self.ids.length() {
             local name = self.nameOf(k)
@@ -600,11 +803,7 @@ class Walker {
                 }
                 f.label(*at, text)
                 self.siteLabel(f, site, at)
-                if some {
-                    f.detail = format("`{}` is given to `delete` on a path that reaches this use and not assigned again", name)
-                } else {
-                    f.detail = format("`{}` was given to `delete` and not assigned again", name)
-                }
+                f.detail = self.detailOf(name, site, some, "this use")
                 f.reason = String("`delete` drops the object and frees its memory, which may already belong to something else")
                 f.fix = format("use the object before the `delete`, or assign `{}` a new address first", name)
                 self.findings.add(f)
@@ -619,17 +818,19 @@ class Walker {
                 }
                 local f = new Finding(some ? "W0774" : "E0787", message)
                 f.severity = some ? 0 : 1
+                local again = some ? "deleted here, after a `delete` on some path" : "deleted again here"
+                if *self.dblCall.get(k) != 0 && some {
+                    again = "passed here to a function that deletes it, after a `delete` on some path"
+                } else if *self.dblCall.get(k) != 0 {
+                    again = "deleted again here, by the function it is passed to"
+                }
                 if self.sameSite(site, at) {
                     f.label(*at, "deleted again here, in a later iteration of the loop")
                 } else {
-                    f.label(*at, some ? "deleted here, after a `delete` on some path" : "deleted again here")
+                    f.label(*at, again)
                     self.siteLabel(f, site, at)
                 }
-                if some {
-                    f.detail = format("`{}` is given to `delete` on a path that reaches this `delete` and not assigned again", name)
-                } else {
-                    f.detail = format("`{}` was given to `delete` and not assigned again", name)
-                }
+                f.detail = self.detailOf(name, site, some, "this `delete`")
                 f.reason = String("the second `delete` drops the object and frees its memory again")
                 f.fix = format("delete it once, and assign `nil` or a new address to `{}` when it is reused", name)
                 self.findings.add(f)
@@ -728,10 +929,67 @@ fn findFreeCalls(b: *Body, site: *Vec<i32>, sites: usize) -> Vec<*BasicBlock> {
     return next
 }
 
-/// Finds the delete sites, the temporaries that only ever hold the address of a global and the
-/// locals whose address is taken. Solves the states, then walks each reached block once more from
-/// its entry state to report.
-export fn checkDeletes(b: *Body, findings: *Findings) {
+/// The calls of body `b` (index `body` in `sums`) whose callee deletes an argument on some path,
+/// one site per such argument, appended to `siteAt`, `siteCall`, `siteArg` and `siteMust` in
+/// block order. A call that may panic into a `catch` gets a site only when its normal edge is the
+/// one way into the next block (`siteNext` then names that block): the local is deleted on the
+/// normal edge, never on the edge to the `catch`.
+fn findDeletingCalls(b: *Body, body: usize, sums: *Summaries, siteAt: *Vec<Span>, siteCall: *Vec<*Terminator>,
+    siteArg: *Vec<u32>, siteMust: *Vec<u8>, callNext: *Vec<*BasicBlock>) {
+    local n = b.blocks.length()
+    local preds = Vec<u32>()
+    local counted = false
+    for bk in 0..n {
+        local t = &b.blocks.get(bk).terminator
+        if t.kind != TK_CALL || t.callee.kind != CL_DIRECT {
+            continue
+        }
+        local cs = sums.atCall(body, bk)
+        if !cs.known || cs.mayDelete == 0 {
+            continue
+        }
+        local next: *BasicBlock = nil
+        if t.hasUnwind {
+            if !counted {
+                counted = true
+                for i in 0..n {
+                    preds.push(0)
+                }
+                for i in 0..n {
+                    local succ = b.blocks.get(i).terminator.successors()
+                    for k in 0..succ.length() {
+                        local to = *succ.get(k) as usize
+                        preds.set(to, *preds.get(to) + 1)
+                    }
+                }
+            }
+            if t.targets.length() != 1 || *preds.get(*t.targets.get(0) as usize) != 1 {
+                continue
+            }
+            next = b.blocks.get(*t.targets.get(0) as usize)
+        }
+        for j in 0..t.args.length() {
+            if !cs.mayDeleteArg(j) {
+                continue
+            }
+            siteAt.push(t.span)
+            siteCall.push(t)
+            siteArg.push(j as u32)
+            local must: u8 = 0
+            if cs.deletesArg(j) {
+                must = 1
+            }
+            siteMust.push(must)
+            callNext.push(next)
+        }
+    }
+}
+
+/// Finds the delete sites (each `delete` and each argument a callee deletes), the temporaries
+/// that only ever hold the address of a global and the locals whose address is taken. Solves the
+/// states, then walks each reached block once more from its entry state to report. `body` is the
+/// index of `b` in `sums`.
+export fn checkDeletes(b: *Body, body: usize, sums: *Summaries, findings: *Findings) {
     local n = b.blocks.length()
     local nl = b.locals.length()
     local site = Vec<i32>()
@@ -752,6 +1010,17 @@ export fn checkDeletes(b: *Body, findings: *Findings) {
         other.push(0)
         taken.push(0)
     }
+    local nDel = siteAt.length()
+    local siteCall = Vec<*Terminator>()
+    local siteArg = Vec<u32>()
+    local siteMust = Vec<u8>()
+    for s in 0..nDel {
+        siteCall.push(nil)
+        siteArg.push(0)
+        siteMust.push(1)
+    }
+    local callNext = Vec<*BasicBlock>()
+    findDeletingCalls(b, body, sums, &siteAt, &siteCall, &siteArg, &siteMust, &callNext)
     if siteAt.length() == 0 {
         return
     }
@@ -803,7 +1072,10 @@ export fn checkDeletes(b: *Body, findings: *Findings) {
     for k in 0..ids.length() {
         rows.put(0, 2 * k, STATE | (O_UNKNOWN << 2) | LIVE)
     }
-    local siteNext = findFreeCalls(b, &site, siteAt.length())
+    local siteNext = findFreeCalls(b, &site, nDel)
+    for s in 0..callNext.length() {
+        siteNext.push(*callNext.get(s))
+    }
     local catches = Vec<*BasicBlock>()
     for bi in 0..n {
         local t = &b.blocks.get(bi).terminator
@@ -811,7 +1083,8 @@ export fn checkDeletes(b: *Body, findings: *Findings) {
             catches.push(b.blocks.get(*t.targets.get(1) as usize))
         }
     }
-    local w = Walker(b, &rows, track, ids, site, siteAt, siteNext, catches, globals)
+    local w = Walker(b, &rows, track, ids, site, siteAt, siteNext, catches, globals, nDel, siteCall, siteArg,
+        siteMust)
     solve(b, &rows, joinCell, &w as *u8, stepBlock)
     w.reporting = true
     w.findings = findings
