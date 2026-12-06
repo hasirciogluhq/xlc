@@ -131,7 +131,7 @@ async function linux(run: Run, name: Target, triple: string, platform: string): 
   await mkdirs(d);
   if (!(await crossBuild(run, name, triple, join(d, "stage1x", "xlc")))) return;
   const mounts = [run.root, ...run.dirs].flatMap((m) => ["-v", `${m}:${m}:ro`]);
-  // The binary is the container's command itself (see test/e2e/run.sh on OrbStack bind mounts).
+  // The binary is the container's command itself (see testing/e2e/cases/linux-docker.ts on OrbStack bind mounts).
   const argv = (prev: string, out: string) =>
     ["docker", "run", "--rm", "--platform", platform, ...mounts, "-v", `${d}:${d}`, "-w", run.root, IMAGE, prev, "src/main.xl", ...run.args, "-o", out];
   if (await chain(run, name, "xlc", `in a ${platform} container`, argv, {})) await compare(run, name, "xlc");
