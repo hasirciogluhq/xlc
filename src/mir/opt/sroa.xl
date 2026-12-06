@@ -1,9 +1,591 @@
-// sroa: scalar replacement of aggregates (docs/plan.md, track O step 7). Not written yet: it
-// leaves the body as it is.
-from "../model" import Body
+// sroa: scalar replacement of aggregates (docs/plan.md, track O step 7).
+//
+// A struct or tuple local is split into one new local per field when it is not a parameter, its
+// address is never taken (so it is never dropped, never a `try` buffer and never borrowed), it is
+// never the whole destination of a call, and every whole write of it is one of the forms below.
+// Its uses become:
+//   - `_x.f...`             the field local of `f`, followed by the rest of the path;
+//   - `_x = T { .. }`       one assignment per field (the aggregate must give every field);
+//   - `_x = copy P`         one copy per field, `_x.f = copy P.f`;
+//   - `_x = zeroed T`       a zero constant per scalar field, `zeroed F` per aggregate field;
+//   - a whole read of `_x`  rebuilt from the field locals where it is read: `_d = copy _x`
+//                           becomes `_d = T { .. }`, any other whole read (a call argument, a
+//                           returned value, an operand of an aggregate) reads a new temporary
+//                           built that way just before it.
+// A field local of an aggregate type is split again by the next round (up to MAX_ROUNDS). The
+// code generator keeps a scalar local in a register and an aggregate in memory, so a small struct
+// that was copied with memcpy now lives in registers.
+//
+// A body with a landing pad or a `try` is left alone: the code generator keeps every local of
+// such a body in memory, and the pad reads the locals it drops.
+from "std" import String, Vec, format
+from "../../util/source" import Span, spanNone
+from "../model" import Body, Statement, Terminator, Place, Projection, Operand, Rvalue, Constant, Local,
+    placeOf, placeOperand, useRvalue, constantOperand, LK_USER, LK_TEMP, LK_DROP_FLAG, PK_FIELD,
+    OK_MOVE, OK_CONSTANT, CK_INT, CK_FLOAT, CK_BOOL, CK_NIL, RK_USE, RK_ADDRESS_OF, RK_AGGREGATE,
+    RK_ZERO, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STRUCT, K_TUPLE, K_VOID, K_NEVER, K_UNKNOWN
 from "context" import OptContext
+from "cfg" import countUses
+
+/// The most fields a split aggregate may have.
+const MAX_FIELDS: usize = 8
+/// The most rounds of one run: each round splits one more level of nested aggregates.
+const MAX_ROUNDS: u32 = 3
 
 /// `sroa`.
 export fn sroa(b: *Body, cx: *OptContext) -> bool {
+    if b.hasPad || hasTry(b) {
+        return false
+    }
+    local rounds: u32 = 0
+    while rounds < MAX_ROUNDS && splitOnce(b, cx) {
+        rounds++
+    }
+    return rounds > 0
+}
+
+fn hasTry(b: *Body) -> bool {
+    for bi in 0..b.blocks.length() {
+        if b.blocks.get(bi).terminator.kind == TK_TRY {
+            return true
+        }
+    }
     return false
+}
+
+/// A cheap test that a type spelling may be a struct or tuple; the layout decides the rest.
+fn maybeAggregate(ty: str) -> bool {
+    if ty.len == 0 {
+        return false
+    }
+    local c = ty.ptr[0]
+    if c == b'*' || c == b'[' {
+        return false
+    }
+    if c == b'(' {
+        return ty.len > 2
+    }
+    if ty == "str" || ty == "bool" || ty == "void" || ty == "never" || ty == "f32" || ty == "f64" {
+        return false
+    }
+    if ty.len >= 3 && c == b'f' && ty.ptr[1] == b'n' && ty.ptr[2] == b'(' {
+        return false
+    }
+    return !isIntSpelling(ty)
+}
+
+/// Whether `ty` is a plain integer spelling: `i8` .. `u64`, `isize`, `usize`.
+fn isIntSpelling(ty: str) -> bool {
+    if ty == "isize" || ty == "usize" {
+        return true
+    }
+    return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" ||
+        ty == "u32" || ty == "u64"
+}
+
+/// The field types of the struct or tuple `ty` into `out`; false when it is not one that may be
+/// split: a union, a class with a vptr, no fields or more than MAX_FIELDS, or a field of a type
+/// the layout does not know.
+fn fieldTypesOf(cx: *OptContext, ty: str, out: *Vec<String>) -> bool {
+    local k = cx.lay.kind(ty)
+    if k == K_TUPLE {
+        local elems = cx.lay.tupleElems(ty)
+        for i in 0..elems.length() {
+            out.push(elems.get(i).clone())
+        }
+    } else if k == K_STRUCT {
+        local a = cx.lay.aggregate(ty)
+        if a == nil || a.isUnion != 0 || a.opaque != 0 {
+            return false
+        }
+        local l = cx.lay.of(ty)
+        if l == nil || l.hasVptr {
+            return false
+        }
+        for i in 0..l.fields.length() {
+            out.push(l.fields.get(i).typeName.clone())
+        }
+    } else {
+        return false
+    }
+    if out.length() == 0 || out.length() > MAX_FIELDS {
+        return false
+    }
+    for i in 0..out.length() {
+        local fk = cx.lay.kind(out.get(i).asStr())
+        if fk == K_UNKNOWN || fk == K_VOID || fk == K_NEVER {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether a zero value of `ty` can be written without `zeroed`, which the code generators build
+/// only in memory: a plain integer, `bool`, a float, a pointer, or any type held in memory.
+fn zeroable(cx: *OptContext, ty: str) -> bool {
+    local k = cx.lay.kind(ty)
+    if k == K_INT {
+        return ty == "bool" || isIntSpelling(ty) || (ty.len > 0 && ty.ptr[0] == b'*')
+    }
+    return k == K_FLOAT || cx.lay.isMem(ty)
+}
+
+/// The zero value of a field of type `ty` (see `zeroable`).
+fn zeroValue(cx: *OptContext, ty: str) -> Rvalue {
+    local k = cx.lay.kind(ty)
+    if k == K_INT || k == K_FLOAT {
+        local c = Constant()
+        c.typeName = String(ty)
+        if ty == "bool" {
+            c.kind = CK_BOOL
+        } else if k == K_FLOAT {
+            c.kind = CK_FLOAT
+        } else if ty.len > 0 && ty.ptr[0] == b'*' {
+            c.kind = CK_NIL
+        } else {
+            c.kind = CK_INT
+        }
+        return useRvalue(constantOperand(c))
+    }
+    local r = Rvalue()
+    r.kind = RK_ZERO
+    r.typeName = String(ty)
+    return r
+}
+
+/// Whether the aggregate `r` gives each of `n` fields exactly once.
+fn coversAll(r: *Rvalue, n: usize) -> bool {
+    if r.operands.length() != n {
+        return false
+    }
+    if r.fields.length() == 0 {
+        return true
+    }
+    if r.fields.length() != n {
+        return false
+    }
+    local seen = Vec<bool>()
+    for i in 0..n {
+        seen.push(false)
+    }
+    for i in 0..n {
+        local f = *r.fields.get(i) as usize
+        if f >= n || *seen.get(f) {
+            return false
+        }
+        seen.set(f, true)
+    }
+    return true
+}
+
+/// Whether a whole write `_x = r` is one `splitDef` can expand (before the types are known).
+fn wholeDefShape(r: *Rvalue) -> bool {
+    if r.kind == RK_AGGREGATE || r.kind == RK_ZERO {
+        return true
+    }
+    return r.kind == RK_USE && r.operands.get(0).kind != OK_CONSTANT
+}
+
+/// One round: picks the locals to split and rewrites the body; false when none was split.
+fn splitOnce(b: *Body, cx: *OptContext) -> bool {
+    local n = b.locals.length()
+    local u = countUses(b)
+    local split = Vec<bool>()
+    local any = false
+    for i in 0..n {
+        local l = b.locals.get(i)
+        local c = i >= b.paramCount as usize && !u.isTaken(i as u32) && l.kind != LK_DROP_FLAG &&
+            maybeAggregate(l.typeName.asStr())
+        split.push(c)
+        if c {
+            any = true
+        }
+    }
+    if !any {
+        return false
+    }
+    // The uses that need no types: a whole write must have a form `splitDef` expands, and the
+    // destination of a call is never a whole split local. A local gains from the split only when
+    // a field of it is named (`useful`), or when it is copied whole to or from one that gains.
+    local useful = Vec<bool>()
+    for i in 0..n {
+        useful.push(false)
+    }
+    local mark = FieldUses(&split, &useful)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local id = s.place.localId as usize
+            if s.place.projections.length() == 0 && *split.get(id) && !wholeDefShape(&s.value) {
+                split.set(id, false)
+            }
+            mark.place(&s.place)
+            mark.place(&s.value.place)
+            for k in 0..s.value.operands.length() {
+                mark.operand(s.value.operands.get(k))
+            }
+        }
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination && t.destination.projections.length() == 0 {
+            split.set(t.destination.localId as usize, false)
+        }
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            mark.operand(&t.operand)
+        } else if t.kind == TK_CALL {
+            for k in 0..t.args.length() {
+                mark.operand(t.args.get(k))
+            }
+            if t.hasDestination {
+                mark.place(&t.destination)
+            }
+        }
+    }
+    // Spread `useful` over the whole copies between candidates until nothing changes.
+    local again = true
+    while again {
+        again = false
+        for bi in 0..b.blocks.length() {
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                if s.value.kind != RK_USE || s.place.projections.length() > 0 {
+                    continue
+                }
+                local o = s.value.operands.get(0)
+                if o.kind == OK_CONSTANT || o.place.projections.length() > 0 {
+                    continue
+                }
+                local a = s.place.localId as usize
+                local c = o.place.localId as usize
+                if !*split.get(a) || !*split.get(c) || *useful.get(a) == *useful.get(c) {
+                    continue
+                }
+                useful.set(a, true)
+                useful.set(c, true)
+                again = true
+            }
+        }
+    }
+    for i in 0..n {
+        if !*useful.get(i) {
+            split.set(i, false)
+        }
+    }
+    // The field types, then the whole writes that need them.
+    local fields = Vec<Vec<String>>()
+    for i in 0..n {
+        fields.push(Vec<String>())
+        if *split.get(i) && !fieldTypesOf(cx, b.locals.get(i).typeName.asStr(), fields.get(i)) {
+            split.set(i, false)
+        }
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local id = s.place.localId as usize
+            if s.place.projections.length() > 0 || !*split.get(id) {
+                continue
+            }
+            local fs = fields.get(id)
+            if s.value.kind == RK_AGGREGATE && !coversAll(&s.value, fs.length()) {
+                split.set(id, false)
+            } else if s.value.kind == RK_ZERO {
+                for f in 0..fs.length() {
+                    if !zeroable(cx, fs.get(f).asStr()) {
+                        split.set(id, false)
+                    }
+                }
+            }
+        }
+    }
+    any = false
+    local first = Vec<u32>()
+    for i in 0..n {
+        first.push(0)
+        if !*split.get(i) {
+            continue
+        }
+        any = true
+        first.set(i, b.locals.length() as u32)
+        local l = b.locals.get(i).clone()
+        local fs = fields.get(i)
+        for f in 0..fs.length() {
+            local nl = Local()
+            nl.kind = l.kind == LK_USER ? LK_USER : LK_TEMP
+            nl.name = l.name.length() > 0 ? format("{}.{}", &l.name, f) : String()
+            nl.typeName = fs.get(f).clone()
+            nl.span = l.span
+            b.locals.push(nl)
+        }
+    }
+    if !any {
+        return false
+    }
+    local rw = Rewriter(b, cx, &split, &first, &fields)
+    for bi in 0..b.blocks.length() {
+        rw.block(bi)
+    }
+    return true
+}
+
+/// Marks the candidates a place names a field of.
+class FieldUses {
+    split: *Vec<bool>
+    useful: *Vec<bool>
+
+    fn init(self, split: *Vec<bool>, useful: *Vec<bool>) {
+        self.split = split
+        self.useful = useful
+    }
+
+    fn place(self, p: *Place) {
+        local id = p.localId as usize
+        if p.projections.length() > 0 && id < self.split.length() && *self.split.get(id) {
+            self.useful.set(id, true)
+        }
+    }
+
+    fn operand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT {
+            self.place(&o.place)
+        }
+    }
+}
+
+/// Rewrites the blocks of a body whose split locals are chosen.
+class Rewriter {
+    b: *Body
+    cx: *OptContext
+    split: *Vec<bool>
+    first: *Vec<u32>
+    fields: *Vec<Vec<String>>
+    out: Vec<Statement>
+    span: Span
+
+    fn init(self, b: *Body, cx: *OptContext, split: *Vec<bool>, first: *Vec<u32>, fields: *Vec<Vec<String>>) {
+        self.b = b
+        self.cx = cx
+        self.split = split
+        self.first = first
+        self.fields = fields
+        self.out = Vec<Statement>()
+        self.span = spanNone()
+    }
+
+    fn isSplit(self, id: u32) -> bool {
+        return (id as usize) < self.split.length() && *self.split.get(id as usize)
+    }
+
+    /// Whether `o` reads a split local as a whole.
+    fn wholeSplit(self, o: *Operand) -> bool {
+        return o.kind != OK_CONSTANT && o.place.projections.length() == 0 && self.isSplit(o.place.localId)
+    }
+
+    /// `p` with a split root and its first field step replaced by the field local.
+    fn mapPlace(self, p: *Place) {
+        if p.projections.length() > 0 && self.isSplit(p.localId) {
+            local f = p.projections.get(0).field
+            p.localId = *self.first.get(p.localId as usize) + f
+            p.projections.remove(0)
+        }
+    }
+
+    fn emit(self, p: Place, r: Rvalue) {
+        local s = Statement()
+        s.place = p
+        s.value = r
+        s.span = self.span
+        self.out.push(s)
+    }
+
+    fn newTemp(self, ty: str) -> u32 {
+        local l = Local()
+        l.kind = LK_TEMP
+        l.typeName = String(ty)
+        l.span = self.span
+        self.b.locals.push(l)
+        return (self.b.locals.length() - 1) as u32
+    }
+
+    /// The split local `id` as an aggregate of its field locals, each read as `kind`.
+    fn rebuild(self, id: u32, kind: u8) -> Rvalue {
+        local r = Rvalue()
+        r.kind = RK_AGGREGATE
+        r.typeName = self.b.locals.get(id as usize).typeName.clone()
+        local tuple = r.typeName.length() > 0 && r.typeName.at(0) == b'('
+        local nf = self.fields.get(id as usize).length()
+        for f in 0..nf {
+            r.operands.push(placeOperand(kind, placeOf(*self.first.get(id as usize) + f as u32)))
+            if !tuple {
+                r.fields.push(f as u32)
+            }
+        }
+        return r
+    }
+
+    /// Makes operand `o` fit where it stands: a whole read of a split local reads a new temporary
+    /// built just before; any other place gets its split root mapped.
+    fn operand(self, o: *Operand) {
+        if o.kind == OK_CONSTANT {
+            return
+        }
+        if self.wholeSplit(o) {
+            local id = o.place.localId
+            local ty = self.b.locals.get(id as usize).typeName.clone()
+            local t = self.newTemp(ty.asStr())
+            self.emit(placeOf(t), self.rebuild(id, o.kind))
+            o.kind = OK_MOVE
+            o.place = placeOf(t)
+            return
+        }
+        self.mapPlace(&o.place)
+    }
+
+    /// Whether `r` reads one of the `count` locals from `lo`.
+    fn readsRange(self, r: *Rvalue, lo: u32, count: u32) -> bool {
+        for i in 0..r.operands.length() {
+            local o = r.operands.get(i)
+            if o.kind != OK_CONSTANT && o.place.localId >= lo && o.place.localId < lo + count {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The writes of the whole split local `id` from `r`, one per field.
+    fn splitDef(self, id: u32, r: *Rvalue) {
+        local fs = self.fields.get(id as usize)
+        local nf = fs.length()
+        local base = *self.first.get(id as usize)
+        if r.kind == RK_AGGREGATE {
+            // Every operand is read before any field is written: one that reads a field of `id`
+            // itself is staged in a temporary first.
+            local values = Vec<Rvalue>()
+            for k in 0..r.operands.length() {
+                local o = r.operands.get(k).clone()
+                local v = Rvalue()
+                if self.wholeSplit(&o) {
+                    v = self.rebuild(o.place.localId, o.kind)
+                } else {
+                    self.mapPlace(&o.place)
+                    v = useRvalue(o)
+                }
+                local f = r.fields.length() > 0 ? *r.fields.get(k) : k as u32
+                if self.readsRange(&v, base, nf as u32) {
+                    local t = self.newTemp(fs.get(f as usize).asStr())
+                    self.emit(placeOf(t), v)
+                    v = useRvalue(placeOperand(OK_MOVE, placeOf(t)))
+                }
+                values.push(v)
+            }
+            local k = values.length()
+            local staged = Vec<Rvalue>()
+            while values.length() > 0 {
+                staged.push(values.pop())
+            }
+            for i in 0..k {
+                local f = r.fields.length() > 0 ? *r.fields.get(i) : i as u32
+                self.emit(placeOf(base + f), staged.pop())
+            }
+            return
+        }
+        if r.kind == RK_ZERO {
+            for f in 0..nf {
+                self.emit(placeOf(base + f as u32), zeroValue(self.cx, fs.get(f).asStr()))
+            }
+            return
+        }
+        // `_x = copy P`.
+        local o = r.operands.get(0)
+        if self.wholeSplit(o) {
+            local src = o.place.localId
+            if src == id {
+                return
+            }
+            local sb = *self.first.get(src as usize)
+            for f in 0..nf {
+                self.emit(placeOf(base + f as u32), useRvalue(placeOperand(o.kind, placeOf(sb + f as u32))))
+            }
+            return
+        }
+        for f in 0..nf {
+            local pr = Projection()
+            pr.kind = PK_FIELD
+            pr.field = f as u32
+            pr.typeName = fs.get(f).clone()
+            local p = o.place.project(pr)
+            self.mapPlace(&p)
+            self.emit(placeOf(base + f as u32), useRvalue(placeOperand(o.kind, p)))
+        }
+    }
+
+    fn statement(self, s: *Statement) {
+        self.span = s.span
+        if s.place.projections.length() == 0 && self.isSplit(s.place.localId) {
+            self.splitDef(s.place.localId, &s.value)
+            return
+        }
+        local r = s.value.clone()
+        if r.kind == RK_USE && self.wholeSplit(r.operands.get(0)) {
+            local o = r.operands.get(0)
+            r = self.rebuild(o.place.localId, o.kind)
+        } else {
+            if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+                self.mapPlace(&r.place)
+            }
+            for i in 0..r.operands.length() {
+                self.operand(r.operands.get(i))
+            }
+        }
+        local d = s.place.clone()
+        self.mapPlace(&d)
+        self.emit(d, r)
+    }
+
+    fn terminator(self, t: *Terminator) {
+        self.span = t.span
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand)
+        } else if t.kind == TK_CALL {
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+                self.operand(&t.callee.value)
+            }
+            for i in 0..t.args.length() {
+                self.operand(t.args.get(i))
+            }
+            if t.hasDestination {
+                self.mapPlace(&t.destination)
+            }
+        } else if t.kind == TK_DROP || t.kind == TK_TRY {
+            self.mapPlace(&t.place)
+        }
+    }
+
+    /// Rewrites block `bi` in place.
+    fn block(self, bi: usize) {
+        local blk = self.b.blocks.get(bi)
+        local old = Vec<Statement>()
+        while blk.statements.length() > 0 {
+            old.push(blk.statements.pop())
+        }
+        self.out.clear()
+        local k = old.length()
+        while k > 0 {
+            k--
+            self.statement(old.get(k))
+        }
+        self.terminator(&self.b.blocks.get(bi).terminator)
+        // `out` is in order: pop it twice to keep the order.
+        local reversed = Vec<Statement>()
+        while self.out.length() > 0 {
+            reversed.push(self.out.pop())
+        }
+        blk = self.b.blocks.get(bi)
+        while reversed.length() > 0 {
+            blk.statements.push(reversed.pop())
+        }
+    }
 }

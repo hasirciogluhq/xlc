@@ -249,7 +249,8 @@ src/lower/       the lowering pass to the flat HIR: program.xl is its entry, sta
                  lookup through base classes and impls, generics.xl generic calls and generic
                  methods, instances.xl the generic instances and lazy instance methods, pack.xl
                  parameter packs (`..args`), inherent.xl struct `impl` calls
-src/hir/         the flat HIR (abi.xl), its dump (dump.xl) and the reachability prune (prune.xl)
+src/hir/         the flat HIR (abi.xl), its dump (dump.xl) and the reachability prune and the
+                 collector over the optimized MIR (prune.xl)
 src/mir/         HIR -> MIR (control-flow graph per function): builder/, model.xl, dump.xl, and
                  opt/ the optimization pipeline (pass manager, validator, the passes)
 src/analysis/    static analyses over MIR (moves.xl, findings.xl): read only, findings sorted by
@@ -269,8 +270,8 @@ src/session/     the compilation session: module loading, the multi-module lower
 src/main.xl      the CLI entry
 src/cli.xl       command line parser and the run it drives
 src/cli/         the output step: `emit.xl` (the orchestration), `entry.xl` (entry-point rules),
-                 `program.xl` (prune and link imports), `incremental.xl` (per-module objects and
-                 cache), `path.xl` (paths), `console.xl` (terminal color)
+                 `program.xl` (prune, collector and link imports), `incremental.xl` (per-module
+                 objects and cache), `path.xl` (paths), `console.xl` (terminal color)
 test/native/     the arm64 and x86 encoders and the x86 `__builtin_asm` assembler checked against the
                  system assembler
 test/e2e/        the binary on the host OS: starts, links only the OS, builds and runs programs
