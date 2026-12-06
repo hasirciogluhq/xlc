@@ -9,13 +9,17 @@
 //   sp + spillEnd          the bump area for expression temporaries (aggregates, staged arguments)
 //   sp + total             = x29 (the frame record above)
 //
-// Method: use-count heuristic in place of liveness-based linear scan (Poletto and Sarkar, "Linear
-// Scan Register Allocation", TOPLAS 1999). Every local is live in the whole body, so the allocation
-// is the choice of the hottest locals: the weights of src/codegen/common/mirinfo.xl (a use counts
-// 1, times 8 for each enclosing loop, capped at 8^4). The callee-saved `x19`..`x28` go to the
-// heaviest integer-class locals whose address is never taken, `d8`..`d15` to the heaviest floats;
-// the rest keep a stack slot. A folded temporary (mirinfo.xl) has no home: it is evaluated where
-// it is read. The caller-saved `x9`..`x15`, `x0`..`x7` and `d16`..`d31` carry expression values.
+// Method: live intervals and linear scan (src/codegen/common/regalloc.xl, after Poletto and
+// Sarkar, TOPLAS 1999). A scalar local whose address is never taken is a candidate: an integer,
+// bool, pointer or enum, or the address of an aggregate parameter, for an integer register; an
+// `f32` or `f64` for a vector register. Two locals whose ranges do not overlap share a register.
+// A range that holds a value across a call takes a callee-saved register, `x19`..`x28` or
+// `d8`..`d15`, which the prolog saves and the epilog restores; any other range may also take
+// `x12`..`x15` or `d24`..`d31`, caller-saved registers the expression pool gives up for the
+// function when a local uses them, so a leaf function saves nothing. A local `x = y` copy prefers
+// the register of `y`. A local left without a register keeps a stack slot. A folded temporary
+// (mirinfo.xl) has no home: it is evaluated where it is read. The rest of the caller-saved
+// registers, `x9`..`x11`, `x0`..`x7` and `d16`..`d23`, carry expression values (gen.xl).
 //
 // A function with a `try` or with cleanups (a landing pad) keeps every local in memory: the pad and
 // the catch block are entered by an unwinder that does not restore the callee-saved registers the
@@ -26,14 +30,20 @@ from "std" import Vec
 from "../../../mir/model" import Body
 from "../../common/mirinfo" import BodyInfo
 from "../../common/layout" import Layouts, K_INT, K_FLOAT
+from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, RA_FLOAT, allocate
 
 export const FIRST_SAVED: u32 = 19
 export const LAST_SAVED: u32 = 28
 export const FIRST_SAVED_FLOAT: u32 = 8
 export const LAST_SAVED_FLOAT: u32 = 15
+/// The caller-saved registers locals may take when no call clobbers them: x12..x15, d24..d31.
+export const FIRST_SCRATCH: u32 = 12
+export const LAST_SCRATCH: u32 = 15
+export const FIRST_SCRATCH_FLOAT: u32 = 24
+export const LAST_SCRATCH_FLOAT: u32 = 31
 
 /// Where a local lives.
-export const LK_REG: u32 = 0    // a callee-saved register
+export const LK_REG: u32 = 0    // a register
 export const LK_SLOT: u32 = 1   // a scalar in a stack slot, accessed with its own width
 export const LK_MEM: u32 = 2    // an aggregate stored in the frame
 export const LK_NONE: u32 = 3   // a folded temporary: no home
@@ -49,6 +59,8 @@ export class Frame {
     via: Vec<bool>       // an aggregate parameter: the local holds the address of the caller's copy
     saved: Vec<u32>      // callee-saved integer registers in use
     savedFloat: Vec<u32> // callee-saved vector registers in use, stored after the integer ones
+    scratchI: u32        // bit r: caller-saved integer register r holds a local (not a temporary)
+    scratchF: u32        // bit r: caller-saved vector register r holds a local
     savedBytes: u32
     localsEnd: u32
     spillBase: u32
@@ -63,6 +75,8 @@ export class Frame {
         self.via = Vec<bool>()
         self.saved = Vec<u32>()
         self.savedFloat = Vec<u32>()
+        self.scratchI = 0
+        self.scratchF = 0
         self.savedBytes = 0
         self.localsEnd = 0
         self.spillBase = 0
@@ -76,12 +90,35 @@ fn alignUp(v: u32, a: u32) -> u32 {
     return (v + a - 1) & ~(a - 1)
 }
 
+/// The registers locals may take, integer class first.
+fn regSets() -> Vec<RegSet> {
+    local sets = Vec<RegSet>()
+    local si = RegSet()
+    for r in FIRST_SAVED..(LAST_SAVED + 1) {
+        si.saved.push(r)
+    }
+    for r in FIRST_SCRATCH..(LAST_SCRATCH + 1) {
+        si.scratch.push(r)
+    }
+    local sf = RegSet()
+    for r in FIRST_SAVED_FLOAT..(LAST_SAVED_FLOAT + 1) {
+        sf.saved.push(r)
+    }
+    for r in FIRST_SCRATCH_FLOAT..(LAST_SCRATCH_FLOAT + 1) {
+        sf.scratch.push(r)
+    }
+    sets.push(si)
+    sets.push(sf)
+    return sets
+}
+
 /// Assigns a home to every local of `b`.
 export fn assignFrame(lay: *Layouts, b: *Body, info: *BodyInfo) -> Frame {
     local fr: Frame = Frame()
     fr.hasCalls = info.calls
     fr.memOnly = info.tries || b.hasPad
     local n: usize = b.locals.length()
+    local cls = Vec<u8>()
     for i in 0..n {
         local ty: str = b.locals.get(i).typeName.asStr()
         local isMem = lay.isMem(ty)
@@ -96,36 +133,50 @@ export fn assignFrame(lay: *Layouts, b: *Body, info: *BodyInfo) -> Frame {
         if info.isFolded(i as u32) {
             fr.kind.set(i, LK_NONE)
         }
-    }
-    // Heaviest first: repeated selection, once per register class.
-    if !fr.memOnly {
-        for pass in 0..2 {
-            local isFloat = pass == 1
-            local next: u32 = isFloat ? FIRST_SAVED_FLOAT : FIRST_SAVED
-            local last: u32 = isFloat ? LAST_SAVED_FLOAT : LAST_SAVED
-            while next <= last {
-                local best: i32 = -1
-                local bestWeight: u64 = 1
-                for i in 0..n {
-                    local k: u32 = lay.kind(b.locals.get(i).typeName.asStr())
-                    local classOk: bool = isFloat ? k == K_FLOAT : (k == K_INT || *fr.via.get(i))
-                    if classOk && !info.isTaken(i as u32) && *fr.kind.get(i) == LK_SLOT && *info.weight.get(i) > bestWeight {
-                        best = i as i32
-                        bestWeight = *info.weight.get(i)
-                    }
-                }
-                if best < 0 {
-                    break
-                }
-                fr.kind.set(best as usize, LK_REG)
-                fr.home.set(best as usize, next as i32)
-                if isFloat {
-                    fr.savedFloat.push(next)
-                } else {
-                    fr.saved.push(next)
-                }
-                next += 1
+        local c: u8 = RA_NONE
+        if !fr.memOnly && *fr.kind.get(i) == LK_SLOT && !info.isTaken(i as u32) {
+            local k: u32 = lay.kind(ty)
+            if k == K_INT || *fr.via.get(i) {
+                c = RA_INT
+            } else if k == K_FLOAT {
+                c = RA_FLOAT
             }
+        }
+        cls.push(c)
+    }
+    if !fr.memOnly {
+        local sets = regSets()
+        local regs = allocate(b, info, &cls, &fr.via, &sets)
+        local usedI: u32 = 0
+        local usedF: u32 = 0
+        for i in 0..n {
+            local r: i32 = *regs.get(i)
+            if r < 0 {
+                continue
+            }
+            fr.kind.set(i, LK_REG)
+            fr.home.set(i, r)
+            if *cls.get(i) == RA_FLOAT {
+                usedF |= (1 as u32) << r as u32
+            } else {
+                usedI |= (1 as u32) << r as u32
+            }
+        }
+        for r in FIRST_SAVED..(LAST_SAVED + 1) {
+            if (usedI & ((1 as u32) << r)) != 0 {
+                fr.saved.push(r)
+            }
+        }
+        for r in FIRST_SAVED_FLOAT..(LAST_SAVED_FLOAT + 1) {
+            if (usedF & ((1 as u32) << r)) != 0 {
+                fr.savedFloat.push(r)
+            }
+        }
+        for r in FIRST_SCRATCH..(LAST_SCRATCH + 1) {
+            fr.scratchI |= usedI & ((1 as u32) << r)
+        }
+        for r in FIRST_SCRATCH_FLOAT..(LAST_SCRATCH_FLOAT + 1) {
+            fr.scratchF |= usedF & ((1 as u32) << r)
         }
     }
     fr.savedBytes = alignUp(((fr.saved.length() + fr.savedFloat.length()) as u32) * 8, 16)
