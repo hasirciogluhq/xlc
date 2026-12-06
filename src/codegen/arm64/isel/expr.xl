@@ -7,11 +7,18 @@
 //   genOperandF(o, d)   an `f32` or `f64` in vector register `d`
 //   genPlace(p, d)      where a place's storage is: a base register and a constant offset (`d` is the
 //                       register the base may be built in); a local or a field of one costs no
-//                       instruction
+//                       instruction. genPlaceIdx also leaves a final element step to the access:
+//                       `[base, index, lsl #log2(size)]`
 //   genInto(r, ty, p)   an aggregate rvalue constructed in place `p`
-// plus `genCond` (a branch on a condition without materializing a bool). A folded temporary
-// (common/mirinfo.xl) has no home: reading it evaluates its definition right there, so the
-// statements the builder made of one expression become one tree again.
+//   srcI(o, d), srcF    the register that holds an operand: a register local is read in its home,
+//                       anything else is built in `d`. Every operation reads its operands this way,
+//                       so a register local costs no copy
+// plus `genCond` (a branch on a condition without materializing a bool; `x == 0` and `x != 0`
+// become `cbz`/`cbnz`). A folded temporary (common/mirinfo.xl) has no home: reading it evaluates
+// its definition right there, so the statements the builder made of one expression become one tree
+// again. A folded multiply under `+` or `-` becomes `madd`/`msub`; `add`, `sub` and `cmp` take a
+// 12-bit immediate, shifted by 12 when its low bits are zero, and `cmp` with a small negative
+// constant is `cmn`.
 //
 // Integer semantics follow the language definition: operations wrap at the width of their type, a
 // shift count at or above the width gives 0 (or the sign for `>>` of a signed value), `/` and `%`
@@ -30,11 +37,12 @@ from "../encode" import X0, X16, X17, SP, XZR, EQ, NE, CS, CC, MI, PL, VS, VC, H
     movReg64, add64Imm, sub64Imm, add64Reg, sub64Reg, add64Lsl, mul64, madd64, sdiv64, udiv64, msub64, mvn64,
     cmp64Reg, cmp64Imm, cset64, csel64, and64Reg, orr64Reg, eor64Reg, and64Imm, orr64Imm,
     eor64Imm, logicalImm64, lsl64Reg, lsr64Reg, asr64Reg, lsl64Imm, lsr64Imm, asr64Imm, ldr64Imm,
-    ldrbImm, b, bCond, cbz64, cbnz64, adrp
-from "../encode/float" import fadd, fsub, fmul, fdiv, fneg, fcmp, fmovFromGp, scvtf, ucvtf,
+    ldrbImm, b, bCond, cbz64, cbnz64, adrp, cmn64Imm, cmp64ImmHi
+from "../encode/float" import fadd, fsub, fmul, fdiv, fneg, fcmp, fmovFromGp, fmovReg, scvtf, ucvtf,
     fcvtzs, fcvtzu, fcvtToDouble, fcvtToSingle, ldrFloat
 from "../../obj" import R_PAGE21, R_PAGEOFF12
-from "emit" import movConst, addOff, loadTyped, storeTyped, loadFloat, storeFloat, normalizeReg
+from "emit" import movConst, addOff, loadTyped, storeTyped, loadFloat, storeFloat, normalizeReg,
+    accessSize, loadIdx, loadFloatIdx
 from "gen" import Gen, Place
 from "../../common/layout" import K_INT, K_FLOAT, K_STR, K_SLICE, K_ARRAY, K_TUPLE, K_STRUCT
 from "../../common/mirinfo" import placeType, operandType, rvalueRefs
@@ -231,6 +239,84 @@ fn localValueF(g: *Gen, i: u32, d: u32) {
     g.loadLocalF(d, i)
 }
 
+/// The register that holds the value of local `i` when it is a register local, directly or
+/// through folded copies of one; -1 otherwise. The class of the register is the class of the
+/// local's type.
+fn homeOf(g: *Gen, i: u32) -> i32 {
+    if g.info.isFolded(i) {
+        local r: *Rvalue = &foldedDef(g, i).value
+        if r.kind != RK_USE {
+            return -1
+        }
+        local o: *Operand = r.operands.get(0)
+        if o.kind == OK_CONSTANT || !o.place.isLocal() {
+            return -1
+        }
+        return homeOf(g, o.place.localId)
+    }
+    if *g.fr.kind.get(i as usize) == LK_REG {
+        return *g.fr.home.get(i as usize) as i32
+    }
+    return -1
+}
+
+fn operandHome(g: *Gen, o: *Operand) -> i32 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() {
+        return -1
+    }
+    return homeOf(g, o.place.localId)
+}
+
+/// The integer register holding operand `o`: the home of a register local, read in place, or `d`
+/// with the operand evaluated into it. The result is only read: it MAY be a local's home.
+export fn srcI(g: *Gen, o: *Operand, d: u32) -> u32 {
+    local h: i32 = operandHome(g, o)
+    if h >= 0 {
+        return h as u32
+    }
+    genOperandI(g, o, d)
+    return d
+}
+
+/// The same for a float operand and vector register `d`.
+export fn srcF(g: *Gen, o: *Operand, d: u32) -> u32 {
+    local h: i32 = operandHome(g, o)
+    if h >= 0 {
+        return h as u32
+    }
+    genOperandF(g, o, d)
+    return d
+}
+
+/// The same for scalar local `i`.
+fn srcLocalI(g: *Gen, i: u32, d: u32) -> u32 {
+    local h: i32 = homeOf(g, i)
+    if h >= 0 {
+        return h as u32
+    }
+    localValueI(g, i, d)
+    return d
+}
+
+/// The integer register holding rvalue `r` of type `ty`: a plain use is read in place (`srcI`),
+/// anything else is computed into `d`.
+export fn valueI(g: *Gen, r: *Rvalue, ty: str, d: u32) -> u32 {
+    if r.kind == RK_USE {
+        return srcI(g, r.operands.get(0), d)
+    }
+    genRvalueI(g, r, ty, d)
+    return d
+}
+
+/// The same for a float rvalue and vector register `d`.
+export fn valueF(g: *Gen, r: *Rvalue, ty: str, d: u32) -> u32 {
+    if r.kind == RK_USE {
+        return srcF(g, r.operands.get(0), d)
+    }
+    genRvalueF(g, r, ty, d)
+    return d
+}
+
 // ---------------------------------------------------------------------------------------------
 // Places
 
@@ -260,8 +346,23 @@ fn localPlace(g: *Gen, i: u32, d: u32) -> Place {
     return Place { reg: SP, off: *g.fr.off.get(i as usize) as i64 }
 }
 
-/// Where place `p` is; `d` is the register its base may be built in (the caller holds it).
+/// Where place `p` is; `d` is the register its base may be built in (the caller holds it). The
+/// base register MAY be a local's home: it is only read.
 export fn genPlace(g: *Gen, p: *MPlace, d: u32) -> Place {
+    local ix: u32 = NO_INDEX
+    local it: u32 = 0
+    return genPlaceIdx(g, p, d, 0, &ix, &it)
+}
+
+/// No index register: the place is a base and an offset only.
+export const NO_INDEX: u32 = 255
+
+/// `genPlace` for an access of `want` bytes (0 = none). When the last step is an element of that
+/// size at a register index, the place comes back as `[base, index{, lsl #log2(want)}]`: the
+/// base in the result, the index register in `ix`, and the temporary the caller frees after the
+/// access in `it`. Otherwise `ix` is NO_INDEX.
+export fn genPlaceIdx(g: *Gen, p: *MPlace, d: u32, want: u64, ix: *u32, it: *u32) -> Place {
+    *ix = NO_INDEX
     local id: u32 = p.localId
     local ty: str = localType(g, id)
     // A scalar root (a pointer) is a value until a step reads through it.
@@ -270,19 +371,21 @@ export fn genPlace(g: *Gen, p: *MPlace, d: u32) -> Place {
     if have {
         cur = localPlace(g, id, d)
     }
-    for i in 0..p.projections.length() {
+    local n: usize = p.projections.length()
+    for i in 0..n {
         local pr: *Projection = p.projections.get(i)
         if pr.kind == PK_FIELD {
             cur = Place { reg: cur.reg, off: cur.off + g.lay.fieldOff(ty, pr.field) as i64 }
         } else if pr.kind == PK_DEREF {
             if have {
                 ldr64Place(g, d, cur, 0)
+                cur = Place { reg: d, off: 0 }
             } else {
-                localValueI(g, id, d)
+                // A pointer in a register is the base itself.
+                cur = Place { reg: srcLocalI(g, id, d), off: 0 }
             }
-            cur = Place { reg: d, off: 0 }
         } else {
-            cur = indexStep(g, cur, have, id, ty, pr, d)
+            cur = indexStep(g, cur, have, id, ty, pr, d, i + 1 == n ? want : 0, ix, it)
         }
         have = true
         ty = pr.typeName.asStr()
@@ -295,8 +398,9 @@ export fn genPlace(g: *Gen, p: *MPlace, d: u32) -> Place {
 
 /// One element step: `base[index]` of an array, a `str`/slice view or a pointer, with the bounds
 /// check of a checked access. `have` says whether `cur` is the base's storage; when it is not, the
-/// base is the pointer value of local `root`.
-fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projection, d: u32) -> Place {
+/// base is the pointer value of local `root`. `want`, `ix` and `it` are those of `genPlaceIdx`.
+fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projection, d: u32, want: u64,
+             ix: *u32, it: *u32) -> Place {
     local lk: u32 = g.lay.kind(ty)
     local es: u64 = lk == K_STR ? 1 : sizeOfType(g, pr.typeName.asStr())
     local isView: bool = lk == K_STR || lk == K_SLICE
@@ -310,6 +414,8 @@ fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projectio
         }
     }
     local len: u32 = 0
+    // The address of element 0; a register local or a base with no offset is read in place.
+    local base: u32 = d
     if isView {
         // `{ ptr, len }`: the data pointer and the length come out of the view.
         if pr.checked {
@@ -318,14 +424,19 @@ fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projectio
         }
         ldr64Place(g, d, cur, 0)
     } else if isArray {
-        materialize(g, d, cur)
+        // The shifted-register `add` reads register 31 as xzr, so `sp` is never the base.
+        if cur.off == 0 && cur.reg != SP {
+            base = cur.reg
+        } else {
+            materialize(g, d, cur)
+        }
     } else if have {
         ldr64Place(g, d, cur, 0)
     } else {
-        localValueI(g, root, d)
+        base = srcLocalI(g, root, d)
     }
-    local idx: u32 = g.allocI()
-    localValueI(g, pr.index, idx)
+    local itmp: u32 = g.allocI()
+    local idx: u32 = srcLocalI(g, pr.index, itmp)
     if pr.checked {
         local cold: u32 = g.coldPanic(lk == K_STR ? "str index out of bounds" : isView ? "slice index out of bounds" : "array index out of bounds")
         if isView {
@@ -346,15 +457,21 @@ fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projectio
         }
     }
     local sh: i32 = log2Exact(es)
+    if want != 0 && es == want && sh >= 0 {
+        // The access itself adds the scaled index.
+        *ix = idx
+        *it = itmp
+        return Place { reg: base, off: 0 }
+    }
     if sh == 0 {
-        add64Reg(&g.code, d, d, idx)
+        add64Reg(&g.code, d, base, idx)
     } else if sh > 0 {
-        add64Lsl(&g.code, d, d, idx, sh as u32)
+        add64Lsl(&g.code, d, base, idx, sh as u32)
     } else {
         movConst(&g.code, X16, es)
-        madd64(&g.code, d, idx, X16, d)
+        madd64(&g.code, d, idx, X16, base)
     }
-    g.freeI(idx)
+    g.freeI(itmp)
     return Place { reg: d, off: 0 }
 }
 
@@ -404,8 +521,16 @@ export fn genOperandI(g: *Gen, o: *Operand, d: u32) {
         localValueI(g, o.place.localId, d)
         return
     }
-    local p: Place = genPlace(g, &o.place, d)
-    loadTyped(&g.code, d, p.reg, p.off, scalarOfT(g, placeType(g.body, &o.place)))
+    local s: Scalar = scalarOfT(g, placeType(g.body, &o.place))
+    local ix: u32 = NO_INDEX
+    local it: u32 = 0
+    local p: Place = genPlaceIdx(g, &o.place, d, accessSize(s), &ix, &it)
+    if ix != NO_INDEX {
+        loadIdx(&g.code, d, p.reg, ix, s)
+        g.freeI(it)
+        return
+    }
+    loadTyped(&g.code, d, p.reg, p.off, s)
 }
 
 /// A float operand into vector register `d`.
@@ -424,8 +549,15 @@ export fn genOperandF(g: *Gen, o: *Operand, d: u32) {
         return
     }
     local a: u32 = g.allocI()
-    local p: Place = genPlace(g, &o.place, a)
-    loadFloat(&g.code, d, p.reg, p.off, dbl)
+    local ix: u32 = NO_INDEX
+    local it: u32 = 0
+    local p: Place = genPlaceIdx(g, &o.place, a, dbl ? 8 : 4, &ix, &it)
+    if ix != NO_INDEX {
+        loadFloatIdx(&g.code, d, p.reg, ix, dbl)
+        g.freeI(it)
+    } else {
+        loadFloat(&g.code, d, p.reg, p.off, dbl)
+    }
     g.freeI(a)
 }
 
@@ -467,13 +599,11 @@ export fn storeOperand(g: *Gen, o: *Operand, ty: str, p: Place) {
     }
     if g.lay.kind(ty) == K_FLOAT {
         local f: u32 = g.allocF()
-        genOperandF(g, o, f)
-        storeFloat(&g.code, f, p.reg, p.off, scalarOfT(g, ty).bits == 64)
+        storeFloat(&g.code, srcF(g, o, f), p.reg, p.off, scalarOfT(g, ty).bits == 64)
         g.freeF(f)
     } else {
         local t: u32 = g.allocI()
-        genOperandI(g, o, t)
-        storeTyped(&g.code, t, p.reg, p.off, scalarOfT(g, ty))
+        storeTyped(&g.code, srcI(g, o, t), p.reg, p.off, scalarOfT(g, ty))
         g.freeI(t)
     }
 }
@@ -490,13 +620,13 @@ export fn genRvalueI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
         materialize(g, d, genPlace(g, &r.place, d))
     } else if k == RK_UNARY {
         local s: Scalar = scalarOfT(g, ty)
-        genOperandI(g, r.operands.get(0), d)
+        local a: u32 = srcI(g, r.operands.get(0), d)
         if r.op.at(0) == b'-' {
-            sub64Reg(&g.code, d, XZR, d)
+            sub64Reg(&g.code, d, XZR, a)
         } else {
             // Bitwise NOT for both `!` and `~`; on a bool the normalization keeps bit 0, the
             // logical NOT.
-            mvn64(&g.code, d, d)
+            mvn64(&g.code, d, a)
         }
         normalizeReg(&g.code, d, d, s)
     } else if k == RK_BINARY {
@@ -515,21 +645,20 @@ export fn genRvalueF(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     if k == RK_USE {
         genOperandF(g, r.operands.get(0), d)
     } else if k == RK_UNARY {
-        genOperandF(g, r.operands.get(0), d)
-        fneg(&g.code, dbl, d, d)
+        fneg(&g.code, dbl, d, srcF(g, r.operands.get(0), d))
     } else if k == RK_BINARY {
         local op: u32 = opCode(r.op.asStr())
-        genOperandF(g, r.operands.get(0), d)
+        local a: u32 = srcF(g, r.operands.get(0), d)
         local t: u32 = g.allocF()
-        genOperandF(g, r.operands.get(1), t)
+        local c: u32 = srcF(g, r.operands.get(1), t)
         if op == OP_ADD {
-            fadd(&g.code, dbl, d, d, t)
+            fadd(&g.code, dbl, d, a, c)
         } else if op == OP_SUB {
-            fsub(&g.code, dbl, d, d, t)
+            fsub(&g.code, dbl, d, a, c)
         } else if op == OP_MUL {
-            fmul(&g.code, dbl, d, d, t)
+            fmul(&g.code, dbl, d, a, c)
         } else {
-            fdiv(&g.code, dbl, d, d, t)
+            fdiv(&g.code, dbl, d, a, c)
         }
         g.freeF(t)
     } else if k == RK_CAST {
@@ -539,25 +668,71 @@ export fn genRvalueF(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     }
 }
 
-/// True when operand `o` is an integer constant that fits an `add`/`sub` 12-bit immediate in
-/// magnitude; `neg` says the constant is negative.
-fn smallImm(g: *Gen, o: *Operand, v: *u32, neg: *bool) -> bool {
+/// True when operand `o` is an integer constant whose magnitude fits an `add`/`sub` immediate: 12
+/// bits, or 12 bits shifted left by 12 (`hi`). `neg` says the constant is negative.
+fn smallImm(g: *Gen, o: *Operand, v: *u32, hi: *bool, neg: *bool) -> bool {
     local bits: u64 = 0
     if !operandConst(g, o, &bits) {
         return false
     }
     local x: i64 = canonical(bits, scalarOfT(g, operandType(g.body, o))) as i64
-    if x >= 0 && x < 4096 {
-        *v = x as u32
-        *neg = false
+    if x <= -0x1000000 || x >= 0x1000000 {
+        return false
+    }
+    *neg = x < 0
+    local m: u64 = (x < 0 ? -x : x) as u64
+    if m < 4096 {
+        *v = m as u32
+        *hi = false
         return true
     }
-    if x < 0 && x > -4096 {
-        *v = (-x) as u32
-        *neg = true
+    if (m & 0xfff) == 0 {
+        *v = (m >> 12) as u32
+        *hi = true
         return true
     }
     return false
+}
+
+/// `cmp a, #rhs` (or `cmn` for a small negative constant) when `rhs` is such a constant.
+fn cmpImm(g: *Gen, a: u32, rhs: *Operand) -> bool {
+    local imm: u32 = 0
+    local hi: bool = false
+    local neg: bool = false
+    if !smallImm(g, rhs, &imm, &hi, &neg) {
+        return false
+    }
+    if !neg && !hi {
+        cmp64Imm(&g.code, a, imm)
+    } else if !neg {
+        cmp64ImmHi(&g.code, a, imm)
+    } else if !hi {
+        cmn64Imm(&g.code, a, imm)
+    } else {
+        return false
+    }
+    return true
+}
+
+/// The multiply `madd`/`msub` can take in place of operand `o`: a folded `x * y` of integer type
+/// `ty`'s width with no constant factor; nil otherwise.
+fn foldedMul(g: *Gen, o: *Operand, ty: str) -> *Rvalue {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || !g.info.isFolded(o.place.localId) {
+        return nil
+    }
+    local r: *Rvalue = &foldedDef(g, o.place.localId).value
+    if r.kind != RK_BINARY || opCode(r.op.asStr()) != OP_MUL {
+        return nil
+    }
+    local mt: str = operandType(g.body, r.operands.get(0))
+    if g.lay.kind(mt) != K_INT || scalarOfT(g, mt).bits != scalarOfT(g, ty).bits {
+        return nil
+    }
+    local cv: u64 = 0
+    if operandConst(g, r.operands.get(0), &cv) || operandConst(g, r.operands.get(1), &cv) {
+        return nil
+    }
+    return r
 }
 
 fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
@@ -574,31 +749,66 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     local rs: Scalar = scalarOfT(g, ty)
     if lk == K_FLOAT {
         // A comparison of floats: fcmp, then the flag as a bool.
-        local a: u32 = g.allocF()
-        local c: u32 = g.allocF()
-        genOperandF(g, lhs, a)
-        genOperandF(g, rhs, c)
-        fcmp(&g.code, t.bits == 64, a, c)
+        local fa: u32 = g.allocF()
+        local fc: u32 = g.allocF()
+        local x: u32 = srcF(g, lhs, fa)
+        local y: u32 = srcF(g, rhs, fc)
+        fcmp(&g.code, t.bits == 64, x, y)
         cset64(&g.code, d, floatCond(op))
-        g.freeF(c)
-        g.freeF(a)
+        g.freeF(fc)
+        g.freeF(fa)
         return
     }
-    genOperandI(g, lhs, d)
+    // `a + x * y`, `x * y + a` and `a - x * y` in one `madd`/`msub`.
+    if op == OP_ADD || op == OP_SUB {
+        local m: *Rvalue = foldedMul(g, rhs, ty)
+        local other: *Operand = lhs
+        local mulFirst: bool = false
+        if m == nil && op == OP_ADD {
+            m = foldedMul(g, lhs, ty)
+            other = rhs
+            mulFirst = true
+        }
+        if m != nil {
+            // The operands are evaluated left to right, as the tree has them.
+            local acc: u32 = 0
+            if !mulFirst {
+                acc = srcI(g, other, d)
+            }
+            local tx: u32 = g.allocI()
+            local tz: u32 = g.allocI()
+            local x: u32 = srcI(g, m.operands.get(0), tx)
+            local y: u32 = srcI(g, m.operands.get(1), tz)
+            if mulFirst {
+                acc = srcI(g, other, d)
+            }
+            if op == OP_ADD {
+                madd64(&g.code, d, x, y, acc)
+            } else {
+                msub64(&g.code, d, x, y, acc)
+            }
+            normalizeReg(&g.code, d, d, rs)
+            g.freeI(tz)
+            g.freeI(tx)
+            return
+        }
+    }
+    // The left operand is read in place when it is a register local; otherwise it is built in `d`.
+    local a: u32 = srcI(g, lhs, d)
     // Immediate forms of the common operations.
     local imm: u32 = 0
+    local hi: bool = false
     local neg: bool = false
-    if (op == OP_ADD || op == OP_SUB) && smallImm(g, rhs, &imm, &neg) {
+    if (op == OP_ADD || op == OP_SUB) && smallImm(g, rhs, &imm, &hi, &neg) {
         if (op == OP_ADD) != neg {
-            add64Imm(&g.code, d, d, imm, false)
+            add64Imm(&g.code, d, a, imm, hi)
         } else {
-            sub64Imm(&g.code, d, d, imm, false)
+            sub64Imm(&g.code, d, a, imm, hi)
         }
         normalizeReg(&g.code, d, d, rs)
         return
     }
-    if isCompare(op) && smallImm(g, rhs, &imm, &neg) && !neg {
-        cmp64Imm(&g.code, d, imm)
+    if isCompare(op) && cmpImm(g, a, rhs) {
         cset64(&g.code, d, intCond(op, t.signed))
         return
     }
@@ -608,9 +818,11 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
         local sh: i32 = log2Exact(canonical(cv, t))
         if sh >= 0 && sh < 64 {
             if sh > 0 {
-                lsl64Imm(&g.code, d, d, sh as u32)
+                lsl64Imm(&g.code, d, a, sh as u32)
+                normalizeReg(&g.code, d, d, rs)
+            } else {
+                normalizeReg(&g.code, d, a, rs)
             }
-            normalizeReg(&g.code, d, d, rs)
             return
         }
     }
@@ -618,11 +830,11 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
         local enc: i32 = logicalImm64(canonical(cv, t))
         if enc >= 0 {
             if op == OP_AND {
-                and64Imm(&g.code, d, d, enc as u32)
+                and64Imm(&g.code, d, a, enc as u32)
             } else if op == OP_OR {
-                orr64Imm(&g.code, d, d, enc as u32)
+                orr64Imm(&g.code, d, a, enc as u32)
             } else {
-                eor64Imm(&g.code, d, d, enc as u32)
+                eor64Imm(&g.code, d, a, enc as u32)
             }
             return
         }
@@ -631,26 +843,28 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
         local n: u32 = cv as u32
         if n > 0 {
             if op == OP_SHL {
-                lsl64Imm(&g.code, d, d, n)
+                lsl64Imm(&g.code, d, a, n)
             } else if t.signed {
-                asr64Imm(&g.code, d, d, n)
+                asr64Imm(&g.code, d, a, n)
             } else {
-                lsr64Imm(&g.code, d, d, n)
+                lsr64Imm(&g.code, d, a, n)
             }
+            normalizeReg(&g.code, d, d, rs)
+        } else {
+            normalizeReg(&g.code, d, a, rs)
         }
-        normalizeReg(&g.code, d, d, rs)
         return
     }
-    local c: u32 = g.allocI()
-    genOperandI(g, rhs, c)
+    local ct: u32 = g.allocI()
+    local c: u32 = srcI(g, rhs, ct)
     if op == OP_ADD {
-        add64Reg(&g.code, d, d, c)
+        add64Reg(&g.code, d, a, c)
         normalizeReg(&g.code, d, d, rs)
     } else if op == OP_SUB {
-        sub64Reg(&g.code, d, d, c)
+        sub64Reg(&g.code, d, a, c)
         normalizeReg(&g.code, d, d, rs)
     } else if op == OP_MUL {
-        mul64(&g.code, d, d, c)
+        mul64(&g.code, d, a, c)
         normalizeReg(&g.code, d, d, rs)
     } else if op == OP_DIV || op == OP_MOD {
         if r.checked {
@@ -659,37 +873,37 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             g.fixup(cold)
         }
         if op == OP_DIV {
-            if t.signed { sdiv64(&g.code, d, d, c) } else { udiv64(&g.code, d, d, c) }
+            if t.signed { sdiv64(&g.code, d, a, c) } else { udiv64(&g.code, d, a, c) }
         } else {
-            if t.signed { sdiv64(&g.code, X16, d, c) } else { udiv64(&g.code, X16, d, c) }
-            msub64(&g.code, d, X16, c, d)
+            if t.signed { sdiv64(&g.code, X16, a, c) } else { udiv64(&g.code, X16, a, c) }
+            msub64(&g.code, d, X16, c, a)
         }
         normalizeReg(&g.code, d, d, rs)
     } else if op == OP_AND {
-        and64Reg(&g.code, d, d, c)
+        and64Reg(&g.code, d, a, c)
     } else if op == OP_OR {
-        orr64Reg(&g.code, d, d, c)
+        orr64Reg(&g.code, d, a, c)
     } else if op == OP_XOR {
-        eor64Reg(&g.code, d, d, c)
+        eor64Reg(&g.code, d, a, c)
     } else if op == OP_SHL || op == OP_SHR {
         // A count at or above the width of the type gives 0 (the sign fill for a signed `>>`).
         if op == OP_SHL {
-            lsl64Reg(&g.code, X16, d, c)
+            lsl64Reg(&g.code, X16, a, c)
         } else if t.signed {
-            asr64Reg(&g.code, X16, d, c)
-            asr64Imm(&g.code, X17, d, 63)
+            asr64Reg(&g.code, X16, a, c)
+            asr64Imm(&g.code, X17, a, 63)
         } else {
-            lsr64Reg(&g.code, X16, d, c)
+            lsr64Reg(&g.code, X16, a, c)
         }
         cmp64Imm(&g.code, c, t.bits)
         local over: u32 = (op == OP_SHR && t.signed) ? X17 : XZR
         csel64(&g.code, d, over, X16, CS)
         normalizeReg(&g.code, d, d, t)
     } else {
-        cmp64Reg(&g.code, d, c)
+        cmp64Reg(&g.code, a, c)
         cset64(&g.code, d, intCond(op, t.signed))
     }
-    g.freeI(c)
+    g.freeI(ct)
 }
 
 /// `a == b` or `a != b` on two `str` values: the lengths, then the bytes, in an inline loop.
@@ -746,8 +960,8 @@ fn genCastI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     local src: Scalar = scalarOfT(g, operandType(g.body, o))
     local to: Scalar = scalarOfT(g, ty)
     if src.kind == KIND_FLOAT {
-        local f: u32 = g.allocF()
-        genOperandF(g, o, f)
+        local ft: u32 = g.allocF()
+        local f: u32 = srcF(g, o, ft)
         local dbl: bool = src.bits == 64
         if to.kind == KIND_BOOL {
             local z: u32 = g.allocF()
@@ -759,20 +973,22 @@ fn genCastI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             if to.signed { fcvtzs(&g.code, dbl, d, f) } else { fcvtzu(&g.code, dbl, d, f) }
             normalizeReg(&g.code, d, d, to)
         }
-        g.freeF(f)
+        g.freeF(ft)
         return
     }
-    genOperandI(g, o, d)
+    local a: u32 = srcI(g, o, d)
     if to.kind == KIND_BOOL {
-        cmp64Imm(&g.code, d, 0)
+        cmp64Imm(&g.code, a, 0)
         cset64(&g.code, d, NE)
-    } else if to.kind == KIND_INT && to.bits < 64 {
-        // Widening a value that is already canonical for its source type needs nothing: a narrower
-        // unsigned source, or any narrower source into a signed target.
-        local widens: bool = src.kind == KIND_INT && src.bits < to.bits && (!src.signed || to.signed)
-        if !widens {
-            normalizeReg(&g.code, d, d, to)
-        }
+        return
+    }
+    // Widening a value that is already canonical for its source type needs nothing: a narrower
+    // unsigned source, or any narrower source into a signed target.
+    local widens: bool = src.kind == KIND_INT && src.bits < to.bits && (!src.signed || to.signed)
+    if to.kind == KIND_INT && to.bits < 64 && !widens {
+        normalizeReg(&g.code, d, a, to)
+    } else if a != d {
+        movReg64(&g.code, d, a)
     }
 }
 
@@ -783,22 +999,24 @@ fn genCastF(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     local to: Scalar = scalarOfT(g, ty)
     local dbl: bool = to.bits == 64
     if src.kind == KIND_FLOAT {
-        genOperandF(g, o, d)
+        local a: u32 = srcF(g, o, d)
         if src.bits == 32 && to.bits == 64 {
-            fcvtToDouble(&g.code, d, d)
+            fcvtToDouble(&g.code, d, a)
         } else if src.bits == 64 && to.bits == 32 {
-            fcvtToSingle(&g.code, d, d)
+            fcvtToSingle(&g.code, d, a)
+        } else if a != d {
+            fmovReg(&g.code, dbl, d, a)
         }
         return
     }
-    local t: u32 = g.allocI()
-    genOperandI(g, o, t)
+    local tt: u32 = g.allocI()
+    local t: u32 = srcI(g, o, tt)
     if src.kind == KIND_INT && src.signed {
         scvtf(&g.code, dbl, d, t)
     } else {
         ucvtf(&g.code, dbl, d, t)
     }
-    g.freeI(t)
+    g.freeI(tt)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -831,13 +1049,13 @@ export fn genCond(g: *Gen, o: *Operand, label: u32, onTrue: bool) {
             local lty: str = operandType(g.body, lhs)
             local lk: u32 = g.lay.kind(lty)
             if lk == K_FLOAT {
-                local a: u32 = g.allocF()
-                local c: u32 = g.allocF()
-                genOperandF(g, lhs, a)
-                genOperandF(g, rhs, c)
-                fcmp(&g.code, scalarOfT(g, lty).bits == 64, a, c)
-                g.freeF(c)
-                g.freeF(a)
+                local fa: u32 = g.allocF()
+                local fc: u32 = g.allocF()
+                local x: u32 = srcF(g, lhs, fa)
+                local y: u32 = srcF(g, rhs, fc)
+                fcmp(&g.code, scalarOfT(g, lty).bits == 64, x, y)
+                g.freeF(fc)
+                g.freeF(fa)
                 local cond: u32 = floatCond(op)
                 bCond(&g.code, onTrue ? cond : invert(cond), 0)
                 g.fixup(label)
@@ -845,19 +1063,31 @@ export fn genCond(g: *Gen, o: *Operand, label: u32, onTrue: bool) {
             }
             if lk == K_INT {
                 local t: Scalar = scalarOfT(g, lty)
-                local a: u32 = g.allocI()
-                genOperandI(g, lhs, a)
-                local imm: u32 = 0
-                local neg: bool = false
-                if smallImm(g, rhs, &imm, &neg) && !neg {
-                    cmp64Imm(&g.code, a, imm)
-                } else {
-                    local c: u32 = g.allocI()
-                    genOperandI(g, rhs, c)
-                    cmp64Reg(&g.code, a, c)
-                    g.freeI(c)
+                local at: u32 = g.allocI()
+                local a: u32 = srcI(g, lhs, at)
+                local zero: u64 = 1
+                if rhs.kind == OK_CONSTANT && rhs.constant.kind == CK_NIL {
+                    zero = 0
+                } else if !operandConst(g, rhs, &zero) {
+                    zero = 1
                 }
-                g.freeI(a)
+                if (op == OP_EQ || op == OP_NE) && zero == 0 {
+                    // `x == 0` and `x != 0` branch on the register itself: `cbz`/`cbnz`.
+                    if (op == OP_EQ) == onTrue {
+                        cbz64(&g.code, a, 0)
+                    } else {
+                        cbnz64(&g.code, a, 0)
+                    }
+                    g.fixup(label)
+                    g.freeI(at)
+                    return
+                }
+                if !cmpImm(g, a, rhs) {
+                    local ct: u32 = g.allocI()
+                    cmp64Reg(&g.code, a, srcI(g, rhs, ct))
+                    g.freeI(ct)
+                }
+                g.freeI(at)
                 local cond: u32 = intCond(op, t.signed)
                 bCond(&g.code, onTrue ? cond : invert(cond), 0)
                 g.fixup(label)
@@ -865,15 +1095,15 @@ export fn genCond(g: *Gen, o: *Operand, label: u32, onTrue: bool) {
             }
         }
     }
-    local t: u32 = g.allocI()
-    genOperandI(g, o, t)
+    local tt: u32 = g.allocI()
+    local t: u32 = srcI(g, o, tt)
     if onTrue {
         cbnz64(&g.code, t, 0)
     } else {
         cbz64(&g.code, t, 0)
     }
     g.fixup(label)
-    g.freeI(t)
+    g.freeI(tt)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -86,3 +86,20 @@ stp w8, w9, [sp, #-16]!
 3:
 cbz w4, 3b
 cbnz w5, 3b
+ldr x0, [x1, x2, lsl #3]
+str x3, [x4, x5]
+ldr w6, [x7, x8, lsl #2]
+ldrsw x9, [x10, x11, lsl #2]
+str w12, [x13, x14, lsl #2]
+ldrh w0, [x1, x2, lsl #1]
+ldrsh x0, [x1, x2, lsl #1]
+strh w0, [x1, x2, lsl #1]
+ldrb w0, [x1, x2]
+ldrsb x0, [x1, x2]
+strb w0, [x1, x2]
+ldr d16, [x1, x2, lsl #3]
+str d17, [x1, x2, lsl #3]
+ldr s18, [x1, x2, lsl #2]
+str s19, [sp, x2]
+cmn x3, #5
+cmp x4, #1, lsl #12
