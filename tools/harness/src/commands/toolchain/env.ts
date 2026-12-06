@@ -2,7 +2,7 @@ import { defineCommand, groups } from "../../cli";
 import { host } from "../../lib/host";
 import { log } from "../../lib/output";
 import { repo } from "../../lib/paths";
-import { pin } from "../../toolchain";
+import { LATEST, pin, releasedVersion } from "../../toolchain";
 
 export const env = defineCommand({
   name: "env",
@@ -13,8 +13,9 @@ export const env = defineCommand({
     const rows = [
       ["xlc", xlc.path],
       ["std", std],
-      ["xlc version", pin.xlc.version],
+      ["xlc version", `${await releasedVersion()}${pin.xlc.version === LATEST ? " (latest)" : " (pinned)"}`],
       ["std tag", `${pin.std.tag} (${pin.std.commit.slice(0, 12)})`],
+      ["pin", pin.overrides.length ? `toolchain.json, replaced by ${pin.overrides.join(", ")}` : "toolchain.json"],
       ["host", `${host.os()}-${host.arch()}, ${host.cpus} CPUs`],
       ["bun", Bun.version],
       ["cache", repo.cache()],

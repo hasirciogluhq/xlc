@@ -40,8 +40,10 @@ p-map, p-retry, pretty-ms, pretty-bytes, simple-statistics, cli-table3. Paths us
 slashes, which Windows also reads.
 
 In CI, .github/actions/setup installs Bun with its install script
-(`curl -fsSL https://bun.sh/install | bash`, retried), runs `bun install --frozen-lockfile`,
-installs LLVM's lld on Linux and macOS, and fetches the toolchain.
+(`curl -fsSL https://bun.sh/install | bash`, retried), runs `bun install --frozen-lockfile`
+and fetches the toolchain; Bun, the npm packages and the toolchain come from the Actions cache
+when they are there, and are saved to it right after a fetch. xlc needs no system linker; the
+Linux tests job installs ld.lld for the e2e rows that link a C host program with it.
 
 ## Toolchain
 
@@ -51,6 +53,8 @@ github.com/hasirciogluhq/xl-std). On first use the harness fetches both at once 
 build/harness/:
 - build/harness/xlc/VERSION/xlc: the release archive of the host, checked against the release's
   checksums.txt;
+- build/harness/xlc/latest.json: with `latest`, the newest published release found last, and
+  when;
 - build/harness/std/TAG/src: a shallow clone of the tag, checked against the pinned commit;
 - build/harness/units: the stdlib as a unit (docs/units.md), one per compiler binary and
   configuration;
@@ -60,12 +64,45 @@ build/harness/:
 A program gets the stdlib with `-M std=DIR --import std -DfeatureDefaultAllocator=true`
 (`flags` prints them). Environment overrides: HARNESS_XLC (a released xlc already on disk),
 HARNESS_STD (a stdlib import root), HARNESS_STD_REPOSITORY (another clone source of xl-std).
-To move to a new xlc or stdlib, change toolchain.json.
+
+The xlc pin follows the releases on its own. After the release job of ci.yml publishes a tag,
+its `pin` job runs `harness pin-xlc VERSION` on main and pushes the change as "toolchain: xlc
+vVERSION" (a push with the run's token starts no run of its own). `pin-xlc` changes the pin only
+to a newer version: releases are ordered as semver orders them, so v1.1.0-rc.3 is newer than
+v1.0.0, and v1.0.0 is newer than v1.0.0-rc.3. Every commit thus names the compiler it was
+tested with, and the newest release builds the tree from the commit after its release on.
+
+The version may also be `latest`: the newest published release, release candidates included,
+found when the harness runs. The harness reads the `v*` tags of the xlc repository with
+`git ls-remote` and passes over a tag whose release has no checksums.txt yet (the release run
+of the tag has not published it). The answer is kept for 10 minutes in latest.json; when the
+tags cannot be read, the last answer is used. `pin-xlc` leaves a pin of `latest` as it is.
+`xlc-version` prints the version without a download.
+
+Each field of toolchain.json is replaced by its environment variable when that is set and not
+empty: HARNESS_XLC_VERSION (a version, or `latest`), HARNESS_XLC_REPOSITORY (the repository
+whose tags name the releases), HARNESS_XLC_RELEASES (the base URL of the release downloads),
+HARNESS_STD_REPOSITORY, HARNESS_STD_TAG and HARNESS_STD_COMMIT. A tag given without its commit
+is refused: the commit check stays. `env` prints the toolchain in use and the variables that
+replaced a field.
+
+When a new release breaks the build, put an older version in toolchain.json, or move CI alone
+off it without a commit: CI reads the repository variables HARNESS_XLC_VERSION, HARNESS_STD_TAG
+and HARNESS_STD_COMMIT and passes them to every job.
+
+    gh variable set HARNESS_XLC_VERSION --body 1.0.0-rc.12
+    gh variable delete HARNESS_XLC_VERSION
+
+To move to a new stdlib, change its tag and commit in toolchain.json. With the variables unset,
+CI uses toolchain.json. The setup step of each job finds the version once, prints it as "xlc
+release: VERSION", keys the toolchain cache with it and gives it to the later steps of the job.
 
 ## Commands
 
-- `setup`: fetch the toolchain; `env`, `xlc`, `std`, `flags` print it (`xlc`, `std` and
-  `flags` print bare values, without the clock, for `$(h std)`).
+- `setup`: fetch the toolchain; `env`, `xlc`, `xlc-version`, `std`, `flags` print it (`xlc`,
+  `xlc-version`, `std` and `flags` print bare values, without the clock, for `$(h std)`).
+- `pin-xlc VERSION`: pin the released xlc of toolchain.json to VERSION when it is newer; the
+  release job runs it.
 - `build [-o FILE] [--xlc XLC] [xlc flags]`: build src/main.xl with the stdlib. Default: build/xlc
   with the released xlc. A start line, and an end line with the wall time, CPU time and peak
   memory of the build.
@@ -294,8 +331,10 @@ CI (.github/workflows/_chain.yml) runs the parts on runners of their own, for ex
 selfhost --only chain -o build/stage3/xlc build/xlc
 selfhost --only stage3 --stage3 build/stage3/xlc build/xlc
 selfhost --only digests,xl --xl build/xlang --stage3 build/stage3/xlc --digests build/digests/OS-ARCH.txt
-selfhost --stage1 --only diff --shard 1/2 --stage3 build/stage3/xlc build/xlc
+selfhost --stage1 --only diff --stage3 build/stage3/xlc build/xlc
 ```
+
+`--shard K/N` splits the diff over N runners when one is too slow; CI does not need it today.
 
 The byte comparisons need a linker that does not stamp the time into the image: xlc's own PE
 linker writes a hash of the image as its stamp.

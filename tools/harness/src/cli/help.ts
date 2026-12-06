@@ -27,9 +27,15 @@ Environment:
   XLC                     the compiler a test command checks (default: build/xlc)
   HARNESS_XLC             a released xlc already on disk, instead of the download
   HARNESS_STD             a stdlib import root, instead of the clone
+  HARNESS_XLC_VERSION     the released xlc to fetch (a version, or latest)
+  HARNESS_XLC_REPOSITORY  another git repository whose v* tags name the xlc releases
+  HARNESS_XLC_RELEASES    another base URL of the xlc release downloads
   HARNESS_STD_REPOSITORY  another clone source of xl-std
+  HARNESS_STD_TAG         the xl-std tag to clone, with HARNESS_STD_COMMIT its commit
   NO_COLOR                no colors
 
-The toolchain is pinned in tools/harness/toolchain.json and kept in build/harness.
+The toolchain is pinned in tools/harness/toolchain.json, each field replaced by its variable
+above when that is set, and kept in build/harness. CI moves the xlc pin to each release; an
+xlc version of latest takes the newest published release, release candidates included.
 More: docs/harness.md
 `;

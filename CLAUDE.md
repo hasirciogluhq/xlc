@@ -33,7 +33,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 ## Code
 
 - The compiler MUST be written in xlang, including its code generator.
-- The source MUST build with the released xlc that tools/harness/toolchain.json pins.
+- The source MUST build with the released xlc that tools/harness/toolchain.json pins. CI moves
+  that pin to each release it publishes (docs/harness.md); it MUST NOT be moved back by hand
+  unless the new release is broken.
 - The `xl` tool MUST NOT be used in this repository. Build, test and fetch the toolchain only
   through the harness: `bun tools/harness/main.ts <command>` (docs/harness.md). Build with
   `bun tools/harness/main.ts build -o <dir>/xlc`.
