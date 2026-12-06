@@ -24,12 +24,12 @@ packages go to the root node_modules (ignored by git). `bun run typecheck` check
 - src/commands: one folder per command. `index.ts` declares the command (name, options, help,
   examples); `action.ts` does its work. A command of subcommands (`bench`) has a folder per
   subcommand.
-- src/testing: the unit test suites, one folder each (mir, diag, programs), and their runner.
+- src/testing: the test suites, one folder each (mir, diag, programs, native), and their runner.
 - src/toolchain: the released xlc and the stdlib of toolchain.json, and the std unit.
 - src/lib: what the rest is made of. fs (files, directories, globs, temp directories, hashes),
   process (Bun.spawn, every process measured), cmd (the command lines of xlc, git, tar, bash,
-  rustc), output (stdout, notes, colors, tables, numbers), metrics (usage, statistics, the
-  `--time` report), pool (parallel work in order), paths, host, errors.
+  rustc), output (stdout, notes, colors, tables, numbers), metrics (usage, the cost of one test
+  case, statistics, the `--time` report), pool (parallel work in order), paths, host, errors.
 
 The harness runs processes with Bun.spawn, reads and writes files with Bun.file and Bun.write,
 and finds them with Bun.Glob. Other work is done by npm packages: commander, pathe, picocolors,
@@ -70,7 +70,10 @@ To move to a new xlc or stdlib, change toolchain.json.
   (below). XLC defaults to $XLC, else build/xlc. A pattern keeps the files whose path holds it.
 - `e2e [XLC]`: test/e2e/run.sh, with XLANG_STD set to the stdlib.
 - `test [XLC]`: `unit`, then `e2e`.
-- `native`: test/native/run.sh (macOS), its programs built by `run`.
+- `native [-j N] [--xlc XLC]`: the encoders against the system assembler (macOS). Each case
+  assembles test/native/NAME.s with clang and compares the listed bytes, halfwords or words with
+  what NAME.xl prints, built with the stdlib by `--xlc`, else XLC, else the released xlc. The arm64
+  case runs on Apple silicon only; off macOS nothing runs. One result line per case, as `unit`.
 - `selfhost [args]`: test/selfhost/run.sh; `cross [args]`: test/selfhost/cross.sh. The scripts
   take the stdlib flags and run the unit tests through the harness.
 - `bench self`, `bench programs`: measurements (below).
@@ -85,6 +88,10 @@ turns colors off; they are off when stdout is no terminal.
 `unit` runs three suites, N programs at a time (default: one per CPU), and prints one
 `ok   [unit/NAME]` or `FAIL [unit/NAME]` line per program, in file order. `--suite` picks
 suites; `--slowest` lists the slowest programs after the run.
+
+Each result line ends with the cost of its case: `| wall 410 ms, cpu 380 ms, peak 45.2 MiB`, the
+wall time of the case, the CPU time (user and system) of the processes it ran, and the largest
+peak memory of one of them. Cases that run at the same time keep their numbers apart.
 
 1. test/unit/mir: programs whose MIR after a pass is checked. Each is run as
    `xlc FILE --dump-mir=PASS --verify-mir [flags]` (no stdlib); a non-zero exit fails it. Its

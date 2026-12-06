@@ -1,3 +1,5 @@
+import type { ScopeUsage } from "../lib/metrics";
+
 /** The result of one test program. */
 export interface Outcome {
   /** `unit/diag/NAME`: the name in the result line. */
@@ -9,6 +11,8 @@ export interface Outcome {
   detail?: string;
   /** The wall time of the whole case. */
   ms: number;
+  /** What the processes of the case cost: the runner fills it in. */
+  usage?: ScopeUsage;
 }
 
 /** A kind of test program: where they are and how one runs. */

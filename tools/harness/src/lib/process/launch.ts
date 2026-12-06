@@ -1,5 +1,5 @@
 // The one place the harness starts a process: Bun.spawn, its usage measured and recorded.
-import { recorder, Stopwatch, usageOf } from "../metrics";
+import { addToScope, recorder, Stopwatch, usageOf } from "../metrics";
 import { log } from "../output";
 import { labelOf, type ProcessResult, type SpawnOptions } from "./options";
 
@@ -27,6 +27,7 @@ export function launch<Out extends Stdio>(argv: readonly string[], opts: SpawnOp
     const usage = usageOf(process.resourceUsage(), clock.ms);
     const code = process.signalCode ? 128 : (process.exitCode ?? 1);
     recorder.record({ label: opts.label ?? labelOf(argv), code, ...usage });
+    addToScope(usage);
     return { code, timedOut: process.signalCode !== null && opts.timeoutMs !== undefined && usage.wallMs >= opts.timeoutMs, usage };
   };
   return { process, finish };

@@ -1,4 +1,5 @@
 // Runs suites: every case of a suite `jobs` at a time, results printed in file order.
+import { measured } from "../lib/metrics";
 import { log } from "../lib/output";
 import { repo } from "../lib/paths";
 import { orderedMap } from "../lib/pool";
@@ -20,7 +21,11 @@ async function runSuite(suite: Suite, opts: RunOptions): Promise<SuiteRun> {
   if (files.length === 0) return { suite: suite.name, outcomes: [] };
   try {
     await suite.prepare?.();
-    const outcomes = await orderedMap(files, opts.jobs, (f, i) => suite.run(f, i), (o) => log.write(formatOutcome(o)));
+    const runCase = async (f: string, i: number) => {
+      const { value, usage } = await measured(() => suite.run(f, i));
+      return { ...value, usage };
+    };
+    const outcomes = await orderedMap(files, opts.jobs, runCase, (o) => log.write(formatOutcome(o)));
     await log.flush();
     return { suite: suite.name, outcomes };
   } finally {
