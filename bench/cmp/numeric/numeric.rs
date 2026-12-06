@@ -1,8 +1,8 @@
 // bench twin of numeric.xl.
-use std::time::Instant;
+#[path = "../../lib/bench/bench.rs"] mod bench; use bench::Instant;
 
 fn report(name: &str, start: Instant, sum: u64) {
-    println!("case {} {} {}", name, start.elapsed().as_nanos(), sum);
+    bench::report(name, start, sum);
 }
 
 const N: usize = 256;

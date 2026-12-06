@@ -32,17 +32,26 @@ async function osName(): Promise<string> {
 }
 
 /** What made the results: the compilers, the tree, the machine and the settings. */
-export async function recordMeta(name: string, xlc: Xlc, rustc: string | null, go: string | null, s: RecordSettings) {
+export async function recordMeta(
+  name: string,
+  note: string | undefined,
+  xlc: Xlc,
+  rustc: string | null,
+  go: string | null,
+  s: RecordSettings,
+) {
   const root = repo.path();
   const git = (args: string[]) => firstLine(["git", "-C", root, ...args]);
   const srcDirty = (await $`git -C ${root} status --porcelain -- src`.quiet().nothrow()).stdout.toString().trim() !== "";
   return {
     name,
     date: new Date().toISOString(),
+    note: note ?? "",
     xlc: {
       version: await firstLine([xlc.path, "--version"]),
       sha256: await sha256File(xlc.path),
-      source: {
+      // The checkout at the time of the record; xlc may have been built from another state.
+      tree: {
         commit: await git(["rev-parse", "HEAD"]),
         describe: await git(["describe", "--tags", "--always"]),
         srcDirty,

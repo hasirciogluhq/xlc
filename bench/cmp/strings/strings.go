@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -30,8 +28,8 @@ func (r *Rng) Below(n uint64) uint64 {
 	return r.Next() % n
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -137,15 +135,15 @@ func main() {
 	copy(pat, text[LEN/2:LEN/2+PLEN])
 
 	if sel == 0 || sel == 1 {
-		t0 := time.Now()
+		t0 := markNow()
 		report("naive", t0, naive(text, pat))
 	}
 	if sel == 0 || sel == 2 {
-		t0 := time.Now()
+		t0 := markNow()
 		report("kmp", t0, kmp(text, pat))
 	}
 	if sel == 0 || sel == 3 {
-		t0 := time.Now()
+		t0 := markNow()
 		report("rabin-karp", t0, rabinKarp(text, pat))
 	}
 }

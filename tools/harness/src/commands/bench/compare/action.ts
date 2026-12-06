@@ -8,13 +8,14 @@ import { type SeriesFlags, writeJson } from "../shared/options";
 import { discoverPrograms } from "../shared/discover";
 import { CmpFailure, type CmpResult, measureCmp } from "./measure";
 import { checkRecordName, recordMeta, writeRecord } from "./record";
-import { compareJson, processTable, programTable, renderMarkdown, renderText, speedTable } from "./report";
+import { allTables, compareJson, renderMarkdown, renderText } from "./report";
 
 export interface CompareOptions extends SeriesFlags {
   xlc?: string;
   buildRuns: number;
   markdown?: string;
   record?: string;
+  note?: string;
 }
 
 export async function benchCompare({ opts, args, toolchain }: Context<CompareOptions>): Promise<number> {
@@ -57,7 +58,7 @@ export async function benchCompare({ opts, args, toolchain }: Context<CompareOpt
     log.error(e.message);
     return 1;
   }
-  const tables = [programTable(results), speedTable(results), processTable(results)];
+  const tables = allTables(results);
   for (const t of tables) await log.print(renderText(t));
   if (opts.markdown) {
     await write(hostPath(opts.markdown), tables.map(renderMarkdown).join("\n"));
@@ -69,7 +70,7 @@ export async function benchCompare({ opts, args, toolchain }: Context<CompareOpt
   if (opts.record && differ) log.error(`not recorded: a checksum differs`);
   else if (opts.record) {
     const settings = { runs: opts.runs, warmup: opts.warmup, buildRuns: opts.buildRuns };
-    const meta = await recordMeta(opts.record, xlc, rustcPath, goPath, settings);
+    const meta = await recordMeta(opts.record, opts.note, xlc, rustcPath, goPath, settings);
     const dir = await writeRecord(opts.record, {
       "meta.json": `${JSON.stringify(meta, null, 2)}\n`,
       "results.md": tables.map(renderMarkdown).join("\n"),

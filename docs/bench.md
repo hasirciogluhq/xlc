@@ -28,7 +28,11 @@ folder and a new group a new directory; the harness finds them.
 
 - bench/lib: code the programs share, not a program. lib/bench/bench.xl gives the clock (`now`),
   the case line (`report`), a fixed pseudo-random source (`rng`, xorshift64*) and the case
-  selector (`selected`, `want`). The Rust and Go twins carry their own copy of this code.
+  selector (`selected`, `want`). bench.rs and bench.go beside it give the clock and the case line
+  to the twins: a Rust twin takes it with `#[path = "../../lib/bench/bench.rs"] mod bench; use
+  bench::Instant;` and reports with `bench::report`; the harness builds a Go twin with bench.go
+  in its package, and the twin takes a start with `markNow()` and reports with `reportMark`. The
+  twins carry their own Rng and case selector.
 - bench/algo: algorithms, several cases per program: sort, search, hash, primes, graph, dp,
   strings, numeric. Measured by `bench programs`.
 - bench/lang: language and stdlib forms, one checksum per program: loops, recursion, structs,
@@ -51,13 +55,21 @@ folder and a new group a new directory; the harness finds them.
 
 `bench compare`, in release mode: xlc `-O3`, `rustc -C opt-level=3`, `go build -trimpath`.
 
-- Build: the median wall time of `--build-runs` builds, the binary size and its size after
-  `strip`. Go keeps a cache: each Go build compiles a copy of the source with its own last line,
-  so the program is compiled every time and only the standard library comes from the cache, as
-  for rustc.
-- Each case runs alone, `NAME K` for case K: the time the program measured, and the wall time,
-  CPU time (user and system) and peak resident memory of the process. The process figures
-  include the setup of the case and the start of the runtime.
+- Compiler: the wall time, CPU time and peak memory of the compiler over `--build-runs` builds.
+  Go keeps a cache: each Go build compiles a copy of the source with its own last line, so the
+  program is compiled every time and only the standard library comes from the cache, as for
+  rustc. One more xlc build with `--time-passes` gives the time of each xlc stage (load, sema,
+  hir, mir, analysis, opt, codegen, link) and of each optimization pass, with the bodies it
+  changed.
+- Binary: its size, its size after `strip`, and every segment and section (`size -m` on macOS,
+  `size -A` elsewhere); the tables give the machine code (`__TEXT,__text`, `.text`) and the data.
+- Each case runs alone, `NAME K` for case K. In the program: the time of the case and the case
+  line fields (below): CPU time, user and system time, peak memory and how much the case raised
+  it, page faults, context switches and block operations. Of the process: its wall time, CPU time
+  (user and system), peak resident memory, context switches and block operations, which include
+  the setup of the case and the start of the runtime.
+- The JSON of `--json` and `--record` keeps every statistic (n, min, max, mean, median, stddev)
+  and every sample of all of these.
 
 ## History
 
@@ -70,10 +82,11 @@ bench/history/NAME/results.json   the numbers
 ```
 
 `bench compare --record NAME` writes the folder at the end of a run in which every checksum
-agrees; it refuses a NAME that is already there. meta.json gives the date; the xlc version, the
-sha256 of its binary, the commit and `git describe` of the tree and whether src had changes at
-the time of the record; the stdlib tag and commit; the rustc and go versions; the flags of each
-language; the OS, CPU and memory of the machine; and the runs, warmup and builds.
+agrees; it refuses a NAME that is already there. meta.json gives the date; the note of `--note`;
+the xlc version and the sha256 of its binary; the commit, `git describe` and src changes of the
+checkout at the time of the record (`tree`), which is not always the state xlc was built from,
+so the note says how xlc was built; the stdlib tag and commit; the rustc and go versions; the
+flags of each language; the OS, CPU and memory of the machine; and the runs, warmup and builds.
 
 - rcN names the run of release candidate N, built from its tag. rc13 is the base.
 - Any other name is a run between releases.
@@ -90,12 +103,24 @@ bun tools/harness/main.ts bench compare --xlc build/xlc -n 5 -w 1 --build-runs 3
 A case prints one line on stdout:
 
 ```
-case NAME NANOSECONDS CHECKSUM
+case NAME NANOSECONDS CHECKSUM KEY=VALUE...
 ```
 
 NAME has no space. NANOSECONDS is the time of the case by the program's own clock. CHECKSUM is a
 number computed from the result, so that the work cannot be skipped and a wrong result shows.
-The other stdout lines are the text of the program. In xlang:
+The KEY=VALUE fields are what the process used between `now()` and `report`, from getrusage(2)
+taken at both ends:
+
+- cpu_ns, user_ns, sys_ns: CPU time, user and system, in nanoseconds (microsecond resolution).
+  Every thread counts: CPU time above the wall time is work on other threads, such as Go's GC.
+- rss_peak: the peak resident memory of the process at the end of the case, in bytes.
+- rss_grow: how much the case raised that peak, in bytes.
+- minflt, majflt: page faults served without and with I/O.
+- nvcsw, nivcsw: voluntary and involuntary context switches.
+- inblock, oublock: block input and output operations.
+
+The fields are the same in the three languages (bench/lib/bench), on macOS and Linux. The other
+stdout lines are the text of the program. In xlang:
 
 ```
 local t0 = now()

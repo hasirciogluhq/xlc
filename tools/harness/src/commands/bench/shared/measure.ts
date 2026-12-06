@@ -2,6 +2,7 @@
 import { basename, dirname, join } from "pathe";
 import { go } from "../../../lib/cmd";
 import { mkdirs, readText, write } from "../../../lib/fs";
+import { repo } from "../../../lib/paths";
 import { cpuMs, type Stats, stats, type Usage } from "../../../lib/metrics";
 import { capture, type CapturedResult, type SpawnOptions } from "../../../lib/process";
 
@@ -75,17 +76,21 @@ export async function measureEach(argvs: readonly (readonly string[])[], spawn: 
 }
 
 /**
- * `runs` command lines that build the Go program `file` into `out`. Go keeps a cache of what it
- * compiled; each build gets a copy of the source in `dir` with its own last line, so the program
- * is compiled again every time while the standard library stays cached, as it is for rustc.
+ * `runs` command lines that build the Go program `file`, with bench/lib/bench/bench.go in its
+ * package, into `out`. Go keeps a cache of what it compiled; each build gets a copy of the source
+ * in `dir` with its own last line, so the program is compiled again every time while the
+ * standard library stays cached, as it is for rustc.
  */
 export async function goBuilds(goPath: string, file: string, out: string, dir: string, runs: number): Promise<string[][]> {
   const all: string[][] = [];
+  const lib = await readText(repo.path("bench", "lib", "bench", "bench.go"));
   for (let i = 0; i < runs; i++) {
     const src = join(dir, "go", `${basename(file, ".go")}-${crypto.randomUUID().slice(0, 8)}`, "main.go");
+    const shared = join(dirname(src), "bench.go");
     await mkdirs(dirname(src));
     await write(src, `${await readText(file)}\n// build ${i}\n`);
-    all.push(go.argv(goPath, src, out));
+    await write(shared, lib);
+    all.push(go.argv(goPath, [src, shared], out));
   }
   return all;
 }

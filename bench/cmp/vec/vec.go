@@ -2,12 +2,10 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -28,8 +26,8 @@ func (r *Rng) next() uint64 {
 	return x * 0x2545f4914f6cdd1d
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const BIG = 20000000
@@ -72,7 +70,7 @@ func main() {
 	}
 	want := func(k uint64) bool { return sel == 0 || sel == k }
 	if want(1) {
-		t0 := time.Now()
+		t0 := markNow()
 		var v []uint64
 		for i := 0; i < BIG; i++ {
 			v = append(v, uint64(i)*3)
@@ -80,7 +78,7 @@ func main() {
 		report("push-grow", t0, digest(v))
 	}
 	if want(2) {
-		t0 := time.Now()
+		t0 := markNow()
 		v := make([]uint64, 0, BIG)
 		for i := 0; i < BIG; i++ {
 			v = append(v, uint64(i)*3)
@@ -89,7 +87,7 @@ func main() {
 	}
 	if want(3) {
 		v := filled(BIG, 3)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for pass := 0; pass < SUM_PASSES; pass++ {
 			for i := 0; i < len(v); i++ {
@@ -100,7 +98,7 @@ func main() {
 	}
 	if want(4) {
 		v := filled(POPS, 4)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for len(v) > 0 {
 			sum += v[len(v)-1]
@@ -110,7 +108,7 @@ func main() {
 	}
 	if want(5) {
 		v := filled(MID, 5)
-		t0 := time.Now()
+		t0 := markNow()
 		for pass := 0; pass < REVERSE_PASSES; pass++ {
 			slices.Reverse(v)
 		}
@@ -118,7 +116,7 @@ func main() {
 	}
 	if want(6) {
 		v := filled(MID, 6)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for pass := 0; pass < CLONE_PASSES; pass++ {
 			c := slices.Clone(v)
@@ -127,7 +125,7 @@ func main() {
 		report("clone", t0, sum)
 	}
 	if want(7) {
-		t0 := time.Now()
+		t0 := markNow()
 		var v []Item
 		for i := 0; i < STRUCTS; i++ {
 			x := uint64(i)
@@ -141,7 +139,7 @@ func main() {
 		report("struct-vec", t0, sum)
 	}
 	if want(8) {
-		t0 := time.Now()
+		t0 := markNow()
 		var v []uint64
 		for i := 0; i < FRONT; i++ {
 			v = slices.Insert(v, 0, uint64(i)*5+1)
@@ -149,7 +147,7 @@ func main() {
 		report("insert-front", t0, digest(v))
 	}
 	if want(9) {
-		t0 := time.Now()
+		t0 := markNow()
 		var s strings.Builder
 		for i := 0; i < PIECES; i++ {
 			switch i % 4 {

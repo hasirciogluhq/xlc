@@ -2,11 +2,9 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"slices"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -29,8 +27,8 @@ func (r *Rng) next() uint64 {
 
 func (r *Rng) below(n uint64) uint64 { return r.next() % n }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const N = 1000000
@@ -268,63 +266,63 @@ func main() {
 	want := func(k uint64) bool { return sel == 0 || sel == k }
 	if want(1) {
 		v := fill(NS, 1)
-		t0 := time.Now()
+		t0 := markNow()
 		bubble(v)
 		report("bubble", t0, digest(v))
 	}
 	if want(2) {
 		v := fill(NS, 2)
-		t0 := time.Now()
+		t0 := markNow()
 		selection(v)
 		report("selection", t0, digest(v))
 	}
 	if want(3) {
 		v := fill(NS, 3)
-		t0 := time.Now()
+		t0 := markNow()
 		insertion(v, 0, len(v))
 		report("insertion", t0, digest(v))
 	}
 	if want(4) {
 		v := fill(N, 4)
-		t0 := time.Now()
+		t0 := markNow()
 		shell(v)
 		report("shell", t0, digest(v))
 	}
 	if want(5) {
 		v := fill(N, 5)
-		t0 := time.Now()
+		t0 := markNow()
 		comb(v)
 		report("comb", t0, digest(v))
 	}
 	if want(6) {
 		v := fill(N, 6)
-		t0 := time.Now()
+		t0 := markNow()
 		quick(v, 0, len(v))
 		report("quick", t0, digest(v))
 	}
 	if want(7) {
 		v := fill(N, 7)
 		buf := fill(N, 70)
-		t0 := time.Now()
+		t0 := markNow()
 		merge(v, buf, 0, len(v))
 		report("merge", t0, digest(v))
 	}
 	if want(8) {
 		v := fill(N, 8)
-		t0 := time.Now()
+		t0 := markNow()
 		heap(v)
 		report("heap", t0, digest(v))
 	}
 	if want(9) {
 		v := fill(N, 9)
 		buf := fill(N, 90)
-		t0 := time.Now()
+		t0 := markNow()
 		radix(v, buf)
 		report("radix", t0, digest(v))
 	}
 	if want(10) {
 		v := fill(N, 10)
-		t0 := time.Now()
+		t0 := markNow()
 		slices.Sort(v)
 		report("std-sort", t0, digest(v))
 	}

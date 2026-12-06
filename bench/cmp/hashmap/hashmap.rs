@@ -1,6 +1,6 @@
 // cmp twin of hashmap.xl.
 use std::collections::HashMap;
-use std::time::Instant;
+#[path = "../../lib/bench/bench.rs"] mod bench; use bench::Instant;
 
 struct Rng(u64);
 impl Rng {
@@ -16,7 +16,7 @@ impl Rng {
 }
 
 fn report(name: &str, start: Instant, sum: u64) {
-    println!("case {} {} {}", name, start.elapsed().as_nanos(), sum);
+    bench::report(name, start, sum);
 }
 
 const N: usize = 1000000;

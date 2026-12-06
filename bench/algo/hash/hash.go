@@ -1,11 +1,6 @@
 // bench twin of hash.xl.
 package main
 
-import (
-	"fmt"
-	"time"
-)
-
 type Rng struct{ s uint64 }
 
 func newRng(seed uint64) *Rng {
@@ -24,8 +19,8 @@ func (r *Rng) next() uint64 {
 	return x * 0x2545f4914f6cdd1d
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const LEN = 4194304
@@ -86,7 +81,7 @@ func main() {
 		buf[i] = byte(r.next() >> 56)
 	}
 
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for k := 0; k < ROUNDS; k++ {
 		sum ^= fnv1a(buf[:LEN-k])
@@ -94,21 +89,21 @@ func main() {
 	report("fnv1a", t0, sum)
 
 	table := crcTable()
-	t0 = time.Now()
+	t0 = markNow()
 	sum = 0
 	for k := 0; k < ROUNDS; k++ {
 		sum = sum*31 + uint64(crc32(table, buf[:LEN-k]))
 	}
 	report("crc32", t0, sum)
 
-	t0 = time.Now()
+	t0 = markNow()
 	sum = 0
 	for k := 0; k < ROUNDS; k++ {
 		sum = sum*31 + uint64(adler32(buf[:LEN-k]))
 	}
 	report("adler32", t0, sum)
 
-	t0 = time.Now()
+	t0 = markNow()
 	sum = 0
 	for i := uint64(0); i < LEN*ROUNDS; i++ {
 		sum += mix(i)

@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -30,8 +28,8 @@ func (r *Rng) Below(n uint64) uint64 {
 	return r.Next() % n
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -68,7 +66,7 @@ func bfsGrid() {
 		dist[i] = -1
 	}
 	queue := make([]uint32, n)
-	t0 := time.Now()
+	t0 := markNow()
 	head := 0
 	tail := 1
 	queue[0] = 0
@@ -182,7 +180,7 @@ func dijkstra() {
 	for i := range dist {
 		dist[i] = inf
 	}
-	t0 := time.Now()
+	t0 := markNow()
 	heap := []uint64{}
 	dist[0] = 0
 	heapPush(&heap, 0)
@@ -232,7 +230,7 @@ func unionFind() {
 		size[i] = 1
 	}
 	r := NewRng(47)
-	t0 := time.Now()
+	t0 := markNow()
 	sets := uint64(n)
 	for k := 0; k < n*2; k++ {
 		a := find(p, int(r.Below(uint64(n))))

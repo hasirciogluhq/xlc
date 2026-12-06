@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -30,8 +28,8 @@ func (r *Rng) Below(n uint64) uint64 {
 	return r.Next() % n
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -48,7 +46,7 @@ func selected() uint64 {
 const LIMIT = 20000000
 
 func sieve() {
-	t0 := time.Now()
+	t0 := markNow()
 	s := make([]byte, LIMIT+1)
 	for i := range s {
 		s[i] = 1
@@ -123,7 +121,7 @@ func isPrime(n uint64) bool {
 }
 
 func millerRabin() {
-	t0 := time.Now()
+	t0 := markNow()
 	var count, sum uint64
 	var n uint64 = 1000000001
 	for i := 0; i < 400000; i++ {
@@ -148,7 +146,7 @@ func gcd(a, b uint64) uint64 {
 
 func gcds() {
 	r := NewRng(31)
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for i := 0; i < 3000000; i++ {
 		a := r.Below(1000000000) + 1

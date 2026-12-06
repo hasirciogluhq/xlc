@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -30,8 +28,8 @@ func (r *Rng) Below(n uint64) uint64 {
 	return r.Next() % n
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -69,7 +67,7 @@ func binarySearch() {
 		v[i] = uint64(i) * 3
 	}
 	r := NewRng(7)
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for i := 0; i < LOOKUPS; i++ {
 		sum += uint64(lowerBound(v, r.Below(N*3)))
@@ -87,7 +85,7 @@ func openAddressing() {
 	mask := capacity - 1
 	k := make([]uint64, capacity)
 	w := make([]uint64, capacity)
-	t0 := time.Now()
+	t0 := markNow()
 	r := NewRng(11)
 	for i := 0; i < N; i++ {
 		key := r.Next() | 1

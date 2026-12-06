@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -30,8 +28,8 @@ func (r *Rng) Below(n uint64) uint64 {
 	return r.Next() % n
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -59,7 +57,7 @@ func lcs() {
 	a := dna(n, 51)
 	b := dna(n, 52)
 	row := make([]uint32, n+1)
-	t0 := time.Now()
+	t0 := markNow()
 	for i := 1; i < n+1; i++ {
 		var diag uint32
 		for j := 1; j < n+1; j++ {
@@ -83,7 +81,7 @@ func levenshtein() {
 	for j := range row {
 		row[j] = uint32(j)
 	}
-	t0 := time.Now()
+	t0 := markNow()
 	for i := 1; i < n+1; i++ {
 		diag := row[0]
 		row[0] = uint32(i)
@@ -118,7 +116,7 @@ func knapsack() {
 		val[i] = uint32(r.Below(1000) + 1)
 	}
 	dp := make([]uint64, capacity+1)
-	t0 := time.Now()
+	t0 := markNow()
 	for i := 0; i < items; i++ {
 		wi := int(w[i])
 		vi := uint64(val[i])

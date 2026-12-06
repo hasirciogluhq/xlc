@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -28,8 +26,8 @@ func (r *Rng) next() uint64 {
 
 func (r *Rng) below(n uint64) uint64 { return r.next() % n }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const WORDS = 8388608
@@ -84,7 +82,7 @@ func copyCase() {
 		src[i] = pattern(i)
 		dst[i] = uint64(i)
 	}
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for r := 0; r < COPY_ROUNDS; r++ {
 		src[r] += uint64(r)
@@ -97,7 +95,7 @@ func copyCase() {
 
 func fillCase() {
 	buf := bytes(BYTES)
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for r := 0; r < FILL_ROUNDS; r++ {
 		v := byte(r*37 + 1)
@@ -111,7 +109,7 @@ func fillCase() {
 
 func moveCase() {
 	buf := bytes(BYTES)
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for r := 0; r < MOVE_ROUNDS; r++ {
 		off := 1 + r%7
@@ -128,7 +126,7 @@ func moveCase() {
 
 func allocCase() {
 	ptrs := make([]*Node, NODES)
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for round := 0; round < NODE_ROUNDS; round++ {
 		r := uint64(round)
@@ -156,7 +154,7 @@ func chaseCase() {
 		j := int(r.below(uint64(i)))
 		next[i], next[j] = next[j], next[i]
 	}
-	t0 := time.Now()
+	t0 := markNow()
 	k := 0
 	var sum uint64
 	for s := 0; s < CHASE_STEPS; s++ {
@@ -177,7 +175,7 @@ func matrix() []uint32 {
 
 func rowCase() {
 	m := matrix()
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for round := 0; round < ROW_ROUNDS; round++ {
 		for r := 0; r < SIDE; r++ {
@@ -193,7 +191,7 @@ func rowCase() {
 
 func colCase() {
 	m := matrix()
-	t0 := time.Now()
+	t0 := markNow()
 	var sum uint64
 	for round := 0; round < COL_ROUNDS; round++ {
 		for c := 0; c < SIDE; c++ {

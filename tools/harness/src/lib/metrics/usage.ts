@@ -5,6 +5,13 @@ export interface Usage {
   systemMs: number;
   /** The peak resident set in bytes. */
   maxRss: number;
+  /** Context switches the process gave up (waiting) and was forced into. */
+  ctxVoluntary?: number;
+  ctxInvoluntary?: number;
+  /** Block input and output operations. */
+  opsIn?: number;
+  opsOut?: number;
+  signals?: number;
 }
 
 export const cpuMs = (u: Usage): number => u.userMs + u.systemMs;
@@ -17,6 +24,11 @@ export function usageOf(ru: Bun.ResourceUsage | undefined, wallMs: number): Usag
     userMs: Number(ru.cpuTime.user) / 1000,
     systemMs: Number(ru.cpuTime.system) / 1000,
     maxRss: ru.maxRSS,
+    ctxVoluntary: ru.contextSwitches.voluntary,
+    ctxInvoluntary: ru.contextSwitches.involuntary,
+    opsIn: ru.ops.in,
+    opsOut: ru.ops.out,
+    signals: ru.signalCount,
   };
 }
 

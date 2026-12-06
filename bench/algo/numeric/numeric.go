@@ -4,14 +4,12 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 func selected() uint64 {
@@ -37,7 +35,7 @@ func matF64() {
 		}
 	}
 	c := make([]float64, N*N)
-	t0 := time.Now()
+	t0 := markNow()
 	for i := 0; i < N; i++ {
 		for k := 0; k < N; k++ {
 			x := a[i*N+k]
@@ -63,7 +61,7 @@ func matU64() {
 		}
 	}
 	c := make([]uint64, N*N)
-	t0 := time.Now()
+	t0 := markNow()
 	for i := 0; i < N; i++ {
 		for k := 0; k < N; k++ {
 			x := a[i*N+k]
@@ -81,7 +79,7 @@ func matU64() {
 
 func mandelbrot() {
 	w, h := 600, 400
-	t0 := time.Now()
+	t0 := markNow()
 	var total uint64
 	for y := 0; y < h; y++ {
 		ci := float64(float64(y)/float64(h)*2.0) - 1.0

@@ -2,10 +2,8 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -26,8 +24,8 @@ func (r *Rng) next() uint64 {
 	return x * 0x2545f4914f6cdd1d
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const N = 1000000
@@ -68,7 +66,7 @@ func main() {
 	want := func(k uint64) bool { return sel == 0 || sel == k }
 	if want(1) {
 		k := keys(N, 1)
-		t0 := time.Now()
+		t0 := markNow()
 		m := map[uint64]uint64{}
 		for i := 0; i < N; i++ {
 			m[k[i]] = uint64(i)
@@ -78,7 +76,7 @@ func main() {
 	if want(2) {
 		k := keys(N, 2)
 		m := filled(k)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for round := 0; round < LOOKUP_ROUNDS; round++ {
 			for i := 0; i < N; i++ {
@@ -93,7 +91,7 @@ func main() {
 		k := keys(N, 3)
 		m := filled(k)
 		miss := keys(N, 33)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for round := 0; round < LOOKUP_ROUNDS; round++ {
 			for i := 0; i < N; i++ {
@@ -109,7 +107,7 @@ func main() {
 	if want(4) {
 		k := keys(N, 4)
 		m := filled(k)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for i := 0; i < N/2; i++ {
 			if v, ok := m[k[i*2]]; ok {
@@ -122,7 +120,7 @@ func main() {
 	if want(5) {
 		k := keys(N, 5)
 		m := filled(k)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for pass := 0; pass < ITER_PASSES; pass++ {
 			for key, v := range m {
@@ -134,7 +132,7 @@ func main() {
 	if want(6) {
 		ins := names(NS, 1)
 		probes := names(NS, 7919)
-		t0 := time.Now()
+		t0 := markNow()
 		m := map[string]uint64{}
 		var j uint64
 		for len(ins) > 0 {

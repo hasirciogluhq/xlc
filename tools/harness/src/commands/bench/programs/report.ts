@@ -70,7 +70,8 @@ export function renderCases(results: readonly ProgramResult[]): string {
 
 /** The results for --json: numbers only. */
 export function programsJson(results: readonly ProgramResult[]): unknown {
-  const cases = (cs: readonly Case[]) => cs.map((k) => ({ name: k.name, ms: k.ms, sum: k.sum }));
+  const cases = (cs: readonly Case[]) =>
+    cs.map((k) => ({ name: k.name, ms: k.ms, samples: k.samples, sum: k.sum, fields: k.fields }));
   const side = (s: Side | undefined) =>
     s && {
       build: { wall: s.build.wall, user: s.build.user, system: s.build.system, maxRss: s.build.maxRss },

@@ -3,10 +3,8 @@ package main
 
 import (
 	"encoding/binary"
-	"fmt"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -29,8 +27,8 @@ func (r *Rng) next() uint64 {
 
 func (r *Rng) below(n uint64) uint64 { return r.next() % n }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const CHUNK = 65536
@@ -106,7 +104,7 @@ func writeSeq(path string, buf []byte) uint64 {
 func writeSeqCase() {
 	path := "seq-w.tmp"
 	buf := chunk(0)
-	t0 := time.Now()
+	t0 := markNow()
 	total := writeSeq(path, buf)
 	sum := total + fnvWords(0xcbf29ce484222325, buf)
 	report("write-seq", t0, sum)
@@ -117,7 +115,7 @@ func readSeqCase() {
 	path := "seq-r.tmp"
 	buf := chunk(0)
 	writeSeq(path, buf)
-	t0 := time.Now()
+	t0 := markNow()
 	f := must(os.Open(path))
 	var h uint64 = 0xcbf29ce484222325
 	var total uint64
@@ -136,7 +134,7 @@ func readSeqCase() {
 
 func smallFilesCase() {
 	buf := chunk(7)
-	t0 := time.Now()
+	t0 := markNow()
 	var total uint64
 	for i := 0; i < SMALL_FILES; i++ {
 		f := must(os.Create("small-" + strconv.Itoa(i) + ".tmp"))
@@ -156,7 +154,7 @@ func smallFilesCase() {
 func smallWritesCase() {
 	path := "writes.tmp"
 	buf := chunk(11)
-	t0 := time.Now()
+	t0 := markNow()
 	f := must(os.Create(path))
 	var total uint64
 	for i := 0; i < SMALL_WRITES; i++ {
@@ -176,7 +174,7 @@ func linesCase() {
 		nums[i] = r.below(1000000000000)
 	}
 	buf := make([]byte, CHUNK)
-	t0 := time.Now()
+	t0 := markNow()
 	f := must(os.Create(path))
 	var written uint64
 	used := 0

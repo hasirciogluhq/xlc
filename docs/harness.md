@@ -258,16 +258,19 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
   checksums as xlc; the command fails when they differ. A pattern keeps the programs whose
   GROUP/NAME holds it.
 - `bench compare [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--json FILE] [--markdown
-  FILE] [--record NAME] [patterns]`: every bench/cmp/NAME/NAME.xl is built B times in release mode (xlc `-O3`)
-  with its twins NAME.rs (`rustc -C opt-level=3`) and NAME.go (`go build -trimpath`). Each case
-  then runs alone in a temp directory, WARMUP times unmeasured and RUNS times. The tables give
-  the build time, the binary size and its size after `strip` of each program; the time each case
-  measured itself and its ratios; and the wall time, CPU time and peak memory of each case's
-  process. `--markdown FILE` also writes the tables as Markdown. `--record NAME` keeps the
-  results and what made them in bench/history/NAME (docs/bench.md). The languages must print the
-  same checksums; the command fails when they differ.
+  FILE] [--record NAME [--note TEXT]] [patterns]`: every bench/cmp/NAME/NAME.xl is built B times
+  in release mode (xlc `-O3`) with its twins NAME.rs (`rustc -C opt-level=3`) and NAME.go (`go
+  build -trimpath`), and once more by xlc with `--time-passes`. Each case then runs alone in a
+  temp directory, WARMUP times unmeasured and RUNS times. The tables give the compiler's wall
+  time, CPU time and peak memory; the binary, stripped, its code and its data; the xlc stages;
+  the time each case measured itself and its ratios; the CPU time, memory, page faults and
+  context switches each case measured itself; and the wall time, CPU time and peak memory of
+  each case's process (docs/bench.md). `--markdown FILE` also writes the tables as Markdown.
+  `--record NAME` keeps the results and what made them in bench/history/NAME, with the note of
+  `--note`. The languages must print the same checksums; the command fails when they differ.
 
-`--json FILE` also writes the numbers of a measurement as JSON.
+`--json FILE` also writes the numbers of a measurement as JSON; for `bench programs` and `bench
+compare` every statistic and every sample.
 
 ## Self-host
 

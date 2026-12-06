@@ -10,13 +10,17 @@ import type { CapturedResult } from "../../../lib/process";
 import { goBuilds, isSeries, measure, measureEach, type Series } from "../shared/measure";
 import type { BenchProgram } from "../shared/discover";
 
-/** One case of a program: the line `case NAME NANOSECONDS CHECKSUM` (docs/bench.md). */
+/** One case of a program: the line `case NAME NANOSECONDS CHECKSUM KEY=VALUE...` (docs/bench.md). */
 export interface Case {
   name: string;
   /** The time the program measured, in milliseconds, over the runs. */
   ms: Stats;
+  /** That time in every run, in milliseconds. */
+  samples: number[];
   /** The checksum of the first run. */
   sum: string;
+  /** The KEY=VALUE fields: what the process used during the case (cpu_ns, rss_grow, ...). */
+  fields: Record<string, { stats: Stats; samples: number[] }>;
 }
 
 export interface Side {
@@ -57,20 +61,28 @@ export class BenchFailure extends Error {
   }
 }
 
-const CASE = /^case (\S+) (\d+) (\S+)$/;
+const CASE = /^case (\S+) (\d+) (\S+)((?: [a-z_]+=-?\d+)*)$/;
 
 /** The case lines of every run, by name in the order of the first run, and the other text. */
 export function parseCases(stdouts: readonly string[]): { cases: Case[]; text: string } {
   const times = new Map<string, number[]>();
   const sums = new Map<string, string>();
+  const fields = new Map<string, Map<string, number[]>>();
   for (const out of stdouts) {
     for (const line of out.split("\n")) {
       const m = CASE.exec(line.trim());
       if (!m) continue;
-      const [, name, ns, sum] = m as unknown as [string, string, string, string];
+      const [, name, ns, sum, rest] = m as unknown as [string, string, string, string, string];
       if (!times.has(name)) times.set(name, []);
       times.get(name)!.push(Number(ns) / 1e6);
       if (!sums.has(name)) sums.set(name, sum);
+      if (!fields.has(name)) fields.set(name, new Map());
+      for (const kv of rest.trim().split(" ").filter(Boolean)) {
+        const [k, v] = kv.split("=") as [string, string];
+        const f = fields.get(name)!;
+        if (!f.has(k)) f.set(k, []);
+        f.get(k)!.push(Number(v));
+      }
     }
   }
   const text = (stdouts[0] ?? "")
@@ -78,7 +90,17 @@ export function parseCases(stdouts: readonly string[]): { cases: Case[]; text: s
     .filter((l) => !CASE.test(l.trim()))
     .join("\n")
     .trim();
-  return { cases: [...times].map(([name, ms]) => ({ name, ms: stats(ms), sum: sums.get(name)! })), text };
+  const cases = [...times].map(([name, ms]) => {
+    const f = fields.get(name)!;
+    return {
+      name,
+      ms: stats(ms),
+      samples: ms,
+      sum: sums.get(name)!,
+      fields: Object.fromEntries([...f].map(([k, v]) => [k, { stats: stats(v), samples: v }])),
+    };
+  });
+  return { cases, text };
 }
 
 /** Builds with each of `builds`, then runs the binary. A program runs in `s.dir`, the temp directory. */

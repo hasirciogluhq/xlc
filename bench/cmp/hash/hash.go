@@ -2,11 +2,9 @@
 package main
 
 import (
-	"fmt"
 	"math/bits"
 	"os"
 	"strconv"
-	"time"
 )
 
 type Rng struct{ s uint64 }
@@ -27,8 +25,8 @@ func (r *Rng) next() uint64 {
 	return x * 0x2545f4914f6cdd1d
 }
 
-func report(name string, start time.Time, sum uint64) {
-	fmt.Printf("case %s %d %d\n", name, time.Since(start).Nanoseconds(), sum)
+func report(name string, start mark, sum uint64) {
+	reportMark(name, start, sum)
 }
 
 const LEN = 16777216
@@ -140,7 +138,7 @@ func main() {
 	want := func(k uint64) bool { return sel == 0 || sel == k }
 	if want(1) {
 		buf := bytesOf(LEN)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for r := 0; r < ROUNDS; r++ {
 			sum ^= fnv1a(buf[:LEN-r])
@@ -150,7 +148,7 @@ func main() {
 	if want(2) {
 		buf := bytesOf(LEN)
 		table := crcTable()
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for r := 0; r < ROUNDS; r++ {
 			sum = sum*31 + uint64(crc32(table, buf[:LEN-r]))
@@ -159,7 +157,7 @@ func main() {
 	}
 	if want(3) {
 		buf := bytesOf(LEN)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for r := 0; r < ROUNDS; r++ {
 			sum = sum*31 + uint64(adler32(buf[:LEN-r]))
@@ -168,7 +166,7 @@ func main() {
 	}
 	if want(4) {
 		buf := bytesOf(LEN)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for r := 0; r < ROUNDS; r++ {
 			sum ^= djb2(buf[:LEN-r])
@@ -177,7 +175,7 @@ func main() {
 	}
 	if want(5) {
 		w := wordsOf(WORDS)
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for r := 0; r < ROUNDS*4; r++ {
 			sum = sum*31 + xxWords(w[:WORDS-r*4])
@@ -185,7 +183,7 @@ func main() {
 		report("xxh64-words", t0, sum)
 	}
 	if want(6) {
-		t0 := time.Now()
+		t0 := markNow()
 		var sum uint64
 		for i := uint64(0); i < LEN*ROUNDS; i++ {
 			sum += mix(i)
