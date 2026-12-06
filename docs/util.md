@@ -101,7 +101,8 @@ the slot.
   operations (`unionWith`, `intersectWith`, `subtract`, `copyFrom`) return whether the set
   changed, and `transfer(gen, out, kill)` computes `gen | (out & ~kill)` in one pass, the step of
   a backward data-flow pass. `iter()` gives a `BitIter`: `next()` per member, or `fill(out,
-  room)` that writes a batch of members (at least one word's worth) with one call. rustc keeps
+  room)` that writes a batch of up to `room` members with one call (a whole word at a time while 64 slots
+  remain); 0 only at the end. rustc keeps
   dense bit sets for domains up to 2048 bits and chunks above (MixedBitSet, PR 133891); the
   domains of a compiler pass (locals, blocks) fit dense words.
 - `BitMatrix`: one BitSet per row in one allocation (liveness per block, interference).

@@ -327,8 +327,8 @@ src/codegen/common/layout.xl:16:// @todo the rules above.
 
 ```
 src/util/algo/graph.xl:76:/// @cost two passes over the edges and one over the nodes.
-src/util/algo/graph.xl:254:/// @cost one DFS, the predecessor graph, and near-linear work over the edges.
-src/util/algo/graph.xl:508:/// @cost one pass over the nodes and edges; six arrays of n words.
+src/util/algo/graph.xl:257:/// @cost one DFS, the predecessor graph, and near-linear work over the edges.
+src/util/algo/graph.xl:517:/// @cost one pass over the nodes and edges; six arrays of n words.
 src/util/algo/sort.xl:42:/// @cost one pass counts all 8 bytes, then one move of every key (and value) per byte that
 src/util/algo/sort.xl:43:/// @cost varies; n * 12 bytes of scratch for the pairs, n * 8 for keys alone.
 src/util/algo/sort.xl:598:/// @cost `hi` and `lo` are each called once per element.

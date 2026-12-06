@@ -43,6 +43,7 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("literal_bitnot"),
   p("c_names"),
   p("asm_clobbers"),
+  p("arm64_asm_branches"),
   p("reg_locals"),
   p("reg_alloc"),
   p("isel_forms"),
