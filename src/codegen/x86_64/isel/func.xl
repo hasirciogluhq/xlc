@@ -4,25 +4,29 @@
 //   push rbp                      the frame record; rbp points at it (the unwinder walks [rbp])
 //   mov rbp, rsp
 //   sub rsp, imm32                the frame size, patched after the body (a multiple of 16)
-//   ... the result address and the parameters to their slots, the blocks ...
+//   mov [rbp - k], rbx ...        the callee-saved registers the locals use (`assignRegs`)
+//   ... the result address and the parameters to their homes, the blocks ...
 // epilog:
+//   mov rbx, [rbp - k] ...
 //   leave
 //   ret
 //   cold blocks: `panic(message)` out of line
 //   landing pad (when the body has one): entered by the unwinder with rbp = the frame
 //     lea rsp, [rbp - imm32]      the frame size again, patched; the pad's blocks, unwind(2) at `resume`
-// Every local but a folded temporary (common/mirinfo.xl) has a frame slot below rbp: a scalar 8
-// bytes, a memory value its own size rounded to 8; a memory parameter's slot holds the address of
-// the caller's copy (`byRef`) in the xlang convention, or its words by value in the C convention.
+// Every local but a folded temporary (common/mirinfo.xl) and a register local has a frame slot
+// below rbp: a scalar 8 bytes, a memory value its own size rounded to 8; a memory parameter's slot
+// (or register) holds the address of the caller's copy (`byRef`) in the xlang convention, or its
+// words by value in the C convention.
 // Stack parameters are read at [rbp + 16 + offset]. The blocks reached from the entry are laid out
 // in block order; a jump to the block laid out next is left out. The pad table gets one (function,
 // pad or 0) pair for every function (data.xl).
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
-    TK_RETURN, TK_UNREACHABLE, TK_RESUME
-from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R10, Mem, mem, movRR, movRM, movMR, movRI, movqMX,
-    movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ud2, ALU_SUB, CC_E
+    TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, BI_ASM
+from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, allocate
+from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R10, R12, R13, R14, R15, Mem, mem, movRR, movRM,
+    movMR, movRI, movqMX, movqFromXmm, movqToXmm, aluRI, leave, ret, push, pop, patch32, ud2, ALU_SUB, CC_E
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
     resultClass, slotSize, sretReg, wordIsInt, winC
 from "gen" import Gen, Cold, PadRec, RT_CHKSTK
@@ -32,20 +36,33 @@ from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop
 from "expr" import norm, genCond, localType
 
-/// Stores the canonical 8-byte form of the scalar of type `ty` held in register `reg` (an integer
-/// register, or an xmm register when `sse`) at rbp offset `at`.
-fn storeScalarReg(g: *Gen, ty: str, reg: u32, sse: bool, at: i32) {
+/// Stores rax, the canonical form of parameter `i`, in its home: its register or its slot.
+fn toHome(g: *Gen, i: u32) {
+    local r: i32 = *g.reg.get(i as usize)
+    if r >= 0 {
+        movRR(&g.code, 8, r as u32, RAX)
+    } else {
+        movMR(&g.code, 8, mem(RBP, *g.slot.get(i as usize)), RAX)
+    }
+}
+
+/// Stores the canonical 8-byte form of the scalar parameter `i` of type `ty` held in register `reg`
+/// (an integer register, or an xmm register when `sse`) in its home.
+fn storeScalarReg(g: *Gen, ty: str, reg: u32, sse: bool, i: u32) {
     local s: Scalar = g.scalar(ty)
     if sse {
         movqFromXmm(&g.code, s.bits == 64 ? 8 : 4, RAX, reg)
     } else {
         movRR(&g.code, 8, RAX, reg)
         norm(g, s)
+        if s.kind == KIND_FLOAT && s.bits == 32 {
+            movRR(&g.code, 4, RAX, RAX)
+        }
     }
-    movMR(&g.code, 8, mem(RBP, at), RAX)
+    toHome(g, i)
 }
 
-/// Moves the incoming parameters to their slots.
+/// Moves the incoming parameters to their homes.
 fn genParams(g: *Gen) {
     local rmem: bool = g.sretSlot != 0
     local conv: Conv = newConv(g.cabi, rmem)
@@ -71,12 +88,22 @@ fn genParams(g: *Gen) {
             // holds that address, as for a register. `size` is the size of the value, not of
             // the word: copying `size` bytes would run into the slots of the next parameters.
             movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack) as i32))
-            movMR(&g.code, 8, mem(RBP, off), RAX)
+            toHome(g, i as u32)
+            continue
+        }
+        if l.cls == AC_STACK && !g.isMem(ty) {
+            // A stack scalar: a narrow one is normalized (a C caller may leave its upper bits
+            // undefined).
+            movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack) as i32))
+            norm(g, g.scalar(ty))
+            if g.scalar(ty).kind == KIND_FLOAT && g.scalar(ty).bits == 32 {
+                movRR(&g.code, 4, RAX, RAX)
+            }
+            toHome(g, i as u32)
             continue
         }
         if l.cls == AC_STACK {
-            // A stack argument: its words from [rbp + 16 + offset] into the slot; a narrow scalar
-            // is normalized (a C caller may leave its upper bits undefined).
+            // A stack argument: its words from [rbp + 16 + offset] into the slot.
             for w in 0..(l.size / 8) {
                 movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack + w * 8) as i32))
                 if w == 0 && !g.isMem(ty) { norm(g, g.scalar(ty)) }
@@ -93,11 +120,15 @@ fn genParams(g: *Gen) {
             continue
         }
         if l.viaAddr {
-            movMR(&g.code, 8, mem(RBP, off), l.r0)
+            if *g.reg.get(i) >= 0 {
+                movRR(&g.code, 8, *g.reg.get(i) as u32, l.r0)
+            } else {
+                movMR(&g.code, 8, mem(RBP, off), l.r0)
+            }
             continue
         }
         if !g.isMem(ty) {
-            storeScalarReg(g, ty, l.r0, l.k0 == PK_SSE, off)
+            storeScalarReg(g, ty, l.r0, l.k0 == PK_SSE, i as u32)
             continue
         }
         // A C aggregate in registers: its eightbytes into the slot.
@@ -109,6 +140,65 @@ fn genParams(g: *Gen) {
             } else {
                 movqMX(&g.code, mem(RBP, off + (p * 8) as i32), reg)
             }
+        }
+    }
+}
+
+/// Gives registers to the locals (common/regalloc.xl): a scalar local whose address is never
+/// taken, or the address of an aggregate parameter (`byRef`), may take rbx or r12-r15, saved by
+/// the prolog when used. Floats travel as their bits in general registers, so they take the same
+/// ones. A function with a `try` or a landing pad keeps every local in memory: the unwinder enters
+/// the catch block and the pad without restoring the callee-saved registers its callees changed. So
+/// does a function with an `asm` template: a template may push a callee-saved register and write
+/// it without naming it, to read it in a later template (test/e2e/asm_widths.xl).
+fn assignRegs(g: *Gen) {
+    local n = g.body.locals.length()
+    g.reg = Vec<i32>()
+    g.saved = Vec<u32>()
+    local cls = Vec<u8>()
+    local memOnly: bool = g.info.tries || g.body.hasPad
+    for bi in 0..g.body.blocks.length() {
+        local t = &g.body.blocks.get(bi).terminator
+        if t.kind == TK_CALL && t.callee.kind == CL_BUILTIN && t.callee.builtin == BI_ASM {
+            memOnly = true
+        }
+    }
+    for i in 0..n {
+        g.reg.push(-1)
+        local ty: str = localType(g, i as u32)
+        local c: u8 = RA_NONE
+        if !memOnly && !g.info.isFolded(i as u32) && !g.info.isTaken(i as u32) {
+            if *g.byRef.get(i) {
+                c = RA_INT
+            } else if !g.isMem(ty) && g.scalar(ty).kind != KIND_OTHER {
+                c = RA_INT
+            }
+        }
+        cls.push(c)
+    }
+    if memOnly {
+        return
+    }
+    local sets = Vec<RegSet>()
+    local si = RegSet()
+    si.saved.push(RBX)
+    si.saved.push(R12)
+    si.saved.push(R13)
+    si.saved.push(R14)
+    si.saved.push(R15)
+    sets.push(si)
+    sets.push(RegSet())
+    g.reg = allocate(g.body, &g.info, &cls, &g.byRef, &sets)
+    local used: u32 = 0
+    for i in 0..n {
+        local r: i32 = *g.reg.get(i)
+        if r >= 0 {
+            used |= (1 as u32) << r as u32
+        }
+    }
+    for r in 0..16 as u32 {
+        if (used & ((1 as u32) << r)) != 0 {
+            g.saved.push(r)
         }
     }
 }
@@ -225,9 +315,13 @@ export fn genFunction(g: *Gen, fi: u32) {
         local ty: str = localType(g, i as u32)
         // A memory parameter is the address of the caller's copy, except in the C convention,
         // where its words arrive by value into a slot of whole words.
-        local ref: bool = i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi
-        g.byRef.push(ref)
-        if g.info.isFolded(i as u32) {
+        g.byRef.push(i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi)
+    }
+    assignRegs(g)
+    for i in 0..g.body.locals.length() {
+        local ty: str = localType(g, i as u32)
+        local ref: bool = *g.byRef.get(i)
+        if g.info.isFolded(i as u32) || *g.reg.get(i) >= 0 {
             g.slot.push(0)
             continue
         }
@@ -236,6 +330,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.slot.push(g.tempSlot(size == 0 ? 8 : size, mem ? g.alignOf(ty) : 8))
     }
     g.sretSlot = resultClass(g, g.body.ret.asStr(), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
+    g.savedAt = g.saved.length() > 0 ? g.tempSlot((g.saved.length() * 8) as u64, 8) : 0
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
@@ -280,12 +375,18 @@ export fn genFunction(g: *Gen, fi: u32) {
         movMR(&g.code, 8, mem(RBP, saves), RDI)
         movMR(&g.code, 8, mem(RBP, saves + 8), RSI)
     }
+    for k in 0..g.saved.length() {
+        movMR(&g.code, 8, mem(RBP, g.savedAt + (k * 8) as i32), *g.saved.get(k))
+    }
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
     if g.sretSlot != 0 { movMR(&g.code, 8, mem(RBP, g.sretSlot), sretReg(g, g.cabi)) }
     genParams(g)
     genBlocks(g, &seen, 1)
 
     g.bind(g.epilog)
+    for k in 0..g.saved.length() {
+        movRM(&g.code, 8, *g.saved.get(k), mem(RBP, g.savedAt + (k * 8) as i32))
+    }
     if saves != 0 {
         movRM(&g.code, 8, RDI, mem(RBP, saves))
         movRM(&g.code, 8, RSI, mem(RBP, saves + 8))
