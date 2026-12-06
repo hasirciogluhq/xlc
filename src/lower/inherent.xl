@@ -13,17 +13,18 @@
 from "std" import String, Vec, format
 from "../lang/ast/ast" import XExpr, XE_NAME, XE_FIELD, XE_INDEX, XE_UNARY, XU_DEREF
 from "../sema/types" import T_STRUCT, T_CLASS, T_POINTER
+from "./methods" import MethodRef, methodsNamed, classLoc
 from "../sema/module_scope" import entityByQName
 from "../sema/resolve" import resolve
 from "../sema/sema" import Sema, EntityRef
 from "../util/source" import Span
 from "./state" import Lowerer, ScopeEntry, SE_FUNCTION
 from "./typing" import exprTypeName, typeNameOf, functionDecls, entryOwner, declParamsIn, declRetIn,
-    isPlace, argSpecs, ArgSpecs, chooseOverload
+    isPlace, argSpecs, ArgSpecs, chooseOverload, paramsOfDecls
 from "./function" import lowerExpr, hiddenLocal
 from "./call" import lowerArgs, reportNoPick
 from "./generics" import inherentInstanceOf
-from "./overload" import ARG_EXPR, mangledParams
+from "./overload" import ARG_EXPR, mangledParams, pickOverload, PICK_NONE
 from "./helpers" import overloadKey
 from "./own" import moveOut, materializeTemp, needsDrop
 
@@ -103,6 +104,64 @@ export fn inherentByValue(l: *Lowerer, recvTy: i32, name: str) -> bool {
     return false
 }
 
+/// The functions `T.name` of the `impl T` blocks that overload a method of the body of the class
+/// `T` (`implOverloads`): their SDecl indices in `owner`.
+export class ImplOverloads {
+    owner: *Sema
+    decls: Vec<i32>
+
+    fn init(self) {
+        self.owner = nil
+        self.decls = Vec<i32>()
+    }
+}
+
+/// The functions of the `impl` blocks of the class `recvTy` that have the name of the method `m`
+/// found in the body of that same class (`bodyDecls`): with them the name is one overload set,
+/// chosen by `mergedPick`. Empty for a virtual, generic or inherited method, a method of an
+/// interface impl, or a name no `impl` of the class declares.
+export fn implOverloads(l: *Lowerer, recvTy: i32, m: *MethodRef, bodyDecls: *Vec<i32>) -> *ImplOverloads {
+    local out = new ImplOverloads()
+    if !(*m).found || (*m).viaInterface || (*m).isVirtual { return out }
+    local base = receiverBase(l, recvTy)
+    if base < 0 || l.s.types.get(base).kind != T_CLASS { return out }
+    if l.s.types.pathOf(l.s.types.get(base)).asStr() != (*m).cls.asStr() { return out }
+    local mo = (*m).owner
+    for i in 0..(*bodyDecls).length() {
+        if (*mo.declAt(*(*bodyDecls).get(i) as usize)).genericCount > 0 { return out }
+    }
+    local name = mo.text((*mo.declAt(*(*bodyDecls).get(0) as usize)).name)
+    local entry = inherentFunction(l, recvTy, name)
+    if entry == nil { return out }
+    local owner = entryOwner(l, entry)
+    // Only an `impl` of the module of the class is keyed as an overload of its methods
+    // (items.xl `lowerTopFn`).
+    if owner != mo { return out }
+    local decls = functionDecls(l, entry)
+    for i in 0..decls.length() {
+        if (*owner.declAt(*decls.get(i) as usize)).genericCount > 0 { return out }
+    }
+    (*out).owner = owner
+    for i in 0..decls.length() { (*out).decls.push(*decls.get(i)) }
+    return out
+}
+
+/// The overload of the method name the arguments `args` pick among the methods `bodyDecls` of the
+/// class body (SDecl indices of `bodyOwner`) and the functions of the `impl` blocks `extra`
+/// (their `self` is not an argument). The index in `bodyDecls`, or its length plus the index in
+/// `extra`; PICK_NONE or PICK_AMBIGUOUS when no one is.
+export fn mergedPick(l: *Lowerer, bodyOwner: *Sema, bodyDecls: *Vec<i32>, extra: *ImplOverloads,
+        args: *ArgSpecs) -> i32 {
+    local cands = paramsOfDecls(l, bodyOwner, bodyDecls)
+    for k in 0..(*extra).decls.length() {
+        local all = declParamsIn(l, (*extra).owner, *(*extra).decls.get(k))
+        local rest = Vec<i32>()
+        for i in 1..all.length() { rest.push(*all.get(i)) }
+        cands.push(rest)
+    }
+    return pickOverload(l.s, &cands, &((*args).kinds), &((*args).types))
+}
+
 /// The callee of `recv.name(...)`: the declaration's owner and SDecl index (-1 when there is
 /// none); for a generic impl the instance's (`generic`, named `inst` in `owner`). `overloaded`:
 /// the name has several declarations and the arguments chose this one; when they chose none,
@@ -114,6 +173,7 @@ struct InherentTarget {
     overloaded: bool
     pick: i32
     inst: EntityRef
+    unbound: str ///< with PICK_NONE: the type parameter the one generic overload that fits leaves unbound (E0724); "" = none
 }
 
 /// The arguments of call `e` with the receiver in front, as the overload choice weighs them: the
@@ -145,12 +205,22 @@ fn inherentTarget(l: *Lowerer, e: *XExpr, recvTy: i32, entry: *ScopeEntry) -> In
     none.owner = nil
     none.sym = -1
     local overloaded = (*entry).overloads.length() > 1
+    // A method of the body of the class with this name makes it an overload set too (items.xl
+    // `lowerTopFn` keyed the function so).
+    local base = receiverBase(l, recvTy)
+    if base >= 0 && l.s.types.get(base).kind == T_CLASS {
+        local at = classLoc(l.s, base)
+        if at.decl >= 0 && at.owner == owner && methodsNamed(at.owner, at.decl, l.s.exprTextAt((*e).lhs)).length() > 0 {
+            overloaded = true
+        }
+    }
     local d = -1
     local picked = -1
     if overloaded {
         local c = chooseOverload(l, entry, receiverSpecs(l, e, recvTy, false), receiverSpecs(l, e, recvTy, true))
         if c.decl < 0 && c.item < 0 {
-            return InherentTarget { owner: owner, decl: -1, generic: false, overloaded: true, pick: c.pick, inst: none }
+            return InherentTarget { owner: owner, decl: -1, generic: false, overloaded: true, pick: c.pick, inst: none,
+                unbound: c.pick == PICK_NONE ? c.unbound : "" }
         }
         d = c.decl
         picked = c.item
@@ -158,15 +228,17 @@ fn inherentTarget(l: *Lowerer, e: *XExpr, recvTy: i32, entry: *ScopeEntry) -> In
         d = *functionDecls(l, entry).get(0)
     }
     if picked < 0 && (*owner.declAt(d as usize)).genericCount == 0 {
-        return InherentTarget { owner: owner, decl: d, generic: false, overloaded: overloaded, pick: 0, inst: none }
+        return InherentTarget { owner: owner, decl: d, generic: false, overloaded: overloaded, pick: 0, inst: none,
+            unbound: "" }
     }
     local inst = inherentInstanceOf(l, e, entry, recvTy, picked)
     if inst.sym < 0 {
-        return InherentTarget { owner: owner, decl: -1, generic: true, overloaded: overloaded, pick: 0, inst: none }
+        return InherentTarget { owner: owner, decl: -1, generic: true, overloaded: overloaded, pick: 0, inst: none,
+            unbound: "" }
     }
     local io = inst.owner != nil ? inst.owner : l.s
     return InherentTarget { owner: io, decl: io.declOfItem(io.itemOf(inst.sym)), generic: true,
-        overloaded: overloaded, pick: 0, inst: inst }
+        overloaded: overloaded, pick: 0, inst: inst, unbound: "" }
 }
 
 /// The symbol a call of `t` names: the function's qualified name, or its instance's. A plain
@@ -198,6 +270,11 @@ export fn lowerInherentCall(l: *Lowerer, idx: i32, e: *XExpr, recvIdx: i32, recv
     local entry = inherentFunction(l, recvTy, name)
     if entry == nil { return -2 }
     local t = inherentTarget(l, e, recvTy, entry)
+    if t.unbound.len > 0 {
+        l.err("E0724", (*e).span, format("cannot infer `{}`", t.unbound).asStr(),
+            format("write the type arguments: `.{}<...>(...)`", name).asStr())
+        return -1
+    }
     if t.pick < 0 { return reportNoPick(l, e, name, t.pick) }
     if t.decl < 0 {
         // A generic method with one declaration and the wrong argument count is E0710, as for
