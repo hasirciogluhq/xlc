@@ -1,4 +1,4 @@
-// bench programs: bench/GROUP/NAME/NAME.xl against their Rust and Go twins (bench/cmp excepted).
+// bench programs: bench/GROUP/NAME/NAME.xl against their Rust and Go twins (bench/cmp and bench/util excepted).
 import type { Context } from "../../../cli";
 import { go, rustc } from "../../../lib/cmd";
 import { withTempDir } from "../../../lib/fs";
@@ -16,7 +16,7 @@ export interface ProgramsOptions extends SeriesFlags {
 }
 
 export async function benchPrograms({ opts, args, toolchain }: Context<ProgramsOptions>): Promise<number> {
-  const programs = await discoverPrograms(args[0] as string[], (g) => g !== "cmp");
+  const programs = await discoverPrograms(args[0] as string[], (g) => g !== "cmp" && g !== "util");
   if (programs.length === 0) {
     log.error("no program in bench matches");
     return 1;

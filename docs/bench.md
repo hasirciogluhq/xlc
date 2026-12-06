@@ -11,6 +11,7 @@ bun tools/harness/main.ts bench programs algo/sort -n 10
 bun tools/harness/main.ts bench programs --xlc build/stage3/xlc --json build/bench.json
 bun tools/harness/main.ts bench compare                  # cmp, release builds, each case alone
 bun tools/harness/main.ts bench compare cmp/sort10 --markdown build/cmp.md
+bun tools/harness/main.ts bench compare util/            # the compiler's own library
 ```
 
 ## Layout
@@ -40,6 +41,12 @@ folder and a new group a new directory; the harness finds them.
 - bench/cmp: the three-language comparison, measured by `bench compare`: sort10 (ten sorting
   algorithms), hash, hashmap, vec, memory, fileio, and the algorithms of bench/algo with a case
   selector. Each case runs in a process of its own, so its CPU time and peak memory are its own.
+- bench/util: the compiler's own data structures and algorithms (src/util, docs/util.md) against
+  what the Rust and Go standard libraries offer for the same job: intmap (IdMap), textmap
+  (TextMap, TextIndex), sets (BitSet, SparseSet) and sort (radix sorts and argsorts). The xlang
+  programs import src/util directly. `bench compare` measures this group only when a pattern
+  names it (`util/`, `util/sort`); without a pattern it runs bench/cmp alone. `bench programs`
+  never runs it.
 
 ## What is measured
 
@@ -168,4 +175,8 @@ that case's block, so a case run alone holds only its own memory. In xlang:
   every language alike.
 - The twin is the same algorithm written the plain way, not a faster one. The std cases
   (`std-sort`, hash maps, `Vec` and `String`) use each language's standard library as a user
-  would.
+  would. A bench/util twin is the other language's standard library container or sort, since
+  the point there is the choice a compiler makes.
+- In a bench/util program each timed loop is a function that borrows its data and holds no value
+  with a destructor. xlc keeps every value of a function that holds such a value in a stack slot,
+  so a loop written in `main` beside a `Vec` measures the stack traffic and not the structure.

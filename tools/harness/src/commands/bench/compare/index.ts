@@ -14,11 +14,13 @@ export const compare = defineCommand<CompareOptions>({
     "The tables give the compiler's time, CPU and memory, the binary and its sections, the xlc " +
     "stages, the time, CPU time, memory, faults and context switches each case measured itself, " +
     "and the wall time, CPU time and peak memory of its process. The languages must print the same " +
-    "checksums: the command fails when they differ. A pattern keeps the programs whose cmp/NAME " +
-    "holds it.",
+    "checksums: the command fails when they differ. A pattern keeps the programs whose GROUP/NAME " +
+    "holds it. bench/util (the compiler's src/util against the Rust and Go standard libraries) " +
+    "runs only when a pattern names it.",
   examples: [
-    { command: "bench compare", what: "every program with build/xlc" },
+    { command: "bench compare", what: "every bench/cmp program with build/xlc" },
     { command: "bench compare sort10 -n 10", what: "one program, 10 runs of each case" },
+    { command: "bench compare util/", what: "every bench/util program" },
     { command: "bench compare --markdown build/cmp.md", what: "also write the tables as Markdown" },
     { command: "bench compare --xlc build/xlc --record rc14", what: "keep the run in bench/history/rc14" },
   ],

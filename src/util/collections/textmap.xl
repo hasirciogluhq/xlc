@@ -1,0 +1,409 @@
+// Tables keyed by text: names, symbols, paths, section names.
+//
+// `TextIndex` gives each distinct text a dense id in the order the texts came and keeps one copy
+// of each in a byte arena, so a key costs no allocation of its own and the caller's text may be a
+// view into anything. `TextMap<V>` keeps one value per id beside it. Iteration walks the dense
+// arrays in insertion order.
+//
+// Each text is a record in the arena: its id (u32), its length (u32), then its bytes, the record
+// starting at a multiple of 4. A Swiss table (swiss.xl) slot holds the arena offset of a record,
+// not the id, so a lookup reads the control bytes, the slot, and then one record that holds both
+// the length to check and the bytes to compare. In a large table every array a lookup touches is
+// a cache miss; an id in the slot would add a read of a per-id array before the bytes.
+//
+// Per id, `ents` keeps the hash and the record offset: a rebuild inserts from them and hashes no
+// text again.
+//
+// `swapRemove` moves the last entry into the hole and rewrites the id in its record; its slot
+// keeps the same offset. The bytes of a removed text stay in the arena until `clear`.
+from "std" import Vec
+from "std/mem" import allocate, free, memcpy
+from "std/str" import fromParts
+from "swiss" import SwissTable
+from "../hash/mix" import hashBytes
+from "../bits/bits" import bytesEqual
+
+const LO: u64 = 0x0101010101010101
+const HI: u64 = 0x8080808080808080
+const STEP: u64 = 0x0001020304050607
+const HEAD: usize = 8
+
+/// One text of a TextIndex: its hash, and where its record is in the arena.
+export struct TextEntry {
+    hash: u64
+    off: u32   ///< the record: id at off, length at off + 4, bytes from off + 8
+    len: u32
+}
+
+export class TextIndex {
+    table: SwissTable     ///< slots hold record offsets
+    arena: *u8            ///< the records, one after another
+    used: usize           ///< bytes of `arena` in use
+    room: usize           ///< bytes of `arena` allocated
+    ents: Vec<TextEntry>  ///< per id: its hash, record offset and length
+
+    fn init(self) {
+        self.table = SwissTable()
+        self.arena = nil
+        self.used = 0
+        self.room = 0
+        self.ents = Vec<TextEntry>()
+    }
+
+    fn drop(self) {
+        if self.arena != nil {
+            free(self.arena as *void)
+        }
+        self.arena = nil
+    }
+
+    /// How many texts are in.
+    fn count(self) -> usize {
+        return self.ents.length()
+    }
+
+    fn isEmpty(self) -> bool {
+        return self.ents.length() == 0
+    }
+
+    /// The text of id `id`, a view into the arena valid until the next add.
+    fn textAt(self, id: usize) -> str {
+        local en = self.ents.get(id)
+        return fromParts((self.arena as usize + en.off as usize + HEAD) as *u8, en.len as usize)
+    }
+
+    /// The hash of the text of id `id`.
+    fn hashAt(self, id: usize) -> u64 {
+        return self.ents.get(id).hash
+    }
+
+    /// The id in the record that slot `slot` points to.
+    fn idAt(self, slot: usize) -> u32 {
+        return *((self.arena as usize + self.table.slots[slot] as usize) as *u32)
+    }
+
+    /// The probe for the `n` bytes at `p` of hash `h`, written out as in IdIndex.locate. A tag
+    /// match is checked by the length in the record, then the bytes. Returns the slot of the text
+    /// when it is in, else -1 - f with f the first free slot on the probe, or -1 with no table.
+    fn locate(self, p: *u8, n: usize, h: u64) -> i64 {
+        local cap = self.table.cap
+        if cap == 0 {
+            return -1
+        }
+        local ctrl = self.table.ctrl as usize
+        local slots = self.table.slots
+        local arena = self.arena as usize
+        local mask = cap - 1
+        local pos = (h as usize) & mask
+        local tags = (h >> 57) * LO
+        local stride: usize = 0
+        local free: i64 = -1
+        while true {
+            local g = *((ctrl + pos) as *u64)
+            local cmp = g ^ tags
+            local m = (cmp - LO) & ~cmp & HI
+            while m != 0 {
+                local i = (pos + (((((m & (~m + 1)) >> 7) * STEP) >> 56) as usize)) & mask
+                local rec = arena + slots[i] as usize
+                if (*(rec as *u64) >> 32) as usize == n && bytesEqual((rec + HEAD) as *u8, p, n) {
+                    return i as i64
+                }
+                m = m & (m - 1)
+            }
+            if free < 0 {
+                local f = g & HI
+                if f != 0 {
+                    free = ((pos + (((((f & (~f + 1)) >> 7) * STEP) >> 56) as usize)) & mask) as i64
+                }
+            }
+            if (g & (g << 1) & HI) != 0 {
+                return -1 - free
+            }
+            stride += 8
+            pos = (pos + stride) & mask
+        }
+        return -1
+    }
+
+    /// The slot of the `n` bytes at `p` of hash `h`, or -1: `locate` without the free-slot
+    /// bookkeeping, for the lookups that never insert.
+    fn slotOf(self, p: *u8, n: usize, h: u64) -> i64 {
+        local cap = self.table.cap
+        if cap == 0 {
+            return -1
+        }
+        local ctrl = self.table.ctrl as usize
+        local slots = self.table.slots
+        local arena = self.arena as usize
+        local mask = cap - 1
+        local pos = (h as usize) & mask
+        local tags = (h >> 57) * LO
+        local stride: usize = 0
+        while true {
+            local g = *((ctrl + pos) as *u64)
+            local cmp = g ^ tags
+            local m = (cmp - LO) & ~cmp & HI
+            while m != 0 {
+                local i = (pos + (((((m & (~m + 1)) >> 7) * STEP) >> 56) as usize)) & mask
+                local rec = arena + slots[i] as usize
+                if (*(rec as *u64) >> 32) as usize == n && bytesEqual((rec + HEAD) as *u8, p, n) {
+                    return i as i64
+                }
+                m = m & (m - 1)
+            }
+            if (g & (g << 1) & HI) != 0 {
+                return -1
+            }
+            stride += 8
+            pos = (pos + stride) & mask
+        }
+        return -1
+    }
+
+    /// The id of `s`, or -1 when it is not in.
+    /// @cost one hash of `s`; then, as a rule, one group of 8 control bytes, one slot and one
+    /// @cost record.
+    fn find(self, s: str) -> i64 {
+        local n = s.len as usize
+        local i = self.slotOf(s.ptr, n, hashBytes(s.ptr, n))
+        return i < 0 ? -1 : self.idAt(i as usize) as i64
+    }
+
+    fn contains(self, s: str) -> bool {
+        return self.find(s) >= 0
+    }
+
+    /// The id of `s`, adding a copy of it when it is not in.
+    fn id(self, s: str) -> u32 {
+        local n = s.len as usize
+        local h = hashBytes(s.ptr, n)
+        local i = self.locate(s.ptr, n, h)
+        if i >= 0 {
+            return self.idAt(i as usize)
+        }
+        return self.append(s.ptr, n, h, i)
+    }
+
+    /// Adds `s`; false when it was in already.
+    fn add(self, s: str) -> bool {
+        local n = s.len as usize
+        local h = hashBytes(s.ptr, n)
+        local i = self.locate(s.ptr, n, h)
+        if i >= 0 {
+            return false
+        }
+        self.append(s.ptr, n, h, i)
+        return true
+    }
+
+    /// Adds the `n` bytes at `p` of hash `h`, which a `locate` that returned `miss` found not in;
+    /// returns the id.
+    fn append(self, p: *u8, n: usize, h: u64, miss: i64) -> u32 {
+        local off = (self.used + 3) & ~(3 as usize)
+        local end = off + HEAD + n
+        if end > 0xffffffff {
+            panic("textmap: more than 4 GiB of text")
+        }
+        if end > self.room {
+            self.growArena(end)
+        }
+        local e = self.ents.length() as u32
+        local rec = self.arena as usize + off
+        *(rec as *u32) = e
+        *((rec + 4) as *u32) = n as u32
+        if n > 0 {
+            memcpy((rec + HEAD) as *void, p as *void, n)
+        }
+        self.ents.push(TextEntry { hash: h, off: off as u32, len: n as u32 })
+        self.used = end
+        local free = -1 - miss
+        if self.table.cap != 0 && self.table.canTake(free as usize) {
+            self.table.insertAt(free as usize, h, off as u32)
+        } else {
+            self.rebuild(self.table.nextRoom())
+            self.table.insert(h, off as u32)
+        }
+        return e
+    }
+
+    fn growArena(self, need: usize) {
+        local room = self.room < 256 ? 256 : self.room * 2
+        while room < need {
+            room = room * 2
+        }
+        local fresh = allocate(room, 8) as *u8
+        if fresh == nil {
+            panic("textmap: out of memory")
+        }
+        if self.arena != nil {
+            memcpy(fresh as *void, self.arena as *void, self.used)
+            free(self.arena as *void)
+        }
+        self.arena = fresh
+        self.room = room
+    }
+
+    /// Removes `s`: the last id takes its place. Returns the id it had, or -1.
+    fn swapRemove(self, s: str) -> i64 {
+        local n = s.len as usize
+        local i = self.slotOf(s.ptr, n, hashBytes(s.ptr, n))
+        if i < 0 {
+            return -1
+        }
+        local e = self.idAt(i as usize)
+        self.table.erase(i as usize)
+        local last = (self.ents.length() - 1) as u32
+        if e != last {
+            local le = *self.ents.get(last as usize)
+            *((self.arena as usize + le.off as usize) as *u32) = e
+            self.ents.set(e as usize, le)
+        }
+        self.ents.pop()
+        return e as i64
+    }
+
+    /// Room for `n` texts without a rebuild of the table.
+    fn reserve(self, n: usize) {
+        self.ents.reserve(n)
+        if n > self.table.items + self.table.growthLeft {
+            self.rebuild(n)
+        }
+    }
+
+    fn clear(self) {
+        self.ents.clear()
+        self.used = 0
+        if self.table.cap != 0 {
+            self.table.reset(self.table.cap - self.table.cap / 8)
+        }
+    }
+
+    /// Rebuilds the table for `room` entries from the stored hashes: no text is hashed or read
+    /// again. The entries are the ids the table held; an id being appended is inserted by the
+    /// caller.
+    fn rebuild(self, room: usize) {
+        local n = self.table.items
+        self.table.reset(room > n ? room : n)
+        local es = self.ents.data
+        for e in 0..n {
+            self.table.insert(es[e].hash, es[e].off)
+        }
+    }
+
+    /// Bytes held: the table, the arena and the entries.
+    fn bytes(self) -> usize {
+        return self.table.bytes() + self.room + self.ents.capacity() * 16
+    }
+}
+
+/// A map from text to a `V`, in insertion order.
+export class TextMap<V> {
+    index: TextIndex
+    values: Vec<V>   ///< per id: its value
+
+    fn init(self) {
+        self.index = TextIndex()
+        self.values = Vec<V>()
+    }
+
+    fn count(self) -> usize {
+        return self.values.length()
+    }
+
+    fn isEmpty(self) -> bool {
+        return self.values.length() == 0
+    }
+
+    fn textAt(self, id: usize) -> str {
+        return self.index.textAt(id)
+    }
+
+    fn valueAt(self, id: usize) -> *V {
+        return self.values.get(id)
+    }
+
+    /// The values by id; valid until the next add or removal.
+    fn valuesData(self) -> *V {
+        return self.values.data
+    }
+
+    /// The id of `s`, or -1.
+    fn find(self, s: str) -> i64 {
+        return self.index.find(s)
+    }
+
+    fn contains(self, s: str) -> bool {
+        return self.index.find(s) >= 0
+    }
+
+    /// The value of `s`, or nil when it is not in.
+    fn get(self, s: str) -> *V {
+        local n = s.len as usize
+        local i = self.index.slotOf(s.ptr, n, hashBytes(s.ptr, n))
+        if i < 0 {
+            return nil
+        }
+        return (self.values.data as usize + self.index.idAt(i as usize) as usize * sizeOf(V)) as *V
+    }
+
+    /// Sets the value of `s`, adding a copy of `s` when it is not in.
+    fn put(self, s: str, v: V) {
+        local n = s.len as usize
+        local h = hashBytes(s.ptr, n)
+        local i = self.index.locate(s.ptr, n, h)
+        if i >= 0 {
+            self.values.set(self.index.idAt(i as usize) as usize, v)
+            return
+        }
+        self.index.append(s.ptr, n, h, i)
+        self.values.push(v)
+    }
+
+    /// The value of `s`, adding `s` with `v` first when it is not in.
+    fn entry(self, s: str, v: V) -> *V {
+        local n = s.len as usize
+        local h = hashBytes(s.ptr, n)
+        local i = self.index.locate(s.ptr, n, h)
+        if i >= 0 {
+            return self.values.get(self.index.idAt(i as usize) as usize)
+        }
+        local e = self.index.append(s.ptr, n, h, i)
+        self.values.push(v)
+        return self.values.get(e as usize)
+    }
+
+    /// Removes `s` and drops its value; the last entry takes its place. False when it was not in.
+    fn swapRemove(self, s: str) -> bool {
+        local e = self.index.swapRemove(s)
+        if e < 0 {
+            return false
+        }
+        local gone: V = self.values.swapRemove(e as usize)
+        return true
+    }
+
+    /// Removes `s` and moves its value into `out`; the last entry takes its place. False, and
+    /// `out` untouched, when it was not in.
+    fn take(self, s: str, out: *V) -> bool {
+        local e = self.index.swapRemove(s)
+        if e < 0 {
+            return false
+        }
+        *out = self.values.swapRemove(e as usize)
+        return true
+    }
+
+    fn reserve(self, n: usize) {
+        self.index.reserve(n)
+        self.values.reserve(n)
+    }
+
+    fn clear(self) {
+        self.index.clear()
+        self.values.clear()
+    }
+
+    fn bytes(self) -> usize {
+        return self.index.bytes() + self.values.capacity() * sizeOf(V)
+    }
+}

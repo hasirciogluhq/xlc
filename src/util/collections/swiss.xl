@@ -1,0 +1,290 @@
+// The slot table under the compiler's hash maps and sets: a Swiss table (Abseil flat_hash_map,
+// Rust hashbrown, Go 1.24 maps) over entry ids, with the portable 8-byte group of hashbrown's
+// generic back end, so one probe step tests 8 slots with a few word operations and no SIMD.
+//
+// The table maps a hash to an entry id (u32); the entries themselves (keys, values, hashes) live
+// in dense arrays in insertion order in the map that owns the table (idmap.xl, textmap.xl). That
+// is the layout of Rust's indexmap and Ankerl's unordered_dense: iteration walks a contiguous
+// array, its order is the order of insertion and never depends on a hash, so the compiler's output
+// does not either.
+//
+// Control bytes, one per slot:
+//   0x00..0x7f  full: the top 7 bits of the hash of the entry in the slot (its tag)
+//   0xff        empty
+//   0x80        deleted (a tombstone): skipped by lookups, reused by inserts
+// A group is the 8 control bytes from any slot, read as one u64; the first 8 bytes are mirrored
+// after the last slot, so a group that runs off the end reads the start again. A probe starts at
+// the slot the low bits of the hash select and moves 8, 16, 24, ... slots on (triangular), which
+// covers every slot of a power-of-two table. A lookup stops at the first group with an empty slot.
+//
+// The probe loop is written out in the maps (IdIndex.locate, TextIndex.locate): one 8-byte load,
+// a SWAR byte compare and the stop test per group, the key compare inlined. `probe` and `next`
+// here are the plain form of the same loop for the rare paths.
+//
+// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
+// @invariant passed: `erase` writes empty only when the non-empty run around the slot is shorter
+// @invariant than a group, else a tombstone, so a lookup never stops short of its key.
+from "std/mem" import allocate, free
+from "../bits/bits" import clz64
+
+const EMPTY: u8 = 0xff
+const DELETED: u8 = 0x80
+const LO: u64 = 0x0101010101010101
+const HI: u64 = 0x8080808080808080
+const STEP: u64 = 0x0001020304050607
+const GROUP: usize = 8
+
+/// The slots of `g` whose tag is `tag`, as the top bit of each byte. It may flag a byte just above
+/// a true match (the borrow of the subtraction); the caller compares the key, so that costs at most
+/// one extra compare.
+export fn matchTag(g: u64, tag: u8) -> u64 {
+    local cmp = g ^ ((tag as u64) * LO)
+    return (cmp - LO) & ~cmp & HI
+}
+
+/// The empty slots of `g`: 0xff is the only control byte with its two top bits set.
+export fn matchEmpty(g: u64) -> u64 {
+    return g & (g << 1) & HI
+}
+
+/// The empty or deleted slots of `g`: the control bytes with the top bit set.
+export fn matchFree(g: u64) -> u64 {
+    return g & HI
+}
+
+/// The index of the lowest flagged byte of a non-zero match mask: the isolated flag at bit 8k+7,
+/// shifted down to 8k and multiplied by 0x0001020304050607, puts k in the top byte.
+export fn firstFlag(m: u64) -> usize {
+    return ((((m & (~m + 1)) >> 7) * STEP) >> 56) as usize
+}
+
+/// The tag of a hash: its top 7 bits.
+export fn tagOf(h: u64) -> u8 {
+    return (h >> 57) as u8
+}
+
+/// A probe in progress: the group at `pos`, the candidates of it not yet returned, whether the
+/// group ends the probe, and how far the next group is.
+export struct Probe {
+    pos: usize
+    stride: usize
+    bits: u64
+    tag: u8
+    last: bool
+}
+
+export class SwissTable {
+    ctrl: *u8         ///< `cap` + 8 control bytes (the last 8 mirror the first); nil when `cap` is 0
+    slots: *u32       ///< per slot: the entry id of a full slot
+    cap: usize        ///< 0, or a power of two >= 8
+    items: usize      ///< full slots
+    growthLeft: usize ///< full slots that may be added before a rebuild (empty slots past 1/8)
+
+    fn init(self) {
+        self.ctrl = nil
+        self.slots = nil
+        self.cap = 0
+        self.items = 0
+        self.growthLeft = 0
+    }
+
+    fn drop(self) {
+        self.release()
+    }
+
+    fn release(self) {
+        if self.cap != 0 {
+            free(self.ctrl as *void)
+            free(self.slots as *void)
+        }
+        self.ctrl = nil
+        self.slots = nil
+        self.cap = 0
+        self.items = 0
+        self.growthLeft = 0
+    }
+
+    /// The 8 control bytes from slot `pos`.
+    fn group(self, pos: usize) -> u64 {
+        return *((self.ctrl as usize + pos) as *u64)
+    }
+
+    /// Sets the control byte of slot `i` and its mirror: slots 0..7 are mirrored at cap..cap+7;
+    /// for any other slot the second store writes the same byte again.
+    fn setCtrl(self, i: usize, b: u8) {
+        self.ctrl[i] = b
+        self.ctrl[((i - GROUP) & (self.cap - 1)) + GROUP] = b
+    }
+
+    /// The first probe step for hash `h`: the candidates of its home group. With no slots the probe
+    /// is already over.
+    fn probe(self, h: u64) -> Probe {
+        if self.cap == 0 {
+            return Probe { pos: 0, stride: 0, bits: 0, tag: 0, last: true }
+        }
+        local pos = (h as usize) & (self.cap - 1)
+        local g = self.group(pos)
+        local tag = tagOf(h)
+        return Probe { pos: pos, stride: 0, bits: matchTag(g, tag), tag: tag, last: matchEmpty(g) != 0 }
+    }
+
+    /// The next slot of the probe whose tag matches, or -1 when the probe is over. The caller reads
+    /// `slots[i]` and compares the key of that entry.
+    fn next(self, p: *Probe) -> i64 {
+        while true {
+            if p.bits != 0 {
+                local i = (p.pos + firstFlag(p.bits)) & (self.cap - 1)
+                p.bits = p.bits & (p.bits - 1)
+                return i as i64
+            }
+            if p.last {
+                return -1
+            }
+            p.stride += GROUP
+            p.pos = (p.pos + p.stride) & (self.cap - 1)
+            local g = self.group(p.pos)
+            p.bits = matchTag(g, p.tag)
+            p.last = matchEmpty(g) != 0
+        }
+        return -1
+    }
+
+    /// The entry id in slot `i`.
+    fn entryAt(self, i: usize) -> u32 {
+        return self.slots[i]
+    }
+
+    /// The first empty or deleted slot on the probe of `h`. The table must have a free slot.
+    fn freeSlot(self, h: u64) -> usize {
+        local mask = self.cap - 1
+        local pos = (h as usize) & mask
+        local stride: usize = 0
+        while true {
+            local m = matchFree(self.group(pos))
+            if m != 0 {
+                return (pos + firstFlag(m)) & mask
+            }
+            stride += GROUP
+            pos = (pos + stride) & mask
+        }
+        return 0
+    }
+
+    /// Whether one more entry in an empty slot needs a rebuild first.
+    fn full(self) -> bool {
+        return self.growthLeft == 0
+    }
+
+    /// Puts entry `e` of hash `h` in a free slot. The caller knows the key is not in the table and
+    /// that it is not `full`.
+    fn insert(self, h: u64, e: u32) {
+        self.insertAt(self.freeSlot(h), h, e)
+    }
+
+    /// Puts entry `e` of hash `h` in the free slot `i`, the first free slot on the probe of `h`
+    /// (as a lookup that missed found it). An empty slot needs `full()` to be false; a tombstone
+    /// is reused at no cost.
+    fn insertAt(self, i: usize, h: u64, e: u32) {
+        if self.ctrl[i] == EMPTY {
+            self.growthLeft -= 1
+        }
+        self.setCtrl(i, tagOf(h))
+        self.slots[i] = e
+        self.items += 1
+    }
+
+    /// Whether free slot `i` can take an entry now: a tombstone always, an empty slot while the
+    /// table is below its load limit.
+    fn canTake(self, i: usize) -> bool {
+        return self.ctrl[i] == DELETED || self.growthLeft != 0
+    }
+
+    /// Frees slot `i`. Empty when the run of non-empty slots through it is shorter than a group
+    /// (no probe can have passed over it: every group read across it held an empty), else a
+    /// tombstone (hashbrown's rule).
+    fn erase(self, i: usize) {
+        local mask = self.cap - 1
+        local before = matchEmpty(self.group((i - GROUP) & mask))
+        local after = matchEmpty(self.group(i))
+        // Non-empty slots just before i (high bytes of `before`) and from i on (low bytes of
+        // `after`).
+        local runBefore = (clz64(before) >> 3) as usize
+        local runAfter = after == 0 ? GROUP : firstFlag(after)
+        if runBefore + runAfter >= GROUP {
+            self.setCtrl(i, DELETED)
+        } else {
+            self.setCtrl(i, EMPTY)
+            self.growthLeft += 1
+        }
+        self.items -= 1
+    }
+
+    /// Points slot `i` at entry `e` (an entry moved in the dense arrays).
+    fn retarget(self, i: usize, e: u32) {
+        self.slots[i] = e
+    }
+
+    /// The slot that holds entry `e` of hash `h`; the entry must be in the table.
+    fn slotOfEntry(self, h: u64, e: u32) -> usize {
+        local mask = self.cap - 1
+        local pos = (h as usize) & mask
+        local tags = (h >> 57) * LO
+        local stride: usize = 0
+        while true {
+            local g = self.group(pos)
+            local cmp = g ^ tags
+            local m = (cmp - LO) & ~cmp & HI
+            while m != 0 {
+                local i = (pos + firstFlag(m)) & mask
+                if self.slots[i] == e {
+                    return i
+                }
+                m = m & (m - 1)
+            }
+            if matchEmpty(g) != 0 {
+                break
+            }
+            stride += GROUP
+            pos = (pos + stride) & mask
+        }
+        panic("swiss: entry not in the table")
+        return 0
+    }
+
+    /// Empties the table and gives it room for `n` entries without a rebuild: the smallest power of
+    /// two of at least 8 slots whose 7/8 holds `n`. The caller inserts the entries again.
+    /// @cost one allocation of 5 bytes per slot; the control bytes are filled 8 at a time.
+    fn reset(self, n: usize) {
+        local cap: usize = GROUP
+        while cap - cap / 8 < n {
+            cap = cap * 2
+        }
+        if cap != self.cap {
+            self.release()
+            self.ctrl = allocate(cap + GROUP, 8) as *u8
+            self.slots = allocate(cap * 4, 4) as *u32
+            if self.ctrl == nil || self.slots == nil {
+                panic("swiss: out of memory")
+            }
+            self.cap = cap
+        }
+        local w = self.ctrl as *u64
+        for k in 0..cap / GROUP + 1 {
+            w[k] = ~(0 as u64)
+        }
+        self.items = 0
+        self.growthLeft = cap - cap / 8
+    }
+
+    /// The entry count a rebuild should make room for when `full`: the same capacity when at most
+    /// half the 7/8 is live (the rest are tombstones), else double.
+    fn nextRoom(self) -> usize {
+        local limit = self.cap - self.cap / 8
+        return self.items * 2 <= limit ? self.items + 1 : (self.cap == 0 ? GROUP - 1 : self.cap * 2 - self.cap / 4)
+    }
+
+    /// Bytes held.
+    fn bytes(self) -> usize {
+        return self.cap * 5 + GROUP
+    }
+}

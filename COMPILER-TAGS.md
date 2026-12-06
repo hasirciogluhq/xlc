@@ -237,7 +237,14 @@ src/lang/parser/stmt.xl:504:/// @grammar `switch v { case a, b { ... } default {
 src/lang/parser/stmt.xl:505:/// @grammar `case a, b` takes a list; `default` takes none, at most one arm
 ```
 
-### @invariant (21)
+### @comment (2)
+
+```
+src/util/collections/sparse.xl:38:    /// @comment `sparse` is not initialized: a stale entry is harmless, as `contains` checks it
+src/util/collections/sparse.xl:39:    /// @comment against `dense`. Zeroing it would cost the O(u) the structure exists to avoid.
+```
+
+### @invariant (26)
 
 ```
 src/lang/parser/expr.xl:64:/// @invariant `openTernaries` holds the token index of every `?` whose `:` is still owed, so
@@ -260,6 +267,11 @@ src/lang/parser/stmt.xl:424:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:506:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:507:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
+src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
+src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
+src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
+src/util/collections/swiss.xl:25:// @invariant passed: `erase` writes empty only when the non-empty run around the slot is shorter
+src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, so a lookup never stops short of its key.
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
@@ -311,13 +323,28 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-### @cost (3)
+### @cost (18)
 
 ```
-src/util/bits/bits.xl:19:/// @cost 12 ALU operations and one multiply, no branch, no table.
+src/util/algo/graph.xl:76:/// @cost two passes over the edges and one over the nodes.
+src/util/algo/graph.xl:254:/// @cost one DFS, the predecessor graph, and near-linear work over the edges.
+src/util/algo/graph.xl:508:/// @cost one pass over the nodes and edges; six arrays of n words.
+src/util/algo/sort.xl:41:/// @cost one pass counts all 8 bytes, then one move of every key (and value) per byte that
+src/util/algo/sort.xl:42:/// @cost varies; n * 12 bytes of scratch for the pairs, n * 8 for keys alone.
+src/util/bits/bits.xl:20:/// @cost 12 ALU operations and one multiply, no branch, no table.
+src/util/bits/bits.xl:42:/// @cost one multiply and one load from a 64-byte table that stays in L1, where a popcount of
+src/util/bits/bits.xl:43:/// @cost `~x & (x - 1)` is a chain of about ten operations.
 src/util/bits/divmagic.xl:34:/// @cost at most 2 * bits iterations of a few adds and compares; run once per constant.
 src/util/bits/divmagic.xl:79:/// @cost at most 2 * bits iterations of a few adds and compares; run once per constant.
+src/util/bytes/bytebuf.xl:237:    /// @cost the digit count, then one table load and two stores per two digits.
+src/util/collections/idmap.xl:50:    /// @cost one hash, one 8-byte load per group, one key compare per tag match; a miss below 7/8
+src/util/collections/idmap.xl:51:    /// @cost load ends in the first group as a rule.
+src/util/collections/swiss.xl:256:    /// @cost one allocation of 5 bytes per slot; the control bytes are filled 8 at a time.
+src/util/collections/textmap.xl:164:    /// @cost one hash of `s`; then, as a rule, one group of 8 control bytes, one slot and one
+src/util/collections/textmap.xl:165:    /// @cost record.
+src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
+src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 156 tag lines.
+Total: 178 tag lines.
 <!-- END COLLECTED TAGS -->

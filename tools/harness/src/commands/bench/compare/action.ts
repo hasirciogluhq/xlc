@@ -1,4 +1,6 @@
 // bench compare: bench/cmp/*.xl against their Rust and Go twins, each case in its own process.
+// bench/util (the compiler's own library against the standard libraries) joins only when named by
+// a pattern, so a plain run and the recorded history stay the cmp set.
 import type { Context } from "../../../cli";
 import { go, rustc } from "../../../lib/cmd";
 import { withTempDir, write } from "../../../lib/fs";
@@ -19,9 +21,10 @@ export interface CompareOptions extends SeriesFlags {
 }
 
 export async function benchCompare({ opts, args, toolchain }: Context<CompareOptions>): Promise<number> {
-  const programs = await discoverPrograms(args[0] as string[], (g) => g === "cmp");
+  const patterns = args[0] as string[];
+  const programs = await discoverPrograms(patterns, (g) => g === "cmp" || (g === "util" && patterns.length > 0));
   if (programs.length === 0) {
-    log.error("no program in bench/cmp matches");
+    log.error("no program in bench/cmp or bench/util matches");
     return 1;
   }
   if (opts.record) await checkRecordName(opts.record);
