@@ -44,10 +44,17 @@ step adds the tests that fail without it and keeps the self-host fixpoint.
 19. Compile speed, hashing (about 7 %: `siphash13`, `rapidhash`, `StrIndex.slotOf`): the
     compiler's `HashMap<String, ...>` maps move to the src/util tables (swiss, idmap, textmap)
     once they land, with a fixed seed so the output stays the same on every run.
-20. Struct methods: an overloaded method of a struct is not found (E0709 "has no field"), and
-    `&s` of a struct that implements `Display` does not convert to `*Display`, so
-    `format("{}", &s)` finds no `formatArg`. Seen on `Sym` (src/util/sym.xl), which avoids both.
-    Check against the language spec, then fix or give a diagnostic that says so.
+20. Struct methods: done. `&s` of a struct or class that implements `I` converts to `*I`: the
+    compiler holds an interface value in a hidden temporary of the enclosing block and passes its
+    address (src/lower/diagnose.xl `toInterfacePointer`), so `format("{}", &s)` finds
+    `formatArg(f, v: *Display)`. The rules: only a pointer to a struct or class converts (a
+    struct value does not, E0708); no impl is E0504; returning the converted pointer is E0760; a
+    global initializer is E0709; `p as *I` is the same conversion, never a reinterpretation; an
+    exact `*String` overload still beats `*Display`. Left: Sym (src/util/sym.xl) may drop its
+    workaround once the pinned release has this. (Overloaded methods of an inherent `impl` on a
+    struct, a class and a generic type are done: src/lower/inherent.xl; a wrong argument count
+    to a single generic method is E0710 there, as for a plain method. `P.make(2)` is not a form: the language has no static methods, so it
+    stays E0706.)
 
 ## Cleanup
 
