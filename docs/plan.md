@@ -134,6 +134,9 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
      a statement allocates and every type query hashes a string.
    - Done: the inliner moves the body of a callee called once instead of copying it, and the
      second round skips that body (3 % fewer instructions in the self-build).
+   - Done: the MIR type spellings (`typeName`) are interned `Sym`s (src/util/sym.xl), so a copy
+     of a statement no longer allocates for them (2 % fewer instructions, 5 % less peak memory).
+     Next: the names, operators, glue and return types the same way.
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).

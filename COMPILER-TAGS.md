@@ -237,7 +237,7 @@ src/lang/parser/stmt.xl:504:/// @grammar `switch v { case a, b { ... } default {
 src/lang/parser/stmt.xl:505:/// @grammar `case a, b` takes a list; `default` takes none, at most one arm
 ```
 
-### @invariant (20)
+### @invariant (21)
 
 ```
 src/lang/parser/expr.xl:64:/// @invariant `openTernaries` holds the token index of every `?` whose `:` is still owed, so
@@ -260,6 +260,7 @@ src/lang/parser/stmt.xl:424:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:506:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:507:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
+src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
 ### @spec (35)
@@ -310,5 +311,5 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-Total: 152 tag lines.
+Total: 153 tag lines.
 <!-- END COLLECTED TAGS -->
