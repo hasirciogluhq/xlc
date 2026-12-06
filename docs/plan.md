@@ -137,6 +137,9 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
    - Done: the MIR type spellings, names, operators, glue, return types and constant texts are
      interned `Sym`s (src/util/sym.xl), so a copy of a statement no longer allocates for them
      (3 % fewer instructions, 7 % less peak memory in the self-build).
+   - Done: licm counts the uses and finds the read sites once per body, not once per loop;
+     strength reduction counts them at the first product; `Terminator.successors` reads the
+     targets in place instead of copying them (10 % fewer instructions, same output).
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).

@@ -311,5 +311,13 @@ src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types ar
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
 
-Total: 153 tag lines.
+### @cost (3)
+
+```
+src/util/bits/bits.xl:19:/// @cost 12 ALU operations and one multiply, no branch, no table.
+src/util/bits/divmagic.xl:34:/// @cost at most 2 * bits iterations of a few adds and compares; run once per constant.
+src/util/bits/divmagic.xl:79:/// @cost at most 2 * bits iterations of a few adds and compares; run once per constant.
+```
+
+Total: 156 tag lines.
 <!-- END COLLECTED TAGS -->
