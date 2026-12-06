@@ -198,6 +198,8 @@ The repository needs only [Bun](https://bun.sh) and git. The harness (`tools/har
 tests; xlc links with its own linkers. Docker adds the Linux runs to the tests.
 
 ```
+bun install                               # once: the npm packages of the harness
+bun tools/harness/main.ts help            # every command, with examples
 bun tools/harness/main.ts build           # the compiler, build/xlc
 bun tools/harness/main.ts test            # unit and e2e tests of build/xlc
 bun tools/harness/main.ts selfhost build/xlc   # xlc builds itself to the same bytes

@@ -15,8 +15,9 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
 1. Fork, branch from `main`, keep the change focused.
 2. Build and test. The compiler is written in xlang; the harness (Bun, `tools/harness`,
    [docs/harness.md](docs/harness.md)) fetches the pinned released xlc and stdlib and drives
-   every test (`h` below is `bun tools/harness/main.ts`):
+   every test (`h` below is `bun tools/harness/main.ts`; run `bun install` once first):
    ```
+   h help                                  # every command, with examples
    h build                                 # the compiler, build/xlc
    h unit build/xlc                        # results that are the same on every OS and CPU
    h e2e build/xlc                         # programs built, linked and run on the host

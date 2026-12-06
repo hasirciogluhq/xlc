@@ -1,0 +1,35 @@
+// test/unit/diag: programs the compiler must refuse or warn about, run as `xlc FILE --check`.
+import { basename, relative } from "pathe";
+import type { Xlc } from "../../lib/cmd";
+import { glob, readText } from "../../lib/fs";
+import { Stopwatch } from "../../lib/metrics";
+import { repo } from "../../lib/paths";
+import { failed, passed } from "../outcome";
+import type { Outcome, Suite } from "../types";
+import { parseExpectations } from "./expect";
+import { parseReported } from "./reported";
+import { judge } from "./verdict";
+
+export class DiagSuite implements Suite {
+  readonly name = "diag";
+  readonly #dir = repo.path("test", "unit", "diag");
+
+  constructor(private readonly xlc: Xlc) {}
+
+  async discover(): Promise<string[]> {
+    // A *_helper.xl is a module other programs import.
+    return (await glob(this.#dir, "**/*.xl")).filter((f) => !f.endsWith("_helper.xl"));
+  }
+
+  async run(file: string): Promise<Outcome> {
+    const clock = new Stopwatch();
+    const id = `unit/diag/${relative(this.#dir, file).replace(/\.xl$/, "")}`;
+    const [r, text] = await Promise.all([this.xlc.check(file), readText(file)]);
+    const want = parseExpectations(text);
+    const problems = judge(want, parseReported(basename(file), r.output), r.output);
+    if (problems.length > 0) return failed(id, clock.ms, `${problems.join("\n")}\n${r.output}`);
+    const status = want.error ? 1 : 0;
+    if (r.code !== status) return failed(id, clock.ms, r.output, `exit ${r.code}, want ${status}`);
+    return passed(id, clock.ms);
+  }
+}
