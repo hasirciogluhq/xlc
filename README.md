@@ -190,6 +190,23 @@ Warnings: `W0770` `next` takes `self` by value (every call works on a copy, the 
 `W0771` the type has `iter` and `next` and they differ in type: `for` uses `iter`, so the position
 `next` keeps is not used.
 
+## Locals without a value
+
+`local x: T` declares `x` and gives it no value. The whole local must be assigned on every path
+before it is used:
+
+```
+local n: i32
+if c { n = 1 } else { n = 2 }
+return n
+```
+
+`W0772` reports a use that comes first: a read, `&x` or a slice of it, or a store into one field
+or element (`x.f = v`, `x[i] = v`). A call that fills the local through `&x` is not an
+assignment. When zero is the value meant, it is written: `local p = P { }`,
+`local buf: [u8; 64] = [0; 64]`, `local q: *T = nil`. Each local is reported once, at its first
+use. The local still holds zero bytes there; the warning will become an error.
+
 ## Build
 
 The repository needs only [Bun](https://bun.sh) and git. The harness (`tools/harness`,
