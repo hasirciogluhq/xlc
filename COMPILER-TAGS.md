@@ -138,7 +138,7 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (96)
+### @grammar (97)
 
 ```
 src/lang/lexer/lexer.xl:52:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
@@ -163,16 +163,17 @@ src/lang/parser/expr.xl:555:/// @grammar `..pack` as a call argument, chained (`
 src/lang/parser/expr.xl:556:/// @grammar the loop keeps applying suffixes while `continues()` holds, so a newline ends the
 src/lang/parser/expr.xl:557:/// @grammar chain unless a `(`/`[`/`{` is still open
 src/lang/parser/expr.xl:703:/// @grammar `fn(params) -> R { body }` as an expression
-src/lang/parser/expr.xl:724:/// @grammar `||`, `|a, b|`, `|a: T, b| -> R { body }`, `|x| expr`, `move |x| expr`
-src/lang/parser/expr.xl:725:/// @grammar `move` is a keyword only directly in front of `|`, so `a | b` and `a || b` stay
-src/lang/parser/expr.xl:726:/// @grammar operators
-src/lang/parser/expr.xl:813:/// @grammar `123`, `1.5`, `"text"`, `b'x'`, `true`, `false`, `self`, `name`, `name::name`
-src/lang/parser/expr.xl:814:/// @grammar `name<T, U>`, `(a)`, `(a, b)`, `[a, b]`, `[v; n]`, `new T`, `new(p) T`
-src/lang/parser/expr.xl:815:/// @grammar `__builtin_asm(...)`
-src/lang/parser/expr.xl:816:/// @grammar a name is a primary; the suffixes (`call`, `index`, `field`, `?`) are applied by
-src/lang/parser/expr.xl:817:/// @grammar `parsePostfix`, so `a.b(c)` is not a single primary form
-src/lang/parser/expr.xl:945:/// @grammar `[a, b]`, `[v; n]`, `[a, b,]`, `[]`
-src/lang/parser/expr.xl:1001:/// @grammar `new T { fields }`, `new T(args)`, `new(p) T { fields }`, `new(p) T(args)`
+src/lang/parser/expr.xl:704:/// @grammar `unsafe fn(params) -> R { body }`: `unsafe` directly before the literal marks its body
+src/lang/parser/expr.xl:728:/// @grammar `||`, `|a, b|`, `|a: T, b| -> R { body }`, `|x| expr`, `move |x| expr`
+src/lang/parser/expr.xl:729:/// @grammar `move` is a keyword only directly in front of `|`, so `a | b` and `a || b` stay
+src/lang/parser/expr.xl:730:/// @grammar operators
+src/lang/parser/expr.xl:817:/// @grammar `123`, `1.5`, `"text"`, `b'x'`, `true`, `false`, `self`, `name`, `name::name`
+src/lang/parser/expr.xl:818:/// @grammar `name<T, U>`, `(a)`, `(a, b)`, `[a, b]`, `[v; n]`, `new T`, `new(p) T`
+src/lang/parser/expr.xl:819:/// @grammar `__builtin_asm(...)`
+src/lang/parser/expr.xl:820:/// @grammar a name is a primary; the suffixes (`call`, `index`, `field`, `?`) are applied by
+src/lang/parser/expr.xl:821:/// @grammar `parsePostfix`, so `a.b(c)` is not a single primary form
+src/lang/parser/expr.xl:949:/// @grammar `[a, b]`, `[v; n]`, `[a, b,]`, `[]`
+src/lang/parser/expr.xl:1005:/// @grammar `new T { fields }`, `new T(args)`, `new(p) T { fields }`, `new(p) T(args)`
 src/lang/parser/items.xl:90:/// @grammar `fn name<T>(params) -> R { body }`, `fn +(...)` and the other operator names
 src/lang/parser/items.xl:91:/// @grammar `fn name: sig`, `global name: T = c`, `const name: T = c`
 src/lang/parser/items.xl:92:/// @grammar `struct`, `class`, `interface`, `enum`, `impl`, `type Name = T`, `define`
@@ -256,10 +257,10 @@ src/lang/parser/expr.xl:206:/// @invariant `prefixOperand` and `prefixNlBase` ar
 src/lang/parser/expr.xl:207:/// @invariant newline in front of a binary `&`/`*` ends the operand, not the next argument
 src/lang/parser/expr.xl:558:/// @invariant `noStruct` is cleared inside `(` and `[` and restored on exit, so `{` in an
 src/lang/parser/expr.xl:559:/// @invariant argument list is a struct literal even inside an `if` condition
-src/lang/parser/expr.xl:727:/// @invariant a parameter type may be omitted only where the context names a `fn(...)` type; the
-src/lang/parser/expr.xl:728:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
-src/lang/parser/expr.xl:946:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
-src/lang/parser/expr.xl:947:/// @invariant be a struct literal
+src/lang/parser/expr.xl:731:/// @invariant a parameter type may be omitted only where the context names a `fn(...)` type; the
+src/lang/parser/expr.xl:732:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
+src/lang/parser/expr.xl:950:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
+src/lang/parser/expr.xl:951:/// @invariant be a struct literal
 src/lang/parser/parser.xl:573:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
 src/lang/parser/parser.xl:574:    /// @invariant cast, so `castType` is cleared here and restored on exit
 src/lang/parser/parser.xl:730:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
@@ -350,5 +351,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 182 tag lines.
+Total: 183 tag lines.
 <!-- END COLLECTED TAGS -->
