@@ -1,14 +1,766 @@
-// const-prop and inst-simplify (docs/plan.md, track O step 5). Not written yet: both leave the
-// body as it is.
-from "../model" import Body
+// const-prop and inst-simplify (docs/plan.md, track O step 5).
+//
+//   const-prop     A local written once as a whole by a constant, whose address is never taken,
+//                  is replaced by the constant at every read its write dominates. Inside one
+//                  block, a local written several times is replaced by the constant it last got,
+//                  until the next write to it. Then a unary, binary or cast rvalue whose operands
+//                  are all constants is folded into one constant, computed as the interpreter
+//                  (src/interp/machine.xl) computes it, in the canonical form of the result type
+//                  (src/codegen/common/types.xl). The blocks are walked in their order, and a
+//                  folded value reaches the later blocks it dominates in the same walk. A branch
+//                  on a constant is left for simplify-cfg.
+//   inst-simplify  An integer identity becomes a use of the operand (`x + 0`, `x * 1`, `x | 0`,
+//                  `x & -1`, `x << 0`, ...), `x * 0` and `x & 0` become 0 when reading `x` cannot
+//                  trap, a multiplication by a power of two becomes a shift, an unsigned division
+//                  or remainder by a power of two becomes a shift or a mask, an integer compared
+//                  with itself is a constant, a double negation is the operand, and a cast to the
+//                  type the operand already has is a use.
+//
+// What is not folded, because the result would not be the one the program computes on every
+// target: a division or remainder by zero, a shift by the width of the type or more, a float
+// result that is NaN, a float comparison with a NaN operand, the negation of a float zero, an
+// integer to float conversion that is not exact, and a float to integer conversion out of the
+// range of the target type. An f32 operand is rounded to f32 first, and an f32 result is the f64
+// result rounded once: for `+ - * /` that is the correctly rounded f32 result.
+from "std" import String, Vec
+from "../model" import Body, Place, Constant, Operand, Rvalue, Statement, Terminator,
+    constantOperand, useRvalue, LK_TEMP, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, CK_FLOAT, CK_BOOL,
+    RK_USE, RK_UNARY, RK_BINARY, RK_CAST, RK_AGGREGATE, RK_REPEAT, RK_SLICE, TK_BRANCH, TK_RETURN,
+    TK_CALL, CL_BUILTIN, CL_SYSCALL
+from "../../codegen/common/types" import Scalar, canonical, KIND_INT, KIND_BOOL, KIND_FLOAT
+from "../../codegen/common/layout" import K_INT
+from "../../codegen/common/mirinfo" import operandType, placeType
 from "context" import OptContext
+from "cfg" import Uses, countUses
+from "facts" import Facts, computeFacts, DomTree, buildGraph, buildDomTree
+
+// ---- constants ---------------------------------------------------------------------------------
+
+/// The canonical value of an integer or `bool` constant.
+export fn intConst(cx: *OptContext, c: *Constant, out: *u64) -> bool {
+    local s: Scalar = cx.lay.scalar(c.typeName.asStr())
+    if s.kind != KIND_INT && s.kind != KIND_BOOL {
+        return false
+    }
+    if c.kind == CK_INT {
+        *out = canonical(c.intBits, s)
+        return true
+    }
+    if c.kind == CK_BOOL {
+        *out = c.boolValue ? 1 : 0
+        return true
+    }
+    return false
+}
+
+/// The value of a float constant as the code generator loads it: an f32 is rounded to f32.
+fn floatConst(cx: *OptContext, c: *Constant, out: *f64) -> bool {
+    local s: Scalar = cx.lay.scalar(c.typeName.asStr())
+    if s.kind != KIND_FLOAT {
+        return false
+    }
+    local x: f64 = 0.0
+    if c.kind == CK_FLOAT {
+        x = c.floatValue
+    } else if c.kind == CK_INT {
+        x = (c.intBits as i64) as f64
+    } else {
+        return false
+    }
+    if s.bits == 32 {
+        x = (x as f32) as f64
+    }
+    *out = x
+    return true
+}
+
+/// The constant of type `ty` holding integer `v`, canonical for the type.
+fn intResult(cx: *OptContext, ty: str, v: u64, out: *Constant) -> bool {
+    local s: Scalar = cx.lay.scalar(ty)
+    if s.kind == KIND_BOOL {
+        out.kind = CK_BOOL
+        out.boolValue = v != 0
+    } else if s.kind == KIND_INT {
+        out.kind = CK_INT
+        out.intBits = canonical(v, s)
+    } else {
+        return false
+    }
+    out.typeName = String(ty)
+    return true
+}
+
+/// The constant of float type `ty` holding `x` rounded to the type; none for NaN.
+fn floatResult(cx: *OptContext, ty: str, x: f64, out: *Constant) -> bool {
+    local s: Scalar = cx.lay.scalar(ty)
+    if s.kind != KIND_FLOAT {
+        return false
+    }
+    local y = x
+    if s.bits == 32 {
+        y = (x as f32) as f64
+    }
+    if y != y {
+        return false
+    }
+    out.kind = CK_FLOAT
+    out.floatValue = y
+    out.typeName = String(ty)
+    return true
+}
+
+/// 2 to the power `n` (`n` below 64) as an f64, exactly.
+fn pow2(n: u32) -> f64 {
+    return ((1 as u64) << (n as u64)) as f64
+}
+
+// ---- folding -----------------------------------------------------------------------------------
+
+/// `r` folded into one constant, when its operands are constants and the result is the same on
+/// every target.
+export fn foldRvalue(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
+    for i in 0..r.operands.length() {
+        if r.operands.get(i).kind != OK_CONSTANT {
+            return false
+        }
+    }
+    switch {
+        case r.kind == RK_BINARY && r.operands.length() == 2 { return foldBinary(cx, r, out) }
+        case r.kind == RK_UNARY && r.operands.length() == 1 { return foldUnary(cx, r, out) }
+        case r.kind == RK_CAST && r.operands.length() == 1 { return foldCast(cx, r, out) }
+        default { return false }
+    }
+}
+
+fn foldBinary(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
+    local lhs = &r.operands.get(0).constant
+    local rhs = &r.operands.get(1).constant
+    local op = r.op.asStr()
+    local rty = r.typeName.asStr()
+    local ls: Scalar = cx.lay.scalar(lhs.typeName.asStr())
+    if ls.kind == KIND_FLOAT {
+        return foldFloatBinary(cx, op, lhs, rhs, rty, out)
+    }
+    local x: u64 = 0
+    local y: u64 = 0
+    if !intConst(cx, lhs, &x) || !intConst(cx, rhs, &y) {
+        return false
+    }
+    local signed = ls.signed && ls.kind == KIND_INT
+    local v: u64 = 0
+    switch {
+        case op == "+" { v = x + y }
+        case op == "-" { v = x - y }
+        case op == "*" { v = x * y }
+        case op == "/" || op == "%" {
+            if y == 0 {
+                return false
+            }
+            if signed {
+                local sy = y as i64
+                if sy == -1 {
+                    // MIN / -1 wraps to MIN and MIN % -1 is 0, as every backend computes it.
+                    v = op == "/" ? 0 - x : 0
+                } else if op == "/" {
+                    v = ((x as i64) / sy) as u64
+                } else {
+                    v = ((x as i64) % sy) as u64
+                }
+            } else {
+                v = op == "/" ? x / y : x % y
+            }
+        }
+        case op == "&" || op == "&&" { v = x & y }
+        case op == "|" || op == "||" { v = x | y }
+        case op == "^" { v = x ^ y }
+        case op == "<<" || op == ">>" {
+            if ls.kind != KIND_INT || y >= ls.bits as u64 {
+                return false
+            }
+            if op == "<<" {
+                v = x << y
+            } else if signed {
+                v = ((x as i64) >> (y as i64)) as u64
+            } else {
+                v = x >> y
+            }
+        }
+        case op == "==" { v = x == y ? 1 : 0 }
+        case op == "!=" { v = x != y ? 1 : 0 }
+        case op == "<" { v = (signed ? (x as i64) < (y as i64) : x < y) ? 1 : 0 }
+        case op == "<=" { v = (signed ? (x as i64) <= (y as i64) : x <= y) ? 1 : 0 }
+        case op == ">" { v = (signed ? (x as i64) > (y as i64) : x > y) ? 1 : 0 }
+        case op == ">=" { v = (signed ? (x as i64) >= (y as i64) : x >= y) ? 1 : 0 }
+        default { return false }
+    }
+    return intResult(cx, rty, v, out)
+}
+
+fn foldFloatBinary(cx: *OptContext, op: str, lhs: *Constant, rhs: *Constant, rty: str, out: *Constant) -> bool {
+    local x: f64 = 0.0
+    local y: f64 = 0.0
+    if !floatConst(cx, lhs, &x) || !floatConst(cx, rhs, &y) {
+        return false
+    }
+    if x != x || y != y {
+        return false
+    }
+    switch {
+        case op == "+" { return floatResult(cx, rty, x + y, out) }
+        case op == "-" { return floatResult(cx, rty, x - y, out) }
+        case op == "*" { return floatResult(cx, rty, x * y, out) }
+        case op == "/" { return floatResult(cx, rty, x / y, out) }
+        case op == "==" { return intResult(cx, rty, x == y ? 1 : 0, out) }
+        case op == "!=" { return intResult(cx, rty, x != y ? 1 : 0, out) }
+        case op == "<" { return intResult(cx, rty, x < y ? 1 : 0, out) }
+        case op == "<=" { return intResult(cx, rty, x <= y ? 1 : 0, out) }
+        case op == ">" { return intResult(cx, rty, x > y ? 1 : 0, out) }
+        case op == ">=" { return intResult(cx, rty, x >= y ? 1 : 0, out) }
+        default { return false }
+    }
+}
+
+fn foldUnary(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
+    local c = &r.operands.get(0).constant
+    local op = r.op.asStr()
+    local rty = r.typeName.asStr()
+    local s: Scalar = cx.lay.scalar(c.typeName.asStr())
+    if s.kind == KIND_FLOAT {
+        local x: f64 = 0.0
+        // The interpreter computes `0.0 - x`, the code generators flip the sign: they differ on
+        // a zero.
+        if op != "-" || !floatConst(cx, c, &x) || x != x || x == 0.0 {
+            return false
+        }
+        return floatResult(cx, rty, 0.0 - x, out)
+    }
+    local x: u64 = 0
+    if !intConst(cx, c, &x) {
+        return false
+    }
+    switch {
+        case op == "-" { return intResult(cx, rty, 0 - x, out) }
+        case op == "!" { return intResult(cx, rty, s.kind == KIND_BOOL ? (x == 0 ? 1 as u64 : 0) : ~x, out) }
+        case op == "~" { return intResult(cx, rty, ~x, out) }
+        default { return false }
+    }
+}
+
+fn foldCast(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
+    local c = &r.operands.get(0).constant
+    local to = r.typeName.asStr()
+    local fs: Scalar = cx.lay.scalar(c.typeName.asStr())
+    local ts: Scalar = cx.lay.scalar(to)
+    local fromInt = fs.kind == KIND_INT || fs.kind == KIND_BOOL
+    local toInt = ts.kind == KIND_INT || ts.kind == KIND_BOOL
+    if fromInt && toInt {
+        local x: u64 = 0
+        if !intConst(cx, c, &x) {
+            return false
+        }
+        return intResult(cx, to, ts.kind == KIND_BOOL ? (x != 0 ? 1 as u64 : 0) : x, out)
+    }
+    if fs.kind == KIND_FLOAT && ts.kind == KIND_FLOAT {
+        local x: f64 = 0.0
+        if !floatConst(cx, c, &x) || x != x {
+            return false
+        }
+        return floatResult(cx, to, x, out)
+    }
+    if fromInt && ts.kind == KIND_FLOAT {
+        local x: u64 = 0
+        if !intConst(cx, c, &x) {
+            return false
+        }
+        // Only an exact conversion: the targets round a wide integer differently.
+        local limit: f64 = ts.bits == 32 ? pow2(24) : pow2(53)
+        local v: f64 = 0.0
+        if fs.signed && fs.kind == KIND_INT {
+            v = (x as i64) as f64
+        } else {
+            if x > (1 as u64) << 53 {
+                return false
+            }
+            v = x as f64
+        }
+        if v > limit || v < 0.0 - limit {
+            return false
+        }
+        return floatResult(cx, to, v, out)
+    }
+    if fs.kind == KIND_FLOAT && toInt {
+        local x: f64 = 0.0
+        if !floatConst(cx, c, &x) || x != x {
+            return false
+        }
+        if ts.kind == KIND_BOOL {
+            return intResult(cx, to, x != 0.0 ? 1 : 0, out)
+        }
+        // Only a value the target type holds: out of range, the targets saturate or wrap.
+        if ts.signed {
+            local half = pow2(ts.bits - 1)
+            if !(x > 0.0 - half - 1.0 && x < half) {
+                return false
+            }
+        } else {
+            local top = ts.bits >= 63 ? pow2(63) : pow2(ts.bits)
+            if !(x >= 0.0 && x < top) {
+                return false
+            }
+        }
+        return intResult(cx, to, (x as i64) as u64, out)
+    }
+    return false
+}
+
+// ---- const-prop --------------------------------------------------------------------------------
+
+/// The walk of const-prop: the constants known in the current block and the constants of the
+/// single-write locals seen so far, each kept as the statement that writes it. The blocks are
+/// walked in their order; the dominator tree is built only when a constant may cross a block.
+class Prop {
+    cx: *OptContext
+    b: *Body
+    u: Uses
+    dt: DomTree
+    hasTree: bool
+    stamp: Vec<u32>        ///< per local: the block visit its `blockAt` belongs to, 0 none
+    blockAt: Vec<u32>      ///< per local: the statement of the current block that wrote it
+    single: Vec<i32>       ///< per local: the block of its one constant write, -1 none
+    singleAt: Vec<u32>     ///< per local: the statement of that write
+    cur: u32
+    changed: bool
+
+    fn init(self, cx: *OptContext, b: *Body) {
+        self.cx = cx
+        self.b = b
+        self.u = countUses(b)
+        self.dt = DomTree()
+        self.hasTree = false
+        self.stamp = Vec<u32>()
+        self.blockAt = Vec<u32>()
+        self.single = Vec<i32>()
+        self.singleAt = Vec<u32>()
+        for i in 0..b.locals.length() {
+            self.stamp.push(0)
+            self.blockAt.push(0)
+            self.single.push(-1)
+            self.singleAt.push(0)
+        }
+        self.cur = 0
+        self.changed = false
+    }
+
+    /// The constant statement `si` of block `bi` writes.
+    fn constAt(self, bi: u32, si: u32) -> *Constant {
+        return &self.b.blocks.get(bi as usize).statements.get(si as usize).value.operands.get(0).constant
+    }
+
+    fn dominates(self, a: u32, x: u32) -> bool {
+        if !self.hasTree {
+            local g = buildGraph(self.b)
+            self.dt = buildDomTree(&g)
+            self.hasTree = true
+        }
+        return self.dt.dominates(a, x)
+    }
+
+    /// The constant local `id` holds at the current point of block `bi`, or nil.
+    fn known(self, id: u32, bi: u32) -> *Constant {
+        local i = id as usize
+        if *self.stamp.get(i) == self.cur {
+            return self.constAt(bi, *self.blockAt.get(i))
+        }
+        local d = *self.single.get(i)
+        if d >= 0 && d as u32 != bi && self.dominates(d as u32, bi) {
+            return self.constAt(d as u32, *self.singleAt.get(i))
+        }
+        return nil
+    }
+
+    /// A read of a whole local becomes the constant it holds.
+    fn operand(self, o: *Operand, bi: u32) {
+        if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
+            return
+        }
+        local c = self.known(o.place.localId, bi)
+        if c == nil {
+            return
+        }
+        local k = c.clone()
+        o.kind = OK_CONSTANT
+        o.place = Place()
+        o.constant = k
+        self.changed = true
+    }
+
+    /// The write of statement `si` (or of the call, `si` -1) of block `bi` to `p`.
+    fn define(self, p: *Place, bi: u32, si: i64) {
+        local id = p.localId
+        local i = id as usize
+        self.stamp.set(i, 0)
+        if p.projections.length() > 0 || si < 0 || self.u.isTaken(id) {
+            return
+        }
+        local r = &self.b.blocks.get(bi as usize).statements.get(si as usize).value
+        if r.kind != RK_USE || r.operands.get(0).kind != OK_CONSTANT {
+            return
+        }
+        local c = &r.operands.get(0).constant
+        if !c.typeName.equals(&self.b.locals.get(i).typeName) {
+            return
+        }
+        self.stamp.set(i, self.cur)
+        self.blockAt.set(i, si as u32)
+        if self.u.singleDef(id) && *self.single.get(i) < 0 {
+            self.single.set(i, bi as i32)
+            self.singleAt.set(i, si as u32)
+        }
+    }
+
+    fn block(self, bi: u32) {
+        self.cur++
+        local blk = self.b.blocks.get(bi as usize)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local r = &s.value
+            if r.kind == RK_USE || r.kind == RK_UNARY || r.kind == RK_BINARY || r.kind == RK_CAST ||
+                r.kind == RK_AGGREGATE || r.kind == RK_REPEAT || r.kind == RK_SLICE {
+                for k in 0..r.operands.length() {
+                    self.operand(r.operands.get(k), bi)
+                }
+            }
+            if r.kind == RK_BINARY || r.kind == RK_UNARY || r.kind == RK_CAST {
+                local c = Constant()
+                if foldRvalue(self.cx, r, &c) {
+                    s.value = useRvalue(constantOperand(c))
+                    self.changed = true
+                }
+            }
+            self.define(&s.place, bi, si as i64)
+        }
+        local t = &blk.terminator
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand, bi)
+        } else if t.kind == TK_CALL {
+            if t.callee.kind != CL_BUILTIN && t.callee.kind != CL_SYSCALL {
+                for k in 0..t.args.length() {
+                    self.operand(t.args.get(k), bi)
+                }
+            }
+            if t.hasDestination {
+                self.define(&t.destination, bi, -1)
+            }
+        }
+    }
+}
 
 /// `const-prop`.
 export fn constProp(b: *Body, cx: *OptContext) -> bool {
+    if b.blocks.length() == 0 {
+        return false
+    }
+    // Most bodies have nothing to do: look before building the graph.
+    local anyDef = false
+    local anyFold = false
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local r = &blk.statements.get(si).value
+            if r.kind == RK_USE {
+                if r.operands.get(0).kind == OK_CONSTANT {
+                    anyDef = true
+                }
+            } else if r.kind == RK_BINARY || r.kind == RK_UNARY || r.kind == RK_CAST {
+                local all = true
+                for k in 0..r.operands.length() {
+                    if r.operands.get(k).kind != OK_CONSTANT {
+                        all = false
+                    }
+                }
+                if all {
+                    anyFold = true
+                }
+            }
+        }
+    }
+    if !anyDef && !anyFold {
+        return false
+    }
+    local p = Prop(cx, b)
+    for bi in 0..b.blocks.length() {
+        p.block(bi as u32)
+    }
+    return p.changed
+}
+
+// ---- inst-simplify -----------------------------------------------------------------------------
+
+/// Whether reading `o` cannot trap and has no effect: a constant or a whole local.
+fn isPure(o: *Operand) -> bool {
+    return o.kind == OK_CONSTANT || o.place.projections.length() == 0
+}
+
+/// Whether `a` and `b` read the same whole local.
+fn sameLocal(a: *Operand, b: *Operand) -> bool {
+    return a.kind != OK_CONSTANT && b.kind != OK_CONSTANT && a.place.projections.length() == 0 &&
+        b.place.projections.length() == 0 && a.place.localId == b.place.localId
+}
+
+/// `k` when `v` is 2 to the power `k`, else -1.
+fn log2Exact(v: u64) -> i32 {
+    if v == 0 || (v & (v - 1)) != 0 {
+        return -1
+    }
+    local k: i32 = 0
+    local x = v
+    while x > 1 {
+        x = x >> 1
+        k++
+    }
+    return k
+}
+
+fn intOperand(ty: str, v: u64) -> Operand {
+    local c = Constant()
+    c.kind = CK_INT
+    c.typeName = String(ty)
+    c.intBits = v
+    return constantOperand(c)
+}
+
+fn binaryOf(op: str, ty: str, a: Operand, b: Operand) -> Rvalue {
+    local r = Rvalue()
+    r.kind = RK_BINARY
+    r.op = String(op)
+    r.typeName = String(ty)
+    r.operands.push(a)
+    r.operands.push(b)
+    return r
+}
+
+/// The simpler form of binary `r`, when there is one.
+fn simplifyBinary(cx: *OptContext, b: *Body, r: *Rvalue, out: *Rvalue) -> bool {
+    local op = r.op.asStr()
+    local rty = r.typeName.asStr()
+    local lhs = r.operands.get(0)
+    local rhs = r.operands.get(1)
+    if lhs.kind != OK_CONSTANT && rhs.kind != OK_CONSTANT && !sameLocal(lhs, rhs) {
+        return false
+    }
+    local lty = operandType(b, lhs)
+    local s: Scalar = cx.lay.scalar(lty)
+    local intLike = s.kind == KIND_INT
+    local boolLike = s.kind == KIND_BOOL
+    // A value compared with itself, or subtracted from itself.
+    if sameLocal(lhs, rhs) && cx.lay.kind(lty) == K_INT && s.kind != KIND_FLOAT {
+        local c = Constant()
+        local v: i32 = -1
+        if op == "==" || op == "<=" || op == ">=" {
+            v = 1
+        } else if op == "!=" || op == "<" || op == ">" {
+            v = 0
+        } else if (op == "-" || op == "^") && intLike && lty == rty {
+            v = 0
+        }
+        if v >= 0 && intResult(cx, rty, v as u64, &c) {
+            *out = useRvalue(constantOperand(c))
+            return true
+        }
+    }
+    if lty != rty || !(intLike || boolLike) {
+        return false
+    }
+    // The constant goes right; a commutative operator may have it on the left.
+    local x = lhs
+    local k = rhs
+    local cv: u64 = 0
+    local swapped = false
+    if k.kind != OK_CONSTANT || !intConst(cx, &k.constant, &cv) {
+        local comm = op == "+" || op == "*" || op == "&" || op == "|" || op == "^"
+        if !comm || lhs.kind != OK_CONSTANT || !intConst(cx, &lhs.constant, &cv) {
+            return false
+        }
+        x = rhs
+        k = lhs
+        swapped = true
+    }
+    local ones = canonical(~(0 as u64), s)
+    local zero = Constant()
+    intResult(cx, rty, 0, &zero)
+    switch {
+        case op == "+" || op == "|" || op == "^" {
+            if cv == 0 {
+                *out = useRvalue(x.clone())
+                return true
+            }
+        }
+        case (op == "-" || op == "<<" || op == ">>") && !swapped {
+            if cv == 0 {
+                *out = useRvalue(x.clone())
+                return true
+            }
+        }
+        case op == "&" {
+            if cv == ones {
+                *out = useRvalue(x.clone())
+                return true
+            }
+            if cv == 0 && isPure(x) {
+                *out = useRvalue(constantOperand(zero))
+                return true
+            }
+        }
+        case op == "*" && intLike {
+            if cv == 1 {
+                *out = useRvalue(x.clone())
+                return true
+            }
+            if cv == 0 && isPure(x) {
+                *out = useRvalue(constantOperand(zero))
+                return true
+            }
+            local sh = log2Exact(cv)
+            if sh >= 1 && (sh as u32) < s.bits {
+                *out = binaryOf("<<", rty, x.clone(), intOperand(lty, sh as u64))
+                return true
+            }
+        }
+        case (op == "/" || op == "%") && intLike && !swapped {
+            if op == "/" && cv == 1 {
+                *out = useRvalue(x.clone())
+                return true
+            }
+            if op == "%" && cv == 1 && isPure(x) {
+                *out = useRvalue(constantOperand(zero))
+                return true
+            }
+            local sh = log2Exact(cv)
+            if !s.signed && sh >= 1 && (sh as u32) < s.bits {
+                if op == "/" {
+                    *out = binaryOf(">>", rty, x.clone(), intOperand(lty, sh as u64))
+                } else {
+                    *out = binaryOf("&", rty, x.clone(), intOperand(lty, cv - 1))
+                }
+                return true
+            }
+        }
+        default {}
+    }
     return false
+}
+
+/// `op (op y)` is `y` for `-` and `~` on integers and `!` on integers and `bool`.
+fn simplifyUnary(cx: *OptContext, b: *Body, f: *Facts, r: *Rvalue, out: *Rvalue) -> bool {
+    local op = r.op.asStr()
+    if op != "-" && op != "~" && op != "!" {
+        return false
+    }
+    local a = r.operands.get(0)
+    if a.kind == OK_CONSTANT || a.place.projections.length() != 0 || !f.isStable(a.place.localId) {
+        return false
+    }
+    local id = a.place.localId
+    local db = *f.defBlock.get(id as usize)
+    local dp = *f.defPos.get(id as usize)
+    if db < 0 || dp < 0 {
+        return false
+    }
+    local inner = &b.blocks.get(db as usize).statements.get(dp as usize).value
+    if inner.kind != RK_UNARY || !inner.op.equals(op) {
+        return false
+    }
+    local y = inner.operands.get(0)
+    local ty = r.typeName.asStr()
+    local s: Scalar = cx.lay.scalar(ty)
+    if s.kind != KIND_INT && !(s.kind == KIND_BOOL && op == "!") {
+        return false
+    }
+    if !inner.typeName.equals(ty) || operandType(b, y) != ty || b.locals.get(id as usize).typeName.asStr() != ty {
+        return false
+    }
+    if y.kind != OK_CONSTANT {
+        if y.place.projections.length() != 0 || !f.isStable(y.place.localId) {
+            return false
+        }
+    }
+    local u = y.clone()
+    if u.kind == OK_MOVE {
+        u.kind = OK_COPY
+    }
+    *out = useRvalue(u)
+    return true
 }
 
 /// `inst-simplify`.
 export fn instSimplify(b: *Body, cx: *OptContext) -> bool {
-    return false
+    if b.blocks.length() == 0 {
+        return false
+    }
+    local changed = false
+    local negations = false
+    local unaryDef = Vec<bool>()   // per local: written by a unary operator
+    for i in 0..b.locals.length() {
+        unaryDef.push(false)
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.value.kind == RK_UNARY && s.place.projections.length() == 0 {
+                unaryDef.set(s.place.localId as usize, true)
+            }
+        }
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local r = &s.value
+            local repl = Rvalue()
+            local hit = false
+            if r.kind == RK_UNARY && r.operands.length() == 1 {
+                local o = r.operands.get(0)
+                if o.kind != OK_CONSTANT && o.place.projections.length() == 0 && *unaryDef.get(o.place.localId as usize) {
+                    negations = true
+                }
+            } else if r.kind == RK_BINARY && r.operands.length() == 2 && !r.checked {
+                hit = simplifyBinary(cx, b, r, &repl)
+            } else if r.kind == RK_BINARY && r.operands.length() == 2 {
+                // A checked division by a constant other than zero cannot fail.
+                local cv: u64 = 0
+                local rhs = r.operands.get(1)
+                if rhs.kind == OK_CONSTANT && intConst(cx, &rhs.constant, &cv) && cv != 0 {
+                    hit = simplifyBinary(cx, b, r, &repl)
+                }
+            } else if r.kind == RK_CAST && r.operands.length() == 1 {
+                if operandType(b, r.operands.get(0)) == r.typeName.asStr() {
+                    repl = useRvalue(r.operands.get(0).clone())
+                    hit = true
+                }
+            }
+            if hit {
+                s.value = repl
+                changed = true
+            }
+        }
+    }
+    if !negations {
+        return changed
+    }
+    // A double negation needs the stable locals.
+    local f = computeFacts(b, true)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            local r = &s.value
+            local repl = Rvalue()
+            if r.kind == RK_UNARY && r.operands.length() == 1 && simplifyUnary(cx, b, &f, r, &repl) {
+                s.value = repl
+                changed = true
+            }
+        }
+    }
+    return changed
 }
