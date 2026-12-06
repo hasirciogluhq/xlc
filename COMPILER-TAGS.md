@@ -304,7 +304,7 @@ src/link/elf.xl:578:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0
 src/link/macho.xl:34:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
-src/link/macho.xl:1386:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
+src/link/macho.xl:1387:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
 src/link/pe.xl:38:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 src/link/reloc.xl:6:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
 src/link/reloc.xl:7:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)
