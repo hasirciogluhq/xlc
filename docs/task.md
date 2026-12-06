@@ -8,14 +8,11 @@ file; git history keeps it.
 Design and the place of each stage: docs/plan.md, track O. One step per commit or a few; each
 step adds the tests that fail without it and keeps the self-host fixpoint.
 
-5. Constant propagation and folding, and instruction simplification (`x + 0`, `x * 1`, shifts
-   for powers of two, comparisons of known values).
-6. Copy propagation and dead store elimination: a temporary assigned once and read once is
-   replaced by its value; a store nothing reads goes.
 8. Inliner: an `@inline` attribute it honors. The language has none; it is a language change
    (the xlang repository) before the inliner can read it.
-10. Global value numbering: equal expressions and loads with no store in between are computed
-    once.
+10. Global value numbering of loads inside one expression: gvn (src/mir/opt/gvn.xl) reuses a
+    load only when it is a statement of its own (`_t = copy (*p).f`); after copy-prop moves
+    loads into the operands of an expression, a repeated load there is computed again.
 11. Bounds-check elimination beyond loops: the pass (src/mir/opt/bce.xl) proves an index below
     an array's length or a view's length from the conditions on the way; a range analysis
     (Go's `prove`) would also prove indexes that are sums and indexes into fields.

@@ -170,77 +170,143 @@ fn scalarType(cx: *OptContext, ty: str) -> bool {
     return k == K_INT || k == K_FLOAT
 }
 
-/// Whether every read of local `id` comes after statement `si` of block `bi`, the local's only
-/// definition: in a later statement or the terminator of that block, or in a block it dominates.
-fn usesAfter(b: *Body, g: *Cfg, id: u32, bi: u32, si: usize) -> bool {
-    for xi in 0..b.blocks.length() {
-        local blk = b.blocks.get(xi)
-        for k in 0..blk.statements.length() {
-            local s = blk.statements.get(k)
-            if readsLocal(s, id) && !after(g, bi, si, xi as u32, k) {
-                return false
+/// The statement index of a read in a terminator: after every statement of its block.
+const TERM: u32 = 0xffffffff
+
+/// Where each local is read: by an operand, the place of `&` or a slice, the root or an index of
+/// a place written in part, and in a terminator also its place and message. Per site a local, a
+/// block and a statement index (`TERM` for the terminator), and the sites by local and by block.
+/// `moved` keeps it right as LICM moves statements, so it is built once per loop.
+class ReadSites {
+    local_: Vec<u32>
+    block: Vec<u32>
+    idx: Vec<u32>
+    byLocal: Vec<Vec<u32>>
+    byBlock: Vec<Vec<u32>>
+
+    fn init(self) {
+        self.local_ = Vec<u32>()
+        self.block = Vec<u32>()
+        self.idx = Vec<u32>()
+        self.byLocal = Vec<Vec<u32>>()
+        self.byBlock = Vec<Vec<u32>>()
+    }
+
+    fn add(self, id: u32, bi: u32, k: u32) {
+        if id as usize >= self.byLocal.length() {
+            return
+        }
+        local s = self.local_.length() as u32
+        self.local_.push(id)
+        self.block.push(bi)
+        self.idx.push(k)
+        self.byLocal.get(id as usize).push(s)
+        self.byBlock.get(bi as usize).push(s)
+    }
+
+    fn place(self, p: *Place, bi: u32, k: u32) {
+        self.add(p.localId, bi, k)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX {
+                self.add(pr.index, bi, k)
             }
         }
-        if terminatorReads(&blk.terminator, id) && !after(g, bi, si, xi as u32, blk.statements.length()) {
+    }
+
+    fn operand(self, o: *Operand, bi: u32, k: u32) {
+        if o.kind != OK_CONSTANT {
+            self.place(&o.place, bi, k)
+        }
+    }
+
+    /// The statement at (`bi`, `si`) moved to the end of block `to`, at index `at`.
+    fn moved(self, bi: u32, si: u32, to: u32, at: u32) {
+        while self.byBlock.length() <= to as usize {
+            self.byBlock.push(Vec<u32>())
+        }
+        local keep = Vec<u32>()
+        local sites = self.byBlock.get(bi as usize)
+        for i in 0..sites.length() {
+            local s = *sites.get(i)
+            local k = *self.idx.get(s as usize)
+            if k == si {
+                self.block.set(s as usize, to)
+                self.idx.set(s as usize, at)
+                self.byBlock.get(to as usize).push(s)
+                continue
+            }
+            if k != TERM && k > si {
+                self.idx.set(s as usize, k - 1)
+            }
+            keep.push(s)
+        }
+        self.byBlock.set(bi as usize, keep)
+    }
+}
+
+fn readSites(b: *Body) -> ReadSites {
+    local rs = ReadSites()
+    for i in 0..b.locals.length() {
+        rs.byLocal.push(Vec<u32>())
+    }
+    for bi in 0..b.blocks.length() {
+        rs.byBlock.push(Vec<u32>())
+    }
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local x = bi as u32
+        for k in 0..blk.statements.length() {
+            local s = blk.statements.get(k)
+            local ki = k as u32
+            for i in 0..s.value.operands.length() {
+                rs.operand(s.value.operands.get(i), x, ki)
+            }
+            if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE {
+                rs.place(&s.value.place, x, ki)
+            }
+            // A write into a part of the local reads the rest of it; an index local is read.
+            if s.place.projections.length() > 0 {
+                rs.place(&s.place, x, ki)
+            }
+        }
+        local t = &blk.terminator
+        rs.operand(&t.operand, x, TERM)
+        rs.operand(&t.callee.value, x, TERM)
+        for i in 0..t.args.length() {
+            rs.operand(t.args.get(i), x, TERM)
+        }
+        if t.hasDestination && t.destination.projections.length() > 0 {
+            rs.place(&t.destination, x, TERM)
+        }
+        rs.place(&t.place, x, TERM)
+        rs.add(t.message, x, TERM)
+    }
+    return rs
+}
+
+/// Whether every read of local `id` comes after statement `si` of block `bi`, the local's only
+/// definition: in a later statement or the terminator of that block, or in a block it dominates.
+fn usesAfter(rs: *ReadSites, g: *Cfg, id: u32, bi: u32, si: usize) -> bool {
+    local sites = rs.byLocal.get(id as usize)
+    for i in 0..sites.length() {
+        local s = *sites.get(i) as usize
+        if !after(g, bi, si, *rs.block.get(s), *rs.idx.get(s)) {
             return false
         }
     }
     return true
 }
 
-fn after(g: *Cfg, bi: u32, si: usize, xi: u32, k: usize) -> bool {
+fn after(g: *Cfg, bi: u32, si: usize, xi: u32, k: u32) -> bool {
     if xi == bi {
-        return k > si
+        return k == TERM || k as usize > si
+    }
+    // A block made after the graph (a new preheader) is not known to come after anything.
+    if xi as usize >= g.n {
+        return false
     }
     return *g.reachable.get(xi as usize) && g.dominates(bi, xi)
-}
-
-fn placeReads(p: *Place, id: u32) -> bool {
-    if p.localId == id {
-        return true
-    }
-    for i in 0..p.projections.length() {
-        local pr = p.projections.get(i)
-        if pr.kind == PK_INDEX && pr.index == id {
-            return true
-        }
-    }
-    return false
-}
-
-fn operandReads(o: *Operand, id: u32) -> bool {
-    return o.kind != OK_CONSTANT && placeReads(&o.place, id)
-}
-
-fn readsLocal(s: *Statement, id: u32) -> bool {
-    for i in 0..s.value.operands.length() {
-        if operandReads(s.value.operands.get(i), id) {
-            return true
-        }
-    }
-    if (s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE) && placeReads(&s.value.place, id) {
-        return true
-    }
-    // A write into a part of the local reads the rest of it; an index local is read.
-    if s.place.projections.length() > 0 && placeReads(&s.place, id) {
-        return true
-    }
-    return false
-}
-
-fn terminatorReads(t: *Terminator, id: u32) -> bool {
-    if operandReads(&t.operand, id) || operandReads(&t.callee.value, id) {
-        return true
-    }
-    for i in 0..t.args.length() {
-        if operandReads(t.args.get(i), id) {
-            return true
-        }
-    }
-    if t.hasDestination && t.destination.projections.length() > 0 && placeReads(&t.destination, id) {
-        return true
-    }
-    return placeReads(&t.place, id) || t.message == id
 }
 
 /// Whether statement `s` may move out of the loop.
@@ -308,6 +374,9 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
     local u = countUses(b)
     // Find a candidate first, so a loop with none gets no preheader.
     local lf = loopFacts(b, inLoop)
+    // The read sites are built at the first candidate: most loops have none.
+    local rs = ReadSites()
+    local built = false
     local any = false
     for ri in 0..g.rpo.length() {
         local bi = *g.rpo.get(ri)
@@ -317,7 +386,14 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
         local blk = b.blocks.get(bi as usize)
         for si in 0..blk.statements.length() {
             local s = blk.statements.get(si)
-            if hoistable(cx, b, s, &lf, &u) && usesAfter(b, g, s.place.localId, bi, si) {
+            if !hoistable(cx, b, s, &lf, &u) {
+                continue
+            }
+            if !built {
+                rs = readSites(b)
+                built = true
+            }
+            if usesAfter(&rs, g, s.place.localId, bi, si) {
                 any = true
                 break
             }
@@ -346,11 +422,13 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
             local si: usize = 0
             while si < b.blocks.get(bi as usize).statements.length() {
                 local s = b.blocks.get(bi as usize).statements.get(si)
-                if hoistable(cx, b, s, &lf, &u) && usesAfter(b, g, s.place.localId, bi, si) {
+                if hoistable(cx, b, s, &lf, &u) && usesAfter(&rs, g, s.place.localId, bi, si) {
                     local st = b.blocks.get(bi as usize).statements.remove(si)
                     asCopy(&st)
                     lf.defined.set(st.place.localId as usize, false)
+                    local at = b.blocks.get(ph as usize).statements.length() as u32
                     b.blocks.get(ph as usize).statements.push(st)
+                    rs.moved(bi, si as u32, ph, at)
                     moved = true
                     again = true
                 } else {
