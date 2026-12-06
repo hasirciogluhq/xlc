@@ -147,13 +147,16 @@ O. MIR optimizations and backend quality (user request 2026-12-06).
    - Where things go, as rustc, Swift and Go do it:
      1. AST, sema, HIR, MIR build: every body of the packages compiled from source. A library
         that comes as a unit is not compiled again (track U, as a Rust rlib).
-     2. Mandatory analyses on the unoptimized MIR (src/analysis: moves, escapes, assigned).
-        Diagnostics never depend on optimization or on use: an unused function is checked like a
-        used one. `assigned` and `escapes` run on the forward dataflow solver in flow.xl: one
-        small state per tracked local at every block entry, a FIFO worklist from block 0, a join
-        of the states of two edges, which a merge of two equal rows skips. `moves` keeps its own
-        rows, whose state is more than one byte per local and is refined per edge by the flags,
-        and drives the same worklist (flow.xl `blockWorklist`, a src/util `Worklist`). The
+     2. Mandatory analyses on the unoptimized MIR (src/analysis: moves, escapes, assigned, nil,
+        deletes, leaks). Diagnostics never depend on optimization or on use: an unused function
+        is checked like a used one. `assigned`, `nil`, `deletes` and `leaks` run on the forward
+        dataflow solver in flow.xl: one small state per tracked local at every block entry, a
+        FIFO worklist from block 0, a join of the states of two edges, which a merge of two equal
+        rows skips; `solveEdges` also refines the state on each outgoing edge of a branch.
+        `moves` and `escapes` keep their own rows, whose state is more than one byte per local
+        (`moves` refines it per edge by the flags, `escapes` keeps a field mask and a pointer
+        target per local); `moves` drives the same worklist (flow.xl `blockWorklist`, a src/util
+        `Worklist`). The
         analyses only read the MIR; the session runs them once, before `optimize`, and only on a
         program without errors.
         - W0772, `assigned.xl`: `local x: T` without a value gives the MIR a zeroing store marked
