@@ -21,17 +21,18 @@
 // nearest function start below it.
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
-from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
-    TK_RETURN, TK_UNREACHABLE, TK_RESUME
-from "../encode" import X8, X16, X29, X30, SP, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b
+from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, RK_USE, OK_CONSTANT, CK_INT, CK_BOOL, CK_NIL
+from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b,
+    csel64, cset64
 from "call" import callUnwind, genCall, genDrop
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
 from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg
-from "expr" import genCond
+from "expr" import genCond, flagsOf, srcI, isZero, invert, foldedDef, localType
 from "gen" import Gen, Cold, PadRec
 from "../../common/layout" import K_INT, K_FLOAT
 from "../../common/mirinfo" import analyzeBody
-from "regs" import assignFrame
+from "regs" import assignFrame, LK_REG, LK_MEM
 from "stmt" import genStatement, genReturn, genTry
 from "../../common/types" import scalarOf
 from "winunwind" import recordUnwind
@@ -172,11 +173,222 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32, last: bool) {
     g.tempTop = top
 }
 
+// ---------------------------------------------------------------------------------------------
+// Selects
+//
+// A branch that only picks the value of one integer-class local, `if c { t = a } else { t = b }`
+// or `t = c ? a : b`, becomes `csel` (or `cset` for 1 and 0) and a jump to the join: no branch on
+// the condition. The head ends in `branch c -> Y, N`; each arm is either the join itself (the arm
+// keeps `t`) or a block whose only predecessor is the head, holding one copy `t = v` besides
+// folded definitions, that goes to the join. `v` is a constant or a local read with no side
+// effect, so evaluating both is safe. The arm blocks are then not laid out.
+
+/// One arm of a select: `block` is the arm block to leave out (-1: the arm is the join), `stmt`
+/// its copy (-1: the arm keeps the local), `join` where it goes.
+struct Arm {
+    block: i32
+    stmt: i32
+    join: u32
+}
+
+/// The predecessor count of every block reached from the entry or the pad; the entry and the pad
+/// count one more, for the call and the unwinder.
+fn predCounts(g: *Gen, seen: *Vec<u8>) -> Vec<u32> {
+    local n = Vec<u32>()
+    for i in 0..g.body.blocks.length() {
+        n.push(0)
+    }
+    n.set(0, 1)
+    if g.body.hasPad {
+        n.set(g.body.padBlock as usize, *n.get(g.body.padBlock as usize) + 1)
+    }
+    for i in 0..g.body.blocks.length() {
+        if *seen.get(i) == 0 {
+            continue
+        }
+        local succ = g.body.blocks.get(i).terminator.successors()
+        for k in 0..succ.length() {
+            local w = *succ.get(k) as usize
+            n.set(w, *n.get(w) + 1)
+        }
+    }
+    return n
+}
+
+/// True when operand `o` is read with no side effect and no flag change: an integer, bool or nil
+/// constant, or an integer-class local not held in memory, directly or through folded copies.
+fn cheapOperand(g: *Gen, o: *Operand) -> bool {
+    if o.kind == OK_CONSTANT {
+        local k = o.constant.kind
+        return k == CK_INT || k == CK_BOOL || k == CK_NIL
+    }
+    if !o.place.isLocal() {
+        return false
+    }
+    local i: u32 = o.place.localId
+    if g.info.isFolded(i) {
+        local r = &foldedDef(g, i).value
+        return r.kind == RK_USE && cheapOperand(g, r.operands.get(0))
+    }
+    return *g.fr.kind.get(i as usize) != LK_MEM && !*g.fr.via.get(i as usize) && g.lay.kind(localType(g, i)) == K_INT
+}
+
+/// The arm that starts at block `target`.
+fn armOf(g: *Gen, target: u32, preds: *Vec<u32>) -> Arm {
+    local blk = g.body.blocks.get(target as usize)
+    if *preds.get(target as usize) != 1 || blk.terminator.kind != TK_GOTO {
+        return Arm { block: -1, stmt: -1, join: target }
+    }
+    local stmt: i32 = -1
+    for si in 0..blk.statements.length() {
+        local s = blk.statements.get(si)
+        if s.place.isLocal() && g.info.isFolded(s.place.localId) {
+            continue
+        }
+        if stmt >= 0 {
+            return Arm { block: -1, stmt: -1, join: target }
+        }
+        stmt = si as i32
+    }
+    return Arm { block: target as i32, stmt: stmt, join: *blk.terminator.targets.get(0) }
+}
+
+/// The copy of an arm, or nil when it keeps the local.
+fn armCopy(g: *Gen, a: *Arm) -> *Statement {
+    if a.stmt < 0 {
+        return nil
+    }
+    return g.body.blocks.get(a.block as usize).statements.get(a.stmt as usize)
+}
+
+/// Whether arm copy `s` is `t = v` with a cheap `v` into an integer-class local `t` not in memory.
+fn selectCopy(g: *Gen, s: *Statement) -> bool {
+    if !s.place.isLocal() || s.value.kind != RK_USE || !cheapOperand(g, s.value.operands.get(0)) {
+        return false
+    }
+    local i: u32 = s.place.localId
+    return *g.fr.kind.get(i as usize) != LK_MEM && !*g.fr.via.get(i as usize) && g.lay.kind(localType(g, i)) == K_INT
+}
+
+/// Whether block `bi` ends in a select; `yes` and `no` receive its arms.
+fn selectOf(g: *Gen, bi: u32, preds: *Vec<u32>, yes: *Arm, no: *Arm) -> bool {
+    local t = &g.body.blocks.get(bi as usize).terminator
+    if t.kind != TK_BRANCH || *t.targets.get(0) == *t.targets.get(1) {
+        return false
+    }
+    *yes = armOf(g, *t.targets.get(0), preds)
+    *no = armOf(g, *t.targets.get(1), preds)
+    if yes.join != no.join || (yes.block < 0 && no.block < 0) {
+        return false
+    }
+    local sy: *Statement = armCopy(g, yes)
+    local sn: *Statement = armCopy(g, no)
+    if sy == nil && sn == nil {
+        return false
+    }
+    if (sy != nil && !selectCopy(g, sy)) || (sn != nil && !selectCopy(g, sn)) {
+        return false
+    }
+    if sy != nil && sn != nil && sy.place.localId != sn.place.localId {
+        return false
+    }
+    return true
+}
+
+/// The register holding the value an arm gives the local `dest`: its copy's operand, or the local
+/// itself. 0 is `xzr`.
+fn armValue(g: *Gen, a: *Arm, dest: u32, d: u32) -> u32 {
+    local s: *Statement = armCopy(g, a)
+    if s == nil {
+        if *g.fr.kind.get(dest as usize) == LK_REG {
+            return *g.fr.home.get(dest as usize) as u32
+        }
+        g.loadLocalI(d, dest)
+        return d
+    }
+    local o: *Operand = s.value.operands.get(0)
+    if isZero(g, o) {
+        return XZR
+    }
+    return srcI(g, o, d)
+}
+
+/// The 0/1 value of an arm when it is that constant; -1 otherwise.
+fn armBit(g: *Gen, a: *Arm) -> i32 {
+    local s: *Statement = armCopy(g, a)
+    if s == nil {
+        return -1
+    }
+    local o: *Operand = s.value.operands.get(0)
+    if isZero(g, o) {
+        return 0
+    }
+    if o.kind == OK_CONSTANT && ((o.constant.kind == CK_BOOL && o.constant.boolValue) || (o.constant.kind == CK_INT && o.constant.intBits == 1)) {
+        return 1
+    }
+    return -1
+}
+
+/// The select that ends block `t`'s head: the flags, both values, `csel` into the local, the jump.
+fn genSelect(g: *Gen, t: *Terminator, yes: *Arm, no: *Arm, next: i32) {
+    local sy: *Statement = armCopy(g, yes)
+    local dest: u32 = sy != nil ? sy.place.localId : armCopy(g, no).place.localId
+    local reg: bool = *g.fr.kind.get(dest as usize) == LK_REG
+    local ta: u32 = g.allocI()
+    local d: u32 = reg ? *g.fr.home.get(dest as usize) as u32 : ta
+    local cond: u32 = flagsOf(g, &t.operand)
+    local by: i32 = armBit(g, yes)
+    local bn: i32 = armBit(g, no)
+    if by >= 0 && bn >= 0 && by != bn {
+        cset64(&g.code, d, by == 1 ? cond : invert(cond))
+    } else {
+        local tb: u32 = g.allocI()
+        local a: u32 = armValue(g, yes, dest, ta)
+        local b2: u32 = armValue(g, no, dest, tb)
+        csel64(&g.code, d, a, b2, cond)
+        g.freeI(tb)
+    }
+    if !reg {
+        g.storeLocalI(d, dest)
+    }
+    g.freeI(ta)
+    jumpTo(g, yes.join, next)
+}
+
 /// Emits the blocks marked `mark` in `seen`, in block order.
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+    local preds: Vec<u32> = predCounts(g, seen)
+    // The selects first: their arm blocks are not laid out.
+    local isSel = Vec<bool>()
+    local arms = Vec<Arm>()
+    local skip = Vec<bool>()
+    for i in 0..g.body.blocks.length() {
+        isSel.push(false)
+        arms.push(Arm { block: -1, stmt: -1, join: 0 })
+        arms.push(Arm { block: -1, stmt: -1, join: 0 })
+        skip.push(false)
+    }
+    for i in 0..g.body.blocks.length() {
+        if *seen.get(i) != mark || *skip.get(i) {
+            continue
+        }
+        local yes = Arm { block: -1, stmt: -1, join: 0 }
+        local no = Arm { block: -1, stmt: -1, join: 0 }
+        if selectOf(g, i as u32, &preds, &yes, &no) {
+            isSel.set(i, true)
+            arms.set(2 * i, yes)
+            arms.set(2 * i + 1, no)
+            if yes.block >= 0 {
+                skip.set(yes.block as usize, true)
+            }
+            if no.block >= 0 {
+                skip.set(no.block as usize, true)
+            }
+        }
+    }
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
-        if *seen.get(i) == mark {
+        if *seen.get(i) == mark && !*skip.get(i) {
             order.push(i as u32)
         }
     }
@@ -188,6 +400,12 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
             genStatement(g, blk.statements.get(si))
         }
         local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
+        if *isSel.get(bi as usize) {
+            local top: u32 = g.tempTop
+            genSelect(g, &blk.terminator, arms.get(2 * bi as usize), arms.get(2 * bi as usize + 1), next)
+            g.tempTop = top
+            continue
+        }
         // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
         genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
