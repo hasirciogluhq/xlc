@@ -5,7 +5,9 @@ command, like `clang++`: it reads source, writes an object, library, executable 
 exits. It does not run programs, manage packages or know a standard library; tools built on top of
 it (the `xl` CLI) do that and call `xlc`.
 
-`xlc` is written in xlang and has its own native code generator (`src/codegen/`, no LLVM).
+`xlc` is self-hosted: it is written in xlang and builds itself. Every stage is its own xlang
+code: the code generators of every CPU (`src/codegen/`), the object writers and the linker
+(`src/link/`). No external compiler, assembler or linker runs.
 
 | `--target` | OS | Object | Status |
 | --- | --- | --- | --- |
