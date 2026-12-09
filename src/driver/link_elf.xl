@@ -1,0 +1,308 @@
+// ELF linker driver (Linux and generic).
+
+from "std" import String, Vec, format
+from "std/io/files" import exists, isDir, listDir
+from "std/io/fs" import fsReadAllString
+from "../cli/path" import fileNameOf
+from "../link/elf" import ElfLinker
+from "../link/bytes" import le16, le32
+from "link_common" import LinkRequest, LinkArgs, libraryNames, findLibrary, joinDirs, hasPrefix, fail, writeOutput
+
+fn elfMachine(arch: str) -> u32 {
+    if arch == "x86_64" { return 62 }
+    if arch == "x86" { return 3 }
+    if arch == "arm" { return 40 }
+    return 183
+}
+
+fn machineFits(path: *String, machine: u32) -> bool {
+    local data = fsReadAllString(path.cstr())
+    local b = data.asStr()
+    if b.len < 20 || le32(b, 0) != 0x464c457f { return true }
+    return le16(b, 18) == machine
+}
+
+fn findFitting(name: str, dirs: *Vec<String>, machine: u32) -> String {
+    for d in dirs {
+        local p = format("{}/{}", d.asStr(), name)
+        if exists(&p) && !isDir(&p) && machineFits(&p, machine) { return p }
+    }
+    return String()
+}
+
+fn crtDirs(arch: str, dirs: *Vec<String>) {
+    local triple: str = arch == "x86_64" ? "x86_64-linux-gnu" : arch == "x86" ? "i386-linux-gnu"
+        : arch == "arm" ? "arm-linux-gnueabihf" : "aarch64-linux-gnu"
+    dirs.push(format("/usr/lib/{}", triple))
+    dirs.push(format("/lib/{}", triple))
+    if arch == "x86" || arch == "arm" {
+        dirs.push(String("/usr/lib32"))
+        dirs.push(String("/lib32"))
+    } else {
+        dirs.push(String("/usr/lib64"))
+        dirs.push(String("/lib64"))
+    }
+    dirs.push(String("/usr/lib"))
+    dirs.push(String("/lib"))
+}
+
+fn versionLess(a: str, b: str) -> bool {
+    local i: usize = 0
+    local j: usize = 0
+    while i < a.len || j < b.len {
+        local x: u64 = 0
+        local y: u64 = 0
+        while i < a.len && a[i] >= b'0' && a[i] <= b'9' {
+            x = x * 10 + (a[i] - b'0') as u64
+            i += 1
+        }
+        while j < b.len && b[j] >= b'0' && b[j] <= b'9' {
+            y = y * 10 + (b[j] - b'0') as u64
+            j += 1
+        }
+        if x != y { return x < y }
+        if i < a.len { i += 1 }
+        if j < b.len { j += 1 }
+    }
+    return false
+}
+
+fn gccDir(machine: u32) -> String {
+    local best = String()
+    local bestVersion = String()
+    local roots: [str; 2] = ["/usr/lib/gcc", "/usr/lib64/gcc"]
+    for k in 0..2 {
+        local root = String(roots[k as usize])
+        if !isDir(&root) { continue }
+        for t in listDir(&root) {
+            local td = format("{}/{}", root.asStr(), t.asStr())
+            if !isDir(&td) { continue }
+            for v in listDir(&td) {
+                local vd = format("{}/{}", td.asStr(), v.asStr())
+                local cands = Vec<String>()
+                cands.push(vd.clone())
+                cands.push(format("{}/32", vd.asStr()))
+                for c in cands {
+                    local begin = format("{}/crtbegin.o", c.asStr())
+                    if !exists(&begin) || !machineFits(&begin, machine) { continue }
+                    if best.length() == 0 || versionLess(bestVersion.asStr(), v.asStr()) {
+                        best = c.clone()
+                        bestVersion = v.clone()
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+fn interpreter(arch: str) -> String {
+    local cands = Vec<String>()
+    if arch == "x86_64" {
+        cands.push(String("/lib64/ld-linux-x86-64.so.2"))
+        cands.push(String("/lib/ld-musl-x86_64.so.1"))
+    } else if arch == "x86" {
+        cands.push(String("/lib/ld-linux.so.2"))
+        cands.push(String("/lib/ld-musl-i386.so.1"))
+    } else if arch == "arm" {
+        cands.push(String("/lib/ld-linux-armhf.so.3"))
+        cands.push(String("/lib/ld-linux.so.3"))
+        cands.push(String("/lib/ld-musl-armhf.so.1"))
+        cands.push(String("/lib/ld-musl-arm.so.1"))
+    } else {
+        cands.push(String("/lib/ld-linux-aarch64.so.1"))
+        cands.push(String("/lib/ld-musl-aarch64.so.1"))
+    }
+    for c in cands { if exists(c) { return c.clone() } }
+    return String()
+}
+
+export fn scriptInputs(text: str, files: *Vec<String>, asNeeded: *Vec<bool>) -> bool {
+    local stack = Vec<u32>()
+    local pending: u32 = 0
+    local words: usize = 0
+    local i: usize = 0
+    while i < text.len {
+        local c = text[i]
+        if c == b'/' && i + 1 < text.len && text[i + 1] == b'*' {
+            i += 2
+            while i + 1 < text.len && !(text[i] == b'*' && text[i + 1] == b'/') { i += 1 }
+            i += 2
+            continue
+        }
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b',' {
+            i += 1
+            continue
+        }
+        if c == b'(' {
+            stack.push(pending)
+            pending = 0
+            i += 1
+            continue
+        }
+        if c == b')' {
+            if stack.length() == 0 { return false }
+            stack.pop()
+            i += 1
+            continue
+        }
+        local start = i
+        while i < text.len && text[i] != b' ' && text[i] != b'\t' && text[i] != b'\n' && text[i] != b'\r' &&
+            text[i] != b'(' && text[i] != b')' && text[i] != b',' {
+            if text[i] < 0x20 || text[i] >= 0x7f { return false }
+            i += 1
+        }
+        local w = text[start..i]
+        words += 1
+        if w == "GROUP" || w == "INPUT" {
+            pending = 0
+            continue
+        }
+        if w == "AS_NEEDED" {
+            pending = 1
+            continue
+        }
+        if w == "OUTPUT_FORMAT" || w == "OUTPUT_ARCH" || w == "TARGET" || w == "SEARCH_DIR" {
+            pending = 2
+            continue
+        }
+        local skipped = false
+        local needed = false
+        for k in stack {
+            if *k == 2 { skipped = true }
+            if *k == 1 { needed = true }
+        }
+        if skipped { continue }
+        if stack.length() == 0 { return false }
+        files.push(String(w))
+        asNeeded.push(needed)
+    }
+    return words > 0 && stack.length() == 0
+}
+
+export fn besideFile(path: str, name: str) -> String {
+    local p = String(path)
+    local slash = p.findLast("/")
+    return slash >= 0 ? format("{}/{}", p.slice(0, slash as usize).asStr(), name) : String(name)
+}
+
+fn addElfInput(l: *ElfLinker, path: *String, dynamic: bool, asNeeded: bool, dirs: *Vec<String>, depth: u32) -> bool {
+    if !exists(path) { return fail(format("cannot read '{}'", path.asStr())) }
+    local data = fsReadAllString(path.cstr())
+    local b = data.asStr()
+    local isElf = b.len >= 20 && le32(b, 0) == 0x464c457f
+    local isAr = b.len >= 8 && b[0..8] == "!<arch>\n"
+    if isElf && le16(b, 16) == 3 {
+        if !dynamic { return fail(format("'{}' is a shared object; program without --crt links static", path.asStr())) }
+        if !l.addShared(path.asStr(), data, asNeeded) { return fail(l.error.clone()) }
+        return true
+    }
+    if isElf || isAr {
+        if !l.addFile(path.asStr(), data) { return fail(l.error.clone()) }
+        return true
+    }
+    local files = Vec<String>()
+    local needed = Vec<bool>()
+    if !dynamic || depth > 4 || !scriptInputs(b, &files, &needed) {
+        return fail(format("'{}' is not an object, archive, shared object or linker script", path.asStr()))
+    }
+    for k in 0..files.length() {
+        local f = files.get(k).clone()
+        if f.length() > 2 && hasPrefix(f.asStr(), "-l", false) {
+            local name = String(f.asStr()[2..f.length()])
+            f = findLibrary("lib", name.asStr(), dirs, [".so", ".a"])
+            if f.length() == 0 { return fail(format("library `{}` of '{}' not found", name.asStr(), path.asStr())) }
+        } else if f.find("/") < 0 {
+            local here = besideFile(path.asStr(), f.asStr())
+            if !exists(&here) {
+                for d in dirs {
+                    local p = format("{}/{}", d.asStr(), f.asStr())
+                    if exists(&p) && !isDir(&p) {
+                        here = p
+                        break
+                    }
+                }
+            }
+            f = here
+        }
+        if !addElfInput(l, &f, dynamic, asNeeded || *needed.get(k), dirs, depth + 1) { return false }
+    }
+    return true
+}
+
+export fn linkElf(r: *LinkRequest, a: *LinkArgs) -> bool {
+    local arch = r.arch.asStr()
+    local machine = elfMachine(arch)
+    local l = ElfLinker()
+    if r.shared {
+        l.shared = true
+        l.soname = fileNameOf(r.output.asStr())
+        l.initName = String("_xl_initAll")
+        l.finiName = String("_xl_finiAll")
+    }
+    for p in a.rpaths { l.addRunpath(p.asStr()) }
+    local dirs = Vec<String>()
+    for d in a.dirs { dirs.push(d.clone()) }
+    local dynamic = r.shared || r.crt
+    local gcc = String()
+    if r.crt {
+#if os != "linux"
+        return fail(String("--crt for Linux target needs a Linux host"))
+#endif
+        crtDirs(arch, &dirs)
+        gcc = gccDir(machine)
+        if gcc.length() > 0 { dirs.push(gcc.clone()) }
+        if !r.shared {
+            local crt1 = findFitting("crt1.o", &dirs, machine)
+            if crt1.length() == 0 { return fail(format("no crt1.o for {} in {}", arch, joinDirs(&dirs).asStr())) }
+            if !addElfInput(&l, &crt1, true, false, &dirs, 0) { return false }
+            l.interp = interpreter(arch)
+            if l.interp.length() == 0 { return fail(format("no program interpreter for {}", arch)) }
+            l.initName = String("_init")
+            l.finiName = String("_fini")
+        }
+        local crti = findFitting("crti.o", &dirs, machine)
+        if crti.length() == 0 { return fail(format("no crti.o for {} in {}", arch, joinDirs(&dirs).asStr())) }
+        if !addElfInput(&l, &crti, true, false, &dirs, 0) { return false }
+        if gcc.length() > 0 {
+            local begin = format("{}/{}", gcc.asStr(), r.shared ? "crtbeginS.o" : "crtbegin.o")
+            if exists(&begin) && !addElfInput(&l, &begin, true, false, &dirs, 0) { return false }
+        }
+    }
+    for o in r.objects {
+        if !exists(o) { return fail(format("cannot read '{}'", o.asStr())) }
+        if !l.addFile(o.asStr(), fsReadAllString(o.cstr())) { return fail(l.error.clone()) }
+    }
+    for f in a.files {
+        if !addElfInput(&l, f, dynamic, false, &dirs, 0) { return false }
+    }
+    for lib in libraryNames(r, a) {
+        local path = dynamic ? findLibrary("lib", lib.asStr(), &dirs, [".so", ".a"]) : findLibrary("lib", lib.asStr(), &dirs, [".a"])
+        if path.length() == 0 {
+            local kinds: str = dynamic ? ".so or .a" : ".a"
+            return fail(format("library `{}` not found: no lib{}{} in {}", lib.asStr(), lib.asStr(), kinds, joinDirs(&dirs).asStr()))
+        }
+        if !addElfInput(&l, &path, dynamic, false, &dirs, 0) { return false }
+    }
+    if r.crt {
+        local libgcc = gcc.length() > 0 ? format("{}/libgcc.a", gcc.asStr()) : String()
+        if libgcc.length() > 0 && exists(&libgcc) && !addElfInput(&l, &libgcc, true, false, &dirs, 0) { return false }
+        local libc = findFitting("libc.so", &dirs, machine)
+        if libc.length() == 0 { return fail(format("no libc.so for {} in {}", arch, joinDirs(&dirs).asStr())) }
+        if !addElfInput(&l, &libc, true, false, &dirs, 0) { return false }
+        local gccS = findFitting("libgcc_s.so", &dirs, machine)
+        if gccS.length() > 0 && !addElfInput(&l, &gccS, true, true, &dirs, 0) { return false }
+        local late = Vec<String>()
+        if gcc.length() > 0 { late.push(format("{}/{}", gcc.asStr(), r.shared ? "crtendS.o" : "crtend.o")) }
+        local crtn = findFitting("crtn.o", &dirs, machine)
+        if crtn.length() == 0 { return fail(format("no crtn.o for {} in {}", arch, joinDirs(&dirs).asStr())) }
+        late.push(crtn)
+        for p in late {
+            if !exists(p) { continue }
+            l.addLast(p.asStr(), fsReadAllString(p.cstr()))
+        }
+    }
+    local bytes = l.link("_start")
+    if l.error.length() > 0 { return fail(format("link failed: {}", l.error.asStr())) }
+    return writeOutput(r, &bytes)
+}
