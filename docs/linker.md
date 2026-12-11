@@ -1,6 +1,6 @@
 # Linker
 
-xlc's own linker lives in src/link/ (docs/plan.md, track L). src/driver/link.xl hands it the
+xlc's own linker lives in src/link/. src/driver/link.xl hands it the
 objects, the libraries and the `--link-arg` options; no system tool (`cc`, `ld.lld`, `lld-link`,
 `llvm-dlltool`, an archiver) runs. This document describes what it does today.
 

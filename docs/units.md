@@ -1,6 +1,6 @@
 # Units
 
-A unit is a compiled package in one file (docs/plan.md, track U). This document describes what
+A unit is a compiled package in one file. This document describes what
 xlc does with units today. The `xl` tool decides when a unit is stale and keeps the units in its
 cache; xlc only writes and reads the files it is given.
 
@@ -47,7 +47,7 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   what their instance objects define.
 - `mir:KEY`: the MIR of the functions of each module with code (src/mir/store.xl), and
   `mir:<instances>` that of the drop glue: per body its HIR name and its bytes. A compile-time
-  call of the importer (track C) runs a function from this MIR instead of lowering it from the
+  call of the importer runs a function from this MIR instead of lowering it from the
   AST. A body that names a generic instance or a generic type is left out (the importer may not
   have made that instance); such a function is lowered from the AST as before. For std v1.6.5
   the sections hold 1856 bodies in 2.7 MB.
