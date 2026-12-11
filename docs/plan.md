@@ -32,6 +32,21 @@ Targets for the end of steps 1 to 4: hello world under 150 ms at `-O0`; the self
 except the loops step 10 vectorizes (matmul, sum-rows, index-sum). At the end of step 10: no
 case slower than 2x Rust.
 
+## Status
+
+Measured 2026-12-11 on macOS arm64 after the commits named.
+
+- Step 1 is done (747ce21).
+- Step 2, in part (05da8ec): scopes, imported names and function keys looked up by hash; the
+  class of a type and the spelling of a type made once; Eisel-Lemire for float literals;
+  tokens point into the source. Not done: arenas, names interned to ids at lexing, analyses
+  kept across passes, the one-pass register allocator, code buffers sized from the MIR.
+- Step 3, in part (399f413): an executable lowers a library function only once a lowered body
+  names it. Not done: taking only the reached functions from a unit's objects (the linkers keep
+  whole objects), a unit read under 20 ms (32 ms), the parallel work.
+- Hello world at `-O0`: 170 ms from source, 84 ms with the std unit. The self-build at `-O0`:
+  2.8 s from source, 2.5 s with the std unit; at `-O3`: 4.7 s.
+
 ## Decisions
 
 - Optimization levels: `-O0`, `-O1`, `-O2`, `-O3`. The default is `-O0`.
