@@ -44,10 +44,11 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("c_names"),
   p("asm_clobbers"),
   p("arm64_asm_branches"),
-  p("reg_locals"),
-  p("zero_reg_local"),
-  p("reg_alloc"),
-  p("isel_forms"),
+  // The register allocator runs from -O1 up.
+  p("reg_locals", 0, { flags: ["-O2"] }),
+  p("zero_reg_local", 0, { flags: ["-O2"] }),
+  p("reg_alloc", 0, { flags: ["-O2"] }),
+  p("isel_forms", 0, { flags: ["-O2"] }),
   p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
   p("incremental", 42, { flags: ["--incremental"] }),
 ];

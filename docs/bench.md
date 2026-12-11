@@ -52,7 +52,7 @@ folder and a new group a new directory; the harness finds them.
 
 `bench programs`:
 
-- Build: the compiler under test builds each program `--build-runs` times. The table gives the
+- Build: the compiler under test builds each program `--build-runs` times at `-O2`. The table gives the
   median wall time and the size of the binary. The twins are built by `rustc -O` and `go build`.
 - Whole run: each binary runs WARMUP times unmeasured, then RUNS times; the median wall time of
   the process, start and exit included.

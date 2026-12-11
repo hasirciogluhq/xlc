@@ -28,7 +28,9 @@ Measured 2026-12-11 on macOS arm64 (build/xlc at e89c97e, `--time-passes`, `samp
   hashmap/lookup-hit 6.4x.
 
 Targets for the end of steps 1 to 4: hello world under 150 ms at `-O0`; the self-build under
-1.5 s at `-O0` and under 3 s at `-O3`; no `bench compare` case slower than 2x Rust at `-O3`.
+1.5 s at `-O0` and under 3 s at `-O3`; no `bench compare` case slower than 3x Rust at `-O3`,
+except the loops step 10 vectorizes (matmul, sum-rows, index-sum). At the end of step 10: no
+case slower than 2x Rust.
 
 ## Decisions
 
@@ -64,7 +66,7 @@ Targets for the end of steps 1 to 4: hello world under 150 ms at `-O0`; the self
 
 - One table maps a level to its MIR pass list (src/mir/opt/index.xl): `-O0` only what code
   generation needs; `-O1` the cheap per-body passes; `-O2` the full pipeline; `-O3` adds the
-  passes of step 6 that cost build time for speed (unrolling, vectorization, a larger inline
+  passes of step 10 that cost build time for speed (unrolling, vectorization, a larger inline
   budget).
 - The backend reads the level: at `-O0` every local keeps its frame slot (what `-g2` needs to
   name a variable's place) and the register allocator is skipped.

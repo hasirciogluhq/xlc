@@ -1,6 +1,12 @@
 // One xlc binary and the command lines the harness gives it.
 import { capture, type CapturedResult, run, type SpawnOptions } from "../process";
 
+/** The optimization level the harness builds xlc at: `build`, the self-host chain, `bench self`. */
+export const COMPILER_LEVEL = "-O3";
+
+/** The level of the self-host check at -O0: the code of the unoptimized compiler. */
+export const DEBUG_LEVEL = "-O0";
+
 export interface CompileOptions {
   /** The flags of the build: stdlib flags, defines, units. */
   flags?: readonly string[];

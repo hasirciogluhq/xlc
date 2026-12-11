@@ -4,7 +4,7 @@
 // consensus): the same tree must compile to the same bytes for a target whatever host, CPU and
 // code generator lineage made the compiler (diverse double-compiling).
 import { dirname, join } from "pathe";
-import type { Xlc } from "../../lib/cmd";
+import { COMPILER_LEVEL, type Xlc } from "../../lib/cmd";
 import { exists, mkdirs, remove, sha256File, tempDir, write } from "../../lib/fs";
 import { repo } from "../../lib/paths";
 import { orderedMap } from "../../lib/pool";
@@ -41,7 +41,7 @@ export function digestsCheck(stage3: Xlc, std: readonly string[], file: string):
             const dir = join(work, t);
             await mkdirs(dir);
             const out = join(dir, "out.o");
-            const argv = [stage3.path, repo.path("src", "main.xl"), ...std, "--emit", "obj", "--target", t, "-o", "out.o"];
+            const argv = [stage3.path, repo.path("src", "main.xl"), ...std, COMPILER_LEVEL, "--emit", "obj", "--target", t, "-o", "out.o"];
             const r = await capture(argv, { cwd: dir, label: `digest ${t}` });
             if (r.code !== 0 || !(await exists(out))) {
               return { ok: false, note: `stage 3 does not build the tree for ${t}`, detail: head(r.output, 20) };

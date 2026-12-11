@@ -1,7 +1,7 @@
 // bench self: how long compilers take to build one program, by default the compiler itself.
 import { join } from "pathe";
 import type { Context } from "../../../cli";
-import { Xlc } from "../../../lib/cmd";
+import { COMPILER_LEVEL, Xlc } from "../../../lib/cmd";
 import { size, withTempDir } from "../../../lib/fs";
 import { host } from "../../../lib/host";
 import { fmt, log, table } from "../../../lib/output";
@@ -53,7 +53,7 @@ export async function benchSelf({ opts, rest, toolchain }: Context<SelfOptions>)
     const out: Row[] = [];
     for (const [i, xlc] of list.entries()) {
       const bin = join(dir, `out${i}${host.exe}`);
-      const s = await measure([xlc.path, file, ...std, ...rest, "-o", bin], {
+      const s = await measure([xlc.path, file, ...std, COMPILER_LEVEL, ...rest, "-o", bin], {
         runs: opts.runs,
         warmup: opts.warmup,
         cwd: repo.root,

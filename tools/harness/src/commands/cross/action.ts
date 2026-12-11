@@ -9,6 +9,7 @@
 import { realpath } from "node:fs/promises";
 import { dirname, join } from "pathe";
 import type { Context } from "../../cli";
+import { COMPILER_LEVEL } from "../../lib/cmd";
 import { HarnessError } from "../../lib/errors";
 import { mkdirs, remove, sameBytes, size, tempDir, write } from "../../lib/fs";
 import { log } from "../../lib/output";
@@ -31,7 +32,7 @@ interface Run {
   /** The tree, physical (no symlink): Docker mounts it and CrossOver names it as Z:ROOT. */
   root: string;
   work: string;
-  /** The stdlib flags, every `-M NAME=DIR` with a physical DIR. */
+  /** The stdlib flags, every `-M NAME=DIR` with a physical DIR, and the level xlc is built at. */
   args: string[];
   /** The module roots of `args`. */
   dirs: string[];
@@ -183,6 +184,7 @@ export async function cross({ opts, args, toolchain }: Context<CrossOptions>): P
       run.args.push(a);
     }
   }
+  run.args.push(COMPILER_LEVEL);
 
   await log.print(startLine(`cross: ${targets.join(", ")} with ${repo.short(xlc.path)}`));
   try {

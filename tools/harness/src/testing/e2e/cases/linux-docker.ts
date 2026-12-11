@@ -212,7 +212,8 @@ const LINUX_PROGRAMS: readonly [string, number, string, string[]][] = [
   ...["inline_asm", "try_leave", "try_panic", "entry_args", "layout_queries", "literal_bitnot", "asm_widths", "asm_clobbers"].map(
     (n): [string, number, string, string[]] => [n, 0, "", []],
   ),
-  ...["reg_locals", "reg_alloc", "isel_forms"].map((n): [string, number, string, string[]] => [n, 0, "", []]),
+  // The register allocator runs from -O1 up.
+  ...["reg_locals", "reg_alloc", "isel_forms"].map((n): [string, number, string, string[]] => [n, 0, "", ["-O2"]]),
   ["incremental", 42, "", ["--incremental"]],
 ];
 

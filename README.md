@@ -37,7 +37,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Object | `xlc main.xl --emit=obj` |
 | Static / shared library, C header | `xlc lib.xl --emit=static\|shared\|header` |
 | Type-check only | `xlc main.xl --check` |
-| Optimization level | `-O0` (cleanups only), `-O1`, `-O2` (default), `-O3` |
+| Optimization level | `-O0` (default: cleanups only, no register allocation), `-O1`, `-O2`, `-O3` |
 | Dumps | `--dump-ast`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
 | Explain a diagnostic | `xlc --explain E0501` |

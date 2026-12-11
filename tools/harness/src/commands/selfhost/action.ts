@@ -5,7 +5,7 @@
 import { chmod, copyFile } from "node:fs/promises";
 import { dirname, join } from "pathe";
 import type { Context } from "../../cli";
-import { Xlc } from "../../lib/cmd";
+import { COMPILER_LEVEL, DEBUG_LEVEL, Xlc } from "../../lib/cmd";
 import { HarnessError } from "../../lib/errors";
 import { exists, mkdirs, sameBytes, withTempDir } from "../../lib/fs";
 import { host } from "../../lib/host";
@@ -90,14 +90,28 @@ export async function selfhost({ opts, args, toolchain }: Context<SelfhostOption
   return ok ? 0 : 1;
 }
 
-/** Stages 2 and 3 and the fixpoint; stage 3, or undefined when a step failed. */
+/**
+ * Stages 2 and 3 at COMPILER_LEVEL and their fixpoint, then the fixpoint at DEBUG_LEVEL: stage 3
+ * builds the tree at -O0 (stage 2 of -O0), which builds it again (stage 3 of -O0); the two must
+ * be the same bytes, so the unoptimized compiler generates what the optimized one does. Stage 3,
+ * or undefined when a step failed.
+ */
 async function chain(xlc: Xlc, std: readonly string[], work: string): Promise<Xlc | undefined> {
+  const stage3 = await fixpoint(xlc, std, work, COMPILER_LEVEL, "");
+  if (!stage3) return undefined;
+  return (await fixpoint(stage3, std, work, DEBUG_LEVEL, `${DEBUG_LEVEL} `)) ? stage3 : undefined;
+}
+
+/** Stages 2 and 3 of `xlc` at `level` and the fixpoint; stage 3, or undefined when a step failed. */
+async function fixpoint(xlc: Xlc, std: readonly string[], work: string, level: string, tag: string): Promise<Xlc | undefined> {
+  const id = tag === "" ? "" : `${tag.trim().replace(/^-/, "")}/`;
   let prev = xlc;
   for (const s of [2, 3]) {
-    const out = join(work, `stage${s}`, `xlc${host.exe}`);
-    const built = await phase(`stage ${s}: stage ${s - 1} builds this tree`, `selfhost/stage${s}`, async () => {
+    const out = join(work, `${id}stage${s}`, `xlc${host.exe}`);
+    const by = s === 3 ? `${tag}stage 2` : tag === "" ? "stage 1" : "stage 3";
+    const built = await phase(`${tag}stage ${s}: ${by} builds this tree at ${level}`, `selfhost/${id}stage${s}`, async () => {
       await mkdirs(dirname(out));
-      const r = await prev.compile("src/main.xl", { flags: std, out, cwd: repo.root }, { label: `stage ${s} build` });
+      const r = await prev.compile("src/main.xl", { flags: [...std, level], out, cwd: repo.root }, { label: `${tag}stage ${s} build` });
       return r.code === 0
         ? { ok: true, note: "built" }
         : { ok: false, note: `build failed (exit ${r.code})`, detail: head(r.output) };
@@ -105,9 +119,9 @@ async function chain(xlc: Xlc, std: readonly string[], work: string): Promise<Xl
     if (!built.ok) return undefined;
     prev = new Xlc(out);
   }
-  const stage2 = join(work, "stage2", `xlc${host.exe}`);
-  const fixpoint = await phase("fixpoint: stages 2 and 3 are the same bytes", "selfhost/fixpoint", async () =>
+  const stage2 = join(work, `${id}stage2`, `xlc${host.exe}`);
+  const same = await phase(`${tag}fixpoint: stages 2 and 3 are the same bytes`, `selfhost/${id}fixpoint`, async () =>
     (await sameBytes(stage2, prev.path)) ? { ok: true, note: "stages 2 and 3 are the same bytes" } : { ok: false, note: "stages 2 and 3 differ" },
   { self: true });
-  return fixpoint.ok ? prev : undefined;
+  return same.ok ? prev : undefined;
 }

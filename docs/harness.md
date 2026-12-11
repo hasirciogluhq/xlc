@@ -103,8 +103,8 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   `xlc-version`, `std` and `flags` print bare values, without the clock, for `$(h std)`).
 - `pin-xlc VERSION`: pin the released xlc of toolchain.json to VERSION when it is newer; the
   release job runs it.
-- `build [-o FILE] [--xlc XLC] [xlc flags]`: build src/main.xl with the stdlib. Default: build/xlc
-  with the released xlc. A start line, and an end line with the wall time, CPU time and peak
+- `build [-o FILE] [--xlc XLC] [xlc flags]`: build src/main.xl with the stdlib at `-O3` (a `-O`
+  in the xlc flags overrides it). Default: build/xlc with the released xlc. A start line, and an end line with the wall time, CPU time and peak
   memory of the build.
 - `run [--xlc XLC] [-f FLAG]... FILE [args]`: build FILE with the stdlib and run it with the
   args. The compiler is `--xlc`, else XLC, else the released xlc.
@@ -244,13 +244,14 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
 
 - `bench self [-n RUNS] [-w WARMUP] [--xlc XLC]... [--file FILE] [--budget MS] [--json FILE]`:
   each compiler (`released` names the released xlc; default build/xlc) builds FILE (default
-  src/main.xl) with the stdlib, WARMUP times unmeasured, then RUNS times. The table gives the
+  src/main.xl) with the stdlib at `-O3` (xlc flags after `--` override it), WARMUP times
+  unmeasured, then RUNS times. The table gives the
   median wall time and its deviation, the fastest run, the CPU time, the peak memory, the output
   size and the time against the first compiler. With `--budget` the command fails when a median
   is over it.
 - `bench programs [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--no-rust] [--no-go]
   [--json FILE] [patterns]`: every bench/GROUP/NAME/NAME.xl (docs/bench.md) but those of
-  bench/cmp is built B times (default 3) with the stdlib by the compiler under test, its twin
+  bench/cmp is built B times (default 3) with the stdlib by the compiler under test at `-O2`, its twin
   NAME.rs by `rustc -O` when rustc is on PATH and NAME.go by `go build` when go is. Every binary
   runs WARMUP times unmeasured, then RUNS times, in a temp directory. The first table gives the
   build times, the binary size, the median run times and their ratios; the second the median
@@ -275,10 +276,12 @@ compare` every statistic and every sample.
 ## Self-host
 
 `selfhost [-o FILE] [--xl DIR] [--stage1] [--digests FILE] [-j N] [--only PARTS] [--stage3 FILE]
-[--shard K/N] [XLC]`: the compiler under test, XLC, builds xlc from this tree (stage 2), and
-stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so stages 2
-and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3 building
-the same source, and the compiler is deterministic.
+[--shard K/N] [XLC]`: the compiler under test, XLC, builds xlc from this tree at `-O3` (stage
+2), and stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so
+stages 2 and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3
+building the same source, and the compiler is deterministic. Then the same at `-O0`: stage 3
+builds the tree at `-O0`, that compiler builds it again, and the two must be the same bytes, so
+the unoptimized compiler generates what the optimized one does.
 
 The fixpoint proves the compiler consistent, not correct: a miscompile that reproduces itself
 in the compiler it builds leaves stages 2 and 3 equal. `--stage1` says XLC is stage 1, built from

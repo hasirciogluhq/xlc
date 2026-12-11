@@ -123,7 +123,8 @@ function sameOutput(a: Side, b: Side): boolean {
 export async function measureProgram(p: BenchProgram, s: MeasureSetup): Promise<ProgramResult> {
   const stem = p.name.replaceAll("/", "-");
   const xlBin = join(s.dir, `${stem}-xl${host.exe}`);
-  const xlArgv = s.xlc.compileArgv(p.xl, { flags: s.stdFlags, out: xlBin });
+  // -O2, as `rustc -O` is opt-level 2.
+  const xlArgv = s.xlc.compileArgv(p.xl, { flags: [...s.stdFlags, "-O2"], out: xlBin });
   const xlc = await side(p, "xlc", times(s.buildRuns, xlArgv), xlBin, s);
   const result: ProgramResult = { name: p.name, xlc };
   if (p.rs && s.rustc) {
