@@ -11,7 +11,10 @@
 // The facts about a body every backend shares (folded temporaries, address-taken locals) come from
 // src/codegen/common/mirinfo.xl.
 // @spec https://developer.arm.com/documentation/ddi0406/latest
-from "std" import Vec, format
+from "std" import String, Vec, format
+from "std/io" import fprint
+from "../../common/split" import bodyWeight, splitParts, literalIndex
+from "../../../util/parallel" import parallelWorkers, workersFor
 from "../../../hir/abi" import XlcHirModule, XlcHirFunction, view
 from "../../../mir/model" import Module as MirModule
 from "../../obj" import ObjectFile, R_ARM_CALL, R_ARM_JUMP24, R_MOVW_PREL, R_MOVT_PREL, R_THM_CALL, R_THM_JUMP24,
@@ -22,7 +25,7 @@ from "../../target" import Target
 from "../../common/syms" import flushSyms
 from "data" import emitGlobals, emitTables, emitPadTable, emitBoot, emitRuntime
 from "func" import genFunction
-from "gen" import Gen, Fixup, Rel
+from "gen" import Gen, Fixup, Rel, PadRec
 
 /// Resolves every pending branch: A32 `b`/`bl` hold the signed word distance from the branch plus
 /// 8 bytes (the PC reads two words ahead, DDI 0406C A8.8.18) in bits 0..23.
@@ -42,6 +45,135 @@ fn patchAll(g: *Gen) {
         setHalf(g, f.at as usize, dist & 0xffff)
         setHalf(g, f.at as usize + 1, dist >> 16)
     }
+}
+
+/// Fewer functions than this are generated on the calling thread alone; a part has at least
+/// PART_MIN of them.
+const MIN_PARALLEL: usize = 64
+const PART_MIN: usize = 16
+
+/// Generates functions `todo[lo..hi]` into `g`, each followed by its symbol.
+fn genRange(g: *Gen, todo: *Vec<u32>, lo: usize, hi: usize) {
+    for k in lo..hi {
+        local fi = *todo.get(k)
+        genFunction(g, fi)
+        g.syms.define(g.syms.id(g.fnSymbol(fi)), g.text, *g.labelPos.get(fi as usize) as u64 * 4)
+    }
+}
+
+/// The parts of one parallel `select` (common/split.xl): part i generates `todo[bounds[i] ..
+/// bounds[i + 1]]` into `gens[i]`, a generator with an object of its own.
+struct Parts {
+    m: *XlcHirModule
+    mir: *MirModule
+    target: *Target
+    hasOnly: bool
+    only: str
+    todo: *Vec<u32>
+    bounds: *Vec<usize>
+    gens: *Vec<*Gen>
+    objs: *Vec<*ObjectFile>
+}
+
+fn genPart(p: *void, i: usize, w: usize) {
+    local ps = p as *Parts
+    local o = new ObjectFile()
+    local g = new Gen(ps.m, ps.mir, o, ps.target, ps.hasOnly, ps.only)
+    g.quiet = true
+    genRange(g, ps.todo, *ps.bounds.get(i), *ps.bounds.get(i + 1))
+    ps.gens.set(i, g)
+    ps.objs.set(i, o)
+}
+
+/// Generates the functions `todo` in `parts` parts on several threads and appends each part
+/// to `g` in order.
+fn genParts(g: *Gen, todo: *Vec<u32>, parts: usize, target: *Target, hasOnly: bool, only: str) {
+    local weights = Vec<u64>()
+    for k in 0..todo.length() {
+        local f = &g.m.functions[*todo.get(k) as usize]
+        local b = g.bodyIdx.get(String(view(f.name)))
+        weights.push(bodyWeight(g.mir, b.isSome() ? *b.unwrap() as i64 : -1))
+    }
+    local bounds = splitParts(&weights, parts)
+    local n = bounds.length() - 1
+    local gens = Vec<*Gen>()
+    local objs = Vec<*ObjectFile>()
+    for i in 0..n {
+        gens.push(nil)
+        objs.push(nil)
+    }
+    local ps: Parts = Parts { m: g.m, mir: g.mir, target: target, hasOnly: hasOnly, only: only, todo: todo,
+        bounds: &bounds, gens: &gens, objs: &objs }
+    parallelWorkers(n, &ps as *void, genPart)
+    for i in 0..n {
+        absorb(g, *gens.get(i))
+        delete *gens.get(i)
+        delete *objs.get(i)
+    }
+}
+
+/// Appends part `p` to `g`: its code, its labels, branches and label addresses shifted past
+/// those of `g`, its symbols interned in `g` in the order `p` first used them (literals made
+/// again in `g`), its relocations, landing pads and the runtime routines it called.
+fn absorb(g: *Gen, p: *Gen) {
+    local base: u32 = g.code.length() as u32
+    local nf: u32 = g.m.functionCount
+    local shift: u32 = g.labels - nf
+    for i in 0..p.binds.length() {
+        local l: u32 = *p.binds.get(i)
+        local to: u32 = l < nf ? l : l + shift
+        while g.labelPos.length() <= to as usize { g.labelPos.push(0) }
+        g.labelPos.set(to as usize, *p.labelPos.get(l as usize) + base)
+    }
+    g.labels = g.labels + (p.labels - nf)
+    for i in 0..p.code.length() { g.code.push(*p.code.get(i)) }
+    for i in 0..p.fixups.length() {
+        local f: *Fixup = p.fixups.get(i)
+        g.fixups.push(Fixup { at: f.at + base, label: f.label < nf ? f.label : f.label + shift })
+    }
+    for i in 0..p.addrFixups.length() {
+        local f: *Fixup = p.addrFixups.get(i)
+        g.addrFixups.push(Fixup { at: f.at + base, label: f.label < nf ? f.label : f.label + shift })
+    }
+    local map = Vec<u32>()
+    for s in 0..p.syms.names.length() {
+        local name: str = p.syms.names.get(s).asStr()
+        local lit = literalIndex(name)
+        local id: u32 = 0
+        if lit >= 0 && *p.syms.fileLocal.get(s) {
+            id = g.literal(p.litTexts.get(lit as usize).asStr())
+        } else {
+            id = g.syms.id(name)
+            if *p.syms.defined.get(s) {
+                if *p.syms.section.get(s) != p.text {
+                    g.fail("internal error: a function defined a data symbol while generated in parts")
+                }
+                g.syms.define(id, g.text, *p.syms.offset.get(s) + base as u64 * 4)
+            }
+            if *p.syms.fileLocal.get(s) { g.syms.fileLocal.set(id as usize, true) }
+            if *p.syms.weak.get(s) { g.syms.weak.set(id as usize, true) }
+            if *p.syms.hidden.get(s) { g.syms.hidden.set(id as usize, true) }
+        }
+        map.push(id)
+    }
+    for i in 0..p.rels.length() {
+        local r: *Rel = p.rels.get(i)
+        g.rels.push(Rel { addr: r.addr + base * 4, sym: *map.get(r.sym as usize), kind: r.kind })
+    }
+    if p.drels.length() > 0 {
+        g.fail("internal error: a function wrote a data relocation while generated in parts")
+    }
+    for i in 0..p.pads.length() {
+        local r: *PadRec = p.pads.get(i)
+        g.pads.push(PadRec { fnIndex: r.fnIndex, pad: r.pad < nf ? r.pad : r.pad + shift })
+    }
+    for i in 0..p.rtUsed.length() {
+        if *p.rtUsed.get(i) { g.rtUsed.set(i, true) }
+    }
+    for i in 0..p.msgs.length() { fprint(2, p.msgs.get(i).asStr()) }
+    if p.failed { g.failed = true }
+    // A later error names the last function generated, as with one thread.
+    if p.f != nil { g.f = p.f }
 }
 
 /// Puts the 16-bit `v` into the imm4:imm12 fields of the `movw`/`movt` word at `at`.
@@ -122,14 +254,21 @@ fn toThumb(g: *Gen) {
 /// whole program, boot code included. False (reported) on a failure.
 export fn select(m: *XlcHirModule, mir: *MirModule, o: *ObjectFile, target: *Target, hasOnly: bool, only: str) -> bool {
     local g: Gen = Gen(m, mir, o, target, hasOnly, only)
+    // The encoders read the mode from a global, set before any worker starts.
     setThumb(g.thumb)
     o.thumb = g.thumb
+    local todo = Vec<u32>()
     for fi in 0..m.functionCount as usize {
         local f: *XlcHirFunction = &m.functions[fi]
         if f.hasBody != 0 && g.definedHere(view(f.module)) {
-            genFunction(&g, fi as u32)
-            g.syms.define(g.syms.id(g.fnSymbol(fi as u32)), g.text, *g.labelPos.get(fi) as u64 * 4)
+            todo.push(fi as u32)
         }
+    }
+    local parts = todo.length() < MIN_PARALLEL ? 1 : workersFor(todo.length() / PART_MIN)
+    if parts > 1 {
+        genParts(&g, &todo, parts, target, hasOnly, only)
+    } else {
+        genRange(&g, &todo, 0, todo.length())
     }
     if !hasOnly || only.len == 0 { emitBoot(&g) }
     emitRuntime(&g)

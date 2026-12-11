@@ -30,9 +30,9 @@ logical CPU), the calling thread included, each with an 8 MiB stack. Indices are
 shared counter, so a body writes only the slot of its own index and the caller joins the slots
 in index order: the output is the same for every thread count. `parallelWorkers` also names
 the worker of each call, for state a worker owns (the optimizer's contexts). Used for: decoding
-the stored ASTs of the units' modules (session/compilation.xl `predecode`), and the per-body
+the stored ASTs of the units' modules (session/compilation.xl `predecode`), the per-body
 passes of the optimizer (mir/opt/index.xl `Crew`: each worker has its own type layouts; the Sym
-interner takes a spin lock).
+interner takes a spin lock), and the code generators (docs/codegen.md, "Threads").
 
 alloc.xl is installed first thing in `main`: the std heap takes one spin lock per call, and on
 it eight threads ran the optimizer slower than one. A thread frees a block onto its own list of

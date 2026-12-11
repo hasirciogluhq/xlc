@@ -34,7 +34,16 @@ codegen change.
   counts, the folded temporaries that get no slot and are evaluated where they are read,
   address-taken locals, the type of a place or operand), regalloc.xl (live intervals and linear
   scan, arm64 and x86-64), select.xl (the branches that only pick a local's value, for
-  `csel`/`cmov`).
+  `csel`/`cmov`), split.xl (the functions cut into parts for several threads).
+- **Threads.** With 64 functions or more to define and more than one thread (util/parallel.xl),
+  each selector's `select` cuts the functions, in index order, into contiguous parts of about
+  equal MIR weight, at least 16 functions each. Each part runs on a worker with a generator of
+  its own (its own object, code buffer, labels, symbols, layouts); the generator records the
+  labels it binds and the text of each literal, and keeps its errors to print in order. Then
+  `absorb` appends the parts in order: code, labels and branches shifted, symbols interned in
+  the order of first use (literals and arm64 float constants made again in the main
+  generator), relocations, landing pads, Windows unwind records, runtime routines. The object
+  is the same bytes for every thread count (checked on every target).
 - **Body shape, all selectors.** func.xl lays out the blocks reached from block 0 in block order
   (a jump to the block laid out next is left out; a branch tests the inverse condition when its
   true target comes next), then the landing pad's blocks after the epilog. stmt.xl generates

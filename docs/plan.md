@@ -41,11 +41,21 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
   class of a type and the spelling of a type made once; Eisel-Lemire for float literals;
   tokens point into the source. Not done: arenas, names interned to ids at lexing, analyses
   kept across passes, the one-pass register allocator, code buffers sized from the MIR.
-- Step 3, in part (399f413): an executable lowers a library function only once a lowered body
-  names it. Not done: taking only the reached functions from a unit's objects (the linkers keep
-  whole objects), a unit read under 20 ms (32 ms), the parallel work.
-- Hello world at `-O0`: 170 ms from source, 84 ms with the std unit. The self-build at `-O0`:
-  2.8 s from source, 2.5 s with the std unit; at `-O3`: 4.7 s.
+- Step 3 is done:
+  - 399f413: an executable lowers a library function only once a lowered body names it.
+  - e753608: an executable takes only what it reaches of the units' objects, merged into one.
+  - 0f1744f: the unit's ASTs decoded on several threads, `--threads N`; the unit read takes
+    18 ms.
+  - 23e70be: the optimizer's per-body passes on several threads, the compiler's allocator with
+    per-thread free lists.
+  - The code generators on several threads, every target (docs/codegen.md, "Threads").
+  - Tests: the selfhost chain checks that `--threads 1` gives stage 3's bytes;
+    test/unit/util_parallel.test.xl.
+  - Not parallel: lexing and parsing from source; the std unit replaces them for the stdlib.
+- Hello world at `-O0`: 195 ms from source, 50 ms with the std unit. The self-build at `-O0`:
+  2.6 s from source, 2.4 s with the std unit; at `-O3`: 3.2 s. Codegen of the self-build on 8
+  threads: 212 ms at `-O0` (440 ms on one), 253 ms at `-O3` (838 ms); the optimizer at `-O3`:
+  0.7 s (2.1 s). The largest stage left is HIR lowering, about 1.0 s.
 
 ## Decisions
 
