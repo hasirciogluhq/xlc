@@ -1,15 +1,38 @@
 # Plan
 
-Optimization levels, debug info and panic backtraces. Decided with the user on 2026-12-11. The
-steps are in the order they are built; each step lands with the tests that fail without it and
-keeps the self-host fixpoint (docs/harness.md).
+Build speed, the speed of the code xlc generates, optimization levels, debug info and panic
+backtraces. Decided with the user on 2026-12-11. The steps are in the order they are built; each
+step lands with the tests that fail without it and keeps the self-host fixpoint
+(docs/harness.md).
 
 Until the stable v1 release xlc keeps no backward compatibility: its options change as this plan
 needs, and the `xl` tool (xlang repository) is changed to fit.
 
+## Where we stand
+
+Measured 2026-12-11 on macOS arm64 (build/xlc at e89c97e, `--time-passes`, `sample`):
+
+- Hello world at `-O0`: 658 ms (load 160, hir 226, mir 139, analysis 78, codegen 34). Rust and
+  Go build it in 100 to 200 ms. Every program loads, checks and lowers the whole stdlib, and
+  the prune throws most of it away afterwards.
+- The compiler building itself: 3.2 s at `-O0`, 5.4 s at `-O2`. At `-O2` the optimizer is 2.0 s;
+  the inliner spends 289 ms and changes 1 body; copy-prop 341 ms, simplify-cfg 273 ms.
+- Everything runs on one thread.
+- Hot spots of the self-build: the heap allocator (`Allocator.alloc`, `free`), `Vec.reserve`,
+  `String.append`, string hashing (`rapidhash`, `StrIndex.slotOf`), `ScopeStack.lookup`,
+  `findField`, `regalloc.allocate`, the CFG use counts of the passes, and `bigintPow` under the
+  lexer's float literal parser.
+- Generated code (bench/history/rc13, `bench compare`): 1x to 14x slower than Rust and Go. Worst:
+  matmul-f64 13.9x, vec/clone 12.5x, vec/index-sum 11.4x, hashmap/lookup-miss 11.1x,
+  vec/pop-all 8.5x, std-sort 8.4x, memmove 8.2x, vec/string-build 7.4x, vec/push-grow 6.7x,
+  hashmap/lookup-hit 6.4x.
+
+Targets for the end of steps 1 to 4: hello world under 150 ms at `-O0`; the self-build under
+1.5 s at `-O0` and under 3 s at `-O3`; no `bench compare` case slower than 2x Rust at `-O3`.
+
 ## Decisions
 
-- Optimization levels: `-O0`, `-O1`, `-O2`, `-O3`. The default is `-O0`. No size level.
+- Optimization levels: `-O0`, `-O1`, `-O2`, `-O3`. The default is `-O0`.
 - Debug info in the standard format of each target, no format of our own:
   - Linux and the other ELF targets: DWARF 5, in the output file.
   - macOS: DWARF 5 in a `<output>.dSYM` bundle next to the output, which the output's LC_UUID
@@ -32,16 +55,17 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
     (`[profile.NAME]` with `inherits = "release"` or `"dev"`), each with `opt = 0..3` and
     `debug = 0..2`; `--profile NAME` picks one.
   - xl passes `-O<n> -g<n>` and takes the debug file (`.dSYM`, `.pdb`) along with the output.
+  - xl keeps a prebuilt unit of the stdlib per target and configuration in its cache and passes
+    it with `--unit` (step 3).
 
 ## Steps
 
 ### 1. Optimization levels
 
 - One table maps a level to its MIR pass list (src/mir/opt/index.xl): `-O0` only what code
-  generation needs; `-O1` the per-body passes; `-O2` the current pipeline (SROA, inliner,
-  second round, GVN); `-O3` a larger inline budget, loop passes (src/mir/opt/loops.xl: LICM,
-  strength reduction, unrolling of small constant-trip loops) and bounds-check elimination
-  (src/mir/opt/bce.xl) at full strength.
+  generation needs; `-O1` the cheap per-body passes; `-O2` the full pipeline; `-O3` adds the
+  passes of step 6 that cost build time for speed (unrolling, vectorization, a larger inline
+  budget).
 - The backend reads the level: at `-O0` every local keeps its frame slot (what `-g2` needs to
   name a variable's place) and the register allocator is skipped.
 - A level outside 0..3 is an error.
@@ -50,17 +74,82 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
 - Tests: MIR tests per level (test/unit, `--dump-mir`); the self-host fixpoint at `-O0` and
   `-O3`; the e2e suite at its default.
 
-### 2. Source positions in the machine code
+### 2. Build speed: the hot spots
+
+- Memory: arenas in src/util for the data of one phase (tokens, AST, HIR and MIR nodes) freed at
+  once; sizes reserved from counts known in advance (tokens from the file size, blocks and
+  locals from the HIR); no `String` built on a hot path where a slice or an id does.
+- Names: every identifier and path is interned once into an id at lexing; scopes, fields and
+  methods are looked up by id in hash maps (`ScopeStack.lookup`, `findField`, `methodsNamed`,
+  `entityByQName` are linear or hash strings today).
+- Float literals: the Eisel-Lemire fast path, with the big-integer path only for the rare
+  literal it cannot decide.
+- Optimizer: the analyses a pass reads (use counts, CFG edges, dominator tree, facts) are kept
+  per body and rebuilt only when a pass changed the body; a pass skips a body nothing changed
+  since its last run; the inliner first collects call sites and costs it can use, so a module
+  with nothing to inline costs one scan.
+- Backend: the register allocator's live ranges built in one pass over the blocks; the code
+  buffers sized from the MIR.
+- Tests: `bench` records hello world and the self-build per level in bench/history; a step that
+  makes them slower is a regression.
+
+### 3. Build speed: only what is used
+
+- Demand-driven lowering: the roots (entry, exports, hooks) are found after sema; a function
+  is lowered to HIR and MIR when something reached calls it, generic instances included. The
+  prune after lowering remains for what the optimizer makes unreachable.
+- The stdlib as a unit: a program reads the stdlib from a prebuilt unit (docs/units.md) instead
+  of its sources; only the signatures and the bodies of generics and inline candidates are read,
+  and the objects of the reached functions are taken from the unit. Reading a unit must cost
+  less than 20 ms.
+- Parallel work: modules are lexed and parsed on several threads; the optimizer runs per body
+  on several threads; code generation selects functions on several threads into buffers that
+  one pass joins (labels and relocations moved by each buffer's offset). The output is the same
+  bytes as with one thread.
+- Tests: the self-host fixpoint with one thread and with many; a unit test that the output is
+  the same whatever the thread count.
+
+### 4. Speed of the generated code
+
+In order of the gain the benchmarks show:
+
+- Inliner: a cost model (size of the callee, constant arguments, call in a loop), inlining
+  across modules (generic `Vec` and `HashMap` methods, small accessors), and the `@inline` and
+  `@noinline` attributes (a language change in the xlang repository first).
+- Register allocation: x86-64 keeps values in registers instead of the accumulator model, so
+  short ranges also take rsi, rdi and r8-r11; arm64 passes call arguments straight in x0-x7;
+  arm32 and i686 get the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
+- Instruction selection: x86-64 `[base + index * scale + disp]` operands and register sources
+  for the left operand; arm64 scaled register offsets, `madd`/`msub`, `ccmp` for `&&` and `||`,
+  `cbz`/`tbz`; `csel`/`cmov` for small `if` expressions; compare and branch fused; a frame with
+  no slots and no saves keeps no `sub sp`; then a peephole pass over the machine code.
+- Memory operations: copies of structs and arrays, `Vec` clone, insert and remove become memcpy
+  and memmove with the widest loads the target has; small copies of a known size are inlined.
+- Bounds checks: a range analysis (Go's `prove`) proves indexes that are sums or indexes into
+  fields; checks that cannot be removed are hoisted out of loops when the loop bound proves
+  them.
+- Redundancy: global value numbering of loads inside one expression; load and store
+  forwarding; type-based alias analysis so LICM and GVN can move loads past stores to other
+  types; dead code elimination after each round.
+- Control flow: `switch` and `match` on integers and enum tags as jump tables; tail calls as
+  jumps; loop rotation so a loop tests once per iteration.
+- The stdlib (xl-std repository, not here): a SwissTable `HashMap`, pdqsort for `sort`, `Vec`
+  growth and `String` building without extra copies. Listed because the benchmarks above
+  measure them too.
+- Tests: MIR tests per pass; e2e programs whose results the passes must not change; `bench
+  compare` per step into bench/history.
+
+### 5. Source positions in the machine code
 
 - The HIR span of each statement and expression is carried through MIR into the selectors of
   every backend, so each emitted instruction knows its file, line and column.
 - Each object gets one position table per function (code offset to position), the input of
-  steps 3, 4 and 6. Inlined code keeps the position of its source and records the call site.
+  steps 6, 7 and 9. Inlined code keeps the position of its source and records the call site.
 - Tests: unit tests read the table back for small programs at `-O0` and `-O2`.
 
-### 3. Panic backtraces
+### 6. Panic backtraces
 
-- xlc writes the run-time table of step 2 into a read-only section of the output and exposes it
+- xlc writes the run-time table of step 5 into a read-only section of the output and exposes it
   through builtins. The linkers keep it; the table holds code offsets, so it is position
   independent.
 - The stdlib (xl-std repository) walks the frame-pointer chain its unwinder already walks and
@@ -68,7 +157,7 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
   address.
 - Tests: an e2e program panics three calls deep and checks the printed frames on each OS.
 
-### 4. DWARF line tables (`-g1`) for ELF and Mach-O
+### 7. DWARF line tables (`-g1`) for ELF and Mach-O
 
 - Sections: `.debug_info` (compile unit, one subprogram per function), `.debug_abbrev`,
   `.debug_line` (version 5), `.debug_str`, `.debug_line_str`, `.debug_aranges`; `.debug_frame`
@@ -78,14 +167,14 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
 - Tests: on the Mac, `lldb` sets a breakpoint at file:line, steps and prints a backtrace with
   lines; `llvm-dwarfdump --verify` passes. CI runs the same with `gdb` on Linux.
 
-### 5. DWARF variables and types (`-g2`)
+### 8. DWARF variables and types (`-g2`)
 
 - Types: integers, floats, bool, pointers, arrays, slices, strings, structs, classes, enums,
   tagged unions, function pointers, generic instances under their instance names.
 - Variables and parameters with their frame slots at `-O0`; lexical blocks for scopes.
 - Tests: `lldb` prints locals and struct fields at a breakpoint (`frame variable`).
 
-### 6. CodeView and PDB (`-g1`, then `-g2`)
+### 9. CodeView and PDB (`-g1`, then `-g2`)
 
 - Objects: `.debug$S` (symbols S_GPROC32, S_FRAMEPROC, C13 line blocks, the file checksum table)
   and `.debug$T` (type records).
@@ -95,7 +184,16 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
 - Tests: `llvm-pdbutil` reads the PDB back (unit test on any OS); CI on Windows runs `cdb` to
   break at file:line and print locals.
 
-### 7. Variables in optimized code
+### 10. `-O3` passes
+
+- Loop unrolling of small loops with a known or bounded trip count; induction variable
+  simplification.
+- Vectorization of simple loops (element-wise arithmetic, reductions, copies) with NEON on arm64
+  and SSE2 (AVX2 with `--cpu`) on x86-64; then straight-line (SLP) vectorization.
+- A larger inline budget and inlining of functions called once.
+- Tests: MIR and e2e tests per pass; `bench compare` matmul, sum-rows and index-sum.
+
+### 11. Variables in optimized code
 
 - `-g2` at `-O1`..`-O3`: location lists for values that move between registers and slots, and
   "optimized out" for values that no longer exist. Inlined frames as inlined subroutines
@@ -103,5 +201,5 @@ needs, and the `xl` tool (xlang repository) is changed to fit.
 
 ## xl side
 
-xl gets its profiles after step 1 (opt only), debug levels after step 4, and the `.pdb` after
-step 6. Those changes live in the xlang repository.
+Changes in the xlang repository: the profiles after step 1 (opt only), the stdlib unit cache
+after step 3, debug levels after step 7, and the `.pdb` after step 9.
