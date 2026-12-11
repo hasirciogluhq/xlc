@@ -19,6 +19,8 @@ src/util/collections/unionfind.xl  UnionFind
 src/util/algo/sort.xl              radix sorts, argsorts, sort by key, binary search
 src/util/algo/graph.xl             Csr, DFS orders, dominators, DomTree, SCC
 src/util/bytes/bytebuf.xl          ByteBuf: binary and text output, LEB128
+src/util/float/decimal.xl          Eisel-Lemire: decimal to f64, nearest, ties to even
+src/util/float/pow5.xl             the 128-bit powers of five Eisel-Lemire multiplies by
 ```
 
 Tests: test/unit/util_*.test.xl. Each checks a structure against a plain model (a list searched
