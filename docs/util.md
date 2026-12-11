@@ -22,13 +22,24 @@ src/util/bytes/bytebuf.xl          ByteBuf: binary and text output, LEB128
 src/util/float/decimal.xl          Eisel-Lemire: decimal to f64, nearest, ties to even
 src/util/float/pow5.xl             the 128-bit powers of five Eisel-Lemire multiplies by
 src/util/parallel.xl               parallelFor: work spread over threads, `--threads N`
+src/util/alloc.xl                  the compiler's allocator: per-thread free lists over the std heap
 ```
 
 parallel.xl runs `body(ctx, i)` for every index on up to `--threads` threads (default: one per
 logical CPU), the calling thread included, each with an 8 MiB stack. Indices are taken from a
 shared counter, so a body writes only the slot of its own index and the caller joins the slots
-in index order: the output is the same for every thread count. Used for: decoding the stored
-ASTs of the units' modules (session/compilation.xl `predecode`).
+in index order: the output is the same for every thread count. `parallelWorkers` also names
+the worker of each call, for state a worker owns (the optimizer's contexts). Used for: decoding
+the stored ASTs of the units' modules (session/compilation.xl `predecode`), and the per-body
+passes of the optimizer (mir/opt/index.xl `Crew`: each worker has its own type layouts; the Sym
+interner takes a spin lock).
+
+alloc.xl is installed first thing in `main`: the std heap takes one spin lock per call, and on
+it eight threads ran the optimizer slower than one. A thread frees a block onto its own list of
+its size class and takes the next block from there; only an empty list goes to the heap. Blocks
+keep the heap's header, so both free each other's. A worker is told apart by its thread id on
+macOS (`pthread_self`) and Windows, by its stack on Linux. The `-O3` self-build's optimizer
+takes 0.7 s on 8 threads instead of 2.1 s on one (macOS arm64, 2026-12-11).
 
 Tests: test/unit/util_*.test.xl. Each checks a structure against a plain model (a list searched
 by a loop, a bit loop, the data-flow equations of dominance) over random input. Comparison with

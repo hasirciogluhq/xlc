@@ -32,6 +32,7 @@ from "inline" import inlineModule
 from "gvn" import gvn
 from "bce" import bce
 from "loops" import licm, strengthReduce
+from "../../util/parallel" import parallelWorkers, workersFor
 
 export { OptOptions, OptContext, passName, isPassName } from "context"
 
@@ -75,6 +76,7 @@ fn afterPass(cx: *OptContext, p: u32, i: usize) {
         local problem = validateBody(b)
         if problem.length() > 0 {
             o.failed = true
+            o.failedAt = i as i64
             o.problem = format("MIR validation failed after `{}` in `{}`: {}", passName(p), b.name.asStr(), &problem)
             return
         }
@@ -86,20 +88,103 @@ fn afterPass(cx: *OptContext, p: u32, i: usize) {
     }
 }
 
-/// Runs the passes `list` on every active body, one body at a time.
-fn runList(cx: *OptContext, list: *Vec<u32>) {
-    for i in 0..cx.module.bodies.length() {
-        if !*cx.active.get(i) {
-            continue
+/// The contexts of the workers of a parallel run (src/util/parallel.xl): worker 0 is the
+/// calling thread and uses the main context; every other worker has its own, with its own type
+/// layouts (their caches fill as they are read) and its own options (counters, failure, dumps).
+/// A body is optimized by one worker from the first pass of a list to the last, and touches
+/// nothing of another body, so the result does not depend on the worker or the thread count.
+class Crew {
+    main: *OptContext
+    cxs: Vec<*OptContext>
+
+    fn init(self, main: *OptContext) {
+        self.main = main
+        self.cxs = Vec<*OptContext>()
+        self.cxs.push(main)
+        local t = workersFor(main.module.bodies.length())
+        for w in 1..t {
+            local mo = main.opts
+            local o = new OptOptions()
+            o.level = mo.level
+            o.verify = mo.verify
+            o.dumpAfter = mo.dumpAfter.clone()
+            o.timing = mo.timing
+            o.ptrBytes = mo.ptrBytes
+            o.safety = mo.safety
+            o.splitObjects = mo.splitObjects
+            o.units = mo.units
+            self.cxs.push(new OptContext(main.module, main.hir, o))
         }
-        for k in 0..list.length() {
-            runPass(cx, *list.get(k), i)
+    }
+
+    /// Frees the workers' contexts.
+    fn free(self) {
+        for w in 1..self.cxs.length() {
+            local c = *self.cxs.get(w)
+            local o = c.opts
+            delete c
+            delete o
+        }
+        self.cxs.truncate(1)
+    }
+
+    /// Moves what the workers found into the main context: the dumps, the counters, and the
+    /// failure of the lowest body index.
+    fn gather(self) {
+        local mo = self.main.opts
+        for w in 1..self.cxs.length() {
+            local c = *self.cxs.get(w)
+            local o = c.opts
+            for i in 0..c.dumps.length() {
+                if c.dumps.get(i).length() > 0 {
+                    self.main.dumps.set(i, c.dumps.get(i).clone())
+                    c.dumps.set(i, String())
+                }
+            }
+            for p in 0..P_COUNT as usize {
+                mo.nanos.set(p, *mo.nanos.get(p) + *o.nanos.get(p))
+                mo.runs.set(p, *mo.runs.get(p) + *o.runs.get(p))
+                o.nanos.set(p, 0)
+                o.runs.set(p, 0)
+            }
+            if o.failed && (!mo.failed || o.failedAt < mo.failedAt) {
+                mo.failed = true
+                mo.failedAt = o.failedAt
+                mo.problem = o.problem.clone()
+            }
         }
     }
 }
 
+/// The work of a parallel `runList`.
+struct ListJob {
+    crew: *Crew
+    list: *Vec<u32>
+}
+
+fn runBody(p: *void, i: usize, w: usize) {
+    local job = p as *ListJob
+    if !*job.crew.main.active.get(i) {
+        return
+    }
+    local cx = *job.crew.cxs.get(w)
+    for k in 0..job.list.length() {
+        runPass(cx, *job.list.get(k), i)
+    }
+}
+
+/// Runs the passes `list` on every active body, the bodies spread over the crew's workers.
+fn runList(crew: *Crew, list: *Vec<u32>) {
+    if list.length() == 0 || crew.main.opts.failed {
+        return
+    }
+    local job: ListJob = ListJob { crew: crew, list: list }
+    parallelWorkers(crew.main.module.bodies.length(), &job as *void, runBody)
+    crew.gather()
+}
+
 /// The pass list of `level`, the one table of the levels. `P_INLINE` runs the inliner over the
-/// call graph; the passes between two of them run per body, one body at a time.
+/// call graph; the passes between two of them run per body, the bodies on several threads (Crew).
 export fn levelPasses(level: i64) -> Vec<u32> {
     local l = Vec<u32>()
     l.push(P_SIMPLIFY_CFG)
@@ -158,6 +243,7 @@ export fn optimizeModule(m: *Module, hir: *XlcHirModule, opts: *OptOptions) -> b
 
 /// The passes of the level (levelPasses): each run of per-body passes, and the inliner between.
 fn pipeline(cx: *OptContext) {
+    local crew = Crew(cx)
     local all = levelPasses(cx.opts.level)
     local run = Vec<u32>()
     for k in 0..all.length() {
@@ -166,11 +252,12 @@ fn pipeline(cx: *OptContext) {
             run.push(p)
             continue
         }
-        runList(cx, &run)
+        runList(&crew, &run)
         run = Vec<u32>()
         runInliner(cx)
     }
-    runList(cx, &run)
+    runList(&crew, &run)
+    crew.free()
 }
 
 /// The inliner over the call graph, timed, verified and dumped as the options ask.

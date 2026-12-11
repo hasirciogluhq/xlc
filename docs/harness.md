@@ -223,7 +223,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    only against the OS (cases/binary.ts).
 2. Native programs with no stdlib, built, started, their exit code and output checked
    (programs.ts); a lowering error writes no executable; an uncalled library function is not
-   lowered in an executable but is under `--check`; compile-time evaluation on a 1 MB stack;
+   lowered in an executable but is under `--check`; `--log` writes a JSON record with the
+   stages; compile-time evaluation on a 1 MB stack;
    units and `--previous` (units.ts); `--incremental` (incremental.ts); argv with the stdlib;
    the C convention with a C peer and the C header (host.ts); on macOS x86-64 under Rosetta,
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.
@@ -280,7 +281,9 @@ compare` every statistic and every sample.
 [--shard K/N] [XLC]`: the compiler under test, XLC, builds xlc from this tree at `-O3` (stage
 2), and stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so
 stages 2 and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3
-building the same source, and the compiler is deterministic. Then the same at `-O0`: stage 3
+building the same source, and the compiler is deterministic. Stage 3 (built with one thread
+per CPU) builds the tree again with `--threads 1`, and the result must be stage 3's bytes: the
+output does not depend on the thread count. Then the same at `-O0`: stage 3
 builds the tree at `-O0`, that compiler builds it again, and the two must be the same bytes, so
 the unoptimized compiler generates what the optimized one does.
 

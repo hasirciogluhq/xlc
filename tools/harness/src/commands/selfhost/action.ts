@@ -99,7 +99,27 @@ export async function selfhost({ opts, args, toolchain }: Context<SelfhostOption
 async function chain(xlc: Xlc, std: readonly string[], work: string): Promise<Xlc | undefined> {
   const stage3 = await fixpoint(xlc, std, work, COMPILER_LEVEL, "");
   if (!stage3) return undefined;
+  if (!(await oneThread(stage3, std, work))) return undefined;
   return (await fixpoint(stage3, std, work, DEBUG_LEVEL, `${DEBUG_LEVEL} `)) ? stage3 : undefined;
+}
+
+/**
+ * Stage 3 builds the tree at COMPILER_LEVEL with `--threads 1`. Stage 3 itself was built with
+ * one thread per CPU, so the two must be the same bytes: the output does not depend on the
+ * thread count (src/util/parallel.xl).
+ */
+async function oneThread(stage3: Xlc, std: readonly string[], work: string): Promise<boolean> {
+  const out = join(work, "threads1", `xlc${host.exe}`);
+  const built = await phase("threads: stage 3 builds this tree with --threads 1", "selfhost/threads1", async () => {
+    await mkdirs(dirname(out));
+    const r = await stage3.compile("src/main.xl", { flags: [...std, COMPILER_LEVEL, "--threads", "1"], out, cwd: repo.root }, { label: "threads 1 build" });
+    return r.code === 0 ? { ok: true, note: "built" } : { ok: false, note: `build failed (exit ${r.code})`, detail: head(r.output) };
+  });
+  if (!built.ok) return false;
+  const same = await phase("threads: one thread and many give the same bytes", "selfhost/threads", async () =>
+    (await sameBytes(out, stage3.path)) ? { ok: true, note: "the same bytes" } : { ok: false, note: "--threads 1 differs from stage 3" },
+  { self: true });
+  return same.ok;
 }
 
 /** Stages 2 and 3 of `xlc` at `level` and the fixpoint; stage 3, or undefined when a step failed. */

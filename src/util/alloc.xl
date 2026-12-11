@@ -1,0 +1,152 @@
+// The compiler's allocator: the stdlib heap (std/mem/mem.xl) with a free list per thread and size
+// class in front of it. The stdlib heap takes one spin lock per call; the optimizer's threads
+// (parallel.xl) allocate and free all the time, and on that lock they ran slower than one
+// thread. Here a thread frees a block onto its own list and takes the next block of that class
+// from it, with no lock; only a list that is empty goes to the heap.
+//
+// A block has the heap's header: 16 bytes before the pointer, the size class (or DIRECT for a
+// block mapped on its own) and the length. So a block the heap made before `installAllocator`
+// may be freed here and the other way round; a freed block goes to the list of the thread that
+// frees it. No block goes back to the heap, as the heap keeps its own.
+//
+// The thread: slot 0 is the calling thread of `parallelWorkers` (and any thread outside it);
+// worker k is found by its stack on Linux, which parallel.xl maps, and by its thread id on
+// macOS and Windows, where the system makes the stack. A worker records its id before it
+// allocates anything.
+from "std/mem/mem" import Allocator, Heap, currentAllocator
+from "std/cpu" import stackPointer
+from "std/sys" import sysThreadId
+
+const HEADER: usize = 16
+const CLASSES: usize = 20          // 32 B .. 16 MiB, as the heap's
+const DIRECT: usize = 255
+const SLOTS: usize = 257           // the calling thread and up to 256 workers
+const SMALL: usize = 8388608       // larger blocks, and larger alignments, are the heap's alone
+
+/// Per slot: the head of the free list of each class.
+global lists: [*u8; 5140]           // SLOTS * CLASSES
+/// The workers of the running `parallelWorkers`: their count, stacks and thread ids.
+global active: usize = 0
+global stackLo: [usize; 257]
+global stackHi: [usize; 257]
+global threadIds: [i64; 257]
+
+global heap: Heap
+global cached: CachedHeap
+
+export class CachedHeap { }
+
+fn classOf(size: usize) -> usize {
+    local c: usize = 0
+    local cap: usize = 32
+    while cap < size + HEADER && c < CLASSES {
+        cap = cap * 2
+        c = c + 1
+    }
+    return c
+}
+
+#if os == "macos"
+// libSystem (pthread(3)): the pthread of the calling thread. On macOS pthread makes the stack
+// of a thread itself, so the stack does not tell the workers apart.
+@library("System") declare fn pthread_self() -> u64
+#endif
+
+/// The id of the calling thread, where the stack does not tell it.
+fn selfId() -> i64 {
+#if os == "macos"
+    return pthread_self() as i64
+#elif os == "windows"
+    return sysThreadId()
+#else
+    return 0
+#endif
+}
+
+/// The slot of the running thread.
+fn slot() -> usize {
+    local n = active
+    if n == 0 { return 0 }
+#if os == "windows" || os == "macos"
+    local id = selfId()
+    for k in 1..n + 1 {
+        if threadIds[k] == id { return k }
+    }
+#else
+    local sp = stackPointer()
+    for k in 1..n + 1 {
+        if sp >= stackLo[k] && sp < stackHi[k] { return k }
+    }
+#endif
+    return 0
+}
+
+impl Allocator for CachedHeap {
+    fn alloc(self, size: usize, align: usize) -> *void {
+        if align > 16 || size > SMALL {
+            return heap.alloc(size, align)
+        }
+        local c = classOf(size)
+        local at = slot() * CLASSES + c
+        local head = lists[at]
+        if head != nil {
+            local next: *usize = (head as usize + HEADER) as *usize
+            lists[at] = next[0] as *u8
+            return (head as usize + HEADER) as *void
+        }
+        return heap.alloc(size, align)
+    }
+
+    fn free(self, p: *void) {
+        if p == nil { return }
+        local block = (p as usize - HEADER) as *u8
+        local words = block as *usize
+        if words[0] == DIRECT || words[0] >= CLASSES {
+            heap.free(p)
+            return
+        }
+        local at = slot() * CLASSES + words[0]
+        local link = p as *usize
+        link[0] = lists[at] as usize
+        lists[at] = block
+    }
+}
+
+/// Makes this allocator the one `new`, `delete`, `allocate` and `free` use. Called once, first
+/// thing in `main`.
+export fn installAllocator() {
+    currentAllocator = cached
+}
+
+/// parallel.xl: worker `k` (1-based) runs on the stack [lo, hi); on Windows its thread id is
+/// set by `enterWorker`. `count` workers run until `endWorkers`.
+export fn beginWorkers(count: usize) {
+    active = 0
+    for k in 1..count + 1 {
+        stackLo[k] = 0
+        stackHi[k] = 0
+        threadIds[k] = -1
+    }
+}
+
+export fn setWorkerStack(k: usize, lo: usize, hi: usize) {
+    stackLo[k] = lo
+    stackHi[k] = hi
+}
+
+/// Called by worker `k` on its own thread before it allocates.
+export fn enterWorker(k: usize) {
+#if os == "windows" || os == "macos"
+    __builtin_atomicStore(&threadIds[k], selfId(), MemoryOrder.release)
+#endif
+}
+
+/// The workers are about to start (`count` of them): from here `slot` looks them up.
+export fn workersRunning(count: usize) {
+    active = count
+}
+
+/// Every worker has exited.
+export fn endWorkers() {
+    active = 0
+}
