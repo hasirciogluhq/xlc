@@ -48,14 +48,16 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
     18 ms.
   - 23e70be: the optimizer's per-body passes on several threads, the compiler's allocator with
     per-thread free lists.
-  - The code generators on several threads, every target (docs/codegen.md, "Threads").
+  - c070e9c: the code generators on several threads, every target (docs/codegen.md,
+    "Threads").
+  - The source files lexed and parsed on several threads, the import graph a wave at a time
+    (docs/util.md); a module that names no imported macro is parsed once, not twice.
   - Tests: the selfhost chain checks that `--threads 1` gives stage 3's bytes;
-    test/unit/util_parallel.test.xl.
-  - Not parallel: lexing and parsing from source; the std unit replaces them for the stdlib.
-- Hello world at `-O0`: 195 ms from source, 50 ms with the std unit. The self-build at `-O0`:
-  2.6 s from source, 2.4 s with the std unit; at `-O3`: 3.2 s. Codegen of the self-build on 8
-  threads: 212 ms at `-O0` (440 ms on one), 253 ms at `-O3` (838 ms); the optimizer at `-O3`:
-  0.7 s (2.1 s). The largest stage left is HIR lowering, about 1.0 s.
+    test/unit/util_parallel.test.xl, test/unit/macro_import.test.xl.
+- Hello world at `-O0`: 130 ms from source, 50 ms with the std unit. The self-build from
+  source: 2.2 s at `-O0`, 2.9 s at `-O3`. On 8 threads against one: load
+  212 ms (510 ms), the optimizer at `-O3` 0.7 s (2.1 s), codegen 212 ms at `-O0` (440 ms) and
+  253 ms at `-O3` (838 ms). The largest stage left is HIR lowering, about 1.0 s, on one thread.
 
 ## Decisions
 
