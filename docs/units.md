@@ -68,7 +68,10 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
 
 A unit whose compiler, target or configuration differs from the compilation is refused with a
 message that says which one. The importer reads the file once; its sections are views of those
-bytes, not copies.
+bytes, not copies. Before the first module of a unit is loaded, the stored ASTs of all its
+modules are decoded on several threads (`--threads`, src/util/parallel.xl); the loader then
+only relabels their spans with the file id it gives each module. The compiler id is the
+rapidhash of the compiler's executable, made once per process.
 
 ## Fingerprints
 

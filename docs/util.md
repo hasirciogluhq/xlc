@@ -21,7 +21,14 @@ src/util/algo/graph.xl             Csr, DFS orders, dominators, DomTree, SCC
 src/util/bytes/bytebuf.xl          ByteBuf: binary and text output, LEB128
 src/util/float/decimal.xl          Eisel-Lemire: decimal to f64, nearest, ties to even
 src/util/float/pow5.xl             the 128-bit powers of five Eisel-Lemire multiplies by
+src/util/parallel.xl               parallelFor: work spread over threads, `--threads N`
 ```
+
+parallel.xl runs `body(ctx, i)` for every index on up to `--threads` threads (default: one per
+logical CPU), the calling thread included, each with an 8 MiB stack. Indices are taken from a
+shared counter, so a body writes only the slot of its own index and the caller joins the slots
+in index order: the output is the same for every thread count. Used for: decoding the stored
+ASTs of the units' modules (session/compilation.xl `predecode`).
 
 Tests: test/unit/util_*.test.xl. Each checks a structure against a plain model (a list searched
 by a loop, a bit loop, the data-flow equations of dominance) over random input. Comparison with
