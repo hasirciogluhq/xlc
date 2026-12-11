@@ -225,7 +225,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    (programs.ts); a lowering error writes no executable; an uncalled library function is not
    lowered in an executable but is under `--check`; `--log` writes a JSON record with the
    stages; compile-time evaluation on a 1 MB stack;
-   units and `--previous` (units.ts); `--incremental` (incremental.ts); argv with the stdlib;
+   units and `--previous` (units.ts); `--incremental` (incremental.ts); argv and the compiler's
+   worker threads with the stdlib;
    the C convention with a C peer and the C header (host.ts); on macOS x86-64 under Rosetta,
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.
 3. An object file of every target, read back by llvm-readobj (and nm on macOS); the PE programs,
