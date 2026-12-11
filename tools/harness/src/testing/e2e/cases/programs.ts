@@ -95,6 +95,27 @@ const lazyLib = single("lazy_lib", async (env) => {
   return ok();
 });
 
+/** `--log=PATH` writes a JSON record of the run with its stages and exit code (src/cli/log.xl). */
+const logRecord = single("log_record", async (env) => {
+  const dir = await env.dir("log_record");
+  const bin = join(dir, `exit${env.exe}`);
+  const path = join(dir, "logs", "xlc.json");
+  const b = await env.build([env.src("exit.xl"), `--log=${path}`, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  let rec: { exitCode?: number; stages?: { name: string; ms: number }[] };
+  try {
+    rec = JSON.parse(await Bun.file(path).text());
+  } catch (e) {
+    return bad(`the log is not JSON: ${String(e)}`);
+  }
+  const names = (rec.stages ?? []).map((s) => s.name);
+  if (rec.exitCode !== 0) return bad(`exitCode ${rec.exitCode}, want 0`);
+  for (const want of ["load", "hir", "codegen", "link"]) {
+    if (!names.includes(want)) return bad(`no stage ${want} in ${names.join(",")}`);
+  }
+  return ok();
+});
+
 /**
  * The interpreter recursed on the host stack, so `deep()` in ct_failed.xl crashed the compiler
  * on Windows (a 1 MB main stack) before its 512-call limit. With a 1 MB stack the check exits 1
@@ -119,6 +140,7 @@ export function programCases(windows: boolean): E2eCase[] {
     ...HOST_PROGRAMS.map((row) => (windows && !row.windows ? skipCase(row.name, "not on Windows") : hostProgram(row))),
     lowerError,
     lazyLib,
+    logRecord,
     ctStack,
   ];
 }

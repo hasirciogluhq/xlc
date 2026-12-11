@@ -40,6 +40,8 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Optimization level | `-O0` (default: cleanups only, no register allocation), `-O1`, `-O2`, `-O3` |
 | Dumps | `--dump-ast`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
+| Debug record of a run | `--log[=PATH]`: every stage with its start and time, the passes, the result, as JSON (default `logs/xlc.json`) |
+| Threads | `--threads N` (default: one per CPU); the output is the same for every N |
 | Explain a diagnostic | `xlc --explain E0501` |
 
 The first `.xl` input is the program root. Every other input is a prebuilt object or library that
