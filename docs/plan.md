@@ -50,7 +50,7 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
     per-thread free lists.
   - c070e9c: the code generators on several threads, every target (docs/codegen.md,
     "Threads").
-  - The source files lexed and parsed on several threads, the import graph a wave at a time
+  - 46a973a: the source files lexed and parsed on several threads, the import graph a wave at a time
     (docs/util.md); a module that names no imported macro is parsed once, not twice.
   - Tests: the selfhost chain checks that `--threads 1` gives stage 3's bytes;
     test/unit/util_parallel.test.xl, test/unit/macro_import.test.xl.
