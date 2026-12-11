@@ -35,8 +35,9 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   string bytes are copied verbatim. For std v1.6.5 this is 2.6 MB instead of 17.8 MB for the
   raw arenas. The importer reads it instead of lexing and parsing the text, and gives its spans
   the file id of the virtual file. The text stays for the diagnostics that quote it.
-- `obj:KEY`: the native object of each module with code: its own functions and globals, as the
-  incremental build generates them.
+- `obj:KEY`: the object of each module with code: its own functions and globals, as the
+  incremental build generates them, in the format-neutral form (src/codegen/obj/store.xl); the
+  importer writes it in the target's object format.
 - `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
   the module's object by (src/cli/incremental.xl `moduleHashes`). It covers the module's text,
   the configuration, the compiler, and the signature hashes of what it imports and of the
@@ -111,9 +112,13 @@ still collects their declarations and lowers them. It lowers
 no body of their functions (a generic instance still gets one, from the template), builds no MIR
 for them, runs no flow analysis on them and generates no code for them; their objects come from
 the unit. The rest of the program goes into one object (the root's); an instance or drop glue
-the unit's instance object defines stays out of it. Every object of the unit is linked with it,
-since the instances may call functions of modules the program did not load. The objects are
-scratch files next to the output, removed after the link.
+the unit's instance object defines stays out of it. The objects of the unit's loaded modules
+are taken (all of them when its instance object is used: the instances may call functions of
+modules the program did not load). An executable with no prebuilt input takes only what its
+root object reaches of them, merged into one object (src/codegen/obj/reach.xl): the names the
+root object leaves undefined are the roots. A static or shared library, or a link with
+prebuilt inputs that may call into the units, takes them whole. The objects are scratch files
+next to the output, removed after the link.
 
 When two units' instance objects define one symbol, the later unit's instance object is not
 used: the program lowers that unit's bodies and makes its instances itself, so no symbol is
@@ -122,4 +127,5 @@ defined twice. A unit built with `--unit` for the units it depends on avoids thi
 Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
 instead of 1.6 s; the std unit is 9.8 MB (23.5 MB when the AST arenas were stored raw). xlc
 itself builds faster too. An xlc built with the std unit compiles xlc to the same executable as
-one built without it.
+one built without it. With std v1.6.6 (2026-12-11), taking only what is reached: `hello.xl`
+builds in 56 ms instead of 84 ms, and the executable is 36 KB instead of 1.15 MB.

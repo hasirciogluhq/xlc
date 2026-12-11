@@ -1,0 +1,512 @@
+// The reached part of a set of objects (the objects of the units a program reads,
+// src/unit/build.xl), merged into one object: what the linker's dead stripping would keep, done
+// on the format-neutral objects so every object format gets it.
+//
+// Atoms: a section is cut at the offset of every symbol it defines, except a landing pad
+// (`xl$pad$N`, a label inside a function), so an atom is one function, one global, one literal
+// or one table. Every relocation names a symbol, so an atom reaches the atoms of the symbols its
+// relocations name: a defined one of its own object, or every definition of an undefined one's
+// name in any of the objects. The roots are the names the program's own objects leave undefined,
+// the symbols an object marks exported, and the sections the linker reads whole: the hook table
+// sections, the linker directives and the Windows unwind records (`.xdata`).
+//
+// Two tables list functions without reaching them: the Windows function table (`.pdata`, one
+// entry per function, the entry that points at `xl$xdata`) and the unwind table of an object
+// (`xl$unwindTable`, pairs of a function and its landing pad or 0, with `xl$unwindPadCount`).
+// Their entries are kept for the kept functions only, and the count is set to the pairs kept.
+//
+// A kept atom keeps its offset modulo its section's alignment, and its order. A global or weak
+// name defined by more than one object is defined once in the result; the later definitions'
+// atoms stay, unnamed.
+from "std" import String, Vec
+from "std/mem" import memcpy
+from "../../util/strindex" import StrIndex
+from "index" import ObjectFile, Section, Sym, Reloc, BIND_LOCAL, SEC_HOOKS_START, SEC_HOOKS, SEC_HOOKS_END,
+    SEC_HOOKS_ENTRY, SEC_DIRECTIVES, SEC_PDATA, SEC_XDATA
+
+const TABLE: str = "xl$unwindTable"
+const COUNT: str = "xl$unwindPadCount"
+const PAD: str = "xl$pad$"
+const XDATA: str = "xl$xdata"
+const KINDS: usize = 16
+
+fn isPad(name: str) -> bool {
+    return name.len > PAD.len && name[0..PAD.len] == PAD
+}
+
+/// A section the linker reads whole: its atoms are roots.
+fn rootKind(kind: u32) -> bool {
+    return kind == SEC_HOOKS_START || kind == SEC_HOOKS || kind == SEC_HOOKS_END || kind == SEC_HOOKS_ENTRY ||
+        kind == SEC_DIRECTIVES || kind == SEC_XDATA
+}
+
+fn sortU64(v: *Vec<u64>) {
+    v.sort()
+    v.dedup()
+}
+
+/// The atoms of every section of every object, their relocations, and who reaches whom.
+class Graph {
+    parts: *Vec<ObjectFile>
+    wide: bool
+    // Per atom.
+    atPart: Vec<u32>
+    atSec: Vec<u32>
+    atStart: Vec<u64>
+    atEnd: Vec<u64>
+    live: Vec<bool>
+    special: Vec<u8>      // 0 plain, 1 the unwind table, 2 a `.pdata` section
+    relFirst: Vec<u32>    // per atom + 1: its relocations in `rels`
+    rels: Vec<u32>        // relocation indices in the atom's section
+    // Per (object, section): the first atom and the count, at secBase[part] + section.
+    secBase: Vec<u32>
+    secFirst: Vec<u32>
+    secCount: Vec<u32>
+    // Per (object, symbol), at symBase[part] + symbol: the atom it is defined in, or -1.
+    symBase: Vec<u32>
+    symAtom: Vec<i32>
+    // The global and weak definitions by name: a chain of atoms per name.
+    defs: StrIndex
+    defAtom: Vec<u32>
+    defNext: Vec<i32>
+    stack: Vec<u32>
+    // Per object: its unwind table atom and its count atom, or -1; the pairs kept.
+    table: Vec<i32>
+    count: Vec<i32>
+    pairs: Vec<u64>
+
+    fn init(self, parts: *Vec<ObjectFile>, wide: bool) {
+        self.parts = parts
+        self.wide = wide
+        self.atPart = Vec<u32>()
+        self.atSec = Vec<u32>()
+        self.atStart = Vec<u64>()
+        self.atEnd = Vec<u64>()
+        self.live = Vec<bool>()
+        self.special = Vec<u8>()
+        self.relFirst = Vec<u32>()
+        self.rels = Vec<u32>()
+        self.secBase = Vec<u32>()
+        self.secFirst = Vec<u32>()
+        self.secCount = Vec<u32>()
+        self.symBase = Vec<u32>()
+        self.symAtom = Vec<i32>()
+        self.defs = StrIndex()
+        self.defAtom = Vec<u32>()
+        self.defNext = Vec<i32>()
+        self.stack = Vec<u32>()
+        self.table = Vec<i32>()
+        self.count = Vec<i32>()
+        self.pairs = Vec<u64>()
+    }
+
+    fn ptr(self) -> u64 {
+        return self.wide ? 8 : 4
+    }
+
+    /// The atom of section `sec` of object `p` that holds byte `at`.
+    fn atomAt(self, p: usize, sec: u32, at: u64) -> u32 {
+        local k = *self.secBase.get(p) as usize + sec as usize
+        local lo = *self.secFirst.get(k)
+        local hi = lo + *self.secCount.get(k)
+        // The last atom whose start is at most `at`.
+        while hi - lo > 1 {
+            local mid = lo + (hi - lo) / 2
+            if *self.atStart.get(mid as usize) <= at { lo = mid } else { hi = mid }
+        }
+        return lo
+    }
+
+    fn build(self) {
+        local starts = Vec<u64>()
+        for p in 0..self.parts.length() {
+            local o: *ObjectFile = self.parts.get(p)
+            self.secBase.push(self.secFirst.length() as u32)
+            self.table.push(-1)
+            self.count.push(-1)
+            self.pairs.push(0)
+            for si in 0..o.sections.length() {
+                local s: *Section = o.sections.get(si)
+                starts.clear()
+                starts.push(0)
+                for sym in o.syms {
+                    if sym.defined && sym.section as usize == si && !isPad(sym.name.asStr()) { starts.push(sym.value) }
+                }
+                sortU64(&starts)
+                self.secFirst.push(self.atStart.length() as u32)
+                self.secCount.push(starts.length() as u32)
+                local size = s.code.length() as u64
+                for k in 0..starts.length() {
+                    local start = *starts.get(k)
+                    local end = k + 1 < starts.length() ? *starts.get(k + 1) : size
+                    if end < start { end = start }
+                    self.atPart.push(p as u32)
+                    self.atSec.push(si as u32)
+                    self.atStart.push(start)
+                    self.atEnd.push(end)
+                    self.live.push(false)
+                    self.special.push(s.kind == SEC_PDATA ? 2 : 0)
+                }
+            }
+            self.symBase.push(self.symAtom.length() as u32)
+            for si in 0..o.syms.length() {
+                local sym: *Sym = o.syms.get(si)
+                if !sym.defined || sym.section as usize >= o.sections.length() {
+                    self.symAtom.push(-1)
+                    continue
+                }
+                local a = self.atomAt(p, sym.section, sym.value)
+                self.symAtom.push(a as i32)
+                local name = sym.name.asStr()
+                if sym.bind == BIND_LOCAL {
+                    if name == TABLE {
+                        self.table.set(p, a as i32)
+                        self.special.set(a as usize, 1)
+                    } else if name == COUNT {
+                        self.count.set(p, a as i32)
+                    }
+                    continue
+                }
+                local head = self.defs.find(name)
+                self.defAtom.push(a)
+                self.defNext.push(head as i32)
+                self.defs.put(name, (self.defAtom.length() - 1) as u32)
+            }
+        }
+        // The relocations of each atom, bucketed.
+        local n = self.atStart.length()
+        local counts = Vec<u32>()
+        for i in 0..n + 1 { counts.push(0) }
+        local owner = Vec<u32>()
+        for p in 0..self.parts.length() {
+            local o: *ObjectFile = self.parts.get(p)
+            for si in 0..o.sections.length() {
+                for r in o.sections.get(si).relocs {
+                    local a = self.atomAt(p, si as u32, r.addr as u64)
+                    owner.push(a)
+                    counts.set(a as usize, *counts.get(a as usize) + 1)
+                }
+            }
+        }
+        local total: u32 = 0
+        for i in 0..n {
+            self.relFirst.push(total)
+            total += *counts.get(i)
+        }
+        self.relFirst.push(total)
+        for i in 0..total as usize { self.rels.push(0) }
+        local fill = Vec<u32>()
+        for i in 0..n { fill.push(*self.relFirst.get(i)) }
+        local w: usize = 0
+        for p in 0..self.parts.length() {
+            local o: *ObjectFile = self.parts.get(p)
+            for si in 0..o.sections.length() {
+                local rs = &o.sections.get(si).relocs
+                for k in 0..rs.length() {
+                    local a = *owner.get(w) as usize
+                    w++
+                    self.rels.set(*fill.get(a) as usize, k as u32)
+                    fill.set(a, *fill.get(a) + 1)
+                }
+            }
+        }
+    }
+
+    fn markAtom(self, a: u32) {
+        if *self.live.get(a as usize) { return }
+        self.live.set(a as usize, true)
+        self.stack.push(a)
+    }
+
+    fn markName(self, name: str) {
+        local d = self.defs.find(name)
+        while d >= 0 {
+            self.markAtom(*self.defAtom.get(d as usize))
+            d = *self.defNext.get(d as usize) as i64
+        }
+    }
+
+    fn markSym(self, p: usize, s: u32) {
+        local a = *self.symAtom.get(*self.symBase.get(p) as usize + s as usize)
+        if a >= 0 {
+            self.markAtom(a as u32)
+            return
+        }
+        self.markName((*self.parts.get(p)).syms.get(s as usize).name.asStr())
+    }
+
+    /// Marks what `roots` and the root sections reach.
+    fn mark(self, roots: *Vec<String>) {
+        for r in roots { self.markName(r.asStr()) }
+        for p in 0..self.parts.length() {
+            local o: *ObjectFile = self.parts.get(p)
+            for si in 0..o.sections.length() {
+                if !rootKind(o.sections.get(si).kind) { continue }
+                local k = *self.secBase.get(p) as usize + si
+                local first = *self.secFirst.get(k)
+                for a in first..first + *self.secCount.get(k) { self.markAtom(a) }
+            }
+            for si in 0..o.syms.length() {
+                if o.syms.get(si).exported && o.syms.get(si).defined { self.markSym(p, si as u32) }
+            }
+        }
+        while self.stack.length() > 0 {
+            local a = self.stack.pop()
+            if *self.special.get(a as usize) != 0 { continue }
+            local p = *self.atPart.get(a as usize) as usize
+            local o: *ObjectFile = self.parts.get(p)
+            local rs = &o.sections.get(*self.atSec.get(a as usize) as usize).relocs
+            for k in *self.relFirst.get(a as usize)..*self.relFirst.get(a as usize + 1) {
+                self.markSym(p, rs.get(*self.rels.get(k as usize) as usize).sym)
+            }
+        }
+    }
+
+    /// True when the function that symbol `s` of object `p` names is kept.
+    fn keeps(self, p: usize, s: u32) -> bool {
+        local a = *self.symAtom.get(*self.symBase.get(p) as usize + s as usize)
+        return a >= 0 && *self.live.get(a as usize)
+    }
+
+    /// True when the relocation names `xl$xdata`.
+    fn toXdata(self, p: usize, r: *Reloc) -> bool {
+        return (*self.parts.get(p)).syms.get(r.sym as usize).name.asStr() == XDATA
+    }
+}
+
+/// A relocation of the result, its symbol still the one of object `part`.
+struct Pending {
+    part: u32
+    sec: u32
+    sym: u32
+    kind: u32
+    addr: u64
+}
+
+/// The merged object under construction and where each kept atom and symbol went.
+class Merge {
+    g: *Graph
+    out: *ObjectFile
+    outSec: Vec<i32>       // per section kind
+    newStart: Vec<u64>     // per atom
+    symMap: Vec<i64>       // per (object, symbol): the result's symbol, or -1
+    outDefs: StrIndex      // global names the result defines
+    outUndef: StrIndex     // undefined names the result holds
+    pending: Vec<Pending>
+
+    fn init(self, g: *Graph, out: *ObjectFile) {
+        self.g = g
+        self.out = out
+        self.outSec = Vec<i32>()
+        for k in 0..KINDS { self.outSec.push(-1) }
+        self.newStart = Vec<u64>()
+        for a in 0..g.atStart.length() { self.newStart.push(0) }
+        self.symMap = Vec<i64>()
+        for s in 0..g.symAtom.length() { self.symMap.push(-1) }
+        self.outDefs = StrIndex()
+        self.outUndef = StrIndex()
+        self.pending = Vec<Pending>()
+    }
+
+    /// The result's section of the kind of `s`, made on first use.
+    fn section(self, s: *Section) -> u32 {
+        local k = s.kind as usize
+        local have = *self.outSec.get(k)
+        if have >= 0 {
+            local os: *Section = self.out.sections.get(have as usize)
+            if s.alignLog2 > os.alignLog2 { os.alignLog2 = s.alignLog2 }
+            return have as u32
+        }
+        local made = self.out.addSection(s.kind, s.alignLog2)
+        self.outSec.set(k, made as i32)
+        return made
+    }
+
+    /// Pads section `os` so its next byte has the offset `old` has modulo 2^alignLog2; returns
+    /// that offset.
+    fn place(self, os: u32, alignLog2: u32, old: u64) -> u64 {
+        local m: u64 = (1 as u64) << (alignLog2 as u64)
+        local code = &self.out.sections.get(os as usize).code
+        while (code.length() as u64) % m != old % m { code.push(0) }
+        return code.length() as u64
+    }
+
+    fn copy(self, os: u32, src: *Vec<u8>, lo: u64, hi: u64) {
+        local n = (hi - lo) as usize
+        if n == 0 { return }
+        local code = &self.out.sections.get(os as usize).code
+        local at = code.length()
+        code.reserve(at + n)
+        memcpy(code.slot(at) as *void, src.slot(lo as usize) as *void, n)
+        code.len = at + n
+    }
+
+    /// Queues the relocations of `s` at bytes [from, to), moved by `delta`.
+    fn relocs(self, p: usize, s: *Section, a: u32, os: u32, lo: u64, hi: u64, moved: u64) {
+        local g = self.g
+        for k in *g.relFirst.get(a as usize)..*g.relFirst.get(a as usize + 1) {
+            local r = s.relocs.get(*g.rels.get(k as usize) as usize)
+            if (r.addr as u64) < lo || r.addr as u64 >= hi { continue }
+            self.pending.push(Pending { part: p as u32, sec: os, sym: r.sym, kind: r.kind, addr: r.addr as u64 - lo + moved })
+        }
+    }
+
+    /// The kept atoms' bytes and relocations, in order.
+    fn lay(self) {
+        local g = self.g
+        for p in 0..g.parts.length() {
+            local o: *ObjectFile = g.parts.get(p)
+            for si in 0..o.sections.length() {
+                local s: *Section = o.sections.get(si)
+                local k = *g.secBase.get(p) as usize + si
+                local first = *g.secFirst.get(k)
+                for a in first..first + *g.secCount.get(k) {
+                    local ai = a as usize
+                    local kind = *g.special.get(ai)
+                    if kind == 2 {
+                        self.layPdata(p, s, a)
+                        continue
+                    }
+                    if !*g.live.get(ai) { continue }
+                    local start = *g.atStart.get(ai)
+                    local end = *g.atEnd.get(ai)
+                    local os = self.section(s)
+                    local at = self.place(os, s.alignLog2, start)
+                    self.newStart.set(ai, at)
+                    if kind == 1 {
+                        self.layTable(p, s, a, os, at)
+                        continue
+                    }
+                    self.copy(os, &s.code, start, end)
+                    self.relocs(p, s, a, os, start, end, at)
+                }
+            }
+        }
+    }
+
+    /// The pairs of the unwind table whose function is kept.
+    fn layTable(self, p: usize, s: *Section, a: u32, os: u32, at: u64) {
+        local g = self.g
+        local pair = 2 * g.ptr()
+        local start = *g.atStart.get(a as usize)
+        local kept: u64 = 0
+        for k in *g.relFirst.get(a as usize)..*g.relFirst.get(a as usize + 1) {
+            local r = s.relocs.get(*g.rels.get(k as usize) as usize)
+            local lo = r.addr as u64
+            if (lo - start) % pair != 0 || !g.keeps(p, r.sym) { continue }
+            self.copy(os, &s.code, lo, lo + pair)
+            self.relocs(p, s, a, os, lo, lo + pair, at + kept * pair)
+            kept++
+        }
+        g.pairs.set(p, kept)
+    }
+
+    /// The `.pdata` entries whose function is kept; the section is one atom, an entry per
+    /// relocation to `xl$xdata`, the function's relocation first.
+    fn layPdata(self, p: usize, s: *Section, a: u32) {
+        local g = self.g
+        local start = *g.atStart.get(a as usize)
+        local end = *g.atEnd.get(a as usize)
+        local n: u64 = 0
+        for r in s.relocs { if g.toXdata(p, r) { n++ } }
+        if n == 0 || end <= start { return }
+        local size = (end - start) / n
+        local os = self.section(s)
+        for r in s.relocs {
+            local lo = r.addr as u64
+            if (lo - start) % size != 0 || g.toXdata(p, r) || !g.keeps(p, r.sym) { continue }
+            local at = self.place(os, s.alignLog2, 0)
+            self.copy(os, &s.code, lo, lo + size)
+            self.relocs(p, s, a, os, lo, lo + size, at)
+        }
+    }
+
+    /// Writes the kept pair count into each kept `xl$unwindPadCount`.
+    fn patchCounts(self) {
+        local g = self.g
+        for p in 0..g.parts.length() {
+            local c = *g.count.get(p)
+            if c < 0 || !*g.live.get(c as usize) { continue }
+            local o: *ObjectFile = g.parts.get(p)
+            local s: *Section = o.sections.get(*g.atSec.get(c as usize) as usize)
+            local os = *self.outSec.get(s.kind as usize) as usize
+            local code = &self.out.sections.get(os).code
+            local at = *self.newStart.get(c as usize) as usize
+            local v = *g.pairs.get(p)
+            for b in 0..g.ptr() as usize { code.set(at + b, ((v >> ((b * 8) as u64)) & 0xff) as u8) }
+        }
+    }
+
+    /// The symbols defined in kept atoms; a global name once.
+    fn define(self) {
+        local g = self.g
+        for p in 0..g.parts.length() {
+            local o: *ObjectFile = g.parts.get(p)
+            local base = *g.symBase.get(p) as usize
+            for si in 0..o.syms.length() {
+                local a = *g.symAtom.get(base + si)
+                if a < 0 || !*g.live.get(a as usize) || *g.special.get(a as usize) == 2 { continue }
+                local sym: *Sym = o.syms.get(si)
+                local name = sym.name.asStr()
+                local os = *self.outSec.get(o.sections.get(sym.section as usize).kind as usize) as u32
+                local value = *self.newStart.get(a as usize) + (sym.value - *g.atStart.get(a as usize))
+                if sym.bind != BIND_LOCAL {
+                    local have = self.outDefs.find(name)
+                    if have >= 0 {
+                        self.symMap.set(base + si, have)
+                        continue
+                    }
+                }
+                local id = self.out.addSym(name, true, sym.bind, os, value)
+                local made: *Sym = self.out.syms.get(id as usize)
+                made.hidden = sym.hidden
+                made.exported = sym.exported
+                self.symMap.set(base + si, id as i64)
+                if sym.bind != BIND_LOCAL { self.outDefs.put(name, id) }
+            }
+        }
+    }
+
+    /// The result's symbol for symbol `s` of object `p`: a defined one, or an undefined one
+    /// added once per name.
+    fn sym(self, p: usize, s: u32) -> u32 {
+        local k = *self.g.symBase.get(p) as usize + s as usize
+        local have = *self.symMap.get(k)
+        if have >= 0 { return have as u32 }
+        local sym: *Sym = (*self.g.parts.get(p)).syms.get(s as usize)
+        local name = sym.name.asStr()
+        local d = self.outDefs.find(name)
+        if d < 0 {
+            d = self.outUndef.find(name)
+            if d < 0 {
+                local id = self.out.addUndefined(name)
+                self.out.syms.get(id as usize).hidden = sym.hidden
+                self.outUndef.put(name, id)
+                d = id as i64
+            }
+        }
+        self.symMap.set(k, d)
+        return d as u32
+    }
+
+    fn finish(self) {
+        self.patchCounts()
+        self.define()
+        for q in self.pending {
+            self.out.addReloc(q.sec, q.addr as u32, self.sym(q.part as usize, q.sym), q.kind)
+        }
+    }
+}
+
+/// Merges into `out` (empty) the part of `parts` that `roots` (the names the program's own
+/// objects leave undefined) and the root sections reach. `wide`: pointers are 8 bytes.
+export fn keepReached(parts: *Vec<ObjectFile>, roots: *Vec<String>, wide: bool, out: *ObjectFile) {
+    local g = Graph(parts, wide)
+    g.build()
+    g.mark(roots)
+    if parts.length() > 0 { out.thumb = (*parts.get(0)).thumb }
+    local m = Merge(&g, out)
+    m.lay()
+    m.finish()
+}
+

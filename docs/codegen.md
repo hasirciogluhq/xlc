@@ -12,7 +12,10 @@ codegen change.
 - **obj/** The format-neutral object: sections by kind (SEC_TEXT, SEC_CSTRING, SEC_CONST,
   SEC_DATA), symbols spelled as in the source with a binding (global, local, weak), and
   relocations by meaning (R_ABS64, R_BRANCH26, R_PAGE21, R_PAGEOFF12, R_GOT_PAGE21,
-  R_GOT_PAGEOFF12). Selectors fill it, writers serialize it.
+  R_GOT_PAGEOFF12). Selectors fill it, writers serialize it. obj/store.xl turns it into bytes
+  and back (a unit's `obj:KEY`, docs/units.md); obj/reach.xl merges a set of objects into one
+  that holds only what given root names reach (atoms cut at symbols, landing pads excepted; the
+  unwind table and `.pdata` keep the entries of kept functions).
 - **macho/** The Mach-O writer (macOS). Owns the `_` symbol prefix, section and segment names,
   ARM64_RELOC_* numbers and the nlist order.
 - **elf/** The ELF writer, `writeElf(o, machine)`: ELF64 with RELA for EM_AARCH64, ELF32 with

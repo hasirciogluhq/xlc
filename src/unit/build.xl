@@ -23,12 +23,14 @@
 // importer's root object, so no symbol is defined twice. Those steps are most of the time a
 // program that imports the whole stdlib spends.
 from "std" import String, Vec, HashMap, format
-from "std/io/fs" import fsReadAllString, fsWrite
-from "std/io/files" import removeFile
+from "std/io/fs" import fsWrite
 from "../session/session" import Session
 from "../session/compilation" import normalize
 from "../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirStr, view
-from "../codegen/native" import emitNativeObj
+from "../codegen/native" import buildNativeObj, objectBytes
+from "../codegen/obj" import ObjectFile
+from "../codegen/obj/store" import encodeObject, decodeObject
+from "../codegen/obj/reach" import keepReached
 from "../util/source" import spanNone, NO_FILE
 from "../cli/console" import printError
 from "../cli/incremental" import hasCode, moduleHashes, deepHashes
@@ -216,8 +218,6 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
             if metaValue(pm.bytes(), key).asStr() != (*values.get(k)).asStr() { havePrev = false }
         }
     }
-    local scratch = output.clone()
-    scratch.append(".tmp.o")
     local count = 0
     for i in 0..session.comp.order.length() {
         local m = *session.comp.order.get(i)
@@ -239,8 +239,8 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
                 continue
             }
         }
-        if !emitNativeObj(module, mir, &session.config.target, true, m.key.asStr(), &scratch) {
-            removeFile(&scratch)
+        local obj = ObjectFile()
+        if !buildNativeObj(module, mir, &session.config.target, true, m.key.asStr(), &obj) {
             if !session.hasErrors() {
                 session.diagnose("E0714", spanNone(),
                     format("code generation for module `{}` failed without a diagnostic", m.key.asStr()).asStr(),
@@ -248,8 +248,7 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
             }
             return false
         }
-        local bytes = fsReadAllString(scratch.cstr())
-        c.add(format("obj:{}", m.key.asStr()).asStr(), bytes.asStr())
+        c.add(format("obj:{}", m.key.asStr()).asStr(), encodeObject(&obj).asStr())
     }
     // The generic instances and the drop glue the unit's code uses (the root module "", which a
     // unit build has no source for) go in one more object, and their symbols in the section
@@ -273,22 +272,20 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
                 list.push(b'\n')
             }
         }
-        local ok = emitNativeObj(module, mir, &session.config.target, true, INSTANCES, &scratch)
+        local obj = ObjectFile()
+        local ok = buildNativeObj(module, mir, &session.config.target, true, INSTANCES, &obj)
         c.add(format("mir:{}", INSTANCES).asStr(), mirOf(module, mir, &byName, INSTANCES, NO_FILE).asStr())
         for k in 0..moved.length() { module.functions[*moved.get(k)].module = *saved.get(k) }
         if !ok {
-            removeFile(&scratch)
             if !session.hasErrors() {
                 session.diagnose("E0714", spanNone(), "code generation of the unit's instances failed without a diagnostic",
                     "internal error: the back end returned no object")
             }
             return false
         }
-        local bytes = fsReadAllString(scratch.cstr())
-        c.add(format("obj:{}", INSTANCES).asStr(), bytes.asStr())
+        c.add(format("obj:{}", INSTANCES).asStr(), encodeObject(&obj).asStr())
         c.add("instances", list.asStr())
     }
-    removeFile(&scratch)
     // The results of the compile-time calls of this build, for the next one (`--previous`).
     if session.ctCache != nil { c.add("ct", session.ctCache.section().asStr()) }
     if count == 0 {
@@ -306,17 +303,20 @@ export fn emitUnit(session: *Session, name: str, output: *String, previous: *Str
 
 /// The objects of a program that reads units: for each module with code, the unit's object when
 /// a unit holds the module, else one generated here (the root object also holds the generic
-/// instances and drop glue). Every object is a scratch file next to `output`, listed in `temps`
-/// for the caller to remove. False after a reported failure.
-export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *String, objects: *Vec<String>,
-                             temps: *Vec<String>) -> bool {
+/// instances and drop glue). With `reached` (an executable with no prebuilt input) the units'
+/// objects are cut to what the root object reaches and merged into one (codegen/obj/reach.xl).
+/// Every object is a scratch file next to `output`, listed in `temps` for the caller to remove.
+/// False after a reported failure.
+export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *String, reached: bool,
+                             objects: *Vec<String>, temps: *Vec<String>) -> bool {
     local set = session.comp.units
     local mir = session.mirModule()
-    local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
+    local target = &session.config.target
+    local ext: str = target.os.asStr() == "windows" ? ".obj" : ".o"
     // The units' objects. A unit whose instance object is used: all of its objects (the
     // instances name functions of modules the program may not load), else one per module of it
     // the program loaded that has code.
-    local n = 0
+    local parts = Vec<ObjectFile>()
     for u in 0..set.count() {
         local name = (*set.names.get(u)).asStr()
         local c = *set.containers.get(u)
@@ -327,17 +327,46 @@ export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *
             if sname.len <= 4 || sname[0..4] != "obj:" { continue }
             local key = sname[4..sname.len as usize]
             if !whole && (key == INSTANCES || session.comp.unitRootOf(key).asStr() != name || !hasCode(module, key)) { continue }
-            local path = format("{}.u{}{}", output.asStr(), n, ext)
-            n++
-            if !writeBytes(&path, sec.bytes()) {
-                session.diagnose("E0714", spanNone(), format("cannot write `{}`", path.asStr()).asStr(),
-                    "check the directory and its permissions")
+            parts.push(ObjectFile())
+            if !decodeObject(sec.bytes(), parts.last()) {
+                session.diagnose("E0714", spanNone(), format("the object of module `{}` in the unit `{}` is malformed", key, name).asStr(),
+                    "build the unit again with this compiler")
                 return false
             }
-            temps.push(path.clone())
-            objects.push(path)
         }
     }
+    local root = ObjectFile()
+    if !rootObject(session, module, mir, &root) { return false }
+    if reached && parts.length() > 0 {
+        // The names the root object leaves undefined are what the program needs of the units.
+        local roots = Vec<String>()
+        for s in root.syms { if !s.defined { roots.push(s.name.clone()) } }
+        local merged = ObjectFile()
+        keepReached(&parts, &roots, target.arch.asStr() == "aarch64" || target.arch.asStr() == "x86_64", &merged)
+        parts.clear()
+        parts.push(merged)
+    }
+    for k in 0..parts.length() {
+        if !writeObject(session, format("{}.u{}{}", output.asStr(), k, ext), parts.get(k), objects, temps) { return false }
+    }
+    return writeObject(session, format("{}.tmp{}", output.asStr(), ext), &root, objects, temps)
+}
+
+/// Writes `o` to `path` in the target's format and lists it; false after a reported failure.
+fn writeObject(session: *Session, path: String, o: *ObjectFile, objects: *Vec<String>, temps: *Vec<String>) -> bool {
+    if !writeBytes(&path, objectBytes(o, &session.config.target).asStr()) {
+        session.diagnose("E0714", spanNone(), format("cannot write `{}`", path.asStr()).asStr(),
+            "check the directory and its permissions")
+        return false
+    }
+    temps.push(path.clone())
+    objects.push(path)
+    return true
+}
+
+/// The root object of a program that reads units; false after a reported failure.
+fn rootObject(session: *Session, module: *XlcHirModule, mir: *MirModule, root: *ObjectFile) -> bool {
+    local set = session.comp.units
     // Everything else in one object, the root's: the functions and globals of every module no
     // unit holds are moved to the root module ("") for the call and moved back after it. Those
     // of the units' modules stay outside it and are referenced like any other module's (not
@@ -369,8 +398,7 @@ export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *
             g.module = none
         }
     }
-    local path = format("{}.tmp{}", output.asStr(), ext)
-    local ok = emitNativeObj(module, mir, &session.config.target, true, "", &path)
+    local ok = buildNativeObj(module, mir, &session.config.target, true, "", root)
     for k in 0..fns.length() { module.functions[*fns.get(k)].module = *fnKeys.get(k) }
     for k in 0..globs.length() { module.globals[*globs.get(k)].module = *globKeys.get(k) }
     if !ok {
@@ -380,8 +408,6 @@ export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *
         }
         return false
     }
-    temps.push(path.clone())
-    objects.push(path)
     return true
 }
 
