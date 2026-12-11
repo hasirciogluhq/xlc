@@ -222,7 +222,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
 1. The binary: `--version` reports XLC_VERSION of src/session/session.xl, and the binary links
    only against the OS (cases/binary.ts).
 2. Native programs with no stdlib, built, started, their exit code and output checked
-   (programs.ts); a lowering error writes no executable; compile-time evaluation on a 1 MB stack;
+   (programs.ts); a lowering error writes no executable; an uncalled library function is not
+   lowered in an executable but is under `--check`; compile-time evaluation on a 1 MB stack;
    units and `--previous` (units.ts); `--incremental` (incremental.ts); argv with the stdlib;
    the C convention with a C peer and the C header (host.ts); on macOS x86-64 under Rosetta,
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.

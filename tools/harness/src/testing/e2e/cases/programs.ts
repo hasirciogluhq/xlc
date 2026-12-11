@@ -78,6 +78,24 @@ const lowerError = single("lower_error", async (env) => {
 });
 
 /**
+ * An executable lowers a library function's body only once a lowered body names it: the
+ * uncalled `unused` of lib/lazylib does not lower, yet the executable builds and runs;
+ * `--check` lowers everything and reports it (lazy_lib.xl).
+ */
+const lazyLib = single("lazy_lib", async (env) => {
+  const dir = await env.dir("lazy_lib");
+  const bin = join(dir, `lazy_lib${env.exe}`);
+  const root = ["-M", `lazylib=${env.src("lib", "lazylib")}`];
+  const b = await env.build([env.src("lazy_lib.xl"), ...root, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([bin]);
+  if (r.code !== 0) return bad(`exit ${r.code}, want 0`, r.output);
+  const c = await env.build([env.src("lazy_lib.xl"), ...root, "--check"]);
+  if (c.code !== 1 || !c.output.includes("error[E0708]")) return bad(`--check: exit ${c.code}, want 1 with E0708`, c.output);
+  return ok();
+});
+
+/**
  * The interpreter recursed on the host stack, so `deep()` in ct_failed.xl crashed the compiler
  * on Windows (a 1 MB main stack) before its 512-call limit. With a 1 MB stack the check exits 1
  * with every E0783. Where `ulimit -s` cannot be set the check runs on the default stack; Windows
@@ -100,6 +118,7 @@ export function programCases(windows: boolean): E2eCase[] {
   return [
     ...HOST_PROGRAMS.map((row) => (windows && !row.windows ? skipCase(row.name, "not on Windows") : hostProgram(row))),
     lowerError,
+    lazyLib,
     ctStack,
   ];
 }
