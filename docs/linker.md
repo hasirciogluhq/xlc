@@ -67,8 +67,10 @@ long-name members; the linker will read each member's own symbol table.
   like any archive's. A shared library and a dynamic program take `libNAME.so` before
   `libNAME.a` per directory: the shared object's definitions become imports and its DT_SONAME
   (else its file name) a DT_NEEDED (see "Shared library"); a `.so` that is a GNU linker script
-  adds the files it names (`GROUP`, `INPUT`, `AS_NEEDED`, `-lX`). A library found nowhere is an
-  error. `-Wl,-rpath,DIR` adds DT_RUNPATH.
+  adds the files it names (`GROUP`, `INPUT`, `AS_NEEDED`, `-lX`). The library of an
+  `@library` function is linked when the prune keeps anything of the function's module, also
+  when the program calls none of that library's functions. A library found
+  nowhere is an error. `-Wl,-rpath,DIR` adds DT_RUNPATH.
 - Shared objects (`addShared`): the definitions of `.dynsym` with their size, type and default
   version (`name@@V` of `.gnu.version_d`; a hidden version is skipped), and its undefined names
   (a program exports a name a shared object references, such as glibc's `_IO_stdin_used`). A
@@ -161,9 +163,16 @@ long-name members; the linker will read each member's own symbol table.
 - Libraries: an `@library` or `-l` library that is not part of libSystem (`System`, `c`, `m`,
   `pthread` and `dl` are) is searched as `cc` searches it: in the `-L` directories, then
   LIBRARY_PATH, the SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK) and
-  /usr/local/lib; per directory `libNAME.tbd`, `libNAME.dylib`, then `libNAME.a`. A text stub or
+  /usr/local/lib; per directory `libNAME.tbd`, `libNAME.dylib`, then `libNAME.a`. Not found
+  there, it is searched as a framework: `NAME.framework` in the `-L` directories, the SDK's
+  System/Library/Frameworks, /System/Library/Frameworks and /Library/Frameworks, its binary or
+  its `NAME.tbd` stub (under Versions/Current, Versions/A or the framework root). A text stub or
   a dylib (also a universal one) gives its install name and versions: the output loads it
-  (LC_LOAD_DYLIB, ordinal 2 on) and the imports an `@library` names bind to it. A `-l` library,
+  (LC_LOAD_DYLIB, ordinal 2 on) and the imports an `@library` names bind to it. The library of an
+  `@library` function is loaded when the prune keeps anything of the function's module, also when
+  the program calls none of that library's functions, so an Objective-C class of a framework is
+  found at run time; a module the program does not reach adds no library. The linker does not check that the named library exports an import: a name bound to the
+  wrong library fails at load time in dyld. A `-l` library,
   or a dylib or stub among the input files, binds the names no library is named for by flat
   lookup (library ordinal 0xfe: dyld searches every loaded image). An archive is linked in. A
   library found nowhere is an error. `-Wl,-rpath,DIR` adds an LC_RPATH.

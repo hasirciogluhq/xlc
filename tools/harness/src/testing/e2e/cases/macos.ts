@@ -14,6 +14,7 @@ const ROSETTA: readonly [string, number][] = [
   ["try_panic", 0],
   ["entry_args", 0],
   ["asm_widths", 0],
+  ["framework", 0],
 ];
 
 function rosetta([name, code]: [string, number]): E2eCase {
@@ -152,12 +153,22 @@ function twoLibs(t: string): E2eCase {
 /** The CPUs of the dylib checks: the host's, and x86-64 under Rosetta on an arm64 Mac. */
 const dylibTargets = (env: E2eEnv): string[] => (env.macArm ? ["native", "x86_64-apple-darwin"] : ["native"]);
 
-/** Section 2m (Rosetta) and 2l (libSystem, dylibs, C++). */
+/** An `@library` framework none of whose functions is called is still loaded (framework.xl). */
+const macFramework = single("mac_framework", async (env) => {
+  const dir = await env.dir("mac_framework");
+  const bin = join(dir, "framework");
+  const b = await env.build([env.src("framework.xl"), "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0 (AppKit not loaded)`, r.output);
+});
+
+/** Section 2m (Rosetta) and 2l (libSystem, dylibs, frameworks, C++). */
 export function macCases(env: E2eEnv): E2eCase[] {
   if (env.os !== "macos") return [];
   const cases: E2eCase[] = [];
   if (env.macArm) cases.push(...ROSETTA.map(rosetta), rosettaCabi);
-  cases.push(macSystem, macDylib("native"), macDylib("x86_64-apple-darwin"));
+  cases.push(macSystem, macFramework, macDylib("native"),macDylib("x86_64-apple-darwin"));
   if (env.has("clang++")) cases.push(crtCxx("arm64"), crtCxx("x86_64"));
   else cases.push(skipCase("crt_cxx macos", "no clang++"));
   return cases;
