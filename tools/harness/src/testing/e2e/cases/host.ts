@@ -1,4 +1,4 @@
-// Host checks with outside parts: argv with the stdlib, `--crt` on Linux, the C convention with
+// Host checks with outside parts: argv and the worker threads with the stdlib, `--crt` on Linux, the C convention with
 // a C peer of the host's C compiler, and the C header.
 import { join } from "pathe";
 import { write } from "../../../lib/fs";
@@ -17,6 +17,20 @@ const stdArgs = single("std_args", async (env) => {
   const b = await env.build([env.src("std_args.xl"), "-M", `std=${env.std}`, "--import", "std", "-DfeatureDefaultAllocator=true", "-o", bin]);
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([bin, "a b", 'c"d', "é", "x\\y"], { env: { LC_ALL: "C.UTF-8" } });
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
+/**
+ * threads.xl starts the compiler's worker threads (src/util/parallel.xl) on this host and checks
+ * that every index ran: on Windows x64 a worker once read its argument from the wrong register.
+ */
+const threads = single("threads", async (env) => {
+  if (!env.std || !(await isDir(env.std))) return { kind: "skip", why: "no stdlib (XLANG_STD; run through `harness e2e`)" };
+  const dir = await env.dir("threads");
+  const bin = join(dir, `threads${env.exe}`);
+  const b = await env.build([env.src("threads.xl"), "-M", `std=${env.std}`, "--import", "std", "-DfeatureDefaultAllocator=true", "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([bin]);
   return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
 });
 
@@ -100,7 +114,7 @@ const headerLayout = single("header_layout", async (env) => {
 });
 
 /** Section 2n: argv with the stdlib. */
-export const stdArgsCases = (): E2eCase[] => [stdArgs];
+export const stdArgsCases = (): E2eCase[] => [stdArgs, threads];
 
 /** Section 2o: `--crt` on Linux. */
 export function linuxCrtCases(env: E2eEnv): E2eCase[] {
