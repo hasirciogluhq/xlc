@@ -235,7 +235,7 @@ relies on, each with its source. Keep it current with every codegen change.
 
 ## arm32 selector
 
-- Value model (simple, correct, not fast): the hottest integer locals live in r4-r10 and the
+- Value model: the hottest integer locals live in r4-r10 and the
   hottest float locals in d8-d15 (func.xl `assignHomes`, arm64's use-weight method of regs.xl).
   An integer, bool, pointer or enum of at most 4 bytes takes one core register, a 64-bit integer
   two (any two: each word moves alone), an aggregate parameter one for its address; an f64 takes
@@ -244,8 +244,15 @@ relies on, each with its source. Keep it current with every codegen change.
   store and a load of its slot would give. A local whose address is taken, a memory value, a
   local the landing pad names and every local of a function with a `try` stay in memory; every other MIR local
   but a folded temporary has an fp-relative frame slot. An operand or rvalue leaves its value in
-  r0 or r0:r1 (floats as bits), a memory value as its address in r0; a binary operation keeps the
-  left value with `push {r0, r1}`. See "try" below for the snapshot and the landing pad. r2, r3,
+  r0 or r0:r1 (floats as bits), a memory value as its address in r0. expr.xl gives a place as one
+  memory operand (`Mem`: base register and displacement): a field adds to the displacement, an
+  element's address goes in a scratch register (a simple index in r2, or the register local it is
+  in), and a load or store uses it directly. A binary operation takes a right operand that is a
+  register local in place and loads a simple one (a constant or a local) into r2:r3 with no push;
+  only when both operands need code does the left value wait in `push {r0, r1}`. An encodable
+  constant (`modImm`) is an immediate for `+`, `-`, `&`, `|`, `^` (and every 32-bit or narrower
+  compare). A narrow result of `&`, `|`, `^`, `%`, `>>` or an unsigned `/` needs no extension.
+  See "try" below for the snapshot and the landing pad. r2, r3,
   r12, lr scratch; r4-r10 and d8-d15 hold register locals, and code that borrows them saves them:
   `svc` and the 64-bit atomics (r4-r7), `main`/udivmod64, `asm`. test/e2e/reg_locals.xl.
 - Frame: `push {r11, lr}; mov r11, sp; push {r4, ...}` (the core registers of the register

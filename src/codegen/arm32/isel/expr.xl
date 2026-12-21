@@ -3,6 +3,13 @@
 // `genCond` branches on a condition without materializing it. A folded temporary
 // (common/mirinfo.xl) has no slot: reading it evaluates its definition right there.
 //
+// A place is a memory operand `Mem` (base register and displacement): a frame local is based on
+// fp, a register local or a pointer's value on its own register, an array element on a scratch
+// register that holds the element's address. `genPlace` gives it; a load or a store uses it
+// directly. A binary operation takes its right operand straight from a register local, loads a
+// simple one (a constant or a local, `isSimple`) into r2:r3 with no push, and only otherwise keeps
+// the left value on the machine stack. An encodable constant right operand is an immediate.
+//
 // Integer semantics: wrapping arithmetic at the type's width; `<<`/`>>` by the width or more give
 // 0 (the sign fill for a signed `>>`); a checked division by zero panics; i64 multiply is
 // `umull` plus the two cross products, i64 shifts and every division go to the runtime routines
@@ -45,6 +52,16 @@ const OP_LT: u32 = 13
 const OP_LE: u32 = 14
 const OP_GT: u32 = 15
 const OP_GE: u32 = 16
+
+/// A memory operand: the address base + disp, base a register.
+struct Mem {
+    base: u32
+    disp: i32
+}
+
+fn memOf(base: u32, disp: i32) -> Mem {
+    return Mem { base: base, disp: disp }
+}
 
 fn opCode(s: str) -> u32 {
     if s.len == 0 { return 0 }
@@ -178,6 +195,106 @@ export fn writeHome(g: *Gen, h: u32, src: u32, ty: str) {
     }
 }
 
+/// The core register that holds the value of local `i` with no code, its high word in `hi` (R3
+/// when the value is one word); -1 when none does.
+fn homeLocal(g: *Gen, i: u32, hi: *u32) -> i32 {
+    if g.info.isFolded(i) {
+        local r: *Rvalue = &foldedDef(g, i).value
+        return r.kind == RK_USE ? homeOf(g, r.operands.get(0), hi) : -1
+    }
+    if *g.byRef.get(i as usize) { return -1 }
+    local h: i32 = *g.home.get(i as usize)
+    if h >= 0 {
+        local x: i32 = *g.homeHi.get(i as usize)
+        *hi = x >= 0 ? x as u32 : R3
+    }
+    return h
+}
+
+/// The core register that holds the value of operand `o` with no code; -1 when none does.
+fn homeOf(g: *Gen, o: *Operand, hi: *u32) -> i32 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() { return -1 }
+    return homeLocal(g, o.place.localId, hi)
+}
+
+/// Whether `simpleInto` loads local `i` (a scalar) with no code but its own loads.
+fn isSimpleLocal(g: *Gen, i: u32) -> bool {
+    if g.info.isFolded(i) {
+        local r: *Rvalue = &foldedDef(g, i).value
+        return r.kind == RK_USE && isSimple(g, r.operands.get(0))
+    }
+    local ty: str = localType(g, i)
+    return !g.isMem(ty) && g.scalar(ty).kind != KIND_OTHER
+}
+
+/// Whether `simpleInto` loads operand `o` with no code but its own loads.
+fn isSimple(g: *Gen, o: *Operand) -> bool {
+    if o.kind == OK_CONSTANT {
+        local k = o.constant.kind
+        return k == CK_INT || k == CK_BOOL || k == CK_NIL || k == CK_NONE || k == CK_FLOAT
+    }
+    return o.place.isLocal() && isSimpleLocal(g, o.place.localId)
+}
+
+/// d[:d+1] = the scalar constant `c` (a float constant as its bits); `half`: its low word only.
+fn constInto(g: *Gen, c: *Constant, d: u32, half: bool) {
+    local k = c.kind
+    local s: Scalar = g.scalar(c.typeName.asStr())
+    local v: u64 = 0
+    if k == CK_BOOL {
+        v = c.boolValue ? 1 : 0
+    } else if k == CK_INT {
+        v = s.kind == KIND_FLOAT ? floatBits((c.intBits as i64) as f64, s.bits == 64) : canonical(c.intBits, s)
+    } else if k == CK_FLOAT {
+        v = floatBits(c.floatValue, s.bits == 64)
+    }
+    loadConst(&g.code, d, v as u32)
+    if !half && s.kind != KIND_OTHER && s.bits == 64 { loadConst(&g.code, d + 1, (v >> 32) as u32) }
+}
+
+/// d[:d+1] = the simple local `i` (`half`: its low word only). It writes d and d+1 only, and ip
+/// for a far frame offset.
+fn simpleLocal(g: *Gen, i: u32, d: u32, half: bool) {
+    if g.info.isFolded(i) {
+        local def: *Statement = foldedDef(g, i)
+        local was = g.enter(def.span, def.scope)
+        simpleInto(g, def.value.operands.get(0), d, half)
+        g.leave(was)
+        return
+    }
+    local h: i32 = *g.home.get(i as usize)
+    if h >= 0 {
+        if d != h as u32 { movReg(&g.code, d, h as u32) }
+        local hi: i32 = *g.homeHi.get(i as usize)
+        if hi >= 0 && !half { movReg(&g.code, d + 1, hi as u32) }
+        return
+    }
+    local fd: i32 = *g.fhome.get(i as usize)
+    if fd >= 0 {
+        if g.scalar(localType(g, i)).bits == 64 && !half {
+            vmovFromD(&g.code, d, d + 1, fd as u32)
+        } else {
+            vmovFromS(&g.code, d, (fd * 2) as u32)
+        }
+        return
+    }
+    local ty: str = localType(g, i)
+    if half && g.scalar(ty).bits == 64 {
+        load(&g.code, d, R11, *g.slot.get(i as usize), 4, false)
+        return
+    }
+    g.loadAt(ty, d, R11, *g.slot.get(i as usize))
+}
+
+/// d[:d+1] = operand `o`, which `isSimple` (`half`: its low word only).
+fn simpleInto(g: *Gen, o: *Operand, d: u32, half: bool) {
+    if o.kind == OK_CONSTANT {
+        constInto(g, &o.constant, d, half)
+        return
+    }
+    simpleLocal(g, o.place.localId, d, half)
+}
+
 // -------------------------------------------------------------------------------------------
 // Places
 
@@ -199,74 +316,154 @@ fn scaleAdd(g: *Gen, es: u64) {
 
 /// r0 = the address of place `p`.
 export fn genAddr(g: *Gen, p: *MPlace) {
+    local m: Mem = genPlace(g, p, R0)
+    addConst(&g.code, R0, m.base, m.disp)
+}
+
+/// The memory operand of place `p`. `t` is the scratch register the computed base goes in: r0,
+/// or r3 when `placeIsSimple(p)`, which then writes no other register but r2 and ip.
+fn genPlace(g: *Gen, p: *MPlace, t: u32) -> Mem {
     local id: u32 = p.localId
     local ty: str = localType(g, id)
     // A scalar root (a pointer) is a value until a step reads through it.
-    local have: bool = g.isMem(ty)
+    local have: bool = g.isMem(ty) || p.projections.length() == 0
+    local m: Mem = memOf(R11, 0)
     if have {
-        g.localAddr(R0, id)
+        m = localPlace(g, id, t)
     }
     for i in 0..p.projections.length() {
         local pr: *Projection = p.projections.get(i)
         if pr.kind == PK_FIELD {
-            addConst(&g.code, R0, R0, g.lay.fieldOff(ty, pr.field) as i32)
+            m.disp += g.lay.fieldOff(ty, pr.field) as i32
         } else if pr.kind == PK_DEREF {
             if have {
-                load(&g.code, R0, R0, 0, 4, false)
+                load(&g.code, t, m.base, m.disp, 4, false)
+                m = memOf(t, 0)
             } else {
-                localValue(g, id)
+                m = pointee(g, id, t)
             }
         } else {
-            indexStep(g, have, id, ty, pr)
+            m = indexStep(g, m, have, id, ty, pr, t)
         }
         have = true
         ty = pr.typeName.asStr()
     }
-    if !have {
-        g.localAddr(R0, id)
-    }
+    return m
 }
 
-/// r0 = the address of `base[index]`: an array, a `str`/slice view or a pointer, bounds-checked
-/// when the access is checked (an unsigned compare also rejects a negative index). On entry r0 is
-/// the base's address when `have`, else the base is the pointer value of local `root`.
-fn indexStep(g: *Gen, have: bool, root: u32, ty: str, pr: *Projection) {
+/// Whether `genPlace(p, t)` writes no register but t, r2 and ip: the root is not a computed value
+/// and every index is a constant or a simple local.
+fn placeIsSimple(g: *Gen, p: *MPlace) -> bool {
+    local id: u32 = p.localId
+    if p.projections.length() > 0 && !g.isMem(localType(g, id)) && !isSimpleLocal(g, id) { return false }
+    for i in 0..p.projections.length() {
+        local pr: *Projection = p.projections.get(i)
+        local ci: u64 = 0
+        if pr.kind == PK_INDEX && !foldedConst(g, pr.index, &ci) && !isSimpleLocal(g, pr.index) { return false }
+    }
+    return true
+}
+
+/// Where the storage of local `id` is: its home (a register holding an aggregate parameter's
+/// address), its slot, or for a by-reference parameter the address `t` loads from the slot.
+fn localPlace(g: *Gen, id: u32, t: u32) -> Mem {
+    local h: i32 = *g.home.get(id as usize)
+    if h >= 0 { return memOf(h as u32, 0) }
+    local off: i32 = *g.slot.get(id as usize)
+    if *g.byRef.get(id as usize) {
+        load(&g.code, t, R11, off, 4, false)
+        return memOf(t, 0)
+    }
+    return memOf(R11, off)
+}
+
+/// What the pointer in local `id` points to: its home, else its value in `t`.
+fn pointee(g: *Gen, id: u32, t: u32) -> Mem {
+    local hi: u32 = R3
+    local h: i32 = homeLocal(g, id, &hi)
+    if h >= 0 { return memOf(h as u32, 0) }
+    if isSimpleLocal(g, id) {
+        simpleLocal(g, id, t, true)
+    } else {
+        localValue(g, id)   // `t` is r0 here (placeIsSimple)
+        if t != R0 { movReg(&g.code, t, R0) }
+    }
+    return memOf(t, 0)
+}
+
+/// `cmp x, len` (unsigned): an immediate when it encodes, else through ip.
+fn cmpLen(g: *Gen, x: u32, len: u64) {
+    local e: u32 = len <= 0xffffffff ? modImm(len as u32) : 0xffffffff
+    if e != 0xffffffff {
+        dpImm(&g.code, AL, OP_CMP, true, 0, x, e)
+        return
+    }
+    loadConst(&g.code, R12, len as u32)
+    dpReg(&g.code, AL, OP_CMP, true, 0, x, R12)
+}
+
+/// The memory operand of `base[index]`: an array, a `str`/slice view or a pointer, bounds-checked
+/// when the access is checked (an unsigned compare also rejects a negative index). `at` is where
+/// the base is when `have`, else the base is the pointer value of local `root`; `t` as in
+/// `genPlace`. The element address goes in `t`; the index is r2 unless it is a register local.
+fn indexStep(g: *Gen, at: Mem, have: bool, root: u32, ty: str, pr: *Projection, t: u32) -> Mem {
     local lk: u32 = g.lay.kind(ty)
     local es: u64 = lk == K_STR ? 1 : g.sizeOf(pr.typeName.asStr())
     local viewLike = lk == K_STR || lk == K_SLICE
     local ci: u64 = 0
+    local m: Mem = at
     if lk == K_ARRAY && foldedConst(g, pr.index, &ci) && (ci < g.lay.arrayLen(ty) || !pr.checked) {
-        addConst(&g.code, R0, R0, (ci * es) as i32)
-        return
+        m.disp += (ci * es) as i32
+        return m
     }
     if !have {
-        localValue(g, root)
+        m = pointee(g, root, t)
     } else if !viewLike && lk != K_ARRAY {
-        load(&g.code, R0, R0, 0, 4, false)
+        load(&g.code, t, m.base, m.disp, 4, false)
+        m = memOf(t, 0)
     }
-    save(g)
-    localValue(g, pr.index)
-    movReg(&g.code, R2, R0)
-    pop(&g.code, 0x3)
+    local dummy: u32 = R3
+    local ih: i32 = homeLocal(g, pr.index, &dummy)
+    local x: u32 = R2
+    if ih >= 0 {
+        x = ih as u32
+    } else if isSimpleLocal(g, pr.index) {
+        simpleLocal(g, pr.index, R2, true)
+    } else {
+        // The value comes in r0: a base held there is saved on the machine stack meanwhile.
+        local kept: bool = m.base == R0
+        if kept { save(g) }
+        localValue(g, pr.index)
+        movReg(&g.code, R2, R0)
+        if kept { pop(&g.code, 0x3) }
+    }
     local was = g.atCheck(pr)
     if viewLike {
         if pr.checked {
-            load(&g.code, R3, R0, 4, 4, false)
-            dpReg(&g.code, AL, OP_CMP, true, 0, R2, R3)
+            load(&g.code, R12, m.base, m.disp + 4, 4, false)
+            dpReg(&g.code, AL, OP_CMP, true, 0, x, R12)
             g.branch(CS, g.coldPanic(lk == K_STR ? "str index out of bounds" : "slice index out of bounds"))
         }
-        load(&g.code, R0, R0, 0, 4, false)
+        load(&g.code, t, m.base, m.disp, 4, false)
+        m = memOf(t, 0)
     } else if lk == K_ARRAY && pr.checked {
-        loadConst(&g.code, R3, g.lay.arrayLen(ty) as u32)
-        dpReg(&g.code, AL, OP_CMP, true, 0, R2, R3)
+        cmpLen(g, x, g.lay.arrayLen(ty))
         g.branch(CS, g.coldPanic("array index out of bounds"))
     }
     g.leave(was)
-    scaleAdd(g, es)
+    local sh: i32 = log2Exact(es)
+    if sh >= 0 {
+        dpShiftImm(&g.code, OP_ADD, false, t, m.base, x, LSL, sh as u32)
+    } else {
+        loadConst(&g.code, R12, es as u32)
+        mla(&g.code, t, x, R12, m.base)
+    }
+    return memOf(t, m.disp)
 }
 
 /// Stores r0[:r1] (a scalar of type `ty`, or the address of a memory value of that type) at place
-/// `p`. The place is computed after the value, which waits on the machine stack meanwhile.
+/// `p`. The place is computed after the value, which waits on the machine stack meanwhile unless
+/// the place is simple (r0 and r1 stay).
 export fn storeToPlace(g: *Gen, p: *MPlace, ty: str) {
     if p.isLocal() && *g.home.get(p.localId as usize) >= 0 && !*g.byRef.get(p.localId as usize) {
         writeHome(g, *g.home.get(p.localId as usize) as u32, R0, ty)
@@ -283,6 +480,11 @@ export fn storeToPlace(g: *Gen, p: *MPlace, ty: str) {
         g.storeValue(ty, R11, *g.slot.get(p.localId as usize))
         return
     }
+    if !g.isMem(ty) && placeIsSimple(g, p) {
+        local m: Mem = genPlace(g, p, R3)
+        g.storeAt(ty, R0, m.base, m.disp)
+        return
+    }
     save(g)
     genAddr(g, p)
     movReg(&g.code, R3, R0)
@@ -297,17 +499,8 @@ export fn storeToPlace(g: *Gen, p: *MPlace, ty: str) {
 fn genConst(g: *Gen, c: *Constant) {
     local k = c.kind
     local t: str = c.typeName.asStr()
-    if k == CK_INT || k == CK_BOOL || k == CK_NIL || k == CK_NONE {
-        local s: Scalar = g.scalar(t)
-        local v: u64 = k == CK_BOOL ? (c.boolValue ? 1 : 0) : k == CK_INT ? canonical(c.intBits, s) : 0
-        if k == CK_INT && s.kind == KIND_FLOAT { v = floatBits((c.intBits as i64) as f64, s.bits == 64) }
-        loadConst(&g.code, R0, v as u32)
-        if s.kind != KIND_OTHER && s.bits == 64 { loadConst(&g.code, R1, (v >> 32) as u32) }
-    } else if k == CK_FLOAT {
-        local s: Scalar = g.scalar(t)
-        local v: u64 = floatBits(c.floatValue, s.bits == 64)
-        loadConst(&g.code, R0, v as u32)
-        if s.bits == 64 { loadConst(&g.code, R1, (v >> 32) as u32) }
+    if k == CK_INT || k == CK_BOOL || k == CK_NIL || k == CK_NONE || k == CK_FLOAT {
+        constInto(g, c, R0, false)
     } else if k == CK_STR {
         g.symAddr(R0, g.literal(c.text.asStr()), false)
         if t == "str" {
@@ -346,8 +539,8 @@ export fn genOperand(g: *Gen, o: *Operand) {
         localValue(g, o.place.localId)
         return
     }
-    genAddr(g, &o.place)
-    g.loadValue(placeType(g.body, &o.place), R0, 0)
+    local m: Mem = genPlace(g, &o.place, R0)
+    g.loadAt(placeType(g.body, &o.place), R0, m.base, m.disp)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -534,12 +727,36 @@ fn floatOut(g: *Gen, dbl: bool) {
     if dbl { vmovFromD(&g.code, R0, R1, 0) } else { vmovFromS(&g.code, R0, 0) }
 }
 
-/// Evaluates both operands: the left into r0:r1, the right into r2:r3.
-fn operands(g: *Gen, lhs: *Operand, rhs: *Operand) {
-    genOperand(g, lhs)
-    save(g)
-    genOperand(g, rhs)
-    restorePair(g)
+/// Evaluates both operands: the left into r0:r1; the right into the register pair returned, with
+/// its high word in `hi`: a register local's own pair (not written), else r2:r3.
+fn operands(g: *Gen, lhs: *Operand, rhs: *Operand, hi: *u32) -> u32 {
+    local r: i32 = homeOf(g, rhs, hi)
+    if r >= 0 {
+        genOperand(g, lhs)
+        return r as u32
+    }
+    if isSimple(g, rhs) {
+        genOperand(g, lhs)
+        simpleInto(g, rhs, R2, false)
+    } else if isSimple(g, lhs) {
+        genOperand(g, rhs)
+        movReg(&g.code, R2, R0)
+        movReg(&g.code, R3, R1)
+        simpleInto(g, lhs, R0, false)
+    } else {
+        genOperand(g, lhs)
+        save(g)
+        genOperand(g, rhs)
+        restorePair(g)
+    }
+    *hi = R3
+    return R2
+}
+
+/// r2:r3 = the pair rl:rh (the runtime routines and the divisions take it there).
+fn toPair(g: *Gen, rl: u32, rh: u32) {
+    if rl != R2 { movReg(&g.code, R2, rl) }
+    if rh != R3 { movReg(&g.code, R3, rh) }
 }
 
 /// The condition code of the inverted test.
@@ -547,38 +764,75 @@ fn invert(cond: u32) -> u32 {
     return cond ^ 1
 }
 
-/// Compares r0[:r1] with r2[:r3] (operands of type `t`) and returns the condition code under
+/// The condition code under which `op` holds after `cmp` of 32-bit or narrower integers (or
+/// pointers) of type `s`.
+fn intCond(s: Scalar, op: u32) -> u32 {
+    local signed = s.kind == KIND_INT && s.signed
+    if op == OP_EQ { return EQ }
+    if op == OP_NE { return NE }
+    if signed { return op == OP_LT ? LT : op == OP_LE ? LE : op == OP_GT ? GT : GE }
+    return op == OP_LT ? CC : op == OP_LE ? LS : op == OP_GT ? HI : CS
+}
+
+/// Compares r0[:r1] with rl[:rh] (operands of type `t`) and returns the condition code under
 /// which `op` holds. Floats: an unordered compare is false for every operator but `!=`.
-fn compare(g: *Gen, t: str, op: u32) -> u32 {
+fn compareRegs(g: *Gen, t: str, op: u32, rl: u32, rh: u32) -> u32 {
     local s: Scalar = g.scalar(t)
     if s.kind == KIND_FLOAT {
         local dbl = s.bits == 64
         floatIn(g, dbl, 0, R0)
-        floatIn(g, dbl, 1, R2)
+        floatIn(g, dbl, 1, rl)
         vcmp(&g.code, dbl, 0, 1)
         vmrs(&g.code)
         return op == OP_EQ ? EQ : op == OP_NE ? NE : op == OP_LT ? MI : op == OP_LE ? LS : op == OP_GT ? GT : GE
     }
-    local signed = s.kind == KIND_INT && s.signed
     if s.bits == 64 {
         if op == OP_EQ || op == OP_NE {
-            dpReg(&g.code, AL, OP_CMP, true, 0, R1, R3)
-            dpReg(&g.code, EQ, OP_CMP, true, 0, R0, R2)
+            dpReg(&g.code, AL, OP_CMP, true, 0, R1, rh)
+            dpReg(&g.code, EQ, OP_CMP, true, 0, R0, rl)
             return op == OP_EQ ? EQ : NE
         }
         // a - b through the borrow chain sets N, V (signed) and C (unsigned) of the 64-bit
         // compare; `>` and `<=` swap the operands.
         local swap = op == OP_GT || op == OP_LE
-        dpReg(&g.code, AL, OP_SUB, true, R12, swap ? R2 : R0, swap ? R0 : R2)
-        dpReg(&g.code, AL, OP_SBC, true, R12, swap ? R3 : R1, swap ? R1 : R3)
+        dpReg(&g.code, AL, OP_SUB, true, R12, swap ? rl : R0, swap ? R0 : rl)
+        dpReg(&g.code, AL, OP_SBC, true, R12, swap ? rh : R1, swap ? R1 : rh)
         local less: bool = op == OP_LT || op == OP_GT
+        local signed = s.kind == KIND_INT && s.signed
         return signed ? (less ? LT : GE) : (less ? CC : CS)
     }
-    dpReg(&g.code, AL, OP_CMP, true, 0, R0, R2)
-    if op == OP_EQ { return EQ }
-    if op == OP_NE { return NE }
-    if signed { return op == OP_LT ? LT : op == OP_LE ? LE : op == OP_GT ? GT : GE }
-    return op == OP_LT ? CC : op == OP_LE ? LS : op == OP_GT ? HI : CS
+    dpReg(&g.code, AL, OP_CMP, true, 0, R0, rl)
+    return intCond(s, op)
+}
+
+/// Whether operand `o` is an integer constant whose words are immediates: `lo`, and `hi` when
+/// `wide` (a 64-bit operation).
+fn immOf(g: *Gen, o: *Operand, wide: bool, lo: *u32, hi: *u32) -> bool {
+    local v: u64 = 0
+    if !operandConst(g, o, &v) { return false }
+    local sc: Scalar = g.scalar(operandType(g.body, o))
+    if sc.kind != KIND_INT { return false }
+    local c: u64 = canonical(v, sc)
+    *lo = c as u32
+    *hi = (c >> 32) as u32
+    if modImm(*lo) == 0xffffffff { return false }
+    return !wide || modImm(*hi) != 0xffffffff
+}
+
+/// The condition code under which `op` holds for the left operand `lhs` and the right `rhs` of type
+/// `lt`, after the compare (an immediate right operand of a 32-bit or narrower integer is one `cmp`).
+fn compareOp(g: *Gen, lhs: *Operand, rhs: *Operand, lt: str, op: u32) -> u32 {
+    local s: Scalar = g.scalar(lt)
+    local lo: u32 = 0
+    local hi: u32 = 0
+    if s.kind == KIND_INT && s.bits < 64 && immOf(g, rhs, false, &lo, &hi) {
+        genOperand(g, lhs)
+        dpImm(&g.code, AL, OP_CMP, true, 0, R0, modImm(lo))
+        return intCond(s, op)
+    }
+    local h: u32 = R3
+    local rl: u32 = operands(g, lhs, rhs, &h)
+    return compareRegs(g, lt, op, rl, h)
 }
 
 /// Branches to `label` when the truth of `o` equals `jumpIf`. A folded comparison becomes `cmp` +
@@ -606,8 +860,7 @@ export fn genCond(g: *Gen, o: *Operand, label: u32, jumpIf: bool) {
             local op: u32 = opCode(r.op.asStr())
             local lt: str = operandType(g.body, r.operands.get(0))
             if isCompare(op) && g.lay.kind(lt) != K_STR {
-                operands(g, r.operands.get(0), r.operands.get(1))
-                local cond: u32 = compare(g, lt, op)
+                local cond: u32 = compareOp(g, r.operands.get(0), r.operands.get(1), lt, op)
                 g.branch(jumpIf ? cond : invert(cond), label)
                 g.leave(was)
                 return
@@ -642,16 +895,17 @@ fn genBinary(g: *Gen, r: *Rvalue, ty: str) {
         if op == OP_NE { dpImm(&g.code, AL, OP_EOR, false, R0, R0, 1) }
         return
     }
-    operands(g, lhs, rhs)
     if isCompare(op) {
-        setBool(g, compare(g, lt, op))
+        setBool(g, compareOp(g, lhs, rhs, lt, op))
         return
     }
     local s: Scalar = g.scalar(ty)
     if s.kind == KIND_FLOAT {
+        local fh: u32 = R3
+        local fr: u32 = operands(g, lhs, rhs, &fh)
         local dbl = s.bits == 64
         floatIn(g, dbl, 0, R0)
-        floatIn(g, dbl, 1, R2)
+        floatIn(g, dbl, 1, fr)
         if op == OP_PLUS { vadd(&g.code, dbl, 0, 0, 1) }
         else if op == OP_MINUS { vsub(&g.code, dbl, 0, 0, 1) }
         else if op == OP_MUL { vmul(&g.code, dbl, 0, 0, 1) }
@@ -660,32 +914,80 @@ fn genBinary(g: *Gen, r: *Rvalue, ty: str) {
         floatOut(g, dbl)
         return
     }
+    local lo: u32 = 0
+    local hw: u32 = 0
+    if s.kind == KIND_INT && (op == OP_PLUS || op == OP_MINUS || op == OP_BAND || op == OP_BOR || op == OP_BXOR) &&
+        immOf(g, rhs, s.bits == 64, &lo, &hw) {
+        genOperand(g, lhs)
+        arithImm(g, op, s, lo, hw)
+        return
+    }
     local wideCount: bool = g.scalar(operandType(g.body, rhs)).bits == 64
+    local h: u32 = R3
+    local rl: u32 = operands(g, lhs, rhs, &h)
     if s.bits == 64 {
-        wideOp(g, r.checked, op, s, wideCount)
+        wideOp(g, r.checked, op, s, wideCount, rl, h)
     } else {
-        narrowOp(g, r.checked, op, s, wideCount)
+        narrowOp(g, r.checked, op, s, wideCount, rl, h)
     }
 }
 
-fn wideOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool) {
+/// Whether a narrow result of `op` on canonical operands can leave the range of `s`, so that it
+/// needs `norm`: `+`, `-`, `*`, `<<`, a signed `/` and a bool can; `&`, `|`, `^`, `%`, `>>` and an
+/// unsigned `/` cannot.
+fn narrowWraps(s: Scalar, op: u32) -> bool {
+    if s.kind == KIND_BOOL { return true }
+    if op == OP_DIV { return s.signed }
+    return op == OP_PLUS || op == OP_MINUS || op == OP_MUL || op == OP_SHL
+}
+
+/// r0[:r1] = r0[:r1] `op` the immediate `lo` (and `hi` for a 64-bit `s`).
+fn arithImm(g: *Gen, op: u32, s: Scalar, lo: u32, hi: u32) {
+    if s.bits == 64 {
+        if op == OP_PLUS {
+            dpImm(&g.code, AL, OP_ADD, true, R0, R0, modImm(lo))
+            dpImm(&g.code, AL, OP_ADC, false, R1, R1, modImm(hi))
+        } else if op == OP_MINUS {
+            dpImm(&g.code, AL, OP_SUB, true, R0, R0, modImm(lo))
+            dpImm(&g.code, AL, OP_SBC, false, R1, R1, modImm(hi))
+        } else {
+            local o: u32 = op == OP_BAND ? OP_AND : op == OP_BOR ? OP_ORR : OP_EOR
+            dpImm(&g.code, AL, o, false, R0, R0, modImm(lo))
+            dpImm(&g.code, AL, o, false, R1, R1, modImm(hi))
+        }
+        return
+    }
     if op == OP_PLUS {
-        dpReg(&g.code, AL, OP_ADD, true, R0, R0, R2)
-        dpReg(&g.code, AL, OP_ADC, false, R1, R1, R3)
+        dpImm(&g.code, AL, OP_ADD, false, R0, R0, modImm(lo))
     } else if op == OP_MINUS {
-        dpReg(&g.code, AL, OP_SUB, true, R0, R0, R2)
-        dpReg(&g.code, AL, OP_SBC, false, R1, R1, R3)
+        dpImm(&g.code, AL, OP_SUB, false, R0, R0, modImm(lo))
+    } else {
+        local o: u32 = op == OP_BAND ? OP_AND : op == OP_BOR ? OP_ORR : OP_EOR
+        dpImm(&g.code, AL, o, false, R0, R0, modImm(lo))
+    }
+    if narrowWraps(s, op) { norm(g, s) }
+}
+
+/// r0:r1 = r0:r1 `op` the pair rl:rh (64-bit `s`; `wideCount`: the count is a 64-bit value).
+fn wideOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool, rl: u32, rh: u32) {
+    if op == OP_PLUS {
+        dpReg(&g.code, AL, OP_ADD, true, R0, R0, rl)
+        dpReg(&g.code, AL, OP_ADC, false, R1, R1, rh)
+    } else if op == OP_MINUS {
+        dpReg(&g.code, AL, OP_SUB, true, R0, R0, rl)
+        dpReg(&g.code, AL, OP_SBC, false, R1, R1, rh)
     } else if op == OP_MUL {
-        // (h0:l0) * (h2:l2) mod 2^64 = l0*l2 + ((l0*h2 + h0*l2) << 32).
-        mul(&g.code, R3, R0, R3)
-        mla(&g.code, R3, R1, R2, R3)
-        umull(&g.code, R0, R1, R0, R2)
-        dpReg(&g.code, AL, OP_ADD, false, R1, R1, R3)
+        // (h0:l0) * (h2:l2) mod 2^64 = l0*l2 + ((l0*h2 + h0*l2) << 32); ip takes the cross products.
+        mul(&g.code, R12, R0, rh)
+        mla(&g.code, R12, R1, rl, R12)
+        umull(&g.code, R0, R1, R0, rl)
+        dpReg(&g.code, AL, OP_ADD, false, R1, R1, R12)
     } else if op == OP_BAND || op == OP_BOR || op == OP_BXOR {
         local o: u32 = op == OP_BAND ? OP_AND : op == OP_BOR ? OP_ORR : OP_EOR
-        dpReg(&g.code, AL, o, false, R0, R0, R2)
-        dpReg(&g.code, AL, o, false, R1, R1, R3)
+        dpReg(&g.code, AL, o, false, R0, R0, rl)
+        dpReg(&g.code, AL, o, false, R1, R1, rh)
     } else if op == OP_SHL || op == OP_SHR {
+        toPair(g, rl, rh)
         // The count is the low word of the right operand; a high word that is not 0 means a
         // count of at least 2^32: as large as any other count >= 64.
         if wideCount {
@@ -694,6 +996,7 @@ fn wideOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool) {
         }
         g.callRt(op == OP_SHL ? RT_LSL64 : s.signed ? RT_ASR64 : RT_LSR64)
     } else if op == OP_DIV || op == OP_MOD {
+        toPair(g, rl, rh)
         if checked {
             dpReg(&g.code, AL, OP_ORR, true, R12, R2, R3)
             g.branch(EQ, g.coldPanic("division by zero"))
@@ -740,14 +1043,17 @@ fn negateIfNeg(g: *Gen, lo: u32, hi: u32) {
     g.bind(skip)
 }
 
-fn narrowOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool) {
-    if op == OP_PLUS { dpReg(&g.code, AL, OP_ADD, false, R0, R0, R2) }
-    else if op == OP_MINUS { dpReg(&g.code, AL, OP_SUB, false, R0, R0, R2) }
-    else if op == OP_MUL { mul(&g.code, R0, R0, R2) }
-    else if op == OP_BAND { dpReg(&g.code, AL, OP_AND, false, R0, R0, R2) }
-    else if op == OP_BOR { dpReg(&g.code, AL, OP_ORR, false, R0, R0, R2) }
-    else if op == OP_BXOR { dpReg(&g.code, AL, OP_EOR, false, R0, R0, R2) }
+/// r0 = r0 `op` rl (a narrow or 32-bit `s`; `wideCount`: the count is a 64-bit value, rh its high
+/// word).
+fn narrowOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool, rl: u32, rh: u32) {
+    if op == OP_PLUS { dpReg(&g.code, AL, OP_ADD, false, R0, R0, rl) }
+    else if op == OP_MINUS { dpReg(&g.code, AL, OP_SUB, false, R0, R0, rl) }
+    else if op == OP_MUL { mul(&g.code, R0, R0, rl) }
+    else if op == OP_BAND { dpReg(&g.code, AL, OP_AND, false, R0, R0, rl) }
+    else if op == OP_BOR { dpReg(&g.code, AL, OP_ORR, false, R0, R0, rl) }
+    else if op == OP_BXOR { dpReg(&g.code, AL, OP_EOR, false, R0, R0, rl) }
     else if op == OP_SHL || op == OP_SHR {
+        toPair(g, rl, rh)
         // A register shift uses only the count's low byte: clamp to 32 first (32 gives 0 for
         // LSL/LSR and the sign fill for ASR, what the language defines for a count >= width).
         if wideCount {
@@ -758,6 +1064,7 @@ fn narrowOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool) {
         movImm(g, CS, R2, 32)
         shiftReg(&g.code, false, R0, R0, op == OP_SHL ? LSL : s.signed ? ASR : LSR, R2)
     } else if op == OP_DIV || op == OP_MOD {
+        toPair(g, rl, rh)
         if checked {
             dpImm(&g.code, AL, OP_CMP, true, 0, R2, 0)
             g.branch(EQ, g.coldPanic("division by zero"))
@@ -782,7 +1089,7 @@ fn narrowOp(g: *Gen, checked: bool, op: u32, s: Scalar, wideCount: bool) {
     } else {
         g.fail("this operator")
     }
-    norm(g, s)
+    if narrowWraps(s, op) { norm(g, s) }
 }
 
 /// `operand as T`.
@@ -799,7 +1106,7 @@ fn genCast(g: *Gen, r: *Rvalue, ty: str) {
         if src.kind == KIND_FLOAT {
             loadConst(&g.code, R2, 0)
             loadConst(&g.code, R3, 0)
-            setBool(g, compare(g, sty, OP_NE))
+            setBool(g, compareRegs(g, sty, OP_NE, R2, R3))
             return
         }
         if src.bits == 64 { dpReg(&g.code, AL, OP_ORR, false, R0, R0, R1) }

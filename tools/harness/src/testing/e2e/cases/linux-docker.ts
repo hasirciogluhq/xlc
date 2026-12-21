@@ -215,7 +215,9 @@ const LINUX_PROGRAMS: readonly LinuxProgram[] = [
     (n): [string, number, string, string[]] => [n, 0, "", []],
   ),
   // The register allocator runs from -O1 up.
-  ...["reg_locals", "reg_alloc", "isel_forms", "array_repeat", "operand_forms"].map((n): [string, number, string, string[]] => [n, 0, "", ["-O2"]]),
+  ...["reg_locals", "reg_alloc", "isel_forms", "array_repeat", "operand_forms", "arm32_operands"].map(
+    (n): [string, number, string, string[]] => [n, 0, "", ["-O2"]],
+  ),
   // The locals a landing pad does not name are in registers, the ones it names are not.
   ["try_panic_o2", 0, "", ["-O2"], "try_panic"],
   ["backtrace", 0, "", []],
