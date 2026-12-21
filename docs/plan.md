@@ -39,14 +39,24 @@ case slower than 2x Rust.
 Measured 2026-12-11 on macOS arm64 after the commits named.
 
 - Step 1 is done (747ce21).
-- Step 2, in part (05da8ec): scopes, imported names and function keys looked up by hash; the
-  class of a type and the spelling of a type made once; Eisel-Lemire for float literals;
-  tokens point into the source. Not done: arenas, names interned to ids at lexing, analyses
-  kept across passes, the one-pass register allocator, code buffers sized from the MIR.
+- Step 2 is done:
+  - 05da8ec: scopes, imported names and function keys looked up by hash; the class of a type
+    and the spelling of a type made once; Eisel-Lemire for float literals; tokens point into
+    the source.
+  - 2026-12-21: the type of an expression kept per body until its scope or instance changes
+    (lower/typing.xl); the HIR strings in a bump arena (lower/builder.xl); the prune and the
+    optimizer find a body or global by hash; the object writers copy a section in one append;
+    the use counts and bounds facts of the optimizer filled with memset and memcpy; an item
+    knows its instance index; the name interner in 64 locked shards (util/sym.xl).
+  - Measured and left as they are (Linux x86-64, callgrind of the self-build): the field and
+    method scans (`findField`, `methodsNamed`) under 1% each, as classes have few members;
+    skipping a pass on a body no pass changed since its last run gave no measurable gain; the
+    register allocator is under 2% at `-O3`. `Vec.push` calls `reserve` on every push, about 9%
+    of the `-O3` build; that fast path belongs to the stdlib.
 - Step 3 is done:
   - 399f413: an executable lowers a library function only once a lowered body names it.
   - e753608: an executable takes only what it reaches of the units' objects, merged into one.
-  - 0f1744f: the unit's ASTs decoded on several threads, `--threads N`; the unit read takes
+  - 0f1744f: the unit's ASTs decoded on several threads, `-j N`; the unit read takes
     18 ms.
   - 23e70be: the optimizer's per-body passes on several threads, the compiler's allocator with
     per-thread free lists.
@@ -54,12 +64,18 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
     "Threads").
   - 46a973a: the source files lexed and parsed on several threads, the import graph a wave at a time
     (docs/util.md); a module that names no imported macro is parsed once, not twice.
-  - Tests: the selfhost chain checks that `--threads 1` gives stage 3's bytes;
+  - 2026-12-21: the MIR of each body built on several threads; the static analyses per body
+    on several threads, their findings merged in body order; the inliner a level of the call
+    graph at a time, the bodies of a level on several threads.
+  - Tests: the selfhost chain checks that `-j 1` gives stage 3's bytes;
     test/unit/util_parallel.test.xl, test/unit/macro_import.test.xl.
 - Hello world at `-O0`: 130 ms from source, 50 ms with the std unit. The self-build from
   source: 2.2 s at `-O0`, 2.9 s at `-O3`. On 8 threads against one: load
   212 ms (510 ms), the optimizer at `-O3` 0.7 s (2.1 s), codegen 212 ms at `-O0` (440 ms) and
   253 ms at `-O3` (838 ms). The largest stage left is HIR lowering, about 1.0 s, on one thread.
+- Self-build on Linux x86-64, 4 threads against one (2026-12-21): MIR 329 ms (606 ms), the
+  analyses 325 ms (622 ms). HIR lowering is 1.4 s on one thread: 1.2 s the bodies of the
+  modules, 0.25 s the generic instances.
 
 ## Decisions
 
