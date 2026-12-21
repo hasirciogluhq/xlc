@@ -310,7 +310,7 @@ src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/native/debug.xl:47:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
+src/codegen/native/debug.xl:48:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
 src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
 src/codegen/x86_64/isel/index.xl:13:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
@@ -342,7 +342,7 @@ src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/codegen/arm64/isel/winunwind.xl:19:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
 src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
 src/codegen/common/layout.xl:16:// @todo the rules above.
-src/codegen/native/debug.xl:48:/// @todo The callee-saved registers are stored under rbp, which no unwind code can say, so a walk
+src/codegen/native/debug.xl:49:/// @todo Unwind codes for the callee-saved registers, once SEH must restore them.
 ```
 
 ### @cost (20)
