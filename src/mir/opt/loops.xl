@@ -7,6 +7,9 @@
 //                    changes, cannot trap and is the only definition of a local whose address is
 //                    never taken, moves to the preheader. Its uses are all after its old place,
 //                    so they see the same value. Division and remainder never move (they trap).
+//                    A load moves too when the loop writes no memory and cannot leave the function
+//                    (`loopMemory`), and the load cannot fault in the preheader (`loadSteps`). A
+//                    pointer in the path of a load that stays is loaded there into a new local.
 //   strength-reduce  for an induction variable `i` (one definition in the loop, `i = i + c`),
 //                    a product `d = i * k` (or `i << k`) with a constant `k` becomes a copy of a new
 //                    local `j`: the preheader sets `j = i * k`, and `j = j + c * k` follows the step
@@ -14,11 +17,12 @@
 //                    holds at every point of the loop.
 from "std" import String, Vec, format
 from "../../util/sym" import sym
+from "../../util/source" import Span
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Local,
     PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY,
     RK_BINARY, RK_CAST, RK_ADDRESS_OF, RK_SLICE, TK_GOTO, TK_TRY, TK_CALL, LK_TEMP, LK_DROP_FLAG,
-    placeOf, placeOperand, constantOperand, Constant
-from "../../codegen/common/layout" import K_INT, K_FLOAT
+    TK_BRANCH, LK_PARAM, placeOf, placeOperand, constantOperand, Constant
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_ARRAY
 from "../../codegen/common/types" import KIND_INT, canonical
 from "context" import OptContext
 from "cfg" import Cfg, buildCfg, countUses, Uses, blocksOfLoop, mayLoop
@@ -308,11 +312,285 @@ fn after(g: *Cfg, bi: u32, si: usize, xi: u32, k: u32) -> bool {
     if xi as usize >= g.n {
         return false
     }
-    return *g.reachable.get(xi as usize) && g.dominates(bi, xi)
+    // A read that never runs (bce left its block behind) is no reason to stay.
+    return !*g.reachable.get(xi as usize) || g.dominates(bi, xi)
 }
 
-/// Whether statement `s` may move out of the loop.
-fn hoistable(cx: *OptContext, b: *Body, s: *Statement, lf: *LoopFacts, u: *Uses) -> bool {
+/// What `licm` knows about memory in one loop.
+class LoopMemory {
+    quiet: bool         ///< the loop changes a local from one iteration to the next, and no memory
+    header: u32
+    roots: Vec<u32>     ///< pointer locals whose object was read or written before the loop, or is
+    ends: Vec<u64>      ///  in every first iteration, up to byte `ends[i]`
+
+    fn init(self, h: u32) {
+        self.quiet = false
+        self.header = h
+        self.roots = Vec<u32>()
+        self.ends = Vec<u64>()
+    }
+
+    /// The bytes known to be readable at pointer local `id`.
+    fn readable(self, id: u32) -> u64 {
+        for i in 0..self.roots.length() {
+            if *self.roots.get(i) == id {
+                return *self.ends.get(i)
+            }
+        }
+        return 0
+    }
+
+    /// Place `p` is read or written: `(*p).f.g` reaches the end of the field.
+    fn access(self, cx: *OptContext, b: *Body, u: *Uses, p: *Place) {
+        if p.projections.length() == 0 || p.projections.get(0).kind != PK_DEREF || !fixedLocal(b, u, p.localId) {
+            return
+        }
+        local end = fieldsEnd(cx, p, p.projections.length())
+        for i in 0..self.roots.length() {
+            if *self.roots.get(i) == p.localId {
+                if end > *self.ends.get(i) { self.ends.set(i, end) }
+                return
+            }
+        }
+        self.roots.push(p.localId)
+        self.ends.push(end)
+    }
+
+    fn statement(self, cx: *OptContext, b: *Body, u: *Uses, s: *Statement) {
+        self.access(cx, b, u, &s.place)
+        for i in 0..s.value.operands.length() {
+            local o = s.value.operands.get(i)
+            if o.kind != OK_CONSTANT { self.access(cx, b, u, &o.place) }
+        }
+    }
+}
+
+/// Whether local `id` has one value in the whole call: one definition, or a parameter with none.
+fn fixedLocal(b: *Body, u: *Uses, id: u32) -> bool {
+    if b.locals.get(id as usize).kind == LK_PARAM {
+        return !u.isTaken(id) && *u.partial.get(id as usize) == 0 && u.defCount(id) == 0
+    }
+    return u.singleDef(id)
+}
+
+/// The end, in bytes from the pointer, of what `p` = `(*q).f.g...` reads there: the fields after
+/// the dereference, up to step `n` or the first step that is no field.
+fn fieldsEnd(cx: *OptContext, p: *Place, n: usize) -> u64 {
+    local ty: str = p.projections.get(0).typeName.asStr()
+    local at: u64 = 0
+    for i in 1..n {
+        local pr = p.projections.get(i)
+        if pr.kind != PK_FIELD {
+            break
+        }
+        at += cx.lay.fieldOff(ty, pr.field)
+        ty = pr.typeName.asStr()
+    }
+    local size: u64 = 0
+    local align: u64 = 1
+    cx.lay.sizeAlign(ty, &size, &align)
+    return at + size
+}
+
+/// Whether a store to `p` writes memory a pointer may reach (gvn.xl `ownStore`).
+fn storesMemory(cx: *OptContext, b: *Body, u: *Uses, p: *Place) -> bool {
+    if u.isTaken(p.localId) {
+        return true
+    }
+    local l = b.locals.get(p.localId as usize)
+    local ty: str = l.typeName.asStr()
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF {
+            return true
+        }
+        if pr.kind == PK_INDEX && (l.kind == LK_PARAM || cx.lay.kind(ty) != K_ARRAY) {
+            return true
+        }
+        ty = pr.typeName.asStr()
+    }
+    return false
+}
+
+/// Whether `s` may panic: a checked index or a checked division.
+fn mayPanic(s: *Statement) -> bool {
+    if s.value.checked || checksIndex(&s.place) || checksIndex(&s.value.place) {
+        return true
+    }
+    for i in 0..s.value.operands.length() {
+        local o = s.value.operands.get(i)
+        if o.kind != OK_CONSTANT && checksIndex(&o.place) {
+            return true
+        }
+    }
+    return false
+}
+
+fn checksIndex(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).checked {
+            return true
+        }
+    }
+    return false
+}
+
+/// The memory facts of the loop headed by `h`.
+///
+/// A loop that changes no local from one iteration to the next is left alone: it ends at once, or
+/// it waits for memory something else writes.
+fn loopMemory(cx: *OptContext, b: *Body, g: *Cfg, h: u32, lf: *LoopFacts, u: *Uses) -> LoopMemory {
+    local m = LoopMemory(h)
+    local carries = false
+    for bi in 0..g.n {
+        if !*lf.inLoop.get(bi) {
+            continue
+        }
+        local blk = b.blocks.get(bi)
+        if blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH {
+            return m
+        }
+        for si in 0..blk.statements.length() {
+            local p = &blk.statements.get(si).place
+            if storesMemory(cx, b, u, p) {
+                return m
+            }
+            if !u.singleDef(p.localId) || b.locals.get(p.localId as usize).kind == LK_PARAM { carries = true }
+        }
+    }
+    if !carries {
+        return m
+    }
+    m.quiet = true
+    // What the loop surely runs first.
+    local x = h
+    local steps: usize = 0
+    while steps < g.n {
+        steps++
+        local blk = b.blocks.get(x as usize)
+        local stop = false
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if mayPanic(s) {
+                stop = true
+                break
+            }
+            m.statement(cx, b, u, s)
+        }
+        if stop || blk.terminator.kind != TK_GOTO {
+            break
+        }
+        x = *blk.terminator.targets.get(0)
+        if x == h || !*lf.inLoop.get(x as usize) {
+            break
+        }
+    }
+    // What surely ran right before it: the blocks back from the header while there is one way in
+    // and no call, which could free an object.
+    x = h
+    while steps < g.n + 16 {
+        steps++
+        local q: i64 = -1
+        local ps = g.preds.get(x as usize)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if (x == h && *lf.inLoop.get(p as usize)) || p as i64 == q {
+                continue
+            }
+            if q >= 0 {
+                return m
+            }
+            q = p as i64
+        }
+        if q < 0 {
+            return m
+        }
+        x = q as u32
+        local blk = b.blocks.get(x as usize)
+        if blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH {
+            return m
+        }
+        for si in 0..blk.statements.length() {
+            m.statement(cx, b, u, blk.statements.get(si))
+        }
+        if x == 0 {
+            return m
+        }
+    }
+    return m
+}
+
+/// Whether statement `si` of block `bi` runs in the first iteration whatever happens: only
+/// statements that cannot panic and plain jumps come before it, and it cannot panic itself.
+fn runsFirst(b: *Body, lf: *LoopFacts, h: u32, bi: u32, si: usize) -> bool {
+    local x = h
+    for step in 0..lf.inLoop.length() {
+        local blk = b.blocks.get(x as usize)
+        for k in 0..blk.statements.length() {
+            if x == bi && k > si {
+                break
+            }
+            if mayPanic(blk.statements.get(k)) {
+                return false
+            }
+        }
+        if x == bi {
+            return true
+        }
+        if blk.terminator.kind != TK_GOTO {
+            return false
+        }
+        x = *blk.terminator.targets.get(0)
+        if x == h || !*lf.inLoop.get(x as usize) {
+            return false
+        }
+    }
+    return false
+}
+
+/// The number of steps of `p`, read at (`bi`, `si`), up to the last scalar the preheader can load:
+/// a value in memory, at an address the loop does not change, that no iteration writes. The load
+/// must not fault where the loop would not have made it: it runs first anyway, or it reads an
+/// object that is known to be there. 0 when there is none.
+fn loadSteps(cx: *OptContext, b: *Body, p: *Place, bi: u32, si: usize, lf: *LoopFacts, u: *Uses, m: *LoopMemory) -> usize {
+    if !m.quiet || p.projections.length() == 0 || *lf.defined.get(p.localId as usize) || u.isTaken(p.localId) {
+        return 0
+    }
+    local best: usize = 0
+    local reads = false
+    local fields = p.projections.get(0).kind == PK_DEREF
+    local first: i32 = -1    // runsFirst, asked once
+    local ty: str = b.locals.get(p.localId as usize).typeName.asStr()
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF {
+            reads = true
+        } else if pr.kind == PK_INDEX {
+            if pr.checked || *lf.defined.get(pr.index as usize) || u.isTaken(pr.index) {
+                break
+            }
+            if cx.lay.kind(ty) != K_ARRAY { reads = true }
+        }
+        if i > 0 && pr.kind != PK_FIELD { fields = false }
+        ty = pr.typeName.asStr()
+        if !reads || !scalarType(cx, ty) {
+            continue
+        }
+        if fields && fieldsEnd(cx, p, i + 1) <= m.readable(p.localId) {
+            best = i + 1
+            continue
+        }
+        if first < 0 { first = runsFirst(b, lf, m.header, bi, si) ? 1 : 0 }
+        if first == 0 {
+            break
+        }
+        best = i + 1
+    }
+    return best
+}
+
+/// Whether statement `s`, at (`bi`, `si`), may move out of the loop.
+fn hoistable(cx: *OptContext, b: *Body, s: *Statement, bi: u32, si: usize, lf: *LoopFacts, u: *Uses, m: *LoopMemory) -> bool {
     if !s.place.isLocal() {
         return false
     }
@@ -341,7 +619,8 @@ fn hoistable(cx: *OptContext, b: *Body, s: *Statement, lf: *LoopFacts, u: *Uses)
     }
     for i in 0..v.operands.length() {
         local o = v.operands.get(i)
-        if !invariantOperand(o, lf, u) {
+        if !invariantOperand(o, lf, u) &&
+            (o.place.projections.length() == 0 || loadSteps(cx, b, &o.place, bi, si, lf, u, m) < o.place.projections.length()) {
             return false
         }
         if o.kind != OK_CONSTANT && !scalarType(cx, operandTypeOf(b, o)) {
@@ -389,9 +668,125 @@ class LicmState {
 fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState) -> bool {
     local inLoop = blocksOfLoop(b, g, h)
     local u = &st.u
+    local lf = loopFacts(b, inLoop)
+    local m: LoopMemory = loopMemory(cx, b, g, h, &lf, u)
+    local ph: i64 = -1
+    local moved = hoistStatements(cx, b, g, h, st, &lf, &m, &ph)
+    if m.quiet && hoistLoads(cx, b, g, h, &lf, u, &m, &ph) {
+        // New locals and reads: the counts are made again.
+        st.u = countUses(b)
+        st.built = false
+        moved = true
+    }
+    return moved
+}
+
+/// Whether two places are the same steps from the same local.
+fn samePlace(x: *Place, y: *Place) -> bool {
+    if x.localId != y.localId || x.projections.length() != y.projections.length() {
+        return false
+    }
+    for i in 0..x.projections.length() {
+        local p = x.projections.get(i)
+        local q = y.projections.get(i)
+        if p.kind != q.kind || p.field != q.field || p.index != q.index || !p.typeName.equals(&q.typeName) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The loads one loop has moved: the place each reads and the local that holds it.
+class Loaded {
+    places: Vec<Place>
+    ids: Vec<u32>
+
+    fn init(self) {
+        self.places = Vec<Place>()
+        self.ids = Vec<u32>()
+    }
+}
+
+/// Replaces the first `n` steps of `p` by a local that the preheader `ph` loads.
+fn loadBefore(b: *Body, p: *Place, n: usize, span: Span, scope: u32, lf: *LoopFacts, ph: u32, done: *Loaded) {
+    local head = p.clone()
+    head.projections.truncate(n)
+    local id: i64 = -1
+    for i in 0..done.ids.length() {
+        if samePlace(done.places.get(i), &head) {
+            id = *done.ids.get(i) as i64
+        }
+    }
+    if id < 0 {
+        id = b.locals.length() as i64
+        local l = Local()
+        l.kind = LK_TEMP
+        l.typeName = head.projections.get(n - 1).typeName.clone()
+        local s = Statement()
+        s.place = placeOf(id as u32)
+        s.value.kind = RK_USE
+        s.value.typeName = l.typeName.clone()
+        s.value.operands.push(placeOperand(OK_COPY, head.clone()))
+        s.span = span
+        s.scope = scope
+        b.locals.push(l)
+        lf.defined.push(false)
+        b.blocks.get(ph as usize).statements.push(s)
+        done.places.push(head)
+        done.ids.push(id as u32)
+    }
+    local rest = placeOf(id as u32)
+    for i in n..p.projections.length() {
+        rest.projections.push(p.projections.get(i).clone())
+    }
+    *p = rest
+}
+
+/// Loads in the preheader what the statements left in the loop headed by `h` read from memory that
+/// does not change: a whole operand, or the pointer its path goes through. True when one moved.
+fn hoistLoads(cx: *OptContext, b: *Body, g: *Cfg, h: u32, lf: *LoopFacts, u: *Uses, m: *LoopMemory, ph: *i64) -> bool {
+    local done = Loaded()
+    for ri in 0..g.rpo.length() {
+        local bi = *g.rpo.get(ri)
+        if !*lf.inLoop.get(bi as usize) {
+            continue
+        }
+        local count = b.blocks.get(bi as usize).statements.length()
+        for si in 0..count + 1 {
+            local slots = si < count ? b.blocks.get(bi as usize).statements.get(si).value.operands.length() : 1
+            for k in 0..slots {
+                local blk = b.blocks.get(bi as usize)
+                local o = si < count ? blk.statements.get(si).value.operands.get(k) : &blk.terminator.operand
+                if o.kind == OK_CONSTANT || o.place.projections.length() == 0 || *lf.defined.get(o.place.localId as usize) {
+                    continue
+                }
+                local n = loadSteps(cx, b, &o.place, bi, si, lf, u, m)
+                if n == 0 {
+                    continue
+                }
+                if *ph < 0 {
+                    *ph = preheader(b, g, h, &lf.inLoop)
+                    if *ph < 0 {
+                        return false
+                    }
+                    // A new block may have moved the blocks: find the operand again.
+                    blk = b.blocks.get(bi as usize)
+                    o = si < count ? blk.statements.get(si).value.operands.get(k) : &blk.terminator.operand
+                }
+                local span = si < count ? blk.statements.get(si).span : blk.terminator.span
+                local scope = si < count ? blk.statements.get(si).scope : blk.terminator.scope
+                loadBefore(b, &o.place, n, span, scope, lf, *ph as u32, &done)
+            }
+        }
+    }
+    return done.ids.length() > 0
+}
+
+/// Moves the invariant statements of a loop into its preheader, made when the first one moves.
+fn hoistStatements(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState, lf: *LoopFacts, m: *LoopMemory, made: *i64) -> bool {
+    local u = &st.u
     local rs = &st.rs
     // Find a candidate first, so a loop with none gets no preheader.
-    local lf = loopFacts(b, inLoop)
     local any = false
     for ri in 0..g.rpo.length() {
         local bi = *g.rpo.get(ri)
@@ -401,7 +796,7 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState) -> bool
         local blk = b.blocks.get(bi as usize)
         for si in 0..blk.statements.length() {
             local s = blk.statements.get(si)
-            if !hoistable(cx, b, s, &lf, u) {
+            if !hoistable(cx, b, s, bi, si, lf, u, m) {
                 continue
             }
             if !st.built {
@@ -420,11 +815,11 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState) -> bool
     if !any {
         return false
     }
-    local phi = preheader(b, g, h, &lf.inLoop)
-    if phi < 0 {
+    *made = preheader(b, g, h, &lf.inLoop)
+    if *made < 0 {
         return false
     }
-    local ph = phi as u32
+    local ph = *made as u32
     local moved = false
     local again = true
     while again {
@@ -437,7 +832,7 @@ fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState) -> bool
             local si: usize = 0
             while si < b.blocks.get(bi as usize).statements.length() {
                 local s = b.blocks.get(bi as usize).statements.get(si)
-                if hoistable(cx, b, s, &lf, u) && usesAfter(rs, g, s.place.localId, bi, si) {
+                if hoistable(cx, b, s, bi, si, lf, u, m) && usesAfter(rs, g, s.place.localId, bi, si) {
                     local st = b.blocks.get(bi as usize).statements.remove(si)
                     asCopy(&st)
                     lf.defined.set(st.place.localId as usize, false)
