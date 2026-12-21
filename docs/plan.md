@@ -63,6 +63,8 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
 
 ## Decisions
 
+- Metaprogramming (macros, attribute functions, `@derive`) is a separate track:
+  docs/metaprogramming.md. It does not depend on the steps here.
 - Optimization levels: `-O0`, `-O1`, `-O2`, `-O3`. The default is `-O0`.
 - Debug info in the standard format of each target, no format of our own:
   - Linux and the other ELF targets: DWARF 5, in the output file.
