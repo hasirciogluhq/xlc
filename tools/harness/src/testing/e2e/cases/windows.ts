@@ -348,23 +348,21 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
 }
 
 /**
- * An output another process still holds is replaced as soon as it lets go (writeOutput of
- * src/driver/link_common.xl): PowerShell keeps the old program open and unshared for a second
- * while the build runs. A build right after a run failed with "cannot write" on Windows on Arm.
+ * An output that is still held is replaced as soon as it is let go (writeOutput of
+ * src/driver/link_common.xl): win_held.xl runs for a second while exit.xl is built over it. A
+ * build right after a run failed with "cannot write" on Windows on Arm.
  */
 const heldOutput = single("windows/held-output", async (env) => {
   const dir = await env.dir("held-output");
   const out = join(dir, `p${env.exe}`);
-  const args = [env.src("exit.xl"), "-o", out];
-  const first = await env.build(args);
+  const first = await env.build([env.src("win_held.xl"), "-o", out]);
   if (first.code !== 0) return bad("first build", first.output);
-  const script = `$f = [IO.File]::Open('${out}', 'Open', 'Read', 'None'); 'held'; Start-Sleep -Milliseconds 1000; $f.Close()`;
-  const holder = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], { stdout: "pipe", stderr: "ignore" });
+  const holder = Bun.spawn([out], { stdout: "pipe", stderr: "ignore" });
   try {
-    // The first output says that the file is open; none means that PowerShell failed.
+    // Its output says that it runs.
     const held = await holder.stdout.getReader().read();
-    if (held.done) return bad("PowerShell did not open the program");
-    const again = await env.build(args);
+    if (held.done) return bad("win_held did not start");
+    const again = await env.build([env.src("exit.xl"), "-o", out]);
     if (again.code !== 0) return bad("build over a held program", again.output);
   } finally {
     await holder.exited;
