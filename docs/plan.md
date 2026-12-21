@@ -75,7 +75,8 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
   253 ms at `-O3` (838 ms). The largest stage left is HIR lowering, about 1.0 s, on one thread.
 - Self-build on Linux x86-64, 4 threads against one (2026-12-21): MIR 329 ms (606 ms), the
   analyses 325 ms (622 ms). HIR lowering is 1.4 s on one thread: 1.2 s the bodies of the
-  modules, 0.25 s the generic instances.
+  modules, 0.25 s the generic instances. What it takes to run it on several threads:
+  docs/parallel-hir.md.
 
 ## Decisions
 

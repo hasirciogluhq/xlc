@@ -1,0 +1,53 @@
+# Parallel HIR lowering
+
+HIR lowering is the largest stage that runs on one thread (docs/plan.md, "Status"). This
+document holds what stands in its way, measured, and the stages that remove it. Decided with the
+user on 2026-12-21: the semantic data model is rewritten in stages; each stage lands on its own,
+keeps the output bytes of every `-j`, and keeps the self-host fixpoint.
+
+## Measured
+
+The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-passes`):
+
+- HIR lowering takes 1.4 s: 1.2 s the bodies of the modules (lower/items.xl `lowerBatch`),
+  0.25 s the generic instances. It is 27% of the instructions of the build.
+- The bodies create 543,000 type records (sema/types.xl): 573,000 calls of `Types.adopt`
+  (a deep copy of a type of another module, or of the same one), 101,000 pointer types, 90,000
+  aggregate types, 79,000 copies of AST types. `Sema.classOwners`, a cache per type index,
+  grows with them (488,000 entries).
+- The bodies add few other records: 331 instance items, 691 declarations, 1,157 parameters,
+  1,212 synthesized expressions, 673 constants.
+
+## What blocks threads
+
+- Types are records, not values. A record carries its source span; resolution rewrites a
+  `Named` record in place; a child is an inline copy of a record. Equal types have different
+  indices, so a type cannot be looked up, only made again.
+- Every table of a `Sema` is a `Vec`. A thread that appends may move it while another reads a
+  pointer into it (`declOf`, `Types.at`).
+- An instance can belong to another module's `Sema`; instances, their items and the pending
+  lists are numbered in the order they are made.
+- The HIR builder (lower/builder.xl) is one set of arrays for the whole program: expressions,
+  statements, strings, the `called` set, the lent events, the drop glues made once.
+- Diagnostics are reported in the order the bodies are lowered.
+
+## Stages
+
+1. Done (d73e689): the state of the operation a thread runs on a module (the generic body it
+   lowers, constant evaluation, cycle guards) is in `SemaCtx`, one per thread and module
+   (`Sema.cx`, util/alloc.xl `threadSlot`).
+2. Types as values: the span leaves the type record; a type is made once per module and found
+   again by its shape (hash-consed); `adopt` of a type already adopted returns the same index.
+   Resolution makes a new record instead of rewriting one. Fewer records also make the stage
+   faster on one thread.
+3. Stable tables: the tables bodies append to (types, items, declarations, parameters, fields,
+   instances, synthesized AST) are stored in chunks that never move, appended under one lock;
+   the caches bodies fill take the lock too.
+4. Deterministic order: instances made by a set of bodies are ordered as one thread would make
+   them (by body, then by request), not by time; the lists iterated in creation order are
+   iterated in that order.
+5. Bodies on threads: `lowerBatch` collects the bodies of every module as jobs; each worker
+   lowers a job into a builder of its own with a `Lowerer` of its own; the fragments are joined
+   in job order (indices moved by each fragment's offsets, a drop glue kept once), and the
+   diagnostics of each job are reported in job order. With `-j 1` the jobs run in order on the
+   calling thread.
