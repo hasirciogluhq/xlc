@@ -28,14 +28,24 @@ The language has one edition until the stable v1 release. The newest edition is 
 The `xl` tool passes the edition of each package from its manifest. A program built directly
 with xlc gets the newest edition for every module unless it says otherwise.
 
-## Where the edition is read
+## Rules
+
+The compiler never tests an edition where it applies a rule. An edition is a set of rules, one
+bit each (`R_...` in src/lang/edition.xl), each named for the behavior it turns on.
+
+- `editionRules(e)` is the only place that maps an edition to its rules: the rules of the
+  edition before it, plus the ones it adds, minus the ones it drops.
+- The lexer (`Scanner.rules`, `keywordKind`), the parser (`Parser.rules`) and sema
+  (`Sema.rules`) hold the rules of the module they work on and ask `hasRule(rules, R_X)`.
+- One rule may serve several checks, and an edition may turn a rule off again, without any
+  check changing.
+- The first edition turns no rule on: there are no rules yet.
+
+## Where the edition is found
 
 - Every module has one edition (`Module.edition`, src/session/compilation.xl), found from its
   path (`Compilation.editionOf`): the unit that holds it, else the module root whose directory
-  holds it, else `--edition EDITION`.
-- The lexer (`Scanner.edition`, `keywordKind`), the parser (`Parser.edition`) and sema
-  (`Sema.edition`) read the edition of the module they work on. A rule that an edition adds
-  tests `edition >= EDITION_NICKNAME`, so later editions keep it.
+  holds it, else `--edition EDITION`. Its rules are `editionRules(Module.edition)`.
 - The preprocessor and the macro expander do not depend on the edition.
 
 ## What an edition never changes
@@ -60,7 +70,9 @@ other edition as it is.
 
 - Add its constant, name and row to src/lang/edition.xl, make it `LATEST_EDITION`, and list it
   in `editionName` and `editionList`.
-- Gate each rule on `edition >= EDITION_NICKNAME` where the lexer, parser or sema applies it,
-  with a diagnostic for the old form that names the edition.
+- For each new behavior, add an `R_...` bit named for it, turn it on (or an old one off) in
+  `editionRules` with one line `if e >= EDITION_NICKNAME { ... }`, and test
+  `hasRule(rules, R_...)` where the lexer, parser or sema applies it, with a diagnostic for the
+  old form that names the edition that changed it.
 - Add tests that compile the same source under the old and the new edition.
 - List the changes in the table above and in the language docs (xlang-docs).
