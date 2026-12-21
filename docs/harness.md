@@ -283,7 +283,7 @@ compare` every statistic and every sample.
 2), and stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so
 stages 2 and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3
 building the same source, and the compiler is deterministic. Stage 3 (built with one thread
-per CPU) builds the tree again with `--threads 1`, and the result must be stage 3's bytes: the
+per CPU) builds the tree again with `-j 1`, and the result must be stage 3's bytes: the
 output does not depend on the thread count. Then the same at `-O0`: stage 3
 builds the tree at `-O0`, that compiler builds it again, and the two must be the same bytes, so
 the unoptimized compiler generates what the optimized one does.

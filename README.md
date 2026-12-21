@@ -41,7 +41,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Dumps | `--dump-ast`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
 | Debug record of a run | `--log[=PATH]`: every stage with its start and time, the passes, the result, as JSON (default `logs/xlc.json`) |
-| Threads | `--threads N` (default: one per CPU); the output is the same for every N |
+| Threads | `-j N` (`--jobs N`; default: one per CPU); the output is the same for every N |
 | Language edition | `--edition 2027-q1-merve` (default: the newest), `--edition ROOT=EDITION` per module root ([docs/editions.md](docs/editions.md)) |
 | Explain a diagnostic | `xlc --explain E0501` |
 
