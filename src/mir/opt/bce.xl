@@ -29,10 +29,13 @@
 //
 // The sum needs its overflow argument: a sum past the maximum of the type wraps to a small value,
 // so no fact is made for it.
+//
+// A branch on a `cond` the facts decide becomes a jump to the side it takes: a guard the program
+// writes again, or one an inlined callee brings along (`Vec.get` in a loop up to `length()`).
 from "std" import String, Vec
 from "std/mem" import memcpy
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
-    PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_BRANCH, TK_CALL, TK_DROP,
+    PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, CL_INDIRECT, CL_INTERFACE
 from "../../codegen/common/layout" import K_STR, K_SLICE, K_ARRAY, K_INT
 from "../../codegen/common/types" import KIND_INT, Scalar
@@ -206,11 +209,13 @@ class Prover {
     b: *Body
     cx: *OptContext
     uses: Uses
+    wanted: Vec<bool>   ///< per local: facts about it are kept (findWanted)
 
     fn init(self, b: *Body, cx: *OptContext) {
         self.b = b
         self.cx = cx
-        self.uses = countUses(b)
+        self.uses = Uses()
+        self.wanted = Vec<bool>()
     }
 
     fn tracked(self, id: u32) -> bool {
@@ -282,16 +287,18 @@ class Prover {
             }
         }
         local pend = fact(F_LT_CONST, 0, 0, 0)
-        local hasPend = s.place.isLocal() && self.tracked(dest) && self.arithFact(st, dest, &s.value, &pend)
+        local keep = s.place.isLocal() && self.tracked(dest)
+        local wanted = keep && *self.wanted.get(dest as usize)
+        local hasPend = wanted && self.arithFact(st, dest, &s.value, &pend)
         st.kill(dest)
         if hasPend {
             pend.a = dest
             st.add(pend)
         }
-        if !s.place.isLocal() || !self.tracked(dest) {
+        local v = &s.value
+        if !keep || (!wanted && v.kind != RK_BINARY) {
             return
         }
-        local v = &s.value
         if v.kind == RK_USE && v.operands.length() == 1 {
             local o = v.operands.get(0)
             if o.kind == OK_CONSTANT {
@@ -592,6 +599,207 @@ class Prover {
         }
     }
 
+    /// Whether `v` is an order comparison of unsigned values.
+    fn isGuard(self, v: *Rvalue) -> bool {
+        if v.kind != RK_BINARY || v.operands.length() != 2 {
+            return false
+        }
+        local op = v.op.asStr()
+        if op != "<" && op != "<=" && op != ">" && op != ">=" {
+            return false
+        }
+        local o = v.operands.get(0)
+        return self.unsigned(o.kind == OK_CONSTANT ? o.constant.typeName.asStr() : self.placeType(&o.place))
+    }
+
+    /// Whether the body makes two order comparisons of unsigned values: one may decide the other.
+    fn hasGuards(self) -> bool {
+        local n = 0
+        for bi in 0..self.b.blocks.length() {
+            local blk = self.b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                if self.isGuard(&blk.statements.get(si).value) {
+                    n++
+                    if n == 2 { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    fn wantPlace(self, p: *Place) {
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX && pr.checked {
+                self.wanted.set(pr.index as usize, true)
+            }
+        }
+    }
+
+    /// Marks the local `o` reads; true when it was not marked.
+    fn wantOperand(self, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT || !o.place.isLocal() || *self.wanted.get(o.place.localId as usize) {
+            return false
+        }
+        self.wanted.set(o.place.localId as usize, true)
+        return true
+    }
+
+    /// Fills `wanted`: the checked indexes, the sides of the comparisons, and what these are
+    /// computed from. Facts about any other local would answer no question.
+    fn findWanted(self) {
+        for i in 0..self.b.locals.length() {
+            self.wanted.push(false)
+        }
+        for bi in 0..self.b.blocks.length() {
+            local blk = self.b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                self.wantPlace(&s.place)
+                self.wantPlace(&s.value.place)
+                local guard = self.isGuard(&s.value)
+                for k in 0..s.value.operands.length() {
+                    local o = s.value.operands.get(k)
+                    if o.kind != OK_CONSTANT { self.wantPlace(&o.place) }
+                    if guard { self.wantOperand(o) }
+                }
+            }
+            local t = &blk.terminator
+            if t.operand.kind != OK_CONSTANT { self.wantPlace(&t.operand.place) }
+            if t.callee.value.kind != OK_CONSTANT { self.wantPlace(&t.callee.value.place) }
+            for k in 0..t.args.length() {
+                if t.args.get(k).kind != OK_CONSTANT { self.wantPlace(&t.args.get(k).place) }
+            }
+            self.wantPlace(&t.destination)
+            self.wantPlace(&t.place)
+        }
+        // Backwards, as a value is mostly computed before it is used.
+        local again = true
+        while again {
+            again = false
+            local bi = self.b.blocks.length()
+            while bi > 0 {
+                bi--
+                local blk = self.b.blocks.get(bi)
+                local si = blk.statements.length()
+                while si > 0 {
+                    si--
+                    local s = blk.statements.get(si)
+                    if !s.place.isLocal() || !*self.wanted.get(s.place.localId as usize) ||
+                        (s.value.kind != RK_USE && s.value.kind != RK_BINARY) {
+                        continue
+                    }
+                    for k in 0..s.value.operands.length() {
+                        if self.wantOperand(s.value.operands.get(k)) { again = true }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a side of a `cond` is a known constant, which `v` gets.
+    fn constSide(self, st: *State, kind: u8, id: u32, c: u64, v: *u64) -> bool {
+        if kind == S_CONST {
+            *v = c
+            return true
+        }
+        if kind != S_LOCAL {
+            return false
+        }
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.kind == F_CONST && f.a == id {
+                *v = f.c
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether two sides are known to be the same local, equal locals or the same length.
+    fn sameSide(self, st: *State, xs: u8, x: u32, ys: u8, y: u32) -> bool {
+        if xs == S_CONST || xs != ys {
+            return false
+        }
+        if x == y {
+            return true
+        }
+        if xs != S_LOCAL {
+            return false
+        }
+        local ab = fact(F_EQ, x, y, 0)
+        local ba = fact(F_EQ, y, x, 0)
+        return st.has(&ab) || st.has(&ba)
+    }
+
+    /// Whether `x < y` is known, both sides of a `cond` (unsigned).
+    fn less(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) -> bool {
+        local xv: u64 = 0
+        local yv: u64 = 0
+        local yConst = self.constSide(st, ys, y, yc, &yv)
+        if yConst && self.constSide(st, xs, x, xc, &xv) {
+            return xv < yv
+        }
+        if xs != S_LOCAL {
+            return false
+        }
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.kind < F_LT_LOCAL || (f.a != x && !self.sameSide(st, S_LOCAL, f.a, S_LOCAL, x)) {
+                continue
+            }
+            if f.kind == F_LT_CONST && yConst && f.c <= yv {
+                return true
+            }
+            if f.kind == F_LT_LOCAL && self.sameSide(st, S_LOCAL, f.b, ys, y) {
+                return true
+            }
+            if f.kind == F_LT_LEN {
+                local len = fact(F_LEN, y, f.b, 0)
+                if (ys == S_LEN && f.b == y) || (ys == S_LOCAL && st.has(&len)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Whether `x >= y` is known.
+    fn notLess(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) -> bool {
+        local xv: u64 = 0
+        local yv: u64 = 0
+        if self.constSide(st, ys, y, yc, &yv) && (yv == 0 || (self.constSide(st, xs, x, xc, &xv) && xv >= yv)) {
+            return true
+        }
+        return self.sameSide(st, xs, x, ys, y) || self.less(st, ys, y, yc, xs, x, xc)
+    }
+
+    /// The edge branch `t` always takes in state `st`: 0, 1, or -1 when the state does not say.
+    fn decided(self, st: *State, t: *Terminator) -> i32 {
+        if t.kind != TK_BRANCH || t.targets.length() != 2 || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() {
+            return -1
+        }
+        for i in 0..st.facts.length() {
+            local f = *st.facts.get(i)
+            if f.kind != F_COND || f.a != t.operand.place.localId {
+                continue
+            }
+            // x > y as y < x, and x <= y as !(y < x).
+            local swap = f.op == OP_GT || f.op == OP_LE
+            local xs = swap ? f.rs : f.ls
+            local x = swap ? f.r : f.b
+            local xc = swap ? f.rc : f.c
+            local ys = swap ? f.ls : f.rs
+            local y = swap ? f.b : f.r
+            local yc = swap ? f.c : f.rc
+            local whenLess: i32 = f.op == OP_LT || f.op == OP_GT ? 0 : 1
+            if self.less(st, xs, x, xc, ys, y, yc) { return whenLess }
+            if self.notLess(st, xs, x, xc, ys, y, yc) { return 1 - whenLess }
+            return -1
+        }
+        return -1
+    }
+
     /// Whether index local `k` is known below `bound`: a constant (`isConst`) or the length of view
     /// local `view`.
     fn below(self, st: *State, k: u32, isConst: bool, n: u64, view: u32) -> bool {
@@ -757,11 +965,16 @@ fn placeChecked(p: *Place) -> bool {
 
 /// `bce`.
 export fn bce(b: *Body, cx: *OptContext) -> bool {
-    if b.blocks.length() == 0 || !hasChecks(b) {
+    if b.blocks.length() == 0 {
         return false
     }
-    local g = buildCfg(b)
     local pv = Prover(b, cx)
+    if !hasChecks(b) && !pv.hasGuards() {
+        return false
+    }
+    pv.uses = countUses(b)
+    pv.findWanted()
+    local g = buildCfg(b)
     local n = b.blocks.length()
     local entry = Vec<State>()
     for i in 0..n {
@@ -793,7 +1006,12 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
     }
     // Round-robin in reverse postorder until no entry state changes. A state starts as the first
     // state that reaches it and only loses facts after, so before the fixed point it may hold a
-    // fact that is false: a body that does not settle within the cap keeps every check.
+    // fact that is false: a body that does not settle within the cap keeps every check. A round
+    // walks only the blocks whose entry state changed since their last walk (`stale`).
+    local stale = Vec<bool>()
+    for i in 0..n {
+        stale.push(*landing.get(i))
+    }
     local changed = true
     local rounds = 0
     while changed && rounds < MAX_ROUNDS {
@@ -802,9 +1020,10 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
         for ri in 0..g.rpo.length() {
             local bi = *g.rpo.get(ri)
             local inState = entry.get(bi as usize)
-            if !inState.reached {
+            if !*stale.get(bi as usize) {
                 continue
             }
+            stale.set(bi as usize, false)
             local st = State()
             st.copyFrom(inState)
             local blk = b.blocks.get(bi as usize)
@@ -819,17 +1038,22 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
                 if *landing.get(s) {
                     continue
                 }
+                local end = &st
                 local out = State()
-                out.copyFrom(&st)
-                pv.edge(&out, t, k)
+                if t.kind == TK_BRANCH {
+                    out.copyFrom(&st)
+                    pv.edge(&out, t, k)
+                    end = &out
+                }
                 local dst = entry.get(s)
                 if !dst.reached {
-                    dst.copyFrom(&out)
+                    dst.copyFrom(end)
                     dst.reached = true
-                    changed = true
-                } else if dst.meet(&out) {
-                    changed = true
+                } else if !dst.meet(end) {
+                    continue
                 }
+                stale.set(s, true)
+                changed = true
             }
         }
     }
@@ -850,7 +1074,18 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
             if pv.checkStatement(&st, s) { any = true }
             pv.statement(&st, s)
         }
-        if pv.checkTerminator(&st, &blk.terminator) { any = true }
+        local t = &blk.terminator
+        if pv.checkTerminator(&st, t) { any = true }
+        // The facts hold on the edges that stay, so a branch taken away here breaks no proof.
+        local edge = pv.decided(&st, t)
+        if edge >= 0 {
+            local target = *t.targets.get(edge as usize)
+            t.kind = TK_GOTO
+            t.operand = Operand()
+            t.targets.clear()
+            t.targets.push(target)
+            any = true
+        }
     }
     return any
 }
