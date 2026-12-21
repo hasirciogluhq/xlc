@@ -24,8 +24,9 @@ cache; xlc only writes and reads the files it is given.
 
 The container is src/unit/format.xl: the magic `XLU1`, a format version, and named sections.
 - `meta`: `key=value` lines: `compiler` (the hash of the xlc executable that wrote it), `target`,
-  `config` (the build configuration key, the same key the incremental build uses), `root` (NAME)
-  and `aliases` (other module root names with the same directory, such as the long name of the
+  `config` (the build configuration key, the same key the incremental build uses, without the
+  editions), `root` (NAME), `edition` (the edition the modules were parsed under,
+  docs/editions.md) and `aliases` (other module root names with the same directory, such as the long name of the
   stdlib; a module found through any of them has one key, the longest name, and the importer
   keys it the same way).
 - `src:PATH`: the source text of each module, PATH relative to DIR.

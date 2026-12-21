@@ -42,6 +42,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
 | Debug record of a run | `--log[=PATH]`: every stage with its start and time, the passes, the result, as JSON (default `logs/xlc.json`) |
 | Threads | `--threads N` (default: one per CPU); the output is the same for every N |
+| Language edition | `--edition 2027-q1-merve` (default: the newest), `--edition ROOT=EDITION` per module root ([docs/editions.md](docs/editions.md)) |
 | Explain a diagnostic | `xlc --explain E0501` |
 
 The first `.xl` input is the program root. Every other input is a prebuilt object or library that
@@ -289,7 +290,7 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 ## Layout
 
 ```
-src/lang/        lexer, preprocessor, macros, parser, AST, types, config (all xlang)
+src/lang/        lexer, preprocessor, macros, parser, AST, types, config, editions (all xlang)
 src/sema/        modules, name tables, constant evaluation, layout, generic instances, packs
 src/lower/       the lowering pass to the flat HIR: program.xl is its entry, state.xl the scopes and
                  the Lowerer, builder.xl the HIR arenas, items.xl the module items (globals, enums,
