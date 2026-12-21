@@ -1,5 +1,5 @@
-// `-g`: the DWARF sections of an object (common/dwarf.xl), added to it after the selector filled
-// it. ELF and Mach-O only: Windows takes CodeView (docs/plan.md step 9).
+// `-g`: the debug sections of an object, added to it after the selector filled it: DWARF
+// (common/dwarf.xl) for ELF and Mach-O, CodeView (common/codeview.xl) for COFF.
 from "std" import String, Vec
 from "std/io/files" import currentDir, absolute
 from "../../hir/abi" import XlcHirModule, view, interned
@@ -8,7 +8,9 @@ from "../../util/strindex" import StrIndex
 from "../common/dwarf" import Dwarf, DwarfInput, DwarfMachine, DW_PARTS, DW_REF_FN, DW_REF_SECTION
 from "../common/positions" import GlobalPos
 from "../common/debugtypes" import TypeReader
-from "../obj" import ObjectFile, SEC_DEBUG, R_ABS64, R_ABS32
+from "../obj" import ObjectFile, SEC_DEBUG, SEC_CV_SYMBOLS, SEC_CV_TYPES, SEC_XDATA, SEC_PDATA, R_ABS64, R_ABS32, R_RVA32,
+    R_SECREL32, R_SECTION16
+from "../common/codeview" import CodeView, CV_CPU_X86, CV_CPU_X64, CV_CPU_ARM64, CV_REF_OFFSET
 from "../target" import Target, FMT_COFF
 
 /// Describes the positions of `o`, the object of (a part of) `m`: the paths, the names and the
@@ -27,13 +29,49 @@ export fn describePositions(o: *ObjectFile, m: *XlcHirModule, target: *Target, s
     }
     for i in 0..o.pos.fns.length() {
         local at = o.pos.fns.get(i)
-        local f = &m.functions[at.fnIndex as usize]
-        o.pos.names.push(String(view(f.name)))
-        // The selectors' `fnSymbol`.
-        local name: str = f.isEntry != 0 ? "xl$entry" : view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
-        at.sym = symbols.find(name) as u32
+        o.pos.names.push(String(view(m.functions[at.fnIndex as usize].name)))
+        at.sym = symbols.find(fnSymbol(m, at.fnIndex)) as u32
     }
     if target.debug > 1 { describeTypes(o, m, target, &symbols) }
+}
+
+/// The symbol of function `i`, as the selectors spell it.
+fn fnSymbol(m: *XlcHirModule, i: u32) -> str {
+    local f = &m.functions[i as usize]
+    return f.isEntry != 0 ? "xl$entry" : view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
+}
+
+/// The Windows x64 unwind data of the selected functions: `.pdata` maps each to the one record in
+/// `.xdata`, for all have the frame `push rbp; mov rbp, rsp`. Without it the system and a debugger
+/// take a function for a leaf, whose return address is at rsp.
+/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
+/// @todo The callee-saved registers are stored under rbp, which no unwind code can say, so a walk
+/// gives them stale values. It matters once SEH must restore them.
+export fn addUnwind64(o: *ObjectFile, m: *XlcHirModule) {
+    if o.pos.fns.length() == 0 { return }
+    local symbols = StrIndex()
+    for i in 0..o.syms.length() {
+        if o.syms.get(i).defined { symbols.put(o.syms.get(i).name.asStr(), i as u32) }
+    }
+    local xdata = o.addSection(SEC_XDATA, 2)
+    // Version 1, a prolog of 4 bytes, 2 codes, the frame register rbp (5) at offset 0; at byte 4
+    // UWOP_SET_FPREG (3), at byte 1 UWOP_PUSH_NONVOL (0) of rbp.
+    o.addWord(xdata, 0x05020401)
+    o.addWord(xdata, 0x50010304)
+    local pdata = o.addSection(SEC_PDATA, 2)
+    local record = o.addLocal("xl$xdata", xdata, 0)
+    for i in 0..o.pos.fns.length() {
+        local f = o.pos.fns.get(i)
+        local sym = symbols.find(fnSymbol(m, f.fnIndex))
+        if sym < 0 || f.size == 0 { continue }
+        local at = o.size(pdata) as u32
+        o.addWord(pdata, 0)
+        o.addWord(pdata, f.size)
+        o.addWord(pdata, 0)
+        o.addReloc(pdata, at, sym as u32, R_RVA32)
+        o.addReloc(pdata, at + 4, sym as u32, R_RVA32)
+        o.addReloc(pdata, at + 8, record, R_RVA32)
+    }
 }
 
 fn describeTypes(o: *ObjectFile, m: *XlcHirModule, target: *Target, symbols: *StrIndex) {
@@ -57,7 +95,11 @@ fn describeTypes(o: *ObjectFile, m: *XlcHirModule, target: *Target, symbols: *St
 /// Adds the line information of the described functions of `o`. Nothing is added when no function
 /// has a place.
 export fn addDebug(o: *ObjectFile, target: *Target) {
-    if target.format == FMT_COFF || o.pos.rows.length() == 0 { return }
+    if o.pos.rows.length() == 0 { return }
+    if target.format == FMT_COFF {
+        addCodeView(o, target)
+        return
+    }
     local pointer: u32 = target.pointerWidth == 32 ? 4 : 8
     local dir = currentDir()
     // The unit is named by the file of the first function that has a place.
@@ -85,6 +127,19 @@ export fn addDebug(o: *ObjectFile, target: *Target) {
             }
         }
     }
+}
+
+fn addCodeView(o: *ObjectFile, target: *Target) {
+    local arch = target.arch.asStr()
+    local d = CodeView(&o.pos, arch == "aarch64" ? CV_CPU_ARM64 : arch == "x86_64" ? CV_CPU_X64 : CV_CPU_X86)
+    local sec = o.addSection(SEC_CV_SYMBOLS, 2)
+    o.sections.get(sec as usize).code = d.symbols.bytes.clone()
+    for i in 0..d.symbols.refs.length() {
+        local r = d.symbols.refs.get(i)
+        o.addReloc(sec, r.at, r.target, r.kind == CV_REF_OFFSET ? R_SECREL32 : R_SECTION16)
+    }
+    local types = o.addSection(SEC_CV_TYPES, 2)
+    o.sections.get(types as usize).code = d.typeRecords().bytes.clone()
 }
 
 /// The DWARF register numbers of the target: of the psABI of each, for arm64 the ABI's "DWARF for

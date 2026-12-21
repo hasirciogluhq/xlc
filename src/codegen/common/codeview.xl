@@ -1,0 +1,717 @@
+// CodeView information of one object (Windows), from what its selector recorded (positions.xl):
+// `.debug$S` holds, per function, its symbols and its line table, and `.debug$T` the types they
+// name. The linker (link/pdb.xl) puts both into the PDB. `-g1` gives the functions, their inlined
+// calls and the lines, `-g2` the variables, the globals and the types (debugtypes.xl).
+// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
+// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
+//
+// A lexical block has one range of code here, where the scope tree has several: it gets the
+// longest one inside the range of the block around it. What the rest holds is out-of-line code.
+from "std" import String, Vec
+from "../../util/source" import NO_FILE
+from "../../util/strindex" import StrIndex
+from "../../util/cvdefs" import CV_SIGNATURE, CV_FIRST_TYPE, CV_SYMBOLS, CV_LINES, CV_STRINGS, CV_FILES, CV_INLINEES,
+    CV_FORWARD, S_END, S_FRAMEPROC, S_BLOCK32, S_UDT, S_GDATA32, S_GPROC32, S_COMPILE3, S_LOCAL,
+    S_DEFRANGE_FRAMEREL_FULL, S_INLINESITE, S_INLINESITE_END, LF_POINTER, LF_PROCEDURE, LF_ARGLIST, LF_FIELDLIST,
+    LF_INDEX, LF_ENUMERATE, LF_ARRAY, LF_STRUCTURE, LF_UNION, LF_ENUM, LF_MEMBER, LF_FUNC_ID
+from "dwarf" import DwPart, DwRef
+from "positions" import Positions, FnPositions, InlineScope, Pos, PosRow, VarPos, SCOPE_NONE
+from "scopes" import ScopeTree, ScopeCode
+from "debugtypes" import DebugType, DebugTypes, DT_BASE, DT_POINTER, DT_UNION, DT_ARRAY, DT_ENUM,
+    ATE_BOOLEAN, ATE_FLOAT, ATE_SIGNED
+
+/// The 4-byte field at `at` is the offset of symbol `target` of the object in its section.
+export const CV_REF_OFFSET: u32 = 0
+/// The 2-byte field at `at` is the number of that section in the image.
+export const CV_REF_SECTION: u32 = 1
+
+/// CV_CPU_TYPE_e.
+export const CV_CPU_X86: u32 = 0x07
+export const CV_CPU_X64: u32 = 0xd0
+export const CV_CPU_ARM64: u32 = 0xf6
+
+/// The longest name written: a record holds less than 64 KiB.
+const NAME_LIMIT: usize = 0xf00
+/// Where a field list is cut and goes on in another record.
+const LIST_LIMIT: usize = 0xf000
+
+const T_VOID: u32 = 0x03
+
+// Binary annotations of an inlined call (BA_OP_*).
+const BA_CODE_LENGTH: u32 = 4
+const BA_CODE_OFFSET: u32 = 3
+const BA_FILE: u32 = 5
+const BA_LINE_OFFSET: u32 = 6
+
+fn textOf(p: *DwPart, s: str) {
+    p.text(s.len > NAME_LIMIT ? s[0..NAME_LIMIT] : s)
+}
+
+/// A number inside a type record: below 0x8000 itself, else a leaf that says its size.
+fn numeric(p: *DwPart, v: i64) {
+    if v >= 0 && v < 0x8000 {
+        p.u16(v as u32)
+        return
+    }
+    if v >= -2147483648 && v <= 2147483647 {
+        p.u16(0x8003)       // LF_LONG
+        p.u32(v as u32)
+        return
+    }
+    p.u16(0x8009)           // LF_QUADWORD
+    p.u32(v as u32)
+    p.u32((v as u64 >> 32) as u32)
+}
+
+/// A compressed number of an annotation: 1, 2 or 4 bytes, the high one first.
+fn compressed(p: *DwPart, v: u32) {
+    if v < 0x80 {
+        p.u8(v)
+    } else if v < 0x4000 {
+        p.u8(0x80 | (v >> 8))
+        p.u8(v)
+    } else {
+        p.u8(0xc0 | ((v >> 24) & 0x1f))
+        p.u8(v >> 16)
+        p.u8(v >> 8)
+        p.u8(v)
+    }
+}
+
+/// Pads a record of a type or a member of a field list to 4 bytes with LF_PAD bytes.
+fn padLeaf(p: *DwPart) {
+    local left = (4 - p.bytes.length() as u32 % 4) % 4
+    while left > 0 {
+        p.u8(0xf0 | left)
+        left--
+    }
+}
+
+fn padZero(p: *DwPart) {
+    p.zeros((4 - p.bytes.length() as u32 % 4) % 4)
+}
+
+fn putAll(p: *DwPart, other: *DwPart) {
+    for i in 0..other.bytes.length() { p.bytes.push(*other.bytes.get(i)) }
+}
+
+/// `.debug$T`: the records in the order that a record only names ones before it. A structure
+/// reached through a pointer is named by a forward record, so it may hold a pointer to itself; the
+/// debugger finds the full record by the name.
+class CvTypes {
+    out: DwPart
+    count: u32
+    types: *DebugTypes
+    pointer: u32
+    // Per type of `types` its index, 0 before it is written: as the target of a pointer, as itself,
+    // and as a reference.
+    through: Vec<u32>
+    whole: Vec<u32>
+    referred: Vec<u32>
+    voidFn: u32
+
+    fn init(self, types: *DebugTypes, pointer: u32) {
+        self.out = DwPart()
+        self.out.u32(CV_SIGNATURE)
+        self.count = 0
+        self.types = types
+        self.pointer = pointer
+        self.through = Vec<u32>()
+        self.whole = Vec<u32>()
+        self.referred = Vec<u32>()
+        self.voidFn = 0
+        for _ in 0..types.types.length() {
+            self.through.push(0)
+            self.whole.push(0)
+            self.referred.push(0)
+        }
+    }
+
+    fn record(self, leaf: u32, body: *DwPart) -> u32 {
+        padLeaf(body)
+        self.out.u16(body.bytes.length() as u32 + 2)
+        self.out.u16(leaf)
+        putAll(&self.out, body)
+        self.count++
+        return CV_FIRST_TYPE + self.count - 1
+    }
+
+    fn procedure(self, ret: u32, params: *Vec<u32>) -> u32 {
+        local list = DwPart()
+        list.u32(params.length() as u32)
+        for i in 0..params.length() { list.u32(*params.get(i)) }
+        local at = self.record(LF_ARGLIST, &list)
+        local b = DwPart()
+        b.u32(ret)
+        b.u16(0)            // near C, no attributes
+        b.u16(params.length() as u32)
+        b.u32(at)
+        return self.record(LF_PROCEDURE, &b)
+    }
+
+    /// The function an inlined call names.
+    fn funcId(self, name: str) -> u32 {
+        if self.voidFn == 0 {
+            local none = Vec<u32>()
+            self.voidFn = self.procedure(T_VOID, &none)
+        }
+        local b = DwPart()
+        b.u32(0)
+        b.u32(self.voidFn)
+        textOf(&b, name)
+        return self.record(LF_FUNC_ID, &b)
+    }
+
+    fn pointerTo(self, to: u32, reference: bool) -> u32 {
+        local b = DwPart()
+        b.u32(to)
+        b.u32((self.pointer == 8 ? 0x1000c : 0x800a) | (reference ? 0x20 : 0))
+        return self.record(LF_POINTER, &b)
+    }
+
+    /// The index of type `at` itself.
+    fn of(self, at: i32) -> u32 {
+        if at < 0 { return T_VOID }
+        if *self.whole.get(at as usize) == 0 {
+            local made = self.make(at as usize)
+            self.whole.set(at as usize, made)
+        }
+        return *self.whole.get(at as usize)
+    }
+
+    /// The index of type `at` behind a pointer.
+    fn behind(self, at: i32) -> u32 {
+        if at < 0 { return T_VOID }
+        if *self.through.get(at as usize) == 0 {
+            local t = self.types.types.get(at as usize)
+            local made: u32 = 0
+            if isStruct(t) {
+                local b = DwPart()
+                self.structBody(&b, t, 0, 0, CV_FORWARD, 0)
+                made = self.record(t.kind == DT_UNION ? LF_UNION : LF_STRUCTURE, &b)
+            } else if t.kind == DT_ARRAY {
+                made = self.array(t, self.behind(t.of))
+            } else {
+                made = self.of(at)
+            }
+            self.through.set(at as usize, made)
+        }
+        return *self.through.get(at as usize)
+    }
+
+    /// A reference to type `at`: what a variable is whose slot holds its address.
+    fn reference(self, at: i32) -> u32 {
+        if at < 0 { return T_VOID }
+        if *self.referred.get(at as usize) == 0 {
+            local made = self.pointerTo(self.of(at), true)
+            self.referred.set(at as usize, made)
+        }
+        return *self.referred.get(at as usize)
+    }
+
+    /// Writes each structure so far named only by its forward record.
+    fn finish(self) {
+        local more = true
+        while more {
+            more = false
+            for i in 0..self.whole.length() {
+                if *self.through.get(i) == 0 || *self.whole.get(i) != 0 { continue }
+                self.of(i as i32)
+                more = true
+            }
+        }
+    }
+
+    fn make(self, at: usize) -> u32 {
+        local t = self.types.types.get(at)
+        if t.kind == DT_BASE { return simple(t) }
+        if t.kind == DT_POINTER {
+            if t.of < 0 { return T_VOID | (self.pointer == 8 ? 0x600 : 0x400) }
+            return self.pointerTo(self.behind(t.of), false)
+        }
+        if t.kind == DT_ARRAY && t.of >= 0 { return self.array(t, self.of(t.of)) }
+        if t.kind == DT_ENUM {
+            local base = self.of(t.of)
+            local list = self.fieldList(t)
+            local b = DwPart()
+            b.u16(count16(t.memberCount))
+            b.u16(0)
+            b.u32(base)
+            b.u32(list)
+            textOf(&b, t.name.asStr())
+            return self.record(LF_ENUM, &b)
+        }
+        local list = self.fieldList(t)
+        local b = DwPart()
+        self.structBody(&b, t, count16(t.memberCount), list, 0, t.size)
+        return self.record(t.kind == DT_UNION ? LF_UNION : LF_STRUCTURE, &b)
+    }
+
+    fn structBody(self, b: *DwPart, t: *DebugType, count: u32, list: u32, property: u32, size: u64) {
+        b.u16(count)
+        b.u16(property)
+        b.u32(list)
+        if t.kind != DT_UNION { b.zeros(8) }    // no base, no virtual table
+        numeric(b, size as i64)
+        textOf(b, t.name.asStr())
+    }
+
+    fn array(self, t: *DebugType, of: u32) -> u32 {
+        local b = DwPart()
+        b.u32(of)
+        b.u32(self.pointer == 8 ? 0x23 : 0x22)  // the index: a 64-bit or 32-bit unsigned number
+        numeric(&b, t.size as i64)
+        b.u8(0)
+        return self.record(LF_ARRAY, &b)
+    }
+
+    fn fieldList(self, t: *DebugType) -> u32 {
+        // The types of the members come first: they are records of their own.
+        local of = Vec<u32>()
+        for k in 0..t.memberCount {
+            local m = self.types.members.get((t.memberFirst + k) as usize)
+            of.push(t.kind == DT_ENUM || m.typeAt < 0 ? 0 : self.of(m.typeAt))
+        }
+        local parts = Vec<DwPart>()
+        parts.push(DwPart())
+        for k in 0..t.memberCount {
+            local m = self.types.members.get((t.memberFirst + k) as usize)
+            if t.kind != DT_ENUM && m.typeAt < 0 { continue }
+            if parts.get(parts.length() - 1).bytes.length() > LIST_LIMIT { parts.push(DwPart()) }
+            local b = parts.get(parts.length() - 1)
+            b.u16(t.kind == DT_ENUM ? LF_ENUMERATE : LF_MEMBER)
+            b.u16(3)        // public
+            if t.kind != DT_ENUM { b.u32(*of.get(k as usize)) }
+            numeric(b, m.at)
+            textOf(b, m.name.asStr())
+            padLeaf(b)
+        }
+        // From the last part to the first: each names the one that goes on.
+        local next: u32 = 0
+        local i = parts.length()
+        while i > 0 {
+            i -= 1
+            local b = parts.get(i)
+            if next != 0 {
+                b.u16(LF_INDEX)
+                b.u16(0)
+                b.u32(next)
+            }
+            next = self.record(LF_FIELDLIST, b)
+        }
+        return next
+    }
+}
+
+fn count16(n: u32) -> u32 {
+    return n > 0xffff ? 0xffff : n
+}
+
+/// Whether `t` is written as a structure or a union: so is an array of a type nothing is known
+/// about, with no fields.
+fn isStruct(t: *DebugType) -> bool {
+    return t.kind != DT_BASE && t.kind != DT_POINTER && t.kind != DT_ENUM && !(t.kind == DT_ARRAY && t.of >= 0)
+}
+
+/// The simple type of a number, 0 (none) for a size the format has no number for.
+fn simple(t: *DebugType) -> u32 {
+    local n = t.size
+    if t.detail == ATE_BOOLEAN { return 0x30 }
+    if t.detail == ATE_FLOAT { return n == 2 ? 0x46 : n == 4 ? 0x40 : n == 8 ? 0x41 : n == 16 ? 0x43 : 0 }
+    if t.detail == ATE_SIGNED {
+        return n == 1 ? 0x10 : n == 2 ? 0x11 : n == 4 ? 0x74 : n == 8 ? 0x13 : n == 16 ? 0x14 : 0
+    }
+    return n == 1 ? 0x20 : n == 2 ? 0x21 : n == 4 ? 0x75 : n == 8 ? 0x23 : n == 16 ? 0x24 : 0
+}
+
+/// A function of `inlinees`: its record and the place its line numbers count from.
+struct Inlinee {
+    id: u32
+    file: u32
+    line: u32
+}
+
+export class CodeView {
+    symbols: DwPart         ///< `.debug$S`
+    types: CvTypes          ///< `.debug$T`
+    positions: *Positions
+    cpu: u32
+    strings: DwPart         // the paths, each with its NUL, after an empty one
+    checksums: DwPart
+    fileAt: Vec<i32>        // file of `positions` -> its entry in `checksums`, or -1
+    inlined: StrIndex       // name -> index in `inlinees`
+    inlinees: Vec<Inlinee>
+
+    fn init(self, positions: *Positions, cpu: u32) {
+        self.positions = positions
+        self.cpu = cpu
+        self.symbols = DwPart()
+        self.symbols.u32(CV_SIGNATURE)
+        self.types = CvTypes(&positions.types, cpu == CV_CPU_X86 ? 4 : 8)
+        self.strings = DwPart()
+        self.strings.u8(0)
+        self.checksums = DwPart()
+        self.fileAt = Vec<i32>()
+        for _ in 0..positions.files.length() { self.fileAt.push(-1) }
+        self.inlined = StrIndex()
+        self.inlinees = Vec<Inlinee>()
+        local start = self.open(CV_SYMBOLS)
+        self.compiler()
+        self.close(start)
+        for i in 0..positions.fns.length() {
+            local f = positions.fns.get(i)
+            if positions.known(f) { self.function(f, positions.names.get(i).asStr()) }
+        }
+        self.globals()
+        self.types.finish()
+        self.structures()
+        self.inlineeLines()
+        self.tail(CV_FILES, &self.checksums)
+        self.tail(CV_STRINGS, &self.strings)
+    }
+
+    fn typeRecords(self) -> *DwPart {
+        return &self.types.out
+    }
+
+    fn open(self, kind: u32) -> u32 {
+        self.symbols.u32(kind)
+        return self.symbols.open()
+    }
+
+    fn close(self, start: u32) {
+        self.symbols.close(start)
+        padZero(&self.symbols)
+    }
+
+    fn tail(self, kind: u32, part: *DwPart) {
+        local start = self.open(kind)
+        putAll(&self.symbols, part)
+        self.close(start)
+    }
+
+    /// Starts a symbol record; `end` closes it.
+    fn begin(self, kind: u32) -> usize {
+        local at = self.symbols.bytes.length()
+        self.symbols.u16(0)
+        self.symbols.u16(kind)
+        return at
+    }
+
+    fn end(self, at: usize) {
+        padZero(&self.symbols)
+        local n = (self.symbols.bytes.length() - at - 2) as u32
+        self.symbols.bytes.set(at, (n & 0xff) as u8)
+        self.symbols.bytes.set(at + 1, (n >> 8) as u8)
+    }
+
+    /// The offset of symbol `sym`, plus `add`, and the section it is in.
+    fn address(self, sym: u32, add: u32) {
+        local p = &self.symbols
+        p.refs.push(DwRef { at: p.bytes.length() as u32, kind: CV_REF_OFFSET, target: sym })
+        p.u32(add)
+        p.refs.push(DwRef { at: p.bytes.length() as u32, kind: CV_REF_SECTION, target: sym })
+        p.u16(0)
+    }
+
+    fn compiler(self) {
+        local p = &self.symbols
+        local at = self.begin(S_COMPILE3)
+        p.u32(0)            // CV_CFL_C: a debugger has no evaluator for xlang
+        p.u16(self.cpu)
+        p.u16(1)            // the versions of the front end and of the back end
+        p.zeros(6)
+        p.u16(1)
+        p.zeros(6)
+        p.text("xlc")
+        self.end(at)
+    }
+
+    /// The entry of file `file` in the file table, added on first use, without a checksum.
+    fn fileEntry(self, file: u32) -> u32 {
+        if *self.fileAt.get(file as usize) < 0 {
+            self.fileAt.set(file as usize, self.checksums.bytes.length() as i32)
+            self.checksums.u32(self.strings.bytes.length() as u32)
+            self.checksums.u32(0)
+            self.strings.text(self.positions.files.get(file as usize).asStr())
+        }
+        return *self.fileAt.get(file as usize) as u32
+    }
+
+    fn function(self, f: *FnPositions, name: str) {
+        local p = &self.symbols
+        local typeAt: u32 = 0
+        if f.varCount > 0 || f.ret >= 0 {
+            local params = Vec<u32>()
+            for k in 0..f.varCount {
+                local v = self.positions.vars.get((f.varFirst + k) as usize)
+                if v.param && v.decl.scope == SCOPE_NONE { params.push(self.types.of(v.typeAt)) }
+            }
+            typeAt = self.types.procedure(self.types.of(f.ret), &params)
+        }
+        local start = self.open(CV_SYMBOLS)
+        local at = self.begin(S_GPROC32)
+        p.zeros(12)         // its parent, its end and the next one: the linker's
+        p.u32(f.size)
+        // The code of the first line of the body starts after the parameters are in place.
+        p.u32(f.rowCount > 1 ? self.positions.rows.get(f.rowFirst as usize + 1).at : f.marks.framed)
+        p.u32(f.size)
+        p.u32(typeAt)
+        self.address(f.sym, 0)
+        p.u8(0)
+        textOf(p, name)
+        self.end(at)
+        at = self.begin(S_FRAMEPROC)
+        p.zeros(22)
+        p.u32((2 << 14) | (2 << 16))    // variables and parameters count from the frame pointer
+        self.end(at)
+        local tree = ScopeTree(self.positions, f)
+        self.variables(f, &tree, 0)
+        self.children(f, &tree, 0, 0, f.size)
+        self.end(self.begin(S_END))
+        self.close(start)
+        self.lines(f)
+    }
+
+    fn variables(self, f: *FnPositions, tree: *ScopeTree, scope: u32) {
+        local p = &self.symbols
+        for k in 0..f.varCount {
+            local v: VarPos = *self.positions.vars.get((f.varFirst + k) as usize)
+            if v.typeAt < 0 || tree.scopeOf(&v) != scope { continue }
+            local typeAt = v.placed && v.byRef ? self.types.reference(v.typeAt) : self.types.of(v.typeAt)
+            local at = self.begin(S_LOCAL)
+            p.u32(typeAt)
+            p.u16((v.param ? 1 : 0) | (v.placed ? 0 : 0x100))
+            textOf(p, v.name.asStr())
+            self.end(at)
+            if v.placed {
+                at = self.begin(S_DEFRANGE_FRAMEREL_FULL)
+                p.u32(v.at as u32)
+                self.end(at)
+            }
+        }
+    }
+
+    /// The blocks and the inlined calls in scope `parent`, whose code is in bytes `lo` to `hi`. A
+    /// block without code there gives its contents to `parent`.
+    fn children(self, f: *FnPositions, tree: *ScopeTree, parent: u32, lo: u32, hi: u32) {
+        local p = &self.symbols
+        local s: u32 = *tree.firstChild.get(parent as usize)
+        while s != 0 {
+            if s <= tree.calls {
+                self.inlinedCall(f, tree, s, lo, hi)
+                s = *tree.next.get(s as usize)
+                continue
+            }
+            local begins: u32 = 0
+            local to: u32 = 0
+            local bounds = &tree.code.get(s as usize).bounds
+            local k: usize = 0
+            while k < bounds.length() {
+                local a = *bounds.get(k) > lo ? *bounds.get(k) : lo
+                local b = *bounds.get(k + 1) < hi ? *bounds.get(k + 1) : hi
+                if b > a && b - a > to - begins {
+                    begins = a
+                    to = b
+                }
+                k += 2
+            }
+            if to > begins {
+                local at = self.begin(S_BLOCK32)
+                p.zeros(8)
+                p.u32(to - begins)
+                self.address(f.sym, begins)
+                p.u8(0)
+                self.end(at)
+                self.variables(f, tree, s)
+                self.children(f, tree, s, begins, to)
+                self.end(self.begin(S_END))
+            } else {
+                self.variables(f, tree, s)
+                self.children(f, tree, s, lo, hi)
+            }
+            s = *tree.next.get(s as usize)
+        }
+    }
+
+    /// The place of row `r` as seen in scope `scope`: a row of a call inlined there is at the
+    /// call. False when the row is not in the scope.
+    fn seenIn(self, f: *FnPositions, r: *PosRow, scope: u32, out: *Pos) -> bool {
+        *out = r.pos
+        while out.scope != scope {
+            if out.scope == SCOPE_NONE { return false }
+            *out = self.positions.scopes.get((f.scopeFirst + out.scope - 1) as usize).call
+        }
+        return out.file != NO_FILE
+    }
+
+    fn inlinedCall(self, f: *FnPositions, tree: *ScopeTree, s: u32, lo: u32, hi: u32) {
+        local p = &self.symbols
+        local name = self.positions.scopes.get((f.scopeFirst + s - 1) as usize).callee.asStr()
+        local bounds = &tree.code.get(s as usize).bounds
+        local first = self.rowAt(f, *bounds.get(0))
+        local last = *bounds.get(bounds.length() - 1)
+        local place: Pos = self.positions.rows.get(first as usize).pos
+        self.seenIn(f, self.positions.rows.get(first as usize), s, &place)
+        if place.file == NO_FILE { return }
+        local found = self.inlined.find(name)
+        if found < 0 {
+            found = self.inlinees.length() as i64
+            self.inlined.put(name, found as u32)
+            self.inlinees.push(Inlinee { id: self.types.funcId(name), file: place.file, line: place.line })
+        }
+        local callee: Inlinee = *self.inlinees.get(found as usize)
+        local at = self.begin(S_INLINESITE)
+        p.zeros(8)
+        p.u32(callee.id)
+        // The lines of the call, as changes of a state that starts at byte 0 of the function and
+        // at the callee's place.
+        local code: u32 = 0
+        local file = callee.file
+        local line = callee.line
+        local open = false
+        local k = first
+        while k < f.rowFirst + f.rowCount && p.bytes.length() - at < LIST_LIMIT {
+            local r: PosRow = *self.positions.rows.get(k as usize)
+            if r.at >= last { break }
+            k++
+            if !self.seenIn(f, &r, s, &place) {
+                if open {
+                    p.u8(BA_CODE_LENGTH)
+                    compressed(p, r.at - code)
+                    code = r.at
+                    open = false
+                }
+                continue
+            }
+            if open && place.file == file && place.line == line { continue }
+            if place.file != file {
+                p.u8(BA_FILE)
+                compressed(p, self.fileEntry(place.file))
+                file = place.file
+            }
+            if place.line != line {
+                p.u8(BA_LINE_OFFSET)
+                compressed(p, place.line > line ? (place.line - line) << 1 : ((line - place.line) << 1) | 1)
+                line = place.line
+            }
+            p.u8(BA_CODE_OFFSET)
+            compressed(p, r.at - code)
+            code = r.at
+            open = true
+        }
+        if open {
+            p.u8(BA_CODE_LENGTH)
+            compressed(p, last - code)
+        }
+        self.end(at)
+        self.variables(f, tree, s)
+        self.children(f, tree, s, lo, hi)
+        self.end(self.begin(S_INLINESITE_END))
+    }
+
+    /// The index in `rows` of the row of `f` that starts at byte `at`.
+    fn rowAt(self, f: *FnPositions, at: u32) -> u32 {
+        local lo = f.rowFirst
+        local hi = f.rowFirst + f.rowCount
+        while lo < hi {
+            local mid = lo + (hi - lo) / 2
+            if self.positions.rows.get(mid as usize).at < at { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// The line table of `f`, a block per run of rows in one file. Code of an inlined call is at the
+    /// line of the call: its own lines are in its record.
+    fn lines(self, f: *FnPositions) {
+        local p = &self.symbols
+        local start = self.open(CV_LINES)
+        self.address(f.sym, 0)
+        p.u16(0)            // no columns
+        p.u32(f.size)
+        local file = NO_FILE
+        local line: u32 = 0
+        local head: usize = 0
+        local count: u32 = 0
+        local place: Pos = self.positions.rows.get(f.rowFirst as usize).pos
+        for k in 0..f.rowCount {
+            local r: PosRow = *self.positions.rows.get((f.rowFirst + k) as usize)
+            if !self.seenIn(f, &r, SCOPE_NONE, &place) || place.line == 0 { continue }
+            if place.file != file {
+                self.endBlock(head, count)
+                file = place.file
+                line = 0
+                count = 0
+                local entry = self.fileEntry(file)
+                head = p.bytes.length()
+                p.u32(entry)
+                p.zeros(8)
+            }
+            if place.line == line { continue }
+            line = place.line
+            count++
+            p.u32(r.at)
+            p.u32((line & 0xffffff) | 0x80000000)   // the start of a statement
+        }
+        self.endBlock(head, count)
+        self.close(start)
+    }
+
+    fn endBlock(self, head: usize, count: u32) {
+        if head == 0 { return }
+        self.patch(head + 4, count)
+        self.patch(head + 8, 12 + count * 8)
+    }
+
+    fn patch(self, at: usize, v: u32) {
+        for k in 0..4 as u32 { self.symbols.bytes.set(at + k as usize, ((v >> (k * 8)) & 0xff) as u8) }
+    }
+
+    fn globals(self) {
+        if self.positions.globals.length() == 0 { return }
+        local p = &self.symbols
+        local start = self.open(CV_SYMBOLS)
+        for i in 0..self.positions.globals.length() {
+            local g = self.positions.globals.get(i)
+            if g.typeAt < 0 { continue }
+            local typeAt = self.types.of(g.typeAt)
+            local at = self.begin(S_GDATA32)
+            p.u32(typeAt)
+            self.address(g.sym, 0)
+            textOf(p, g.name.asStr())
+            self.end(at)
+        }
+        self.close(start)
+    }
+
+    /// The names of the structures and enums, so an expression may name them.
+    fn structures(self) {
+        local p = &self.symbols
+        local start = self.open(CV_SYMBOLS)
+        for i in 0..self.types.whole.length() {
+            local t = self.positions.types.types.get(i)
+            local typeAt = *self.types.whole.get(i)
+            if typeAt < CV_FIRST_TYPE || (t.kind != DT_ENUM && !isStruct(t)) { continue }
+            local at = self.begin(S_UDT)
+            p.u32(typeAt)
+            textOf(p, t.name.asStr())
+            self.end(at)
+        }
+        self.close(start)
+    }
+
+    fn inlineeLines(self) {
+        if self.inlinees.length() == 0 { return }
+        local p = &self.symbols
+        local start = self.open(CV_INLINEES)
+        p.u32(0)
+        for i in 0..self.inlinees.length() {
+            local one: Inlinee = *self.inlinees.get(i)
+            local entry = self.fileEntry(one.file)
+            p.u32(one.id)
+            p.u32(entry)
+            p.u32(one.line)
+        }
+        self.close(start)
+    }
+}

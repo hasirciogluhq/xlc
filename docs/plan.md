@@ -4,7 +4,7 @@ What is left to build: the speed of the code xlc generates, debug info and panic
 Decided with the user on 2026-12-11. The steps are in the order they are built; each step lands
 with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). A finished
 step is deleted from this file; the numbers of the others stay, as other documents name them.
-Steps 1 to 3 (optimization levels, build speed), 7 and 8 (DWARF) are done.
+Steps 1 to 3 (optimization levels, build speed), 7 to 9 (DWARF, CodeView and PDB) are done.
 
 The compiler comes first. Until the stable v1 release xlc keeps no backward compatibility, and
 the `xl` tool (xlang repository) is changed to fit once the compiler is good enough.
@@ -95,16 +95,6 @@ The compiler side is done: the table, its two builtins and `--backtrace=off` (do
 
 - `panic` with no `try` around it walks the frame-pointer chain its unwinder already walks and
   prints one line per frame: function, file:line. Frames outside xlang code print their address.
-
-### 9. CodeView and PDB (`-g1`, then `-g2`)
-
-- Objects: `.debug$S` (symbols S_GPROC32, S_FRAMEPROC, C13 line blocks, the file checksum table)
-  and `.debug$T` (type records).
-- PE linker: merges the type records, writes the PDB (MSF container; the PDB, TPI, IPI and DBI
-  streams; the module streams; the global and public symbol streams with their hash tables)
-  and the debug directory.
-- Tests: `llvm-pdbutil` reads the PDB back (unit test on any OS); CI on Windows runs `cdb` to
-  break at file:line and print locals.
 
 ### 10. `-O3` passes
 

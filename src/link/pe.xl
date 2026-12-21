@@ -33,13 +33,15 @@
 // - apply the relocations and record a base relocation for every absolute address, so the image
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
-// bytes. Not done: exports by ordinal or under another name, resources, debug data, `/safeseh`
+// bytes. With `debug` the CodeView sections of the objects go into a PDB (pdb.xl), and `.rdata` gets
+// the debug directory that names it. Not done: exports by ordinal or under another name, resources, `/safeseh`
 // and control flow guard tables, anonymous (/bigobj, /GL) objects.
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
-from "std/str" import toLowerAscii
-from "../util/algo/sort" import sortIdsByString
-from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
+from "std/str" import toLowerAscii, fromParts
+from "../util/algo/sort" import sortIdsByString, argsortU64
+from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, patch16, patch32, fill, putField
+from "pdb" import PdbWriter, PdbModule, PdbContribution, pdbSign
 from "symbols" import coffName, definedSymbols, coffDefined
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
@@ -73,6 +75,10 @@ const NOUT: u32 = 7
 // A linker-defined name (`PeGlobal.synth`): an RVA, or an absolute value (no base relocation).
 const SYNTH_RVA: u32 = 1
 const SYNTH_ABS: u32 = 2
+
+/// The debug directory's one entry, and the fields before the name in what it points at.
+const DEBUG_DIR: u64 = 28
+const DEBUG_NAME: u64 = 24
 
 const SECTION_ALIGN: u64 = 0x1000
 const FILE_ALIGN: u64 = 0x200
@@ -188,9 +194,23 @@ export class PeLinker {
     tlsSize: u64
     loadCfgRva: u64             // `_load_config_used`: the load configuration directory
     loadCfgSize: u64
+    debug: bool                 ///< make `pdb`; set before the first `addFile`
+    pdb: String                 ///< the bytes of the PDB after `link`
+    pdbName: String             ///< its file name, which the image holds
+    cvFile: Vec<u32>            // the CodeView sections: the object, the section, whether it holds types
+    cvSec: Vec<u32>
+    cvTypes: Vec<bool>
+    debugRva: u64
     error: String
 
     fn init(self) {
+        self.debug = false
+        self.pdb = String()
+        self.pdbName = String()
+        self.cvFile = Vec<u32>()
+        self.cvSec = Vec<u32>()
+        self.cvTypes = Vec<bool>()
+        self.debugRva = 0
         self.machine = 0
         self.wide = true
         self.imageBase = 0
@@ -511,6 +531,11 @@ export class PeLinker {
             }
             if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             local name = self.secName(f, k)
+            if self.debug && (name.equals(".debug$S") || name.equals(".debug$T")) {
+                self.cvFile.push(f as u32)
+                self.cvSec.push(k as u32)
+                self.cvTypes.push(name.equals(".debug$T"))
+            }
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
             // Control flow guard and safe SEH tables, volatile metadata and checksums: read only
             // by a linker that writes those tables, which this one does not.
@@ -838,6 +863,10 @@ export class PeLinker {
                     for s in self.expNames { e += s.length() as u64 + 1 }
                     self.expSize = e
                     size = self.expRva + e - rva
+                }
+                if self.debug {
+                    self.debugRva = alignUp(rva + size, 4)
+                    size = self.debugRva + DEBUG_DIR + DEBUG_NAME + self.pdbName.length() as u64 + 1 - rva
                 }
             }
             if o == OUT_DATA {
@@ -1212,6 +1241,8 @@ export class PeLinker {
         for f in 0..self.fileName.length() {
             if !self.relocations(f, 1, p) { return String() }
         }
+        self.sortFunctions(p)
+        if self.debug { self.writeDebugDirectory(p) }
         // The base relocation section.
         local relocs = self.baseRelocTable()
         local relocRva: u64 = SECTION_ALIGN
@@ -1232,13 +1263,124 @@ export class PeLinker {
         self.writeHeaders(&head, entryRva, sizeOfHeaders, sizeOfImage, nout)
         p = image.asStr().ptr
         for i in 0..head.length() { p[i] = head.at(i) }
+        if self.debug { self.makePdb(p, String(sliceAt(head.asStr(), head.length() - nout as usize * 40, nout as usize * 40))) }
+        // The GUID that ties the PDB to the image: a hash of both without it.
+        local guid = String()
+        if self.debug {
+            put64(&guid, hashBytes(image.asStr()))
+            put64(&guid, hashBytes(self.pdb.asStr()))
+            local at = self.fileOff(self.debugRva + DEBUG_DIR)
+            for k in 0..16 as usize { p[at + 4 + k] = guid.at(k) }
+        }
         // The time stamp: a hash of the image with a zero stamp (as lld-link /Brepro).
-        local hsh: u64 = 14695981039346656037
-        local s = image.asStr()
-        for i in 0..s.len { hsh = (hsh ^ (s.ptr[i] as u64)) * 1099511628211 }
+        local hsh = hashBytes(image.asStr())
         local stamp: u32 = ((hsh ^ (hsh >> 32)) & 0xffffffff) as u32
         wr32(&p[0x40 + 4 + 4], stamp)
+        if self.debug {
+            wr32(&p[self.fileOff(self.debugRva) + 4], stamp)
+            pdbSign(&self.pdb, stamp, &guid)
+        }
         return image
+    }
+
+    /// Sorts the function table (`.pdata`) by address: the system searches it by halves, and the
+    /// objects' sections need not come in the order of their code.
+    fn sortFunctions(self, p: *u8) {
+        local size = *self.outSize.get(OUT_PDATA as usize) as usize
+        if size == 0 || self.machine == PE_I386 { return }
+        local entry: usize = self.machine == PE_ARM64 ? 8 : 12
+        local at = *self.outFileOff.get(OUT_PDATA as usize) as usize
+        local n = size / entry
+        local old = String(fromParts(&p[at], size))
+        local keys = Vec<u64>()
+        for i in 0..n { keys.push(le32(old.asStr(), i * entry) as u64) }
+        local order = argsortU64(&keys)
+        for i in 0..n {
+            local e = *order.get(i) as usize * entry
+            for k in 0..entry { p[at + i * entry + k] = old.at(e + k) }
+        }
+    }
+
+    /// The debug directory: one CodeView entry, then what it points at: `RSDS`, the GUID (set
+    /// last), the age and the name of the PDB, which a debugger looks for beside the image too.
+    fn writeDebugDirectory(self, p: *u8) {
+        local out = String()
+        local data = DEBUG_NAME + self.pdbName.length() as u64 + 1
+        fill(&out, 12, 0)
+        put32(&out, 2)
+        put32(&out, data as u32)
+        put32(&out, (self.debugRva + DEBUG_DIR) as u32)
+        put32(&out, self.fileOff(self.debugRva + DEBUG_DIR) as u32)
+        out.append("RSDS")
+        fill(&out, 16, 0)
+        put32(&out, 1)
+        out.append(&self.pdbName)
+        out.push(0)
+        local at = self.fileOff(self.debugRva)
+        for k in 0..out.length() { p[at + k] = out.at(k) }
+    }
+
+    /// Fills `pdb`: a module per object, what each gave to the image, and the global names.
+    fn makePdb(self, p: *u8, sections: String) {
+        local w = PdbWriter(self.machine)
+        w.sections = sections
+        for f in 0..self.fileName.length() { w.modules.push(PdbModule(fileOnly(self.fileName.get(f).asStr()))) }
+        for i in 0..self.cvFile.length() {
+            local f = *self.cvFile.get(i) as usize
+            local bytes = self.codeView(f, *self.cvSec.get(i) as usize)
+            if *self.cvTypes.get(i) {
+                w.modules.get(f).types = bytes
+            } else {
+                w.modules.get(f).symbols.push(bytes)
+            }
+        }
+        for o in 0..NOUT {
+            for k in self.sorted(o) {
+                local is = *k as usize
+                if *self.isSize.get(is) == 0 { continue }
+                local f = *self.isFile.get(is) as usize
+                local flags = le32(self.fileData.get(f).asStr(), self.secHdr(f, *self.isIdx.get(is) as usize) + 36)
+                w.contributions.push(PdbContribution { section: self.sectionOf(*self.isRva.get(is)),
+                    offset: self.secrel(*self.isRva.get(is)) as u32, size: *self.isSize.get(is) as u32, flags: flags, module: f as u32 })
+            }
+        }
+        for g in 0..self.globals.length() {
+            local gl: *PeGlobal = self.globals.get(g)
+            if gl.def < 0 && gl.imp < 0 && gl.weakAlias < 0 { continue }
+            local rva = self.globalRva(g, 0)
+            local section = self.sectionOf(rva)
+            if section == 0 { continue }
+            w.addPublic(gl.name.asStr(), section, self.secrel(rva) as u32, rva < *self.outRva.get(OUT_RDATA as usize))
+        }
+        self.pdb = w.finish()
+    }
+
+    /// Section `k` of object `f`, a CodeView section, with its relocations applied.
+    fn codeView(self, f: usize, k: usize) -> String {
+        local b = self.fileData.get(f).asStr()
+        local h = self.secHdr(f, k)
+        local out = String(sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize))
+        local relptr: usize = le32(b, h + 24) as usize
+        local nrel: usize = le16(b, h + 32) as usize
+        local first: usize = 0
+        if (le32(b, h + 36) & SCN_NRELOC_OVFL) != 0 && nrel == 0xffff {
+            nrel = le32(b, relptr) as usize
+            first = 1
+        }
+        for r in first..nrel {
+            local e: usize = relptr + r * 10
+            local at = le32(b, e) as usize
+            local sym: usize = *self.fileSymBase.get(f) + le32(b, e + 4) as usize
+            local rtype: u32 = le16(b, e + 8)
+            if sym >= self.symValue.length() || at + 4 > out.length() { continue }
+            local rva = self.symRva(sym)
+            if rtype == (self.machine == PE_ARM64 ? 0x8 : 0xb) {
+                patch32(&out, at, le32(out.asStr(), at) + self.secrel(rva) as u32)
+            } else if rtype == (self.machine == PE_ARM64 ? 0xd : 0xa) {
+                patch16(&out, at, self.sectionOf(rva))
+            }
+        }
+        return out
     }
 
     /// Marks `name` referenced, so a library member defining it is read and it must be defined.
@@ -1528,7 +1670,7 @@ export class PeLinker {
         }
         put32(out, 0)
         put32(out, 16)
-        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 9 TLS, 10 load
+        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 6 debug, 9 TLS, 10 load
         // configuration, 12 IAT.
         for d in 0..16 {
             local rva: u64 = 0
@@ -1548,6 +1690,10 @@ export class PeLinker {
             if d == 5 && *self.outSize.get(OUT_RELOC as usize) > 0 {
                 rva = *self.outRva.get(OUT_RELOC as usize)
                 size = *self.outSize.get(OUT_RELOC as usize)
+            }
+            if d == 6 && self.debug {
+                rva = self.debugRva
+                size = DEBUG_DIR
             }
             if d == 9 && self.tlsSize > 0 {
                 rva = self.tlsRva
@@ -1613,6 +1759,20 @@ export fn libFileName(name: str) -> String {
     local base: i64 = slash > back ? slash : back
     if n.findLast(".") <= base { n.append(".lib") }
     return n
+}
+
+/// `path` without its directory, so the same objects give the same PDB wherever they are.
+fn fileOnly(path: str) -> str {
+    local start: usize = 0
+    for i in 0..path.len { if path.ptr[i] == b'/' || path.ptr[i] == b'\\' { start = i + 1 } }
+    return path[start..path.len]
+}
+
+/// FNV-1a.
+fn hashBytes(s: str) -> u64 {
+    local h: u64 = 14695981039346656037
+    for i in 0..s.len { h = (h ^ (s.ptr[i] as u64)) * 1099511628211 }
+    return h
 }
 
 fn alignUp(v: u64, a: u64) -> u64 {

@@ -204,7 +204,7 @@ relies on, each with its source. Keep it current with every codegen change.
 - `-g` (ELF and Mach-O): DWARF 5 from what the selector records (common/positions.xl, dwarf.xl,
   native/debug.xl): lines, inlined calls and call frames (`-g1`), variables, globals and types
   (`-g2`); in Mach-O `__DWARF,__debug_*`. The language is C11, since a debugger drops the functions
-  of a language it does not know.
+  of a language it does not know. For Windows the same records become CodeView (common/codeview.xl).
   In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
   function symbol would set bit 0 of a T32 address. The objects of a unit
   built with `-g` carry the position table (obj/store.xl); the importer writes their sections.
@@ -505,7 +505,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
   boot", Exports), and its import library is written next to it.
-- Unwind data (winunwind.xl): every generated function gets an `.xdata` record (header, one
+- Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, all with one
+  `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
+- Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
   epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (function, record). Spec:
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved

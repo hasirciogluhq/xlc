@@ -1,0 +1,929 @@
+// The PDB writer of the PE linker (`-g`): the CodeView symbols and types of the objects
+// (codegen/common/codeview.xl writes ours), merged into the file Windows debuggers read.
+// @spec https://llvm.org/docs/PDB/index.html (the MSF container and each stream)
+// @spec https://github.com/microsoft/microsoft-pdb
+//
+// A module per object. Its types and ids go into two tables for the whole program, equal records
+// once, and the indices in its symbols follow. The records known here are the ones xlc writes: an
+// object with others (the C runtime's, a C compiler's) keeps its module and its public names and
+// loses the rest.
+//
+// Streams: 1 the PDB information, 2 the types (TPI), 3 the debug information (DBI), 4 the ids
+// (IPI), then the named `/names` (the paths) and `/LinkInfo` (empty), the hashes of 2 and 4, the
+// hash tables of the global and the public symbols, their records, the section headers, and the
+// symbols and lines of each module.
+from "std" import String, Vec
+from "std/str" import fromParts
+from "../util/algo/sort" import sortBy
+from "../util/strindex" import StrIndex
+from "../util/cvdefs" import CV_SIGNATURE, CV_FIRST_TYPE, CV_SYMBOLS, CV_LINES, CV_STRINGS, CV_FILES, CV_INLINEES,
+    S_END, S_FRAMEPROC, S_BLOCK32, S_UDT, S_GDATA32, S_PUB32, S_GPROC32, S_PROCREF, S_COMPILE3, S_LOCAL,
+    S_DEFRANGE_FRAMEREL_FULL, S_INLINESITE, S_INLINESITE_END, LF_POINTER, LF_PROCEDURE, LF_ARGLIST, LF_FIELDLIST,
+    LF_INDEX, LF_ENUMERATE, LF_ARRAY, LF_STRUCTURE, LF_UNION, LF_ENUM, LF_MEMBER, LF_FUNC_ID, CV_FORWARD
+from "bytes" import u8At, le16, le32, cstrAt, sliceAt, put16, put32, patch16, patch32, fill, alignTo
+
+const BLOCK: usize = 4096
+
+const STREAM_PDB: usize = 1
+const STREAM_TPI: usize = 2
+const STREAM_DBI: usize = 3
+const STREAM_IPI: usize = 4
+const STREAM_NAMES: usize = 5
+const STREAM_LINKINFO: usize = 6
+const STREAM_TPI_HASH: usize = 7
+const STREAM_IPI_HASH: usize = 8
+const STREAM_GLOBALS: usize = 9
+const STREAM_PUBLICS: usize = 10
+const STREAM_SYMBOLS: usize = 11
+const STREAM_SECTIONS: usize = 12
+const STREAM_FIRST_MODULE: usize = 13
+const NO_STREAM: u32 = 0xffff
+
+const NAME_LIMIT: usize = 0xf00
+
+/// Bytes of an output section that come from one object. `section` counts from 1.
+export struct PdbContribution {
+    section: u32
+    offset: u32
+    size: u32
+    flags: u32
+    module: u32
+}
+
+export class PdbModule {
+    name: String
+    symbols: Vec<String>    ///< its `.debug$S` sections, relocated
+    types: String           ///< its `.debug$T`
+
+    fn init(self, name: str) {
+        self.name = String(name)
+        self.symbols = Vec<String>()
+        self.types = String()
+    }
+}
+
+/// A symbol of the global or the public table: its record in the stream of symbols.
+class Named {
+    at: u32
+    bucket: u32
+    name: String
+
+    fn init(self, at: u32, name: str) {
+        self.at = at
+        self.bucket = nameHash(name) % GSI_BUCKETS
+        self.name = String(name)
+    }
+}
+
+/// A public symbol's address, for the table sorted by address.
+struct Address {
+    at: u32
+    section: u32
+    offset: u32
+}
+
+/// Types or ids: the records, each once.
+class TypeTable {
+    records: String
+    starts: Vec<u32>
+    hashes: Vec<u32>
+    index: StrIndex
+
+    fn init(self) {
+        self.records = String()
+        self.starts = Vec<u32>()
+        self.hashes = Vec<u32>()
+        self.index = StrIndex()
+    }
+
+    /// The index of `record`, which starts with its length.
+    fn add(self, record: *String) -> u32 {
+        local text = record.asStr()
+        local have = self.index.find(text)
+        if have >= 0 { return CV_FIRST_TYPE + have as u32 }
+        local n = self.starts.length() as u32
+        self.index.put(text, n)
+        self.starts.push(self.records.length() as u32)
+        self.hashes.push(typeHash(text) % TYPE_BUCKETS)
+        self.records.append(record)
+        return CV_FIRST_TYPE + n
+    }
+
+    /// The stream of the table, whose hashes go into stream `hashStream`.
+    fn stream(self, hashStream: usize) -> String {
+        local n = self.starts.length() as u32
+        local out = String()
+        put32(&out, 20040203)
+        put32(&out, 56)
+        put32(&out, CV_FIRST_TYPE)
+        put32(&out, CV_FIRST_TYPE + n)
+        put32(&out, self.records.length() as u32)
+        put16(&out, hashStream as u32)
+        put16(&out, NO_STREAM)
+        put32(&out, 4)
+        put32(&out, TYPE_BUCKETS)
+        put32(&out, 0)                  // the hashes, the places, the (empty) adjustments
+        put32(&out, n * 4)
+        put32(&out, n * 4)
+        put32(&out, self.places().length() as u32)
+        put32(&out, n * 4 + self.places().length() as u32)
+        put32(&out, 0)
+        out.append(&self.records)
+        return out
+    }
+
+    /// The first record of every 8 KiB of records, so a reader finds one without reading all.
+    fn places(self) -> String {
+        local out = String()
+        local last: i64 = -1
+        for i in 0..self.starts.length() {
+            local part = (*self.starts.get(i) / 8192) as i64
+            if part == last { continue }
+            last = part
+            put32(&out, CV_FIRST_TYPE + i as u32)
+            put32(&out, *self.starts.get(i))
+        }
+        return out
+    }
+
+    fn hashStream(self) -> String {
+        local out = String()
+        for i in 0..self.hashes.length() { put32(&out, *self.hashes.get(i)) }
+        out.append(&self.places())
+        return out
+    }
+}
+
+const TYPE_BUCKETS: u32 = 0x3ffff
+
+/// The hash of names in a PDB (hashStringV1).
+fn nameHash(s: str) -> u32 {
+    local h: u32 = 0
+    local i: usize = 0
+    while i + 4 <= s.len {
+        h ^= le32(s, i)
+        i += 4
+    }
+    if s.len - i >= 2 {
+        h ^= le16(s, i)
+        i += 2
+    }
+    if i < s.len { h ^= u8At(s, i) }
+    h |= 0x20202020
+    h ^= h >> 11
+    return h ^ (h >> 16)
+}
+
+/// CRC-32 with a zero start and no final inversion (hashBufferV8).
+fn crcHash(s: str) -> u32 {
+    local h: u32 = 0
+    for i in 0..s.len {
+        h ^= s.ptr[i] as u32
+        for _ in 0..8 { h = (h & 1) != 0 ? (h >> 1) ^ 0xedb88320 : h >> 1 }
+    }
+    return h
+}
+
+/// A full structure, union or enum hashes by its name, so a debugger finds it from the name or from
+/// its forward record; every other record by its bytes.
+fn typeHash(record: str) -> u32 {
+    local leaf = le16(record, 2)
+    if (leaf == LF_STRUCTURE || leaf == LF_UNION || leaf == LF_ENUM) && (le16(record, 6) & CV_FORWARD) == 0 {
+        local at: usize = leaf == LF_ENUM ? 16 : 12
+        if leaf == LF_STRUCTURE { at = 20 }
+        if leaf != LF_ENUM { at += numericSize(record, at) }
+        return nameHash(cstrAt(record, at))
+    }
+    return crcHash(record)
+}
+
+/// The bytes of the number at `at` of a type record; 0 for a leaf not known.
+fn numericSize(b: str, at: usize) -> usize {
+    local v = le16(b, at)
+    if v < 0x8000 { return 2 }
+    return v == 0x8000 ? 3 : v == 0x8001 || v == 0x8002 ? 4 : v == 0x8003 || v == 0x8004 ? 6
+         : v == 0x8009 || v == 0x800a ? 10 : 0
+}
+
+/// Where the indices of one object's records went: types and ids share the object's numbers.
+class IndexMap {
+    to: Vec<u32>
+    ok: bool
+
+    fn init(self) {
+        self.to = Vec<u32>()
+        self.ok = true
+    }
+
+    /// Replaces the index at `at` of `out`. One that is not of a record before it is an error.
+    fn patch(self, out: *String, at: usize) {
+        local old = le32(out.asStr(), at)
+        if old < CV_FIRST_TYPE { return }
+        if (old - CV_FIRST_TYPE) as usize >= self.to.length() {
+            self.ok = false
+            return
+        }
+        patch32(out, at, *self.to.get((old - CV_FIRST_TYPE) as usize))
+    }
+}
+
+/// `/names` and the table of file names in DBI: a text once, named by its offset.
+class NameTable {
+    text: String
+    at: StrIndex
+    starts: Vec<u32>
+
+    fn init(self) {
+        self.text = String()
+        self.text.push(0)
+        self.at = StrIndex()
+        self.starts = Vec<u32>()
+    }
+
+    fn add(self, s: str) -> u32 {
+        if s.len == 0 { return 0 }
+        local have = self.at.find(s)
+        if have >= 0 { return have as u32 }
+        local start = self.text.length() as u32
+        self.at.put(s, start)
+        self.starts.push(start)
+        self.text.append(s)
+        self.text.push(0)
+        return start
+    }
+
+    fn stream(self) -> String {
+        local out = String()
+        put32(&out, 0xeffeeffe)
+        put32(&out, 1)
+        put32(&out, self.text.length() as u32)
+        out.append(&self.text)
+        local n = self.starts.length()
+        local size = n * 3 / 2 + 1
+        local buckets = Vec<u32>()
+        for _ in 0..size { buckets.push(0) }
+        for i in 0..n {
+            local start = *self.starts.get(i)
+            local slot = nameHash(cstrAt(self.text.asStr(), start as usize)) as usize % size
+            while *buckets.get(slot) != 0 { slot = (slot + 1) % size }
+            buckets.set(slot, start)
+        }
+        put32(&out, size as u32)
+        for i in 0..size { put32(&out, *buckets.get(i)) }
+        put32(&out, n as u32)
+        return out
+    }
+}
+
+/// A module as DBI lists it.
+class ModuleInfo {
+    stream: u32
+    symbolBytes: u32
+    lineBytes: u32
+    files: Vec<String>
+
+    fn init(self) {
+        self.stream = NO_STREAM
+        self.symbolBytes = 0
+        self.lineBytes = 0
+        self.files = Vec<String>()
+    }
+}
+
+export class PdbWriter {
+    machine: u32
+    modules: Vec<PdbModule>
+    contributions: Vec<PdbContribution>     ///< in the order of their addresses
+    sections: String                        ///< the section headers of the image
+    types: TypeTable
+    ids: TypeTable
+    names: NameTable
+    records: String                         // the global and public symbols
+    globals: Vec<Named>
+    globalSeen: StrIndex
+    publics: Vec<Named>
+    addresses: Vec<Address>
+    infos: Vec<ModuleInfo>
+    streams: Vec<String>
+
+    fn init(self, machine: u32) {
+        self.machine = machine
+        self.modules = Vec<PdbModule>()
+        self.contributions = Vec<PdbContribution>()
+        self.sections = String()
+        self.types = TypeTable()
+        self.ids = TypeTable()
+        self.names = NameTable()
+        self.records = String()
+        self.globals = Vec<Named>()
+        self.globalSeen = StrIndex()
+        self.publics = Vec<Named>()
+        self.addresses = Vec<Address>()
+        self.infos = Vec<ModuleInfo>()
+        self.streams = Vec<String>()
+    }
+
+    fn addPublic(self, name: str, section: u32, offset: u32, code: bool) {
+        local shown = name.len > NAME_LIMIT ? name[0..NAME_LIMIT] : name
+        local at = self.records.length() as u32
+        local r = String()
+        put32(&r, code ? 2 : 0)
+        put32(&r, offset)
+        put16(&r, section)
+        r.append(shown)
+        r.push(0)
+        self.putRecord(S_PUB32, &r)
+        self.publics.push(Named(at, shown))
+        self.addresses.push(Address { at: at, section: section, offset: offset })
+    }
+
+    fn putRecord(self, kind: u32, body: *String) {
+        alignTo(body, 4)
+        put16(&self.records, body.length() as u32 + 2)
+        put16(&self.records, kind)
+        self.records.append(body)
+    }
+
+    /// The file. Its signature and its GUID are zero: `pdbSign` sets them.
+    fn finish(self) -> String {
+        for _ in 0..STREAM_FIRST_MODULE { self.streams.push(String()) }
+        for i in 0..self.modules.length() { self.module(i) }
+        self.streams.set(STREAM_PDB, information())
+        self.streams.set(STREAM_TPI, self.types.stream(STREAM_TPI_HASH))
+        self.streams.set(STREAM_IPI, self.ids.stream(STREAM_IPI_HASH))
+        self.streams.set(STREAM_TPI_HASH, self.types.hashStream())
+        self.streams.set(STREAM_IPI_HASH, self.ids.hashStream())
+        self.streams.set(STREAM_GLOBALS, symbolTable(&self.globals))
+        self.streams.set(STREAM_PUBLICS, self.publicTable())
+        self.streams.set(STREAM_SYMBOLS, self.records.clone())
+        self.streams.set(STREAM_SECTIONS, self.sections.clone())
+        self.streams.set(STREAM_DBI, self.debugInformation())
+        self.streams.set(STREAM_NAMES, self.names.stream())
+        return container(&self.streams)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Modules.
+
+    fn module(self, i: usize) {
+        self.infos.push(ModuleInfo())
+        local m = self.modules.get(i)
+        if m.symbols.length() == 0 || !known(m) { return }
+        local map = IndexMap()
+        self.mergeTypes(m.types.asStr(), &map)
+        if !map.ok { return }
+        local info = self.infos.get(i)
+        local symbols = String()
+        put32(&symbols, CV_SIGNATURE)
+        local lines = String()
+        local strings = subsection(m, CV_STRINGS)
+        local open = Vec<u32>()
+        for k in 0..m.symbols.length() {
+            local b = m.symbols.get(k).asStr()
+            local at: usize = 4
+            while at + 8 <= b.len {
+                local kind = le32(b, at)
+                local size = le32(b, at + 4) as usize
+                local part = String(sliceAt(b, at + 8, size))
+                at += 8 + ((size + 3) & ~(3 as usize))
+                if kind == CV_SYMBOLS {
+                    self.moduleSymbols(i as u32, part.asStr(), &map, &symbols, &open)
+                    continue
+                }
+                if kind == CV_FILES {
+                    local e: usize = 0
+                    while e + 6 <= part.length() {
+                        local path = cstrAt(strings, le32(part.asStr(), e) as usize)
+                        info.files.push(String(path))
+                        patch32(&part, e, self.names.add(path))
+                        e += (6 + u8At(part.asStr(), e + 4) as usize + 3) & ~(3 as usize)
+                    }
+                } else if kind == CV_INLINEES {
+                    local e: usize = 4
+                    while e + 12 <= part.length() {
+                        map.patch(&part, e)
+                        e += 12
+                    }
+                } else if kind != CV_LINES {
+                    continue
+                }
+                put32(&lines, kind)
+                put32(&lines, part.length() as u32)
+                lines.append(&part)
+                alignTo(&lines, 4)
+            }
+        }
+        info.stream = self.streams.length() as u32
+        info.symbolBytes = symbols.length() as u32
+        info.lineBytes = lines.length() as u32
+        symbols.append(&lines)
+        put32(&symbols, 0)              // no references to global symbols
+        self.streams.push(symbols)
+    }
+
+    /// Copies the symbol records in `b` to `out`, with the indices of the program and the links
+    /// between a scope and its end. The globals and the names of types go to the global table.
+    fn moduleSymbols(self, module: u32, b: str, map: *IndexMap, out: *String, open: *Vec<u32>) {
+        local at: usize = 0
+        while at + 4 <= b.len {
+            local size = le16(b, at) as usize + 2
+            local kind = le16(b, at + 2)
+            local r = String(sliceAt(b, at, size))
+            at += size
+            if kind == S_GDATA32 || kind == S_UDT {
+                map.patch(&r, 4)
+                self.addGlobal(&r, cstrAt(r.asStr(), kind == S_UDT ? 8 : 14))
+                continue
+            }
+            local start = out.length() as u32
+            if kind == S_LOCAL { map.patch(&r, 4) }
+            if kind == S_GPROC32 {
+                map.patch(&r, 28)
+                local name = cstrAt(r.asStr(), 39)
+                local ref = String()
+                put16(&ref, 0)          // the length and the kind, set below
+                put16(&ref, S_PROCREF)
+                put32(&ref, 0)
+                put32(&ref, start)
+                put16(&ref, module + 1)
+                ref.append(name)
+                ref.push(0)
+                alignTo(&ref, 4)
+                patch16(&ref, 0, ref.length() as u32 - 2)
+                self.addGlobal(&ref, name)
+            }
+            if kind == S_INLINESITE { map.patch(&r, 12) }
+            if kind == S_GPROC32 || kind == S_BLOCK32 || kind == S_INLINESITE {
+                if open.length() > 0 { patch32(&r, 4, *open.get(open.length() - 1)) }
+                open.push(start)
+            }
+            if (kind == S_END || kind == S_INLINESITE_END) && open.length() > 0 {
+                patch32(out, open.pop() as usize + 8, start)
+            }
+            out.append(&r)
+        }
+    }
+
+    /// Adds a whole record to the global symbols, once.
+    fn addGlobal(self, r: *String, name: str) {
+        if self.globalSeen.find(r.asStr()) >= 0 { return }
+        local at = self.records.length() as u32
+        self.globalSeen.put(r.asStr(), at)
+        self.records.append(r)
+        self.globals.push(Named(at, name))
+    }
+
+    fn mergeTypes(self, b: str, map: *IndexMap) {
+        local at: usize = 4
+        while at + 4 <= b.len {
+            local size = le16(b, at) as usize + 2
+            local leaf = le16(b, at + 2)
+            local r = String(sliceAt(b, at, size))
+            at += size
+            if leaf == LF_POINTER {
+                map.patch(&r, 4)
+            } else if leaf == LF_ARRAY || leaf == LF_FUNC_ID {
+                map.patch(&r, 4)
+                map.patch(&r, 8)
+            } else if leaf == LF_STRUCTURE {
+                map.patch(&r, 8)
+                map.patch(&r, 12)
+                map.patch(&r, 16)
+            } else if leaf == LF_UNION {
+                map.patch(&r, 8)
+            } else if leaf == LF_ENUM {
+                map.patch(&r, 8)
+                map.patch(&r, 12)
+            } else if leaf == LF_PROCEDURE {
+                map.patch(&r, 4)
+                map.patch(&r, 12)
+            } else if leaf == LF_ARGLIST {
+                for k in 0..le32(r.asStr(), 4) as usize { map.patch(&r, 8 + k * 4) }
+            } else {
+                fieldIndices(&r, map)
+            }
+            if !map.ok { return }
+            map.to.push(leaf == LF_FUNC_ID ? self.ids.add(&r) : self.types.add(&r))
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // The streams of the program.
+
+    fn publicTable(self) -> String {
+        local table = symbolTable(&self.publics)
+        sortBy(&self.addresses, byAddress)
+        local out = String()
+        put32(&out, table.length() as u32)
+        put32(&out, self.addresses.length() as u32 * 4)
+        fill(&out, 20, 0)               // no thunk table
+        out.append(&table)
+        for i in 0..self.addresses.length() { put32(&out, self.addresses.get(i).at) }
+        return out
+    }
+
+    fn debugInformation(self) -> String {
+        local modules = String()
+        for i in 0..self.modules.length() {
+            local info = self.infos.get(i)
+            put32(&modules, 0)
+            self.firstContribution(i as u32, &modules)
+            put16(&modules, 0)
+            put16(&modules, info.stream)
+            put32(&modules, info.symbolBytes)
+            put32(&modules, 0)
+            put32(&modules, info.lineBytes)
+            put16(&modules, count16(info.files.length()))
+            fill(&modules, 14, 0)
+            for _ in 0..2 {             // the module, and the archive or object it is from
+                modules.append(&self.modules.get(i).name)
+                modules.push(0)
+            }
+            alignTo(&modules, 4)
+        }
+        local contributions = String()
+        put32(&contributions, 0xf12eba2d)
+        for i in 0..self.contributions.length() { putContribution(&contributions, self.contributions.get(i)) }
+        local map = self.sectionMap()
+        local files = self.fileInformation()
+        local edit = NameTable().stream()
+        local out = String()
+        put32(&out, 0xffffffff)
+        put32(&out, 19990903)
+        put32(&out, 1)                  // the age
+        put16(&out, STREAM_GLOBALS as u32)
+        put16(&out, 0x8000 | (14 << 8) | 11)
+        put16(&out, STREAM_PUBLICS as u32)
+        put16(&out, 0)
+        put16(&out, STREAM_SYMBOLS as u32)
+        put16(&out, 0)
+        put32(&out, modules.length() as u32)
+        put32(&out, contributions.length() as u32)
+        put32(&out, map.length() as u32)
+        put32(&out, files.length() as u32)
+        put32(&out, 0)
+        put32(&out, 0)
+        put32(&out, 22)
+        put32(&out, edit.length() as u32)
+        put16(&out, 0)
+        put16(&out, self.machine)
+        put32(&out, 0)
+        out.append(&modules)
+        out.append(&contributions)
+        out.append(&map)
+        out.append(&files)
+        out.append(&edit)
+        for k in 0..11 { put16(&out, k == 5 ? STREAM_SECTIONS as u32 : NO_STREAM) }
+        return out
+    }
+
+    fn firstContribution(self, module: u32, out: *String) {
+        for i in 0..self.contributions.length() {
+            if self.contributions.get(i).module == module {
+                putContribution(out, self.contributions.get(i))
+                return
+            }
+        }
+        local none = PdbContribution { section: 0xffff, offset: 0, size: 0xffffffff, flags: 0, module: 0xffff }
+        putContribution(out, &none)
+    }
+
+    /// A segment per section, and one for absolute addresses.
+    fn sectionMap(self) -> String {
+        local b = self.sections.asStr()
+        local n = b.len / 40
+        local out = String()
+        put16(&out, n as u32 + 1)
+        put16(&out, n as u32 + 1)
+        for i in 0..n + 1 {
+            local flags: u32 = 0x208
+            if i < n {
+                local has = le32(b, i * 40 + 36)
+                flags = 0x108 | ((has >> 30) & 1) | ((has >> 30) & 2) | ((has >> 27) & 4)
+            }
+            put16(&out, flags)
+            put32(&out, 0)
+            put16(&out, i as u32 + 1)
+            put32(&out, 0xffffffff)     // no names
+            put32(&out, 0)
+            put32(&out, i < n ? le32(b, i * 40 + 8) : 0xffffffff)
+        }
+        return out
+    }
+
+    /// The source files of each module.
+    fn fileInformation(self) -> String {
+        local names = NameTable()
+        local offsets = String()
+        local firsts = String()
+        local counts = String()
+        local total: usize = 0
+        for i in 0..self.infos.length() {
+            local files = &self.infos.get(i).files
+            put16(&firsts, count16(total))
+            put16(&counts, count16(files.length()))
+            for k in 0..count16(files.length()) as usize { put32(&offsets, names.add(files.get(k).asStr())) }
+            total += count16(files.length()) as usize
+        }
+        local out = String()
+        put16(&out, self.infos.length() as u32)
+        put16(&out, count16(total))
+        out.append(&firsts)
+        out.append(&counts)
+        out.append(&offsets)
+        out.append(&names.text)
+        alignTo(&out, 4)
+        return out
+    }
+}
+
+fn count16(n: usize) -> u32 {
+    return n > 0xffff ? 0xffff : n as u32
+}
+
+fn putContribution(out: *String, c: *PdbContribution) {
+    put16(out, c.section)
+    put16(out, 0)
+    put32(out, c.offset)
+    put32(out, c.size)
+    put32(out, c.flags)
+    put16(out, c.module)
+    put16(out, 0)
+    put32(out, 0)
+    put32(out, 0)
+}
+
+/// The bytes of the first subsection `kind` of `m`.
+fn subsection(m: *PdbModule, kind: u32) -> str {
+    for k in 0..m.symbols.length() {
+        local b = m.symbols.get(k).asStr()
+        local at: usize = 4
+        while at + 8 <= b.len {
+            local size = le32(b, at + 4) as usize
+            if le32(b, at) == kind { return sliceAt(b, at + 8, size) }
+            at += 8 + ((size + 3) & ~(3 as usize))
+        }
+    }
+    return ""
+}
+
+/// Whether every record of `m` is one this file knows, whole and in its section.
+fn known(m: *PdbModule) -> bool {
+    local t = m.types.asStr()
+    if t.len > 0 {
+        if le32(t, 0) != CV_SIGNATURE { return false }
+        local at: usize = 4
+        while at < t.len {
+            local size = le16(t, at) as usize + 2
+            if size < 4 || at + size > t.len || !knownLeaf(sliceAt(t, at, size)) { return false }
+            at += size
+        }
+    }
+    for k in 0..m.symbols.length() {
+        local b = m.symbols.get(k).asStr()
+        if le32(b, 0) != CV_SIGNATURE { return false }
+        local at: usize = 4
+        while at < b.len {
+            local size = le32(b, at + 4) as usize
+            if at + 8 + size > b.len { return false }
+            if le32(b, at) == CV_SYMBOLS && !knownSymbols(sliceAt(b, at + 8, size)) { return false }
+            at += 8 + ((size + 3) & ~(3 as usize))
+        }
+    }
+    return true
+}
+
+fn knownLeaf(r: str) -> bool {
+    local leaf = le16(r, 2)
+    if leaf == LF_FIELDLIST {
+        local at: usize = 4
+        while at < r.len {
+            local n = memberSize(r, at)
+            if n == 0 { return false }
+            at += n
+        }
+        return true
+    }
+    return leaf == LF_POINTER || leaf == LF_PROCEDURE || leaf == LF_ARGLIST || leaf == LF_ARRAY || leaf == LF_STRUCTURE ||
+        leaf == LF_UNION || leaf == LF_ENUM || leaf == LF_FUNC_ID
+}
+
+fn knownSymbols(b: str) -> bool {
+    local at: usize = 0
+    while at < b.len {
+        local size = le16(b, at) as usize + 2
+        local kind = le16(b, at + 2)
+        if size < 4 || at + size > b.len { return false }
+        if kind != S_GPROC32 && kind != S_END && kind != S_FRAMEPROC && kind != S_BLOCK32 && kind != S_LOCAL && kind != S_UDT &&
+            kind != S_GDATA32 && kind != S_COMPILE3 && kind != S_DEFRANGE_FRAMEREL_FULL && kind != S_INLINESITE &&
+            kind != S_INLINESITE_END {
+            return false
+        }
+        at += size
+    }
+    return true
+}
+
+/// The bytes of the member at `at` of a field list with its padding; 0 for one not known.
+fn memberSize(b: str, at: usize) -> usize {
+    local kind = le16(b, at)
+    if kind == LF_INDEX { return 8 }
+    local value: usize = kind == LF_MEMBER ? 8 : 4
+    if kind != LF_MEMBER && kind != LF_ENUMERATE { return 0 }
+    local number = numericSize(b, at + value)
+    if number == 0 { return 0 }
+    return (value + number + cstrAt(b, at + value + number).len + 1 + 3) & ~(3 as usize)
+}
+
+fn fieldIndices(r: *String, map: *IndexMap) {
+    local at: usize = 4
+    while at < r.length() {
+        if le16(r.asStr(), at) != LF_ENUMERATE { map.patch(r, at + 4) }
+        at += memberSize(r.asStr(), at)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The hash table of symbols by name (GSI).
+
+const GSI_BUCKETS: u32 = 4096
+
+fn byAddress(a: *Address, b: *Address) -> i32 {
+    if a.section != b.section { return a.section < b.section ? -1 : 1 }
+    if a.offset != b.offset { return a.offset < b.offset ? -1 : 1 }
+    return a.at < b.at ? -1 : a.at > b.at ? 1 : 0
+}
+
+/// By bucket; in one the order a reader searches in: the shorter name first, then the name without
+/// regard to case, a name that is not ASCII by its bytes.
+fn byBucket(a: *Named, b: *Named) -> i32 {
+    if a.bucket != b.bucket { return a.bucket < b.bucket ? -1 : 1 }
+    local x = a.name.asStr()
+    local y = b.name.asStr()
+    if x.len != y.len { return x.len < y.len ? -1 : 1 }
+    local fold = ascii(x) && ascii(y)
+    for i in 0..x.len {
+        local p = fold ? lower(x.ptr[i]) : x.ptr[i]
+        local q = fold ? lower(y.ptr[i]) : y.ptr[i]
+        if p != q { return p < q ? -1 : 1 }
+    }
+    return a.at < b.at ? -1 : a.at > b.at ? 1 : 0
+}
+
+fn ascii(s: str) -> bool {
+    for i in 0..s.len { if s.ptr[i] >= 0x80 { return false } }
+    return true
+}
+
+fn lower(c: u8) -> u8 {
+    return c >= b'A' && c <= b'Z' ? c + 32 : c
+}
+
+fn symbolTable(symbols: *Vec<Named>) -> String {
+    sortBy(symbols, byBucket)
+    local entries = String()
+    local starts = String()
+    local bits = Vec<u32>()
+    for _ in 0..GSI_BUCKETS / 32 + 1 { bits.push(0) }
+    local last: i64 = -1
+    for i in 0..symbols.length() {
+        local s = symbols.get(i)
+        put32(&entries, s.at + 1)
+        put32(&entries, 1)
+        if s.bucket as i64 != last {
+            last = s.bucket as i64
+            local w = (s.bucket / 32) as usize
+            bits.set(w, *bits.get(w) | ((1 as u32) << (s.bucket % 32)))
+            put32(&starts, i as u32 * 12)       // 12: the size of an entry in the memory of the first readers
+        }
+    }
+    local out = String()
+    put32(&out, 0xffffffff)
+    put32(&out, 0xeffe0000 + 19990810)
+    put32(&out, entries.length() as u32)
+    put32(&out, bits.length() as u32 * 4 + starts.length() as u32)
+    out.append(&entries)
+    for i in 0..bits.length() { put32(&out, *bits.get(i)) }
+    out.append(&starts)
+    return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The container.
+
+/// Stream 1: the version, the signature, the age and the GUID, then the named streams as a hash
+/// table of 8 places from the name to the stream.
+fn information() -> String {
+    local names = String()
+    local slots: [i32; 8] = [-1, -1, -1, -1, -1, -1, -1, -1]
+    local starts: [u32; 2] = [0, 0]
+    local present: u32 = 0
+    for k in 0..2 as usize {
+        local name = k == 0 ? "/names" : "/LinkInfo"
+        starts[k] = names.length() as u32
+        names.append(name)
+        names.push(0)
+        local slot = ((nameHash(name) & 0xffff) % 8) as usize
+        while slots[slot] >= 0 { slot = (slot + 1) % 8 }
+        slots[slot] = k as i32
+        present |= (1 as u32) << (slot as u32)
+    }
+    local out = String()
+    put32(&out, 20000404)
+    put32(&out, 0)
+    put32(&out, 1)
+    fill(&out, 16, 0)
+    put32(&out, names.length() as u32)
+    out.append(&names)
+    put32(&out, 2)
+    put32(&out, 8)
+    put32(&out, 1)
+    put32(&out, present)
+    put32(&out, 0)
+    for s in 0..8 as usize {
+        if slots[s] < 0 { continue }
+        put32(&out, starts[slots[s] as usize])
+        put32(&out, (slots[s] == 0 ? STREAM_NAMES : STREAM_LINKINFO) as u32)
+    }
+    put32(&out, 20140508)               // the ids are in a stream of their own
+    return out
+}
+
+/// Hands out blocks in order, without the two of every 4096 that hold the maps of free blocks.
+struct Blocks {
+    next: usize
+}
+
+fn take(b: *Blocks) -> usize {
+    while b.next % BLOCK == 1 || b.next % BLOCK == 2 { b.next += 1 }
+    b.next += 1
+    return b.next - 1
+}
+
+/// Writes `bytes` into new blocks of `out` and lists them in `list`.
+fn store(out: *Vec<u8>, b: *Blocks, bytes: str, list: *String) {
+    local at: usize = 0
+    while at < bytes.len {
+        local block = take(b)
+        put32(list, block as u32)
+        while out.length() < (block + 1) * BLOCK { out.push(0) }
+        local n = bytes.len - at < BLOCK ? bytes.len - at : BLOCK
+        for k in 0..n { out.set(block * BLOCK + k, bytes.ptr[at + k]) }
+        at += n
+    }
+}
+
+/// The multi-stream file: the superblock, the maps of free blocks, the streams, the directory of
+/// their blocks and the list of the directory's own blocks.
+fn container(streams: *Vec<String>) -> String {
+    local out = Vec<u8>()
+    local blocks = Blocks { next: 3 }
+    local directory = String()
+    put32(&directory, streams.length() as u32)
+    for i in 0..streams.length() { put32(&directory, streams.get(i).length() as u32) }
+    for i in 0..streams.length() { store(&out, &blocks, streams.get(i).asStr(), &directory) }
+    local list = String()
+    store(&out, &blocks, directory.asStr(), &list)
+    local root = String()
+    store(&out, &blocks, list.asStr(), &root)
+    local count = blocks.next
+    // The file holds both maps of its last 4096 blocks.
+    if count % BLOCK == 1 || count % BLOCK == 2 { count = count - count % BLOCK + 3 }
+    while out.length() < count * BLOCK { out.push(0) }
+    local head = String("Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00")
+    put32(&head, BLOCK as u32)
+    put32(&head, 1)
+    put32(&head, count as u32)
+    put32(&head, directory.length() as u32)
+    put32(&head, 0)
+    head.append(&root)
+    for k in 0..head.length() { out.set(k, head.at(k)) }
+    // A set bit is a free block: every block of the file is used. The second map is not in use.
+    local part: usize = 0
+    while part * BLOCK < count {
+        for k in 0..BLOCK {
+            local first = (part * BLOCK + k) * 8
+            local bits: u32 = 0xff
+            if first + 8 <= count {
+                bits = 0
+            } else if first < count {
+                bits = (0xff << ((count - first) as u32)) & 0xff
+            }
+            out.set((part * BLOCK + 1) * BLOCK + k, bits as u8)
+            out.set((part * BLOCK + 2) * BLOCK + k, 0xff)
+        }
+        part += 1
+    }
+    return String(bytesOf(&out))
+}
+
+fn bytesOf(v: *Vec<u8>) -> str {
+    return fromParts(v.data, v.length())
+}
+
+/// Sets the signature and the GUID of a file `finish` made. Its first stream starts at block 3.
+export fn pdbSign(file: *String, signature: u32, guid: *String) {
+    local at = 3 * BLOCK
+    patch32(file, at + 4, signature)
+    for k in 0..4 as usize { patch32(file, at + 12 + k * 4, le32(guid.asStr(), k * 4)) }
+}
