@@ -239,6 +239,28 @@ the program, through a function pointer, or virtual.
   passed it to a call that keeps it or may delete it. A call the compiler cannot see into
   counts as one that may.
 
+## Contracts
+
+A function may state what it needs and what it gives, between its signature and its body
+(docs/verification.md):
+
+```xlang
+fn isqrt(n: u32) -> u32
+    requires n < 1000000
+    ensures result * result <= n
+{
+    ...
+}
+```
+
+- `requires cond` is tested on entry, `ensures cond` at each `return` and at the end of a
+  function that returns nothing; in `ensures`, `result` is the returned value. Each word may
+  repeat; a clause ends at the end of its line or at the `{` of the body. The words are no
+  keywords: elsewhere they are plain names.
+- A clause that fails calls the registered `panic` with `contract failed: requires n < 1000000
+  (file:line:column)`. In a program with no `panic` registered, nothing is tested.
+- `--contracts off` lowers no test; `--contracts check` is the default.
+
 ## Build
 
 The repository needs only [Bun](https://bun.sh) and git. The harness (`tools/harness`,

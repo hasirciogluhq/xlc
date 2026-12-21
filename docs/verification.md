@@ -31,6 +31,9 @@ after phase 2.
 
 ### 0. Contracts checked at run time
 
+Status: `requires`, `ensures` with `result` and `--contracts` are done (src/lower/contracts.xl);
+the rest of this phase is not.
+
 - Function clauses between the signature and the body:
 
   ```xlang
