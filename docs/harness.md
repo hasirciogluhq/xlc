@@ -178,7 +178,7 @@ picks suites.
 
    ```
    // pass: NAME          the pass whose MIR is printed (default: opt); `positions` prints the
-   //                     source positions of the machine code instead
+   //                     source positions of the machine code and its inlined calls instead
    // flags: F1 F2        more flags of the compiler
    // check: T            T is on a line after the previous match
    // check-next: T       T is on the line right after the previous match

@@ -35,7 +35,8 @@ relies on, each with its source. Keep it current with every codegen change.
   scan, arm64 and x86-64), select.xl (the branches that only pick a local's value, for
   `csel`/`cmov`), split.xl (the functions cut into parts for several threads), positions.xl
   (`Positions`: the source place of each byte range of a function's code, and the rules by which
-  a selector sets it), repeat.xl (`[v; n]` on x86-64, i686 and arm32: a zero value is one block of
+  a selector sets it; inlined code has a scope that names the call, from `Body.inlined`, and a
+  bounds check a pass moved keeps its place, from `Projection.origin`), repeat.xl (`[v; n]` on x86-64, i686 and arm32: a zero value is one block of
   zeroes, a longer repeat than 16 of another value a few stores and one forward copy).
 - **Threads.** With 64 functions or more to define and more than one thread (util/parallel.xl),
   each selector's `select` cuts the functions, in index order, into contiguous parts of about
