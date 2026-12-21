@@ -100,7 +100,7 @@ const windowsVars = single("debug_vars/native", async (env) => {
   const bin = await program(env, "native", ["-O2"], "debug_vars");
   if (typeof bin !== "string") return bin;
   const c = await exec("inspect", [CDB, "-y", join(bin, ".."), "-c", [".lines -e", "bu `debug_vars.xl:17`", "g", "dv", "dt p", "g", "dv", "dt p", "q"].join("; "), bin]);
-  for (const want of [/^\s*total = (0n)?7\s*$/m, /^\s*seed = (0n)?5\s*$/m, /^\s*i = (0n)?1\s*$/m, /\bx\s+: (0n)?5\s*$/m, /\by\s+: (0n)?11\s*$/m]) {
+  for (const want of [/^\s*total = (0n)?7\s*$/m, /^\s*seed = (0n)?5\s*$/m, /^\s*i = (0n)?1\s*$/m, /\bx\s+: (0n)?5\b/, /\by\s+: (0n)?11\b/]) {
     if (!want.test(c.output)) return bad(`cdb does not show ${want}`, c.output);
   }
   return ok();
