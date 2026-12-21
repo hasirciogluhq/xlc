@@ -46,8 +46,11 @@ its own spin lock.
 
 alloc.xl is installed first thing in `main`: the std heap takes one spin lock per call, and on
 it eight threads ran the optimizer slower than one. A thread frees a block onto its own list of
-its size class and takes the next block from there; only an empty list goes to the heap. Blocks
-keep the heap's header, so both free each other's. A worker is told apart by its thread id on
+its size class and takes the next block from there; only an empty list goes to the heap. An
+empty list of a class up to 4 KiB takes a 64 KiB chunk from the heap and cuts it into blocks, so
+the heap's lock is taken once per chunk (HIR lowering on 4 threads ran 30% faster). A slot's
+lists take 192 bytes, so two threads never write one cache line. Blocks keep the heap's
+header, so both free each other's. A worker is told apart by its thread id on
 macOS (`pthread_self`) and Windows, by its stack on Linux. The `-O3` self-build's optimizer
 takes 0.7 s on 8 threads instead of 2.1 s on one (macOS arm64, 2026-12-11).
 
