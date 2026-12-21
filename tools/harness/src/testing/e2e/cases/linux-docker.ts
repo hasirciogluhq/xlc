@@ -202,8 +202,10 @@ export async function dockerSharedCases(env: E2eEnv): Promise<E2eCase[]> {
   return SHARED_ROWS.map(sharedRow);
 }
 
-/** name, exit code, a text the output must hold, flags. */
-const LINUX_PROGRAMS: readonly [string, number, string, string[]][] = [
+/** name, exit code, a text the output must hold, flags, the source under test/e2e when it is not `name`. */
+type LinuxProgram = [name: string, code: number, want: string, flags: string[], source?: string];
+
+const LINUX_PROGRAMS: readonly LinuxProgram[] = [
   ["exit", 42, "", []],
   ["write", 0, "xlc e2e write", []],
   ...["packs", "layout_attrs", "many_args", "atomics", "float_to_int64", "int64_to_float", "const_globals", "f32_ops", "init_hooks"].map(
@@ -214,6 +216,8 @@ const LINUX_PROGRAMS: readonly [string, number, string, string[]][] = [
   ),
   // The register allocator runs from -O1 up.
   ...["reg_locals", "reg_alloc", "isel_forms"].map((n): [string, number, string, string[]] => [n, 0, "", ["-O2"]]),
+  // The locals a landing pad does not name are in registers, the ones it names are not.
+  ["try_panic_o2", 0, "", ["-O2"], "try_panic"],
   ["incremental", 42, "", ["--incremental"]],
 ];
 
@@ -237,13 +241,13 @@ function platformOf(target: string): string {
 }
 
 /** One static program of a Linux or generic-OS target (own `_start`, raw syscalls, `ld.lld`). */
-function linuxProgram(target: string, [name, code, want, flags]: [string, number, string, string[]]): E2eCase {
+function linuxProgram(target: string, [name, code, want, flags, source = name]: LinuxProgram): E2eCase {
   const platform = platformOf(target);
   return onPlatform(`${target}/${name}`, platform, (env) =>
     single(`${target}/${name}`, async () => {
       const dir = await env.dir(`linux-${target}-${name}`);
       const bin = join(dir, `linux-${target}-${name}`);
-      const b = await env.build([env.src(`${name}.xl`), ...flags, "--target", target, "-o", bin]);
+      const b = await env.build([env.src(`${source}.xl`), ...flags, "--target", target, "-o", bin]);
       if (b.code !== 0) return bad("build", b.output);
       const r = await dockerRun(env, platform, dir, "busybox", `/w/${basename(bin)}`);
       if (r.code !== code) return bad(`exit ${r.code}, want ${code}`, r.output);
