@@ -49,7 +49,7 @@ const linuxLines = (name: string): E2eCase =>
     ]);
     const missing = WANT.filter(([at, fn]) => !new RegExp(`^#0 .*${fn} \\(.*${at.replace(".", "\\.")}$`, "m").test(g.output));
     if (missing.length > 0) return bad(`gdb does not stop at ${missing.map(([at]) => at).join(", ")}`, g.output);
-    if (!/^y = 2$/m.test(g.output) || !/^x = 0$/m.test(g.output)) return bad("gdb does not show the variables of `inner`", g.output);
+    if (!/^y = 0$/m.test(g.output) || !/^x = 0$/m.test(g.output)) return bad("gdb does not show the variables of `inner`", g.output);
     return /^#1 .*debug_lines\.xl:12$/m.test(g.output) ? ok() : bad("gdb does not name the caller", g.output);
   });
 

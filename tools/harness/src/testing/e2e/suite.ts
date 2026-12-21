@@ -68,7 +68,10 @@ export class E2eSuite implements Suite {
   async discover(): Promise<string[]> {
     const cases = await plan(this.#env);
     this.#cases = new Map(cases.map((c) => [c.key, c]));
-    if (this.#cases.size !== cases.length) throw new Error("e2e: two cases of one key");
+    if (this.#cases.size !== cases.length) {
+      const twice = cases.map((c) => c.key).filter((key, i, keys) => keys.indexOf(key) !== i);
+      throw new Error(`e2e: two cases of one key: ${twice.join(", ")}`);
+    }
     return cases.map((c) => c.key);
   }
 
