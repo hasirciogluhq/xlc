@@ -48,8 +48,12 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
    - The caches the bodies fill (`Sema.resolved`, `Types.adopted`, `Types.astTypes`,
      `classOwners`, layouts, constants) per thread, in `SemaCtx`: their results are types of
      the thread's own making, so no thread waits on another.
-   - The other tables (items, declarations, parameters, fields, symbols, instances, the
-     synthesized AST) grow only at instantiation. A thread lowers a body holding a shared lock
+   - Done: the tables of a `Sema` that bodies append to (items, declarations, parameters,
+     fields, variants, enum members, symbols, constants, layouts, the synthesized AST) are
+     `StableVec`s too, so a record a thread holds keeps its address while another thread
+     instantiates. The chunk table has 64 x 128 entries, so a small list costs about 1.5 KB.
+   - The other tables (instances, method instances, impl copies, the caches by name) grow only
+     at instantiation. A thread lowers a body holding a shared lock
      on the program and releases it only while it instantiates, which takes the lock
      exclusively. So a table moves only where it already moves on one thread: inside the
      thread's own call to `instantiate`. The compile-time interpreter runs under the exclusive
@@ -58,11 +62,13 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
 4. Deterministic order: instances made by a set of bodies are ordered as one thread would make
    them (by body, then by request), not by time; the lists iterated in creation order are
    iterated in that order.
-5. Bodies on threads: `lowerBatch` collects the bodies of every module as jobs; each worker
-   lowers a job into a builder of its own with a `Lowerer` of its own; the fragments are joined
-   in job order (indices moved by each fragment's offsets, a drop glue kept once), and the
-   diagnostics of each job are reported in job order. With `-j 1` the jobs run in order on the
-   calling thread.
+5. Bodies on threads: a job is one module's `lowerBatch` and `lowerImpls`, with the module's own
+   `Lowerer`. The self-build has 455 modules; the largest takes 45 ms of the 970 ms, so modules
+   spread well over a few threads. Each job lowers into a fragment of the builder
+   (`HirBuilder.fragment`); the fragments are joined in job order (indices moved by each
+   fragment's offsets, a drop glue kept once, a second impl of a type and interface reported
+   E0731). Done in part (fbb347e): the fragments and the join, with the modules still lowered
+   one after another. With `-j 1` the jobs run in order on the calling thread.
 
 The rule that makes the output the same for every `-j`: during the phase, a job reads only the
 state from before the phase and its own writes. So the set of drop glues made so far, the
