@@ -39,7 +39,8 @@ own; a module whose text names no imported macro keeps that parse), the per-body
 passes of the optimizer (mir/opt/index.xl `Crew`: each worker has its own type layouts), the
 inliner a level of the call graph at a time (mir/opt/inline.xl), the MIR of each body
 (mir/builder/module.xl), the static analyses of each body (analysis/analysis.xl: each body's
-findings in a list of its own, merged in body order), and the code generators
+findings in a list of its own, merged in body order), the HIR lowering of each module
+(session/program.xl, under phaselock.xl; docs/parallel-hir.md), and the code generators
 (docs/codegen.md, "Threads"). The Sym interner (sym.xl) is split in 64 shards by hash, each with
 its own spin lock.
 

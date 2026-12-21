@@ -74,9 +74,9 @@ Measured 2026-12-11 on macOS arm64 after the commits named.
   212 ms (510 ms), the optimizer at `-O3` 0.7 s (2.1 s), codegen 212 ms at `-O0` (440 ms) and
   253 ms at `-O3` (838 ms). The largest stage left is HIR lowering, about 1.0 s, on one thread.
 - Self-build on Linux x86-64, 4 threads against one (2026-12-21): MIR 329 ms (606 ms), the
-  analyses 325 ms (622 ms). HIR lowering is 1.4 s on one thread: 1.2 s the bodies of the
-  modules, 0.25 s the generic instances. What it takes to run it on several threads:
-  docs/parallel-hir.md.
+  analyses 325 ms (622 ms). The bodies of the modules are lowered to HIR on several threads:
+  about 530 ms (1.1 s); HIR lowering in all 1.1 s (1.65 s), of which the join of the fragments
+  takes 190 ms and the generic instances 270 ms, both on one thread. docs/parallel-hir.md.
 
 ## Decisions
 

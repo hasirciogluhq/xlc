@@ -67,16 +67,27 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
      thread's own call to `instantiate`. The compile-time interpreter runs under the exclusive
      lock too.
    - `scopeEpoch` (lower/state.xl) moves into the scope stack of each `Lowerer`.
-4. Deterministic order: instances made by a set of bodies are ordered as one thread would make
-   them (by body, then by request), not by time; the lists iterated in creation order are
-   iterated in that order.
-5. Bodies on threads: a job is one module's `lowerBatch` and `lowerImpls`, with the module's own
-   `Lowerer`. The self-build has 455 modules; the largest takes 45 ms of the 970 ms, so modules
-   spread well over a few threads. Each job lowers into a fragment of the builder
-   (`HirBuilder.fragment`); the fragments are joined in job order (indices moved by each
-   fragment's offsets, a drop glue kept once, a second impl of a type and interface reported
-   E0731). Done in part (fbb347e): the fragments and the join, with the modules still lowered
-   one after another. With `-j 1` the jobs run in order on the calling thread.
+4. Done: deterministic order (sema/phase.xl). `phaseMark` records the length of each list a
+   phase appends to (instance names, pending instances, aggregate order, pending methods);
+   after the phase, `phaseSettle` puts what was appended in name order. Instance numbers stay
+   as made; `Sema.instanceOrder` maps a position in the settled order to an instance, and the
+   lists iterated by position (lower/impls.xl `lowerGenericImpls`) go through
+   `Sema.instanceAt`. The order of the phase's appends no longer depends on time.
+5. Done: bodies on threads. A job is one module's `lowerBatch` and `lowerImpls`, with the
+   module's own `Lowerer` (session/program.xl `lowerModule`). The self-build has 455 modules;
+   the largest takes 45 ms, so modules spread well over a few threads. Each job lowers into a
+   fragment of the builder (`HirBuilder.fragment`, fbb347e); the fragments are joined in job
+   order (indices moved by each fragment's offsets, a drop glue kept once, a second impl of a
+   type and interface reported E0731). A job yields its shared hold between items and before
+   each statement (`jobYield`), so a writer waits for a statement, not a module. A wait spins
+   64 times, then gives the CPU away, so more threads than CPUs do not stall. With `-j 1` the
+   jobs run in order on the calling thread. The generic instances left pending after the
+   phase are lowered on one thread.
+
+Measured after stage 5 (self-build, `-O0`, Linux x86-64, 4 CPUs): the bodies take 530 ms on 4
+threads (1.1 s on one), HIR lowering in all 1.1 s (1.65 s). The output of 15 builds at `-j 1`,
+`-j 4` and `-j 8` was the same bytes, and the same at `-O2`. Left on one thread: the join of the
+fragments (190 ms) and the pending generic instances (270 ms).
 
 The rule that makes the output the same for every `-j`: during the phase, a job reads only the
 state from before the phase and its own writes. So the set of drop glues made so far, the
