@@ -62,16 +62,16 @@ In order of the gain the benchmarks show:
 - Register allocation: x86-64 keeps values in registers instead of the accumulator model, so
   short ranges also take rsi, rdi and r8-r11; arm64 passes call arguments straight in x0-x7;
   arm32 and i686 get the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
-- Instruction selection: x86-64 `[base + index * scale + disp]` operands and register sources
-  for the left operand; arm64 `ccmp` for `&&` and `||`, `tbz`; a frame with no slots and no saves
+- Instruction selection: arm64 `ccmp` for `&&` and `||`, `tbz`; a frame with no slots and no saves
   keeps no `sub sp`; then a peephole pass over the machine code.
 - Memory operations: copies of structs and arrays, `Vec` clone, insert and remove become memcpy
   and memmove with the widest loads the target has; small copies of a known size are inlined.
 - Bounds checks: a range analysis (Go's `prove`) proves indexes that are sums or indexes into
   fields; checks that cannot be removed are hoisted out of loops when the loop bound proves
   them.
-- Redundancy: load and store forwarding across blocks; type-based alias analysis so LICM and GVN
-  can move loads past stores to other types; dead code elimination after each round.
+- Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl). Left: LICM moves
+  loads nothing in the loop writes; calls that write no memory keep what is known; dead code
+  elimination after each round. No type-based aliasing: a program may read memory at another type.
 - Control flow: `switch` and `match` on integers and enum tags as jump tables; tail calls as
   jumps; loop rotation so a loop tests once per iteration.
 - The stdlib (xl-std repository, not here): a SwissTable `HashMap`, pdqsort for `sort`, `Vec`

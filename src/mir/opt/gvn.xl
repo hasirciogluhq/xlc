@@ -9,10 +9,15 @@
 // becomes `_b = copy _a`. Every stable local has a value number: its own id, or the number of the
 // local it was found equal to, so equal values are found through copies.
 //
-// Inside one block, a load through a pointer (a dereference or an index step) whose locals are
-// stable is also an expression, until a statement writes memory a pointer can reach (a store
-// through a pointer or an index, or into a local whose address is taken). Calls and drops end a
-// block, so a load is never reused across one.
+// A load through a pointer (a dereference or an index step) whose locals are stable is also an
+// expression, as long as nothing may have written what it read. A store `*p = x` of a scalar
+// constant or stable local is one too: a later load of the same place is `x`. What may write it:
+//   - a statement that stores through a pointer or into a local whose address is taken, but not
+//     into another field of the same object (`fieldsApart`);
+//   - every call, drop and `try`: a terminator that is not a goto or a branch.
+// A store into a local array, or a part of one, whose address is not taken is no such write.
+// A block starts with what holds at the end of its immediate dominator and is not written on any
+// path between the two; for a loop header these paths are the whole loop (`enter`).
 //
 // Why a stable local is enough: when a point X reads stable locals and computes a value into
 // stable `_a`, and a point Y is dominated by X, every local X read holds the same value at Y,
@@ -27,9 +32,16 @@ from "std/math/float" import f64Bits
 from "../../util/sym" import Sym
 from "../model" import Body, Place, Constant, Operand, Rvalue, Statement, useRvalue, placeOperand,
     placeOf, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_CONSTANT, CK_NONE, CK_INT, CK_FLOAT,
-    CK_BOOL, CK_NIL, CK_FUNCTION, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST
+    CK_BOOL, CK_NIL, CK_FUNCTION, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST,
+    TK_GOTO, TK_BRANCH, TK_CALL, TK_RETURN, LK_PARAM, Local
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STRUCT, K_ARRAY
 from "context" import OptContext
 from "facts" import Facts, computeFacts
+
+/// The most loads known at one point; the oldest goes first.
+const MAX_LOADS: usize = 48
+/// The most blocks looked at between a block and its immediate dominator.
+const MAX_BETWEEN: usize = 48
 
 const FNV_PRIME: u64 = 1099511628211
 const FNV_BASIS: u64 = 14695981039346656037
@@ -43,28 +55,58 @@ fn mixSym(h: u64, s: *Sym) -> u64 {
     return mix(h, s.hash())
 }
 
+/// A known value of memory: the statement that loaded it into a stable local, the one that stored
+/// it, or, when `inner` is not -1, the load `inners[inner]`.
+struct Known {
+    hash: u64      ///< of the place and the type of the value
+    block: u32
+    stmt: u32
+    inner: i32
+}
+
+/// A load that is operand `slot` of a statement or, at the statement count, of the branch of the
+/// block. The first later load it answers gives it a local of its own; `settle` then puts the
+/// load into a statement before this one.
+struct Inner {
+    block: u32
+    stmt: u32
+    slot: u32
+    local_: i64    ///< -1: none yet
+}
+
 class Numbering {
     b: *Body
     f: *Facts
+    cx: *OptContext
     vn: Vec<u32>               ///< per stable local: its value number
     table: HashMap<U64Key, u32>   ///< expression hash -> entry
-    loads: HashMap<U64Key, u32>   ///< in the current block: load hash -> entry
-    loadCount: usize
+    loads: Vec<Known>          ///< what holds at the current statement
+    inners: Vec<Inner>
+    seen: Vec<u32>             ///< per block: the last walk of `enter` that reached it
+    walkNo: u32
+    leader: Operand            ///< the local `knownValue` found
     entryBlock: Vec<u32>       ///< per entry: the statement that computes it
     entryStmt: Vec<u32>
     undo: Vec<u64>             ///< the hashes added to `table`, in order, for leaving a subtree
     changed: bool
 
-    fn init(self, b: *Body, f: *Facts) {
+    fn init(self, b: *Body, f: *Facts, cx: *OptContext) {
         self.b = b
         self.f = f
+        self.cx = cx
         self.vn = Vec<u32>()
         for i in 0..b.locals.length() {
             self.vn.push(i as u32)
         }
         self.table = HashMap<U64Key, u32>()
-        self.loads = HashMap<U64Key, u32>()
-        self.loadCount = 0
+        self.loads = Vec<Known>()
+        self.inners = Vec<Inner>()
+        self.seen = Vec<u32>()
+        for i in 0..b.blocks.length() {
+            self.seen.push(0)
+        }
+        self.walkNo = 0
+        self.leader = placeOperand(OK_COPY, placeOf(0))
         self.entryBlock = Vec<u32>()
         self.entryStmt = Vec<u32>()
         self.undo = Vec<u64>()
@@ -266,16 +308,273 @@ class Numbering {
         return true
     }
 
+    /// How many pointers a read or write of `p` follows: dereferences and index steps on anything
+    /// but an array.
+    fn pointersIn(self, p: *Place) -> u32 {
+        local n: u32 = 0
+        local ty = &self.b.locals.get(p.localId as usize).typeName
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && self.cx.lay.kind(ty.asStr()) != K_ARRAY) {
+                n++
+            }
+            ty = &pr.typeName
+        }
+        return n
+    }
+
+    /// Whether a store to `p` writes only the frame slot of a local no pointer reaches. The slot of
+    /// an aggregate parameter may be the caller's memory.
+    fn ownStore(self, p: *Place) -> bool {
+        if self.f.u.isTaken(p.localId) {
+            return false
+        }
+        return !self.isLoad(p) ||
+            (self.b.locals.get(p.localId as usize).kind != LK_PARAM && self.pointersIn(p) == 0)
+    }
+
+    /// Whether `a` and `b` are different fields of one object, or parts of them: the same way
+    /// through one pointer, then two fields of a struct that is no union, then fields only.
+    fn fieldsApart(self, a: *Place, b: *Place) -> bool {
+        if !self.f.isStable(a.localId) || self.num(a.localId) != self.num(b.localId) ||
+            self.pointersIn(a) != 1 || self.pointersIn(b) != 1 {
+            return false
+        }
+        local ty = &self.b.locals.get(a.localId as usize).typeName
+        local n = a.projections.length()
+        if b.projections.length() < n {
+            n = b.projections.length()
+        }
+        for i in 0..n {
+            local x = a.projections.get(i)
+            local y = b.projections.get(i)
+            if x.kind != y.kind {
+                return false
+            }
+            if x.kind == PK_FIELD && x.field != y.field {
+                if self.cx.lay.kind(ty.asStr()) != K_STRUCT {
+                    return false
+                }
+                local g = self.cx.lay.aggregate(ty.asStr())
+                return g != nil && g.isUnion == 0 && onlyFields(a, i + 1) && onlyFields(b, i + 1)
+            }
+            if x.kind == PK_INDEX && (!self.f.isStable(x.index) || self.num(x.index) != self.num(y.index)) {
+                return false
+            }
+            ty = &x.typeName
+        }
+        return false
+    }
+
+    /// Operand `slot` of statement `si` of block `bi`, or the operand of the block's terminator.
+    fn operandAt(self, bi: u32, si: u32, slot: u32) -> *Operand {
+        local blk = self.b.blocks.get(bi as usize)
+        if si as usize == blk.statements.length() {
+            return &blk.terminator.operand
+        }
+        return blk.statements.get(si as usize).value.operands.get(slot as usize)
+    }
+
+    /// The place whose value `k` knows.
+    fn knownPlace(self, k: *Known) -> *Place {
+        if k.inner >= 0 {
+            return &self.operandAt(k.block, k.stmt, self.inners.get(k.inner as usize).slot).place
+        }
+        local s = self.b.blocks.get(k.block as usize).statements.get(k.stmt as usize)
+        return s.place.projections.length() > 0 ? &s.place : &s.value.operands.get(0).place
+    }
+
+    /// Forgets the loads a store to `p` may have written.
+    fn storeTo(self, p: *Place) {
+        if self.loads.length() == 0 || self.ownStore(p) {
+            return
+        }
+        local kept: usize = 0
+        for i in 0..self.loads.length() {
+            local k: Known = *self.loads.get(i)
+            if self.fieldsApart(p, self.knownPlace(&k)) {
+                self.loads.set(kept, k)
+                kept++
+            }
+        }
+        while self.loads.length() > kept {
+            self.loads.pop()
+        }
+    }
+
+    fn learn(self, h: u64, bi: u32, si: u32, inner: i32) {
+        if self.loads.length() >= MAX_LOADS {
+            for i in 1..self.loads.length() {
+                self.loads.set(i - 1, *self.loads.get(i))
+            }
+            self.loads.pop()
+        }
+        self.loads.push(Known { hash: h, block: bi, stmt: si, inner: inner })
+    }
+
+    /// The hash of the value of type `ty` at place `p`.
+    fn hashLoad(self, p: *Place, ty: *Sym) -> u64 {
+        return self.hashPlacePath(mix(mixSym(FNV_BASIS, ty), self.num(p.localId)), p)
+    }
+
+    /// The operand that holds the value of type `ty` at place `p`; nil when none is known. It may
+    /// add a local, so no pointer to one is valid after it.
+    fn knownValue(self, h: u64, p: *Place, ty: *Sym) -> *Operand {
+        for i in 0..self.loads.length() {
+            local k = self.loads.get(i)
+            if k.hash != h {
+                continue
+            }
+            local at = self.knownPlace(k)
+            if self.num(at.localId) != self.num(p.localId) || !self.samePath(at, p) {
+                continue
+            }
+            if k.inner >= 0 {
+                local e = self.inners.get(k.inner as usize)
+                if e.local_ < 0 {
+                    e.local_ = self.newTemp(ty) as i64
+                }
+                self.leader = placeOperand(OK_COPY, placeOf(e.local_ as u32))
+                return &self.leader
+            }
+            local s = self.b.blocks.get(k.block as usize).statements.get(k.stmt as usize)
+            if s.place.projections.length() > 0 {
+                return s.value.operands.get(0)
+            }
+            if self.b.locals.get(s.place.localId as usize).typeName.equals(ty) {
+                self.leader = placeOperand(OK_COPY, placeOf(s.place.localId))
+                return &self.leader
+            }
+        }
+        return nil
+    }
+
+    /// A new stable local of type `ty`.
+    fn newTemp(self, ty: *Sym) -> u32 {
+        local id = self.b.locals.length() as u32
+        local l = Local()
+        l.typeName = ty.clone()
+        self.b.locals.push(l)
+        self.vn.push(id)
+        self.f.stable.push(true)
+        self.f.u.taken.push(false)
+        return id
+    }
+
+    /// Operand `slot`, `o`, of statement `si` of block `bi`: a load of a scalar whose value is
+    /// known becomes that value; with `learn` another one is known from here on.
+    fn operand(self, o: *Operand, bi: u32, si: u32, slot: u32, learn: bool) {
+        if o.kind == OK_CONSTANT || !self.isLoad(&o.place) || !self.placeOk(&o.place, true) {
+            return
+        }
+        local p = &o.place
+        local ty = &p.projections.get(p.projections.length() - 1).typeName
+        local k = self.cx.lay.kind(ty.asStr())
+        if k != K_INT && k != K_FLOAT {
+            return
+        }
+        local h = self.hashLoad(p, ty)
+        local v = self.knownValue(h, p, ty)
+        if v != nil {
+            *o = v.kind == OK_CONSTANT ? v.clone() : placeOperand(OK_COPY, placeOf(v.place.localId))
+            self.changed = true
+        } else if learn {
+            self.inners.push(Inner { block: bi, stmt: si, slot: slot, local_: -1 })
+            self.learn(h, bi, si, self.inners.length() as i32 - 1)
+        }
+    }
+
+    /// The operands of `r`, the value of statement `si`. A load is learned only when no operand
+    /// before it checks an index: `settle` moves it before them, and a check comes first.
+    fn operandsOf(self, r: *Rvalue, bi: u32, si: u32) {
+        local learn = r.kind == RK_USE || r.kind == RK_UNARY || r.kind == RK_BINARY || r.kind == RK_CAST
+        for i in 0..r.operands.length() {
+            local o = r.operands.get(i)
+            local checks = o.kind != OK_CONSTANT && hasCheck(&o.place)
+            self.operand(o, bi, si, i as u32, learn)
+            learn = learn && !checks
+        }
+    }
+
+    /// Gives every load that answered a later one its statement. The last ones go first, so the
+    /// numbers of those before them stay right.
+    fn settle(self) {
+        local order = Vec<Inner>()
+        for i in 0..self.inners.length() {
+            local e: Inner = *self.inners.get(i)
+            if e.local_ < 0 {
+                continue
+            }
+            order.push(e)
+            local k = order.length() - 1
+            while k > 0 && after(order.get(k), order.get(k - 1)) {
+                local t: Inner = *order.get(k - 1)
+                order.set(k - 1, *order.get(k))
+                order.set(k, t)
+                k--
+            }
+        }
+        // Every operand is read before the first insertion: two may be of one statement.
+        local made = Vec<Statement>()
+        for i in 0..order.length() {
+            local e = order.get(i)
+            local o = self.operandAt(e.block, e.stmt, e.slot)
+            local blk = self.b.blocks.get(e.block as usize)
+            local s = Statement()
+            s.place = placeOf(e.local_ as u32)
+            s.value = useRvalue(o.clone())
+            if e.stmt as usize == blk.statements.length() {
+                s.span = blk.terminator.span
+                s.scope = blk.terminator.scope
+            } else {
+                s.span = blk.statements.get(e.stmt as usize).span
+                s.scope = blk.statements.get(e.stmt as usize).scope
+            }
+            *o = placeOperand(OK_COPY, placeOf(e.local_ as u32))
+            made.push(s)
+        }
+        for i in 0..order.length() {
+            local e = order.get(i)
+            self.b.blocks.get(e.block as usize).statements.insert(e.stmt as usize, made.get(i).clone())
+        }
+    }
+
+    /// `s` stores through a pointer: a later load of the place is the value when that is a scalar
+    /// constant or a stable local of the place's type.
+    fn learnStore(self, s: *Statement, bi: u32, si: u32) {
+        local p = &s.place
+        if s.value.kind != RK_USE || !self.isLoad(p) || !self.placeOk(p, true) || self.pointersIn(p) > 1 {
+            return
+        }
+        local ty = &p.projections.get(p.projections.length() - 1).typeName
+        local k = self.cx.lay.kind(ty.asStr())
+        if k != K_INT && k != K_FLOAT {
+            return
+        }
+        local o = s.value.operands.get(0)
+        if o.kind == OK_CONSTANT {
+            local c = &o.constant
+            if (c.kind != CK_INT && c.kind != CK_FLOAT && c.kind != CK_BOOL && c.kind != CK_NIL) || !c.typeName.equals(ty) {
+                return
+            }
+        } else if o.place.projections.length() != 0 || !self.f.isStable(o.place.localId) ||
+            !self.b.locals.get(o.place.localId as usize).typeName.equals(ty) {
+            return
+        }
+        self.learn(self.hashLoad(p, ty), bi, si, -1)
+    }
+
     /// Statement `si` of block `bi`.
     fn statement(self, bi: u32, si: u32) {
         local s = self.b.blocks.get(bi as usize).statements.get(si as usize)
         local p = &s.place
-        if self.loadCount > 0 && (self.f.u.isTaken(p.localId) || self.isLoad(p)) {
-            // A store that may reach memory a load reads.
-            self.loads.clear()
-            self.loadCount = 0
+        // A load into a stable local is an expression of its own, below.
+        if s.value.kind != RK_USE || p.projections.length() != 0 || !self.f.isStable(p.localId) {
+            self.operandsOf(&s.value, bi, si)
         }
+        self.storeTo(p)
         if p.projections.length() != 0 {
+            self.learnStore(s, bi, si)
             return
         }
         local id = p.localId
@@ -297,9 +596,26 @@ class Numbering {
         if !self.eligible(r, &load) {
             return
         }
+        if load {
+            local at = &r.operands.get(0).place
+            if !at.projections.get(at.projections.length() - 1).typeName.equals(ty) {
+                return
+            }
+            local lh = self.hashLoad(at, ty)
+            local v = self.knownValue(lh, at, ty)
+            if v == nil {
+                self.learn(lh, bi, si, -1)
+                return
+            }
+            s.value = useRvalue(v.kind == OK_CONSTANT ? v.clone() : placeOperand(OK_COPY, placeOf(v.place.localId)))
+            if v.kind != OK_CONSTANT {
+                self.vn.set(id as usize, *self.vn.get(v.place.localId as usize))
+            }
+            self.changed = true
+            return
+        }
         local h = self.hash(r, ty)
-        local map = load ? &self.loads : &self.table
-        local hit = map.get(U64Key { v: h })
+        local hit = self.table.get(U64Key { v: h })
         if hit.isSome() {
             local e = *hit.unwrap() as usize
             local leader = self.b.blocks.get(*self.entryBlock.get(e) as usize).statements.get(*self.entryStmt.get(e) as usize)
@@ -315,23 +631,71 @@ class Numbering {
         local e = self.entryBlock.length() as u32
         self.entryBlock.push(bi)
         self.entryStmt.push(si)
-        if load {
-            self.loads.put(U64Key { v: h }, e)
-            self.loadCount++
-        } else {
-            self.table.put(U64Key { v: h }, e)
-            self.undo.push(h)
+        self.table.put(U64Key { v: h }, e)
+        self.undo.push(h)
+    }
+
+    /// Whether block `bi` ends without a call, a drop or a `try`.
+    fn endsPlain(self, bi: u32) -> bool {
+        local k = self.b.blocks.get(bi as usize).terminator.kind
+        return k == TK_GOTO || k == TK_BRANCH
+    }
+
+    /// Sets `loads` to what holds at the start of `w`, whose immediate dominator `v` ends with
+    /// `atEnd`: every path from the last pass through `v` to `w` stays in the blocks found by
+    /// walking the predecessors back from `w` to `v`, so what none of them writes still holds.
+    fn enter(self, w: u32, v: u32, atEnd: *Vec<Known>) {
+        self.loads.clear()
+        if atEnd.length() == 0 || !self.endsPlain(v) {
+            return
+        }
+        for i in 0..atEnd.length() {
+            self.loads.push(*atEnd.get(i))
+        }
+        self.walkNo++
+        local work = Vec<u32>()
+        self.addPreds(w, v, &work)
+        local k: usize = 0
+        while k < work.length() && self.loads.length() > 0 {
+            local x = *work.get(k)
+            k++
+            if k > MAX_BETWEEN || !self.endsPlain(x) {
+                self.loads.clear()
+                return
+            }
+            local blk = self.b.blocks.get(x as usize)
+            for si in 0..blk.statements.length() {
+                self.storeTo(&blk.statements.get(si).place)
+            }
+            self.addPreds(x, v, &work)
+        }
+    }
+
+    /// Adds the reachable predecessors of `x` but `stop` that this walk has not reached to `work`.
+    fn addPreds(self, x: u32, stop: u32, work: *Vec<u32>) {
+        local g = &self.f.g
+        for i in *g.predStart.get(x as usize)..*g.predStart.get(x as usize + 1) {
+            local q = *g.preds.get(i as usize)
+            if q == stop || !*g.reachable.get(q as usize) || *self.seen.get(q as usize) == self.walkNo {
+                continue
+            }
+            self.seen.set(q as usize, self.walkNo)
+            work.push(q)
         }
     }
 
     fn block(self, bi: u32) {
-        if self.loadCount > 0 {
-            self.loads.clear()
-            self.loadCount = 0
-        }
         local n = self.b.blocks.get(bi as usize).statements.length()
         for si in 0..n {
             self.statement(bi, si as u32)
+        }
+        local t = &self.b.blocks.get(bi as usize).terminator
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand, bi, n as u32, 0, t.kind == TK_BRANCH)
+        } else if t.kind == TK_CALL {
+            for i in 0..t.args.length() {
+                self.operand(t.args.get(i), bi, n as u32, 0, false)
+            }
         }
     }
 
@@ -340,10 +704,13 @@ class Numbering {
         local stack = Vec<u32>()
         local next = Vec<usize>()
         local mark = Vec<usize>()
+        local ends = Vec<Vec<Known>>()   // per block on the stack: the loads at its end
         stack.push(root)
         next.push(0)
         mark.push(self.undo.length())
+        self.loads.clear()
         self.block(root)
+        ends.push(self.loads.clone())
         while stack.length() > 0 {
             local top = stack.length() - 1
             local v = *stack.get(top)
@@ -357,6 +724,7 @@ class Numbering {
                 stack.pop()
                 next.pop()
                 mark.pop()
+                ends.pop()
                 continue
             }
             next.set(top, k + 1)
@@ -364,9 +732,36 @@ class Numbering {
             stack.push(w)
             next.push(0)
             mark.push(self.undo.length())
+            self.enter(w, v, ends.get(top))
             self.block(w)
+            ends.push(self.loads.clone())
         }
     }
+}
+
+/// Whether `a` stands after `b`.
+fn after(a: *Inner, b: *Inner) -> bool {
+    if a.block != b.block { return a.block > b.block }
+    if a.stmt != b.stmt { return a.stmt > b.stmt }
+    return a.slot > b.slot
+}
+
+/// Whether reading `p` checks an index.
+fn hasCheck(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).checked { return true }
+    }
+    return false
+}
+
+/// Whether the steps of `p` from number `first` on are fields.
+fn onlyFields(p: *Place, first: usize) -> bool {
+    for i in first..p.projections.length() {
+        if p.projections.get(i).kind != PK_FIELD {
+            return false
+        }
+    }
+    return true
 }
 
 /// `gvn`.
@@ -375,9 +770,10 @@ export fn gvn(b: *Body, cx: *OptContext) -> bool {
         return false
     }
     local f = computeFacts(b, true)
-    local n = Numbering(b, &f)
+    local n = Numbering(b, &f, cx)
     for r in 0..f.dt.roots.length() {
         n.walk(*f.dt.roots.get(r))
     }
+    n.settle()
     return n.changed
 }
