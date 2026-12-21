@@ -68,12 +68,12 @@ In order of the gain the benchmarks show:
 - Memory operations: copies of structs and arrays, `Vec` clone, insert and remove become memcpy
   and memmove with the widest loads the target has; small copies of a known size are inlined.
 - Bounds checks: checks bce (src/mir/opt/bce.xl) cannot remove are hoisted out of loops when the
-  loop bound proves them; differences `x - c` get facts; branches the facts decide are folded.
-- Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl). Left: LICM moves
-  loads nothing in the loop writes; calls that write no memory keep what is known; dead code
+  loop bound proves them; differences `x - c` get facts.
+- Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl), and licm moves
+  loads out of loops that write no memory (src/mir/opt/loops.xl). Left: loads out of loops whose
+  stores surely go elsewhere; calls that write no memory keep what is known; dead code
   elimination after each round. No type-based aliasing: a program may read memory at another type.
-- Control flow: `switch` and `match` on integers and enum tags as jump tables; tail calls as
-  jumps; loop rotation so a loop tests once per iteration.
+- Control flow: tail calls as jumps.
 - The stdlib (xl-std repository, not here): a SwissTable `HashMap`, pdqsort for `sort`, `Vec`
   growth and `String` building without extra copies. Listed because the benchmarks above
   measure them too.
