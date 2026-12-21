@@ -231,7 +231,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.
 3. An object file of every target, read back by llvm-readobj (and nm on macOS); the PE programs,
    DLLs and the static MSVC runtime of Windows x64, i686 and arm64, linked and read back on every
-   host and run on Windows (windows.ts); shared libraries (shared.ts, macos.ts); Linux programs
+   host and run on Windows, where an output another process still holds is replaced once it is
+   let go (windows.ts); shared libraries (shared.ts, macos.ts); Linux programs
    and shared libraries of every CPU, run in Docker containers (linux-docker.ts).
 4. `-o -` writes to stdout; `--dump-layout` prints the layouts (objects.ts).
 
