@@ -23,6 +23,7 @@ from "./const_eval" import arrayLengthQuiet
 from "./layout" import TypeLayout, LayoutHistory
 from "./item" import SItem, SDecl, SParam, SField, SSumVariant, SEnumMember, SImportName
 from "../lang/edition" import LATEST_EDITION, editionRules
+from "../util/alloc" import threadSlot
 
 /// The kind of a collected name (the order of `Sema::Symbol::Kind`).
 export const SY_STRUCT: i32 = 0
@@ -134,6 +135,40 @@ export class Peers {
     }
 }
 
+/// The calling thread and up to 256 workers (util/alloc.xl `threadSlot`).
+const CTX_SLOTS: usize = 257
+
+/// The state of the operation one thread runs on a module: the generic body it lowers, the
+/// constant evaluation it is in, and the cycle guards of its queries. Each thread has its own
+/// (`Sema.cx`), so threads that lower bodies of one module do not see each other's state.
+export class SemaCtx {
+    currentInstance: String   ///< local name of the instance whose body is lowered
+    instEnv: *void            ///< `*TypeEnv` of the generic body being lowered (nil outside one); `resolve` applies it first
+    readConsts: bool          ///< a name may be a module `const` (the constant index check)
+    blockConstNames: Vec<String> ///< under `readConsts`: the block `const`s the caller sees
+    blockConstValues: Vec<i32>   ///< their ConstValue results, parallel to `blockConstNames`
+    defineInProgress: Vec<XStr>
+    aliasInProgress: Vec<XStr>
+    layoutInProgress: Vec<XStr>
+    enumInProgress: Vec<XStr>
+    ctActive: Vec<i32>        ///< the call expressions being evaluated now (a cycle guard)
+    lengthBusy: i32           ///< the length `evalLength` evaluates now, -1 for none
+
+    fn init(self) {
+        self.currentInstance = String("")
+        self.instEnv = nil
+        self.readConsts = false
+        self.blockConstNames = Vec<String>()
+        self.blockConstValues = Vec<i32>()
+        self.defineInProgress = Vec<XStr>()
+        self.aliasInProgress = Vec<XStr>()
+        self.layoutInProgress = Vec<XStr>()
+        self.enumInProgress = Vec<XStr>()
+        self.ctActive = Vec<i32>()
+        self.lengthBusy = -1
+    }
+}
+
 /// The semantic analysis of one module.
 export class Sema {
     peers: *Peers          ///< the other modules of the compilation (nil for a standalone module)
@@ -184,8 +219,9 @@ export class Sema {
     instanceArgs: Vec<i32>    ///< the type arguments of the instances, ranged over
     pendingInstances: Vec<i32> ///< SItem indices not lowered yet
     itemInstance: Vec<i32>    ///< for every instance item, its index in `instanceNames` (-1 else)
-    currentInstance: String   ///< local name of the instance whose body is lowered
-    instEnv: *void            ///< `*TypeEnv` of the generic body being lowered (nil outside one); `resolve` applies it first
+
+    // The state of the operation a thread runs on this module now, per thread (`cx`).
+    ctxs: Vec<*SemaCtx>
 
     // Method instances (`Box<i32>.get`), their keys and the queue the lowering pass drains.
     methodInstDecls: Vec<i32> ///< SDecl indices of the cloned methods
@@ -222,29 +258,21 @@ export class Sema {
     // Caches and cycle guards.
     defineValues: Vec<i32>    ///< ConstValue results, -1 = known not constant
     defineNames: Vec<XStr>
-    defineInProgress: Vec<XStr>
-    aliasInProgress: Vec<XStr>
     layoutValues: Vec<i32>    ///< TypeLayout results (heap), -1 = known failed
     layoutNames: Vec<XStr>
-    layoutInProgress: Vec<XStr>
     enumValues: Vec<i32>      ///< per enum: the first index in `enumMemberValues`
     enumCounts: Vec<i32>      ///< per enum: how many members its value run holds
     enumNames: Vec<XStr>
     enumMemberValues: Vec<i32> ///< ConstValue results, -1 = none (auto-numbered fills them)
-    enumInProgress: Vec<XStr>
     reported: Vec<XStr>       ///< dedup keys of the diagnostics already reported
     consts: Vec<*ConstValue>  ///< the arena the ConstValue results index into
     cfgNames: Vec<XStr>       ///< the `-D` names the driver loaded from the BuildConfig
     cfgValues: Vec<i32>       ///< their ConstValue results, parallel to `cfgNames`
-    readConsts: bool          ///< a name may be a module `const` (the constant index check)
-    blockConstNames: Vec<String> ///< under `readConsts`: the block `const`s the caller sees
-    blockConstValues: Vec<i32>   ///< their ConstValue results, parallel to `blockConstNames`
     layoutCache: Vec<*TypeLayout> ///< the arena the layout results index into
     ct: *void                 ///< the compile-time evaluation context without a compilation (else `peers.ct`)
     ctExprs: Vec<i32>         ///< call expressions the interpreter evaluated, and their ConstValue
     ctValues: Vec<i32>        ///< results (-1: failed with a diagnostic), parallel to `ctExprs`
     ctInsts: Vec<String>      ///< the generic instance each was evaluated in, parallel to `ctExprs`
-    ctActive: Vec<i32>        ///< the call expressions being evaluated now (a cycle guard)
     ctCycles: Vec<i32>        ///< the call expressions whose evaluation needed their own result
     ranCompileTime: bool      ///< the interpreter ran for this module (a call or an attribute use)
     lengthScopes: bool       ///< `lengthExprs` is built (const_eval.xl `evalLength`)
@@ -253,7 +281,6 @@ export class Sema {
     lengthCount: Vec<u32>     ///< parallel: how many
     lengthStmts: Vec<i32>     ///< the `const` and `local` statements before each, outermost first
     lengthMarks: Vec<bool>    ///< per expression of the flat AST: it is the length of an array type
-    lengthBusy: i32           ///< the length `evalLength` evaluates now, -1 for none
 
     // Synthesized expression/statement/block arenas for cloned instance bodies. Indices below the
     // flat AST's counts read from the parse result; indices at or above read from these. Records
@@ -294,8 +321,8 @@ export class Sema {
         self.instanceArgs = Vec<i32>()
         self.pendingInstances = Vec<i32>()
         self.itemInstance = Vec<i32>()
-        self.currentInstance = String()
-        self.instEnv = nil
+        self.ctxs = Vec<*SemaCtx>()
+        for k in 0..CTX_SLOTS { self.ctxs.push(nil) }
         self.peers = nil
         self.exportNames = Vec<String>()
         self.exportKeys = Vec<String>()
@@ -303,28 +330,20 @@ export class Sema {
         self.exportNs = Vec<bool>()
         self.defineValues = Vec<i32>()
         self.defineNames = Vec<XStr>()
-        self.defineInProgress = Vec<XStr>()
-        self.aliasInProgress = Vec<XStr>()
         self.layoutValues = Vec<i32>()
         self.layoutNames = Vec<XStr>()
-        self.layoutInProgress = Vec<XStr>()
         self.enumValues = Vec<i32>()
         self.enumNames = Vec<XStr>()
         self.enumMemberValues = Vec<i32>()
-        self.enumInProgress = Vec<XStr>()
         self.reported = Vec<XStr>()
         self.consts = Vec<*ConstValue>()
         self.cfgNames = Vec<XStr>()
         self.cfgValues = Vec<i32>()
-        self.readConsts = false
-        self.blockConstNames = Vec<String>()
-        self.blockConstValues = Vec<i32>()
         self.layoutCache = Vec<*TypeLayout>()
         self.ct = nil
         self.ctExprs = Vec<i32>()
         self.ctValues = Vec<i32>()
         self.ctInsts = Vec<String>()
-        self.ctActive = Vec<i32>()
         self.ctCycles = Vec<i32>()
         self.ranCompileTime = false
         self.lengthScopes = false
@@ -333,7 +352,6 @@ export class Sema {
         self.lengthCount = Vec<u32>()
         self.lengthStmts = Vec<i32>()
         self.lengthMarks = Vec<bool>()
-        self.lengthBusy = -1
         self.enumCounts = Vec<i32>()
         self.methodInstDecls = Vec<i32>()
         self.methodInstKeys = Vec<XStr>()
@@ -349,7 +367,6 @@ export class Sema {
         self.implItems = 0
         self.classOwners = Vec<*Sema>()
         self.classDecls = Vec<i32>()
-        self.currentInstance = String("")
         self.instanceAliasNames = Vec<XStr>()
         self.instanceAliasRefs = Vec<EntityRef>()
         self.xexprs = Vec<XExpr>()
@@ -738,6 +755,18 @@ export class Sema {
     }
 
     /// The interned declaration of item `i`.
+    /// The state of the calling thread's operation on this module, made on its first use. Only
+    /// the thread of a slot writes the slot, and the list never grows.
+    fn cx(self) -> *SemaCtx {
+        local k = threadSlot()
+        local c = *self.ctxs.get(k)
+        if c == nil {
+            c = new SemaCtx()
+            self.ctxs.set(k, c)
+        }
+        return c
+    }
+
     fn declOf(self, i: i32) -> *SDecl {
         local d = self.items.get(i as usize).decl
         if d < 0 { return nil }
@@ -798,10 +827,10 @@ export class Sema {
 
     /// Marks an alias as being resolved; false when it is already in progress (a cycle).
     fn aliasInProgressPush(self, name: XStr) -> bool {
-        for i in 0..self.aliasInProgress.length() {
-            if self.text(*self.aliasInProgress.get(i)) == self.text(name) { return false }
+        for i in 0..self.cx().aliasInProgress.length() {
+            if self.text(*self.cx().aliasInProgress.get(i)) == self.text(name) { return false }
         }
-        self.aliasInProgress.push(name)
+        self.cx().aliasInProgress.push(name)
         return true
     }
 
@@ -816,22 +845,22 @@ export class Sema {
     }
 
     fn defineInProgressPop(self, name: XStr) {
-        self.inProgressPop(&self.defineInProgress, name)
+        self.inProgressPop(&self.cx().defineInProgress, name)
     }
 
     fn enumInProgressPop(self, name: XStr) {
-        self.inProgressPop(&self.enumInProgress, name)
+        self.inProgressPop(&self.cx().enumInProgress, name)
     }
 
     fn layoutInProgressPop(self, name: XStr) {
-        self.inProgressPop(&self.layoutInProgress, name)
+        self.inProgressPop(&self.cx().layoutInProgress, name)
     }
 
     /// Clears the in-progress mark once an alias resolution finishes.
     fn aliasInProgressPop(self, name: XStr) {
-        for i in 0..self.aliasInProgress.length() {
-            if eqStr(&(self.flat.r), *self.aliasInProgress.get(i), name) {
-                self.aliasInProgress.remove(i)
+        for i in 0..self.cx().aliasInProgress.length() {
+            if eqStr(&(self.flat.r), *self.cx().aliasInProgress.get(i), name) {
+                self.cx().aliasInProgress.remove(i)
                 return
             }
         }
