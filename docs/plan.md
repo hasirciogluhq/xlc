@@ -4,8 +4,8 @@ What is left to build: the speed of the code xlc generates and panic backtraces.
 Decided with the user on 2026-12-11. The steps are in the order they are built; each step lands
 with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). A finished
 step is deleted from this file; the numbers of the others stay, as other documents name them.
-Steps 1 to 3 (optimization levels, build speed), 7 to 9 (DWARF, CodeView and PDB) and 11 (variables
-in optimized code) are done.
+Steps 1 to 3 (optimization levels, build speed), 5 (source positions), 7 to 9 (DWARF, CodeView and
+PDB) and 11 (variables in optimized code) are done.
 
 The compiler comes first. Until the stable v1 release xlc keeps no backward compatibility, and
 the `xl` tool (xlang repository) is changed to fit once the compiler is good enough.
@@ -79,14 +79,6 @@ In order of the gain the benchmarks show:
   measure them too.
 - Tests: MIR tests per pass; e2e programs whose results the passes must not change; `bench
   compare` per step into bench/history.
-
-### 5. Source positions in the machine code
-
-- The HIR span of each statement and expression is carried through MIR into the selectors of
-  every backend, so each emitted instruction knows its file, line and column.
-- Each object gets one position table per function (code offset to position), the input of
-  steps 6, 7 and 9. Inlined code keeps the position of its source and records the call site.
-- Tests: unit tests read the table back for small programs at `-O0` and `-O2`.
 
 ### 6. Panic backtraces
 
