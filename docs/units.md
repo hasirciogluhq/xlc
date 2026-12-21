@@ -96,6 +96,21 @@ unit's instance object), not the objects of the modules that import it; a change
 declaration regenerates them too. The incremental build (`--incremental`) names its objects by
 the same hashes.
 
+## Object cache
+
+`--incremental` writes one object per module with code into the cache directory (`--cache-dir`,
+default `.xlc-cache` next to the output) as `<module>-<fingerprint>.o` (`.obj` for Windows) and
+reuses an object whose name is already there. A program that reads units does not use it: it goes
+into one object.
+- Each object is written as `<name>.tmp` and renamed into place, so a name in the cache always
+  holds a whole object. A build that stops part way (an error in a later module, a killed process)
+  leaves the objects it finished, and the next build reuses them. A leftover `*.tmp` is never read
+  and may be deleted.
+- After a build whose objects are all in place, xlc writes the manifest
+  `<stem>-<hash of the output path>.objects`: the file names of the objects that build used, one
+  per line. A tool that keeps the cache between builds (the CI action in actions/build) deletes the
+  objects that no manifest of its latest builds names. xlc itself never deletes from the cache.
+
 ## Compile-time results
 
 A unit build records each compile-time call it evaluated with success (src/interp/cache.xl):

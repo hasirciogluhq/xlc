@@ -18,6 +18,14 @@ async function filesBelow(dir: string): Promise<string[]> {
   return all.filter((p): p is string => p !== null);
 }
 
+/** The manifest of an output (`<stem>-<hash>.objects`, src/cli/incremental.xl) ends in this. */
+const MANIFEST = ".objects";
+
+/** The objects below `dir`: every file but the manifests. */
+async function objectsBelow(dir: string): Promise<string[]> {
+  return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST));
+}
+
 /** 2000-01-01: the time stamp `touch -t 200001010000` gives. */
 const OLD = new Date(2000, 0, 1, 0, 0);
 /** A file written after this was written again by the build. */
@@ -29,7 +37,7 @@ async function touchOld(dir: string): Promise<void> {
 
 /** The files below `dir` whose name starts with `prefix` and that were written after SINCE. */
 async function newer(dir: string, prefix = ""): Promise<string[]> {
-  const files = (await filesBelow(dir)).filter((f) => basename(f).startsWith(prefix));
+  const files = (await objectsBelow(dir)).filter((f) => basename(f).startsWith(prefix));
   const late = await Promise.all(files.map(async (f) => (await stat(f)).mtime > SINCE));
   return files.filter((_, i) => late[i]);
 }
@@ -52,11 +60,27 @@ class Sequence {
     if (b.code !== 0) return bad("build", b.output);
     const r = await runProgram([this.out]);
     if (r.code !== 42) return bad(`exit ${r.code}, want 42`, r.output);
-    const files = await filesBelow(this.cache);
+    const files = await objectsBelow(this.cache);
     if (files.length !== count) {
       return bad(`${files.length} objects in the cache, want ${count}`, files.map((f) => basename(f)).join("\n"));
     }
     return null;
+  }
+
+  /**
+   * The verdict of a manifest that does not name exactly `want` objects, all of them in the
+   * cache, or null. One output has one manifest; no scratch object is left behind.
+   */
+  async manifest(want: number): Promise<Verdict | null> {
+    const all = await filesBelow(this.cache);
+    const lists = all.filter((f) => f.endsWith(MANIFEST));
+    if (lists.length !== 1) return bad(`${lists.length} manifests in the cache, want 1`, all.map((f) => basename(f)).join("\n"));
+    if (all.some((f) => f.endsWith(".tmp"))) return bad("a scratch object is left in the cache");
+    const names = (await readText(lists[0]!)).split("\n").filter((n) => n.length > 0);
+    if (names.length !== want) return bad(`the manifest names ${names.length} objects, want ${want}`, names.join("\n"));
+    const present = new Set(all.map((f) => basename(f)));
+    const missing = names.filter((n) => !present.has(n));
+    return missing.length > 0 ? bad("the manifest names objects the cache does not hold", missing.join("\n")) : null;
   }
 }
 
@@ -76,7 +100,7 @@ const modules: E2eCase = {
     await copyFile(env.src("lib", "counter.xl"), join(src, "lib", "counter.xl"));
     const seq = new Sequence(env, join(src, "incremental.xl"), cache, join(inc, `p${env.exe}`));
 
-    const first = await check("incremental/modules", async () => (await seq.build(2)) ?? ok());
+    const first = await check("incremental/modules", async () => (await seq.build(2)) ?? (await seq.manifest(2)) ?? ok());
     if (!first.ok) return [first];
     // Unchanged: nothing is written again (the objects keep the old time stamp).
     const reuse = await check("incremental/reuse", async () => {
@@ -85,10 +109,11 @@ const modules: E2eCase = {
       if (v) return v;
       return (await newer(cache)).length > 0 ? bad("an object was written again") : ok();
     });
-    // The root changed: its object is new, the library's object is reused.
+    // The root changed: its object is new, the library's object is reused. The manifest names the
+    // two objects of this build, not the root's old one.
     const rootChange = await check("incremental/root-change", async () => {
       await appendFile(seq.main, "// changed\n");
-      const v = await seq.build(3);
+      const v = (await seq.build(3)) ?? (await seq.manifest(2));
       if (v) return v;
       return (await newer(cache, "lib.counter-")).length > 0 ? bad("the library object was written again") : ok();
     });
