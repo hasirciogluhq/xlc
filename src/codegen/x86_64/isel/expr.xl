@@ -21,7 +21,7 @@ from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_P
 from "../../x86/encode" import RAX, RCX, RDX, RSP, RBP, R10, R11, Mem, mem, memIdx, NOREG, CC_E, CC_NE, CC_B, CC_BE, CC_A,
     CC_AE, CC_L, CC_LE, CC_G, CC_GE, CC_S, CC_NS, CC_P, CC_NP, ALU_ADD, ALU_OR, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP,
     SH_SHL, SH_SHR, SH_SAR, SSE_ADD, SSE_SUB, SSE_MUL, SSE_DIV, movRR, movRM, movMR, movRI, movMI, movzxRR, movsxRR,
-    lea, aluRR, aluRI, aluRM, testRR, setcc, negR, notR, imulRR, imulRRI, divR, idivR, signExtAx,
+    lea, aluRR, aluRI, aluRM, aluMR, aluMI, testRR, setcc, negR, notR, imulRR, imulRRI, divR, idivR, signExtAx,
     shiftCl, shiftI, cmov, movqToXmm, movqFromXmm, sseOp, ucomis, cvtsi2s, cvts2s
 from "gen" import Gen, RT_F2L, RT_F2UL, RT_STREQ
 
@@ -85,7 +85,7 @@ export fn norm(g: *Gen, s: Scalar) {
 }
 
 /// `norm` of register `r`.
-fn normReg(g: *Gen, s: Scalar, r: u32) {
+export fn normReg(g: *Gen, s: Scalar, r: u32) {
     if s.kind == KIND_BOOL {
         aluRI(&g.code, 4, ALU_AND, r, 1)
     } else if s.kind == KIND_INT && s.bits < 64 {
@@ -775,9 +775,135 @@ fn genUnary(g: *Gen, r: *Rvalue, ty: str) {
     }
 }
 
+/// Whether `genPlace(p, t)` writes no register but `t`: a simple place with no index step.
+export fn placeIsDirect(g: *Gen, p: *MPlace) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).kind == PK_INDEX { return false }
+    }
+    return placeIsSimple(g, p)
+}
+
+/// Whether `directInto` loads scalar operand `o`: what `simpleInto` takes, the load or the address
+/// of a direct place, and a conversion of any of them between integers.
+export fn isDirect(g: *Gen, o: *Operand) -> bool {
+    if isSimple(g, o) { return true }
+    if o.kind == OK_CONSTANT { return false }
+    if !o.place.isLocal() {
+        local ty: str = placeType(g.body, &o.place)
+        return !g.isMem(ty) && g.scalar(ty).kind != KIND_OTHER && placeIsDirect(g, &o.place)
+    }
+    if !g.info.isFolded(o.place.localId) { return false }
+    local r: *Rvalue = &foldedDef(g, o.place.localId).value
+    if r.kind == RK_ADDRESS_OF { return placeIsDirect(g, &r.place) }
+    if r.kind == RK_CAST {
+        local to: u32 = g.scalar(localType(g, o.place.localId)).kind
+        local src: u32 = g.scalar(operandType(g.body, r.operands.get(0))).kind
+        if to != KIND_INT && to != KIND_PTR { return false }
+        if src != KIND_INT && src != KIND_PTR && src != KIND_BOOL { return false }
+    } else if r.kind != RK_USE {
+        return false
+    }
+    return isDirect(g, r.operands.get(0))
+}
+
+/// d = the value of operand `o`, which `isDirect`; no other register is written.
+export fn directInto(g: *Gen, o: *Operand, d: u32) {
+    if simpleInto(g, o, d) { return }
+    if !o.place.isLocal() {
+        loadPlace(g, placeType(g.body, &o.place), d, genPlace(g, &o.place, d))
+        return
+    }
+    local def: *Statement = foldedDef(g, o.place.localId)
+    local r: *Rvalue = &def.value
+    local was = g.enter(def.span, def.scope)
+    if r.kind == RK_ADDRESS_OF {
+        directAddr(g, &r.place, d)
+    } else {
+        directInto(g, r.operands.get(0), d)
+        if r.kind == RK_CAST {
+            local to: Scalar = g.scalar(localType(g, o.place.localId))
+            if !widens(g.scalar(operandType(g.body, r.operands.get(0))), to) { normReg(g, to, d) }
+        }
+    }
+    g.leave(was)
+}
+
+/// d = the address of place `p`, which `placeIsDirect`; no other register is written.
+export fn directAddr(g: *Gen, p: *MPlace, d: u32) {
+    leaInto(g, d, genPlace(g, p, d))
+}
+
+/// Finds scalar operand `o` (an integer, bool or pointer) in memory: the slot of a local, or a
+/// place, whose address may take rax and rcx. False (nothing emitted) when it is no such operand.
+fn operandMem(g: *Gen, o: *Operand, m: *Mem) -> bool {
+    if o.kind == OK_CONSTANT { return false }
+    local ty: str = operandType(g.body, o)
+    if g.isMem(ty) { return false }
+    local k: u32 = g.scalar(ty).kind
+    if k != KIND_INT && k != KIND_BOOL && k != KIND_PTR { return false }
+    if !o.place.isLocal() {
+        *m = genPlace(g, &o.place, RAX)
+        return true
+    }
+    local id: u32 = o.place.localId
+    if g.info.isFolded(id) {
+        local r: *Rvalue = &foldedDef(g, id).value
+        return r.kind == RK_USE && operandMem(g, r.operands.get(0), m)
+    }
+    if *g.byRef.get(id as usize) || *g.reg.get(id as usize) >= 0 { return false }
+    *m = mem(RBP, *g.slot.get(id as usize))
+    return true
+}
+
+/// The bytes a scalar of type `s` takes in memory.
+fn memSize(s: Scalar) -> u32 {
+    return s.kind == KIND_BOOL ? 1 : s.bits / 8
+}
+
+/// Assigns `r` to the scalar place `p` of type `ty` in memory without a trip through rax: a
+/// constant or a local's home, or `p = p op x` on a frame local with an immediate or register `x`.
+/// False (nothing emitted) for any other.
+export fn storeDirect(g: *Gen, p: *MPlace, ty: str, r: *Rvalue) -> bool {
+    local s: Scalar = g.scalar(ty)
+    if s.kind == KIND_OTHER { return false }
+    local size: u32 = memSize(s)
+    local imm: i32 = 0
+    if r.kind == RK_USE {
+        local o: *Operand = r.operands.get(0)
+        if !isSimple(g, o) { return false }
+        local m: Mem = genPlace(g, p, RAX)
+        local own: i32 = operandReg(g, o)
+        if own >= 0 {
+            movMR(&g.code, size, m, own as u32)
+        } else if s.kind != KIND_FLOAT && imm32Of(g, o, &imm) {
+            movMI(&g.code, size, m, imm)
+        } else {
+            simpleInto(g, o, RDX)
+            movMR(&g.code, size, m, RDX)
+        }
+        return true
+    }
+    if r.kind != RK_BINARY || !p.isLocal() || (s.kind != KIND_INT && s.kind != KIND_PTR) { return false }
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    if lhs.kind == OK_CONSTANT || !lhs.place.isLocal() || lhs.place.localId != p.localId { return false }
+    local op: u32 = opCode(r.op.asStr())
+    if op != OP_PLUS && op != OP_MINUS && op != OP_BAND && op != OP_BOR && op != OP_BXOR { return false }
+    local alu: u32 = op == OP_PLUS ? ALU_ADD : op == OP_MINUS ? ALU_SUB : op == OP_BAND ? ALU_AND : op == OP_BOR ? ALU_OR : ALU_XOR
+    local at: Mem = mem(RBP, *g.slot.get(p.localId as usize))
+    if imm32Of(g, rhs, &imm) {
+        aluMI(&g.code, size, alu, at, imm)
+        return true
+    }
+    local x: i32 = operandReg(g, rhs)
+    if x < 0 { return false }
+    aluMR(&g.code, size, alu, at, x as u32)
+    return true
+}
+
 /// Loads scalar operand `o` into rcx and leaves rax alone (rdx is scratch): what `simpleInto`
-/// takes, the load of a simple place, and a conversion of either between integers. False (nothing
-/// emitted) for any other.
+/// takes, the load of a simple place or its address, and a conversion of them between integers.
+/// False (nothing emitted) for any other.
 fn rightInto(g: *Gen, o: *Operand) -> bool {
     if simpleInto(g, o, RCX) { return true }
     if o.kind == OK_CONSTANT { return false }
@@ -791,6 +917,12 @@ fn rightInto(g: *Gen, o: *Operand) -> bool {
     if !g.info.isFolded(id) { return false }
     local def: *Statement = foldedDef(g, id)
     local r: *Rvalue = &def.value
+    if r.kind == RK_ADDRESS_OF && placeIsSimple(g, &r.place) {
+        local before = g.enter(def.span, def.scope)
+        leaInto(g, RCX, genPlace(g, &r.place, RDX))
+        g.leave(before)
+        return true
+    }
     if r.kind != RK_USE && r.kind != RK_CAST { return false }
     local x: *Operand = r.operands.get(0)
     local to: Scalar = g.scalar(localType(g, id))
@@ -847,6 +979,10 @@ export fn genInto(g: *Gen, r: *Rvalue, ty: str, d: u32) -> bool {
         }
         return simpleInto(g, o, d)
     }
+    if r.kind == RK_ADDRESS_OF {
+        leaInto(g, d, genPlace(g, &r.place, RAX))
+        return true
+    }
     if s.kind != KIND_INT && s.kind != KIND_PTR { return false }
     if r.kind == RK_CAST {
         local o: *Operand = r.operands.get(0)
@@ -897,6 +1033,12 @@ export fn genInto(g: *Gen, r: *Rvalue, ty: str, d: u32) -> bool {
 fn compareOps(g: *Gen, lhs: *Operand, rhs: *Operand, t: str, op: u32) -> u32 {
     local imm: i32 = 0
     if imm32Of(g, rhs, &imm) {
+        // In memory both sides have the width of the type, where the compare gives the same.
+        local m: Mem = mem(RAX, 0)
+        if operandMem(g, lhs, &m) {
+            aluMI(&g.code, memSize(g.scalar(operandType(g.body, lhs))), ALU_CMP, m, imm)
+            return condOf(g, t, op)
+        }
         local l: u32 = inRegister(g, lhs)
         if imm == 0 && (op == OP_EQ || op == OP_NE) {
             testRR(&g.code, 8, l, l)
@@ -914,6 +1056,17 @@ fn compareOps(g: *Gen, lhs: *Operand, rhs: *Operand, t: str, op: u32) -> u32 {
         aluRR(&g.code, 8, ALU_CMP, RAX, r)
     }
     return condOf(g, t, op)
+}
+
+/// Sets the flags from bool `o`: "not equal" holds when it is true.
+fn testBool(g: *Gen, o: *Operand) {
+    local m: Mem = mem(RAX, 0)
+    if operandMem(g, o, &m) {
+        aluMI(&g.code, memSize(g.scalar(operandType(g.body, o))), ALU_CMP, m, 0)
+        return
+    }
+    local r: u32 = inRegister(g, o)
+    testRR(&g.code, 8, r, r)
 }
 
 /// The register that holds the value of scalar operand `o`: its own, else rax, loaded here.
@@ -992,8 +1145,7 @@ export fn genCond(g: *Gen, o: *Operand, label: u32, jumpIf: bool) {
         }
         g.leave(was)
     }
-    local r: u32 = inRegister(g, o)
-    testRR(&g.code, 8, r, r)
+    testBool(g, o)
     g.branch(jumpIf ? CC_NE : CC_E, label)
 }
 
@@ -1021,8 +1173,7 @@ export fn flagsOf(g: *Gen, o: *Operand) -> u32 {
         }
         g.leave(was)
     }
-    local r: u32 = inRegister(g, o)
-    testRR(&g.code, 8, r, r)
+    testBool(g, o)
     return CC_NE
 }
 
