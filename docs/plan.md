@@ -8,6 +8,8 @@ step lands with the tests that fail without it and keeps the self-host fixpoint
 Until the stable v1 release xlc keeps no backward compatibility: its options change as this plan
 needs, and the `xl` tool (xlang repository) is changed to fit.
 
+Contracts and proofs are a separate track: docs/verification.md.
+
 ## Where we stand
 
 Measured 2026-12-11 on macOS arm64 (build/xlc at e89c97e, `--time-passes`, `sample`):
