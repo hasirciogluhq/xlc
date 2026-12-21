@@ -66,7 +66,7 @@ A program gets the stdlib with `-M std=DIR --import std -DfeatureDefaultAllocato
 HARNESS_STD (a stdlib import root), HARNESS_STD_REPOSITORY (another clone source of xl-std).
 
 The xlc pin follows the releases on its own. After the release job of ci.yml publishes a tag,
-its `pin` job runs `harness pin-xlc VERSION` on main and pushes the change as "toolchain: xlc
+its `pin` job runs `harness pin-xlc VERSION` on main and pushes the change as "chore(toolchain): xlc
 vVERSION" (a push with the run's token starts no run of its own). `pin-xlc` changes the pin only
 to a newer version: releases are ordered as semver orders them, so v1.1.0-rc.3 is newer than
 v1.0.0, and v1.0.0 is newer than v1.0.0-rc.3. Every commit thus names the compiler it was

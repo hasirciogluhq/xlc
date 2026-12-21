@@ -255,7 +255,8 @@ bun tools/harness/main.ts selfhost build/xlc   # xlc builds itself to the same b
 
 ## Releases
 
-Releases are built by GitHub Actions from a version tag. The tag must equal `XLC_VERSION` in
+Releases are made by [release-please](https://github.com/googleapis/release-please) and built by
+GitHub Actions from the version tag. The tag must equal `XLC_VERSION` in
 `src/session/session.xl`.
 
 | Tag | Release |
@@ -265,8 +266,14 @@ Releases are built by GitHub Actions from a version tag. The tag must equal `XLC
 
 Assets are `xlc_<version>_<os>_<arch>.tar.gz` (`.zip` on Windows) and `checksums.txt` (SHA-256).
 
-To cut a release: set `XLC_VERSION`, commit, then `git tag vX.Y.Z[-rc.N] && git push
-origin vX.Y.Z[-rc.N]`.
+Commits on `main` follow [Conventional Commits](https://www.conventionalcommits.org/)
+(`fix(codegen): ...`, `feat(cli): ...`). release-please keeps a release pull request open that
+sets the next version in `XLC_VERSION`, `.release-please-manifest.json` and `CHANGELOG.md`; a
+`fix`, `feat` or `perf` commit moves it, `docs`, `ci`, `test`, `refactor` and `chore` do not.
+While `release-please-config.json` sets `"prerelease": true`, the next version is the next
+`-rc.N`; a commit with the footer `Release-As: X.Y.Z` picks a version by hand (the first stable
+release also sets `"prerelease": false`). Merging the release pull request tags the merge
+commit, creates the release and starts the CI run that builds and uploads its assets.
 
 ## Contributing
 
