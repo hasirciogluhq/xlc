@@ -105,8 +105,9 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
     through a new `register` role (CLAUDE.md, "Compiler vs runtime"; xlang repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
-  - Optional, later: catching a C++ exception by type and raising one C++ can catch by type
-    (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs vcruntime at run time.
+  - C++ exception interop (required, D6 in plan.md): catching a C++ exception by type and
+    raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs
+    vcruntime at run time.
 
 ## 6. Security features
 
@@ -115,13 +116,15 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
 - Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA. CFG names are resolved to 0.
-- Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; the defaults follow
-  link.exe once all three exist.
+- Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; every default is
+  MSVC's (D5 in plan.md): `/GS` and `/SAFESEH` on, `/guard:cf` and `/CETCOMPAT` off unless
+  given.
 
 ## 7. Debug information
 
 - Contract: `-g1` and `-g2` write CodeView into the objects and a PDB next to the image that
   Visual Studio, WinDbg and cdb read.
+- Required (D7 in plan.md): the target is not done without the PDB.
 - Today: none. docs/plan.md step 9 owns the work; this target depends on it.
 
 ## 8. C runtime
@@ -157,8 +160,8 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   - Own import tables: xlc carries the export lists (name, ordinal, code or data) of the system
     DLLs: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase and the
     api-ms-win-crt-* sets, and for drivers ntoskrnl.exe, hal.dll, fltmgr.sys. With them a
-    `none` or `ucrt` program, and a driver, links with no sysroot. Where the lists come from is
-    decision D2 in plan.md.
+    `none` or `ucrt` program, and a driver, links with no sysroot. The lists are generated from
+    the DLLs themselves on the Windows CI runners (D2 in plan.md).
 - Today: `-L`, `/libpath:` and `LIB`; the e2e harness reads XLC_WIN_CRT (an xwin splat). No
   `--sysroot`, no own tables beyond the `@library` imports.
 
@@ -168,7 +171,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   Windows 10 only), passes the checks of the loader and of HVCI (memory integrity), and can be
   test-signed or attestation-signed.
   - Options: `--emit=driver` (link.exe `/DRIVER`) and `--kernel` (cl.exe `/kernel`) for the
-    code. Names are decision D4 in plan.md.
+    code (D4 in plan.md).
   - Code under `--kernel`: no `syscall` builtin (an error), no user-mode CRT, no implicit
     floating point state use beyond what the floating point rules for drivers allow, every frame
     probed and a frame larger than a limit refused (kernel stacks are small; the limit is

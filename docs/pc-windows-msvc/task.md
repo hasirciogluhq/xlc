@@ -6,11 +6,13 @@ the repository when it is not xlc.
 ## Decisions
 
 - [x] D1 target names
-- [ ] D2 source of the own import tables
-- [ ] D3 SEH seam (`register(personality)`)
-- [ ] D4 option names
-- [ ] D5 security defaults
-- [ ] D6 C++ exception interop
+- [x] D2 own import tables generated from the system DLLs on the Windows CI runners
+- [x] D3 SEH seam is the role `register(personality)`
+- [x] D4 option names
+- [x] D5 every default is MSVC's
+- [x] D6 C++ exception interop is required
+- [x] D7 a PDB is required
+- [x] D8 done when every phase's exit test passes
 
 ## Phase 0. Docs first
 

@@ -10,20 +10,33 @@ working days and only a guide.
 - D1 (taken): the targets stay `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` and
   `i686-pc-windows-msvc`. There is no `-windows-gnu` target; a `mingw` triple keeps meaning
   this target.
-- D2 (open): where xlc's own import tables come from. Proposed: a harness command run on the
-  Windows CI runners reads the export tables of the system DLLs (and of ntoskrnl.exe and
-  hal.dll) and writes them as xlang source under src/link/; the tables are committed and a unit
-  test checks their shape. The alternative is the mingw-w64 `.def` files (license to check).
-- D3 (open): the shape of the SEH seam. Proposed: a new role `register(personality)` whose
-  function has the signature of an EXCEPTION_ROUTINE; the compiler names it in the unwind data
-  of every frame with a `try` or a `defer`, and a raise goes through the existing `panic` and
-  `unwind` roles. Needs the xlang repository first (roles, docs).
-- D4 (open): option names. Proposed: `--sysroot DIR`, `--crt=none|static|dynamic|ucrt`,
-  `--subsystem=console|windows|native`, `--emit=driver`, `--kernel`, `--gs`, `--guard=cf`,
-  `--cet`. No compatibility with the current `--crt` (no backward compatibility before v1).
-- D5 (open): which security options are on by default. Proposed: the link.exe defaults once
-  all of phase 6 exists.
-- D6 (open): C++ exception interop (phase 10). Proposed: later, only when a user needs it.
+- D2 (taken): xlc's own import tables are generated, not copied. A harness command run on the
+  Windows CI runners reads the export tables of the system DLLs (and of ntoskrnl.exe, hal.dll
+  and fltmgr.sys) and writes them as xlang source under src/link/; the tables are committed,
+  a unit test checks their shape, and the command is run again when a new Windows release adds
+  exports. mingw-w64 `.def` files are not used.
+- D3 (taken): the SEH seam is a new role `register(personality)`. Its function has the
+  signature of an EXCEPTION_ROUTINE; the compiler names it in the unwind data of every frame
+  with a `try` or a `defer` and knows nothing else of it. A raise goes through the existing
+  `panic` and `unwind` roles. The role is added to the language docs and the closed role list
+  in the xlang repository first.
+- D4 (taken): options. `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`);
+  `--subsystem=console|windows|native` (default `console`, `native` for a driver);
+  `--emit=driver`; `--kernel`; `--gs=on|off`; `--guard=cf|off`; `--cet=on|off`;
+  `--safeseh=on|off` (i686); `--integrity-check`. The current `--crt` is removed (no backward
+  compatibility before v1).
+- D5 (taken): every default is the default of cl.exe and link.exe, so the same command line
+  gives the same image logic: DYNAMICBASE, HIGHENTROPYVA and NXCOMPAT always; `/GS` on;
+  `/SAFESEH` on for i686 when every object supports it; `/guard:cf` and `/CETCOMPAT` off unless
+  given. A default follows MSVC when MSVC changes it.
+- D6 (taken): full C++ exception interop is part of the target (phase 10), not optional. An
+  xlang program and a C++ program built by MSVC MUST see each other's exceptions as MSVC code
+  does.
+- D7 (taken): a PDB is part of the target. `-g1` and `-g2` MUST write a PDB that Visual Studio,
+  WinDbg and cdb read as they read MSVC's (phase 8, docs/plan.md step 9). The target is not
+  done without it.
+- D8 (taken): the target is done when every phase's exit test passes on the CI legs. Until
+  then docs.md lists every difference from MSVC.
 
 ## Phase 0. Docs first (2 days)
 
@@ -57,7 +70,7 @@ working days and only a guide.
 
 ## Phase 3. SEH-based try and panics, x86-64 and arm64 (8 days)
 
-- After D3: scope tables in `.xdata` for every function with a `try` or a `defer`; the
+- Per D3: scope tables in `.xdata` for every function with a `try` or a `defer`; the
   language-specific handler in the stdlib (xl-std repository); a panic raises a software
   exception with an xlang code; `RtlUnwindEx` runs the defers and lands at the catch.
 - The snapshot and the (function, pad) table go away on Windows. Other OSes keep them.
@@ -75,7 +88,7 @@ working days and only a guide.
 
 ## Phase 5. Own import tables and `--crt=ucrt` (5 days)
 
-- After D2: the tables of docs.md section 9; an import names its DLL from them when no
+- Per D2: the tables of docs.md section 9; an import names its DLL from them when no
   library defines it; `--crt=ucrt` links ucrtbase through the api-ms-win-crt-* sets with xlc's
   own start code.
 - Exit: a C-calling program (printf, malloc, fopen) builds with no sysroot on every host and
@@ -99,7 +112,12 @@ working days and only a guide.
 
 ## Phase 8. CodeView and PDB
 
-- docs/plan.md step 9, unchanged. Exit there.
+- Required (D7). The work is docs/plan.md step 9: `.debug$S` and `.debug$T` in the objects,
+  the PDB (MSF; PDB, TPI, IPI and DBI streams; module, global and public symbol streams) and
+  the CODEVIEW debug directory entry.
+- Exit: as step 9, plus the comparison run of docs.md section 11: the same program built by
+  cl.exe and by xlc gives the same breakpoints, stack, locals and types in WinDbg and Visual
+  Studio, and `llvm-pdbutil` reads both PDBs.
 
 ## Phase 9. i686 (8 days)
 
@@ -107,9 +125,9 @@ working days and only a guide.
   names; SEH through the FS:[0] chain; the SAFESEH table; i686 drivers last.
 - Exit: the e2e suite on Windows x64 for i686 with SEH; a stdcall WndProc callback.
 
-## Phase 10. C++ exception interop (optional, 12 days)
+## Phase 10. C++ exception interop (12 days)
 
-- After D6: raise a panic as a C++ exception (ThrowInfo, catchable types) and catch C++
+- Required (D6): raise a panic as a C++ exception (ThrowInfo, catchable types) and catch C++
   exceptions by type (`__CxxFrameHandler4` tables).
 - Exit: an xlang `catch` gets a `std::exception` thrown in C++, and C++ catches an xlang panic
   by its type.
