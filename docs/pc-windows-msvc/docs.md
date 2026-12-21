@@ -1,0 +1,197 @@
+# The pc-windows-msvc target contract
+
+Each area states the contract (what MUST match MSVC), what xlc has today, and what is missing.
+The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
+
+Sources:
+- PE Format: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+- x64 ABI: https://learn.microsoft.com/en-us/cpp/build/x64-software-conventions
+- x64 exception handling: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64
+- ARM64 ABI: https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions
+- ARM64 exception handling: https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
+- x86 conventions: https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions
+- CRT library features: https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features
+- Kernel-mode drivers: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/
+
+Before code for an area is written, its numbers, layouts and error behavior MUST be read from
+these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothing is guessed.
+
+## 1. Hosts and reproducibility
+
+- Contract: one xlc binary on any supported host builds every pc-windows-msvc target. The same
+  sources, options and sysroot give the same bytes on every host and with every `-j N`.
+- Today: true for objects, programs and DLLs. The linker writes the time stamp as a hash of the
+  image (`/Brepro`).
+- Missing: the sysroot as one option (section 9); a test that builds the same program on the
+  macOS, Linux and Windows CI legs and compares the bytes.
+
+## 2. ABI
+
+- Contract:
+  - x86-64: the Microsoft x64 convention (rcx, rdx, r8, r9 or xmm0-3 by position, 32 bytes of
+    shadow space, rbx, rbp, rdi, rsi, r12-r15 and xmm6-15 callee-saved, no red zone, aggregates
+    of 1, 2, 4 or 8 bytes in a register, others by reference to a copy). `__vectorcall` MAY come
+    later.
+  - arm64: AAPCS64 with the Microsoft changes (x18 reserved, variadic calls without FP
+    registers, x29 always a frame record).
+  - i686: cdecl, stdcall, fastcall and thiscall; C names decorated as cl.exe does (`_f`,
+    `_f@N`, `@f@N`).
+  - `@repr(c)` layout as cl.exe: scalars aligned to their size (an i64 in a struct is 8-aligned
+    on i686, unlike SysV i386), `long` is 32 bits (LLP64) for bindings, `long double` is f64.
+- Today: x86-64 Win64 C and arm64 are done for calls into and out of C. The selectors write
+  only xmm0 and xmm1, so xmm6-15 need no save. i686 has cdecl only; a stdcall callee works
+  because esp is reset after the call, but the language has no form for a stdcall, fastcall or
+  thiscall function of its own (callbacks such as a WndProc).
+- Missing:
+  - The language forms for the i686 conventions (xlang repository first; recorded in
+    known-limitations.md until then).
+  - 16-byte saves of xmm6-15 and their unwind codes, needed as soon as the register allocator
+    uses them (docs/plan.md step 4).
+  - `vectorcall`, if a library needs it.
+
+## 3. Objects (COFF)
+
+- Contract: link.exe and lld-link accept every object xlc writes; xlc reads every object and
+  archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
+  no other tool can read them).
+- Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; COMDAT; weak
+  externals; `.drectve`; the reader takes short imports and the directives `/DEFAULTLIB`,
+  `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`, `/EXPORT`.
+- Missing:
+  - `/bigobj` objects (ANON_OBJECT_HEADER_BIGOBJ, 32-bit section numbers), read and write.
+  - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
+    other features of the object). link.exe reads it to decide image flags.
+  - The other `/EXPORT` forms (ordinal, rename, PRIVATE), `/MERGE`, `/SECTION`, `/MANIFEST*`.
+
+## 4. Images (PE)
+
+- Contract: for the same objects and libraries, the image has the sections, directories,
+  header fields and flags link.exe writes for the matching options. Section order and padding
+  MAY differ where the loader does not care; every difference is listed here.
+- Today: programs and DLLs for the three machines; imports written without import libraries;
+  exports; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
+  library of a DLL.
+- Missing:
+  - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
+  - Subsystems: WINDOWS (GUI, `WinMain`), NATIVE (drivers), EFI_APPLICATION MAY follow.
+  - The header CheckSum (required for drivers, written by link.exe `/RELEASE`).
+  - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
+  - A debug directory: CODEVIEW (RSDS: GUID, age, PDB path) and REPRO.
+  - Stack options: reserve and commit as link.exe writes (1 MiB / 4 KiB) once every frame is
+    probed (section 5); today 8 MiB committed.
+
+## 5. Unwind data and exceptions
+
+- Contract:
+  - Every function that is not a leaf has unwind data (x86-64 UNWIND_INFO in `.xdata` and a
+    RUNTIME_FUNCTION in `.pdata`; arm64 `.xdata` records and `.pdata`). Debuggers, WER,
+    `RtlVirtualUnwind`, ETW and every exception crossing a frame depend on it.
+  - `try`/`catch` and panics use the system's exception machinery (SEH): a panic is raised with
+    `RaiseException`, a frame with a `try` or a `defer` names a language-specific handler in its
+    unwind data, and `RtlUnwindEx` runs the cleanups. C++ frames between a raise and its catch
+    run their destructors.
+  - A panic MUST NOT pass a frame that cannot be unwound.
+  - Stack probes call `__chkstk` with MSVC's register contract (x86-64 rax = size; arm64
+    x15 = size / 16).
+- Today:
+  - arm64: `.xdata` and `.pdata` for every generated function. x86-64 and i686: none.
+  - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
+    stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
+    see C++ or system frames and the system does not see it.
+  - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
+- Missing:
+  - x86-64 unwind data for every function, the thunks and the boot stubs.
+  - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
+    unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
+    through a new `register` role (CLAUDE.md, "Compiler vs runtime"; xlang repository).
+  - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
+  - Optional, later: catching a C++ exception by type and raising one C++ can catch by type
+    (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs vcruntime at run time.
+
+## 6. Security features
+
+- Contract: the options link.exe and cl.exe turn on by default give the same image flags and
+  tables: `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/GS` (security cookie and checks),
+  `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
+  i686.
+- Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA. CFG names are resolved to 0.
+- Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; the defaults follow
+  link.exe once all three exist.
+
+## 7. Debug information
+
+- Contract: `-g1` and `-g2` write CodeView into the objects and a PDB next to the image that
+  Visual Studio, WinDbg and cdb read.
+- Today: none. docs/plan.md step 9 owns the work; this target depends on it.
+
+## 8. C runtime
+
+- Contract: `--crt=MODE` picks what cl.exe `/MT`, `/MD` or no CRT would link.
+  - `none` (default): xlc's own `mainCRTStartup`, `_DllMainCRTStartup` or driver entry; imports
+    only what the program names. No sysroot needed.
+  - `static`: libcmt, libvcruntime, libucrt (`/MT`). Needs a sysroot.
+  - `dynamic`: msvcrt, vcruntime, ucrt import libraries (`/MD`); the image imports
+    vcruntime140.dll and the api-ms-win-crt-* sets. Needs a sysroot.
+  - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
+    xlc's own import tables, with xlc's own start code. No sysroot needed.
+- Today: `--crt` is `static`, and only for programs.
+- The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
+  sysroot only.
+
+## 9. Sysroot
+
+- Contract:
+  - `--sysroot DIR` names the Windows libraries. xlc accepts two layouts:
+    - xwin splat: `crt/lib/<arch>`, `sdk/lib/um/<arch>`, `sdk/lib/ucrt/<arch>`, and
+      `sdk/lib/km/<arch>` for drivers;
+    - the Microsoft layout: `VC/Tools/MSVC/<ver>/lib/<arch>` and
+      `Windows Kits/10/Lib/<ver>/{um,ucrt,km}/<arch>`, newest version first.
+    `<arch>` is `x64`, `arm64` or `x86`. A library is found by name with case ignored.
+  - Search order: `/libpath:` and `-L` directories, then the sysroot, then xlc's own import
+    tables (below). `LIB` is read only when no `--sysroot` is given, so a sysroot build does
+    not depend on the environment.
+  - xlc MUST NOT fetch a sysroot: the network and caches belong to the `xl` tool (CLAUDE.md,
+    "Scope"). `xl` fetches one as xwin does (the Visual Studio manifest, the CRT, SDK and WDK
+    packages, after the user accepts Microsoft's license), keeps it in its cache and passes
+    `--sysroot`.
+  - Own import tables: xlc carries the export lists (name, ordinal, code or data) of the system
+    DLLs: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase and the
+    api-ms-win-crt-* sets, and for drivers ntoskrnl.exe, hal.dll, fltmgr.sys. With them a
+    `none` or `ucrt` program, and a driver, links with no sysroot. Where the lists come from is
+    decision D2 in plan.md.
+- Today: `-L`, `/libpath:` and `LIB`; the e2e harness reads XLC_WIN_CRT (an xwin splat). No
+  `--sysroot`, no own tables beyond the `@library` imports.
+
+## 10. Kernel-mode drivers
+
+- Contract: xlc builds a `.sys` that loads on Windows 10 and 11 (x86-64 and arm64; i686 last,
+  Windows 10 only), passes the checks of the loader and of HVCI (memory integrity), and can be
+  test-signed or attestation-signed.
+  - Options: `--emit=driver` (link.exe `/DRIVER`) and `--kernel` (cl.exe `/kernel`) for the
+    code. Names are decision D4 in plan.md.
+  - Code under `--kernel`: no `syscall` builtin (an error), no user-mode CRT, no implicit
+    floating point state use beyond what the floating point rules for drivers allow, every frame
+    probed and a frame larger than a limit refused (kernel stacks are small; the limit is
+    recorded from the WDK documentation before it is coded), `/GS` on.
+  - Image: subsystem NATIVE, the driver entry (as `GsDriverEntry`: set the security cookie, call
+    the `@entry` function with the DRIVER_OBJECT and the registry path), imports of
+    ntoskrnl.exe and hal.dll, `INIT` discardable and `PAGE` pageable sections, no section both
+    writable and executable, section alignment of a page, a correct CheckSum, FORCE_INTEGRITY
+    when `--integrity-check` is given.
+  - Signing is not xlc's job. The image MUST be stable so that its Authenticode hash is the same
+    on every host; `xl` MAY wrap a signing tool.
+  - The kernel stdlib (allocation with ExAllocatePool2, panic as KeBugCheckEx or a status, no
+    threads of its own) is xl-std's work; xlc only provides the target and the roles.
+- Today: none.
+
+## 11. How "the same as MSVC" is checked
+
+- Unit tests (any host): objects and images read back field by field; known-good bytes for small
+  inputs; the PDB read back with a reader in the tests.
+- Comparison runs (CI, Windows legs with Visual Studio): the same objects linked by link.exe and
+  by xlc, `dumpbin /headers /unwindinfo /loadconfig /imports /exports` of both compared, every
+  difference either fixed or listed in section 4. MSVC objects and libraries (the CRT, a C++
+  library with exceptions) linked by xlc and run. xlc objects linked by link.exe and run.
+- Run tests: the e2e suite on windows-amd64 and windows-11-arm; i686 on Windows x64.
+- Drivers: a test driver loaded in a Windows VM with test signing (QEMU or Hyper-V), run outside
+  the per-commit CI; per commit only the image checks run.

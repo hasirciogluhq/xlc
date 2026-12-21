@@ -249,6 +249,11 @@ In order of the gain the benchmarks show:
   "optimized out" for values that no longer exist. Inlined frames as inlined subroutines
   (DWARF) and inlinee lines (CodeView).
 
+## Windows MSVC target
+
+docs/pc-windows-msvc/plan.md is the road map of the Windows MSVC targets (cross compilation,
+SEH, CRT and sysroot, drivers). Its phase 2 lands before step 6; its phase 8 is step 9.
+
 ## xl side
 
 Changes in the xlang repository: the profiles after step 1 (opt only), the stdlib unit cache
