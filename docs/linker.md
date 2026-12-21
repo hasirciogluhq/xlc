@@ -160,6 +160,13 @@ long-name members; the linkers read each member's own symbol table.
 `--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link_macho.xl
 `linkMacho`) for arm64 and x86-64.
 
+- Debug information: the image never holds any. When an object has the debug sections xlc writes
+  under `-g` (docs/codegen.md, "Objects"), `debugFile` joins and relocates them into an MH_DSYM
+  file with the image's UUID, segments and defined symbols, and the driver writes it as the
+  bundle `<output>.dSYM`. The debug sections of clang's objects are left out: the offsets
+  between them have no relocations. A build without `-g` leaves an old bundle alone; its UUID
+  no longer matches.
+
 - Libraries: an `@library` or `-l` library that is not part of libSystem (`System`, `c`, `m`,
   `pthread` and `dl` are) is searched as `cc` searches it: in the `-L` directories, then
   LIBRARY_PATH, the SDK's usr/lib (SDKROOT, else the command line tools' or Xcode's SDK) and

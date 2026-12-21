@@ -47,6 +47,30 @@ const rosettaCabi = single("x86_64-macos/c_abi", async (env) => {
   return r.code === 0 ? ok(" (Rosetta)") : bad(`call ${r.code} came back wrong`, r.output);
 });
 
+/**
+ * `-g`: the `.dSYM` bundle next to the program has its UUID and valid DWARF, and lldb finds a line
+ * of each module in the function that holds it. lldb does not start the program: a CI runner may
+ * not let it. `--incremental` joins the debug sections of two objects.
+ */
+const debugLines = (name: string, flags: string[]): E2eCase =>
+  single(`debug_lines/${name}`, async (env) => {
+    const dir = await env.dir(`debug_lines-${name}`);
+    const bin = join(dir, "debug_lines");
+    const cache = name === "incremental" ? ["--incremental", "--cache-dir", join(dir, "cache")] : [];
+    const b = await env.build([env.src("debug_lines.xl"), "-g", ...flags, ...cache, "-o", bin]);
+    if (b.code !== 0) return bad("build", b.output);
+    const r = await runProgram([bin]);
+    if (r.code !== 42) return bad(`exit ${r.code}, want 42`, r.output);
+    const ids = (await exec("inspect", ["dwarfdump", "--uuid", bin, `${bin}.dSYM`])).stdout.match(/UUID: \S+/g) ?? [];
+    if (ids.length !== 2 || ids[0] !== ids[1]) return bad("the bundle has another UUID than the program", ids.join("\n"));
+    const v = await exec("inspect", ["dwarfdump", "--verify", `${bin}.dSYM`]);
+    if (v.code !== 0) return bad("dwarfdump --verify", v.output);
+    const want = [["debug_lines.xl:7", "inner"], ["counter.xl:10", "lib/counter::bump"]] as const;
+    const l = await exec("inspect", ["lldb", "-b", ...want.flatMap(([at]) => ["-o", `breakpoint set -f ${at.replace(":", " -l ")}`]), bin]);
+    const missing = want.filter(([at, fn]) => !new RegExp(`\`${fn}\\b.* at ${at.replace(".", "\\.")}\\b`).test(l.output));
+    return missing.length === 0 ? ok() : bad(`lldb does not find ${missing.map(([at]) => at).join(", ")}`, l.output);
+  });
+
 /** `@library("System")` links libSystem once: the build prints nothing (no "ignoring duplicate libraries"). */
 const macSystem = single("mac_system", async (env) => {
   const dir = await env.dir("mac_system");
@@ -169,6 +193,9 @@ export function macCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
   if (env.macArm) cases.push(...ROSETTA.map(rosetta), rosettaCabi);
   cases.push(macSystem, macFramework, macDylib("native"),macDylib("x86_64-apple-darwin"));
+  if (env.hasAll("lldb", "dwarfdump")) {
+    cases.push(debugLines("native", []), debugLines("incremental", []), debugLines("x86_64", ["--target", "x86_64-apple-darwin"]));
+  } else cases.push(skipCase("debug_lines", "needs lldb and dwarfdump"));
   if (env.has("clang++")) cases.push(crtCxx("arm64"), crtCxx("x86_64"));
   else cases.push(skipCase("crt_cxx macos", "no clang++"));
   return cases;
