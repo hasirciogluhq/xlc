@@ -31,9 +31,9 @@ after phase 2.
 
 ### 0. Contracts checked at run time
 
-Status: `requires`, `ensures` with `result` and `old(e)`, loop `invariant` and `decreases`, and
-`--contracts` are done (src/lower/contracts.xl); class invariants, ghost functions and
-`forall`/`exists` are not.
+Status: `requires`, `ensures` with `result` and `old(e)`, loop `invariant` and `decreases`,
+`forall`/`exists`, `ghost fn` and `--contracts` are done (src/lower/contracts.xl); class
+invariants are not.
 
 - Function clauses between the signature and the body:
 
@@ -52,8 +52,10 @@ Status: `requires`, `ensures` with `result` and `old(e)`, loop `invariant` and `
 - Loop clauses after the loop header: `invariant e` is checked before each test of the
   condition; `decreases e` is checked to fall and to stay at or above zero on each iteration.
 - `invariant e` in a class: checked after `init` and on the return of each method.
-- `ghost fn`: a function only clauses may call.
-- `forall i in a..b { e }` and `exists i in a..b { e }`: expressions only clauses may use.
+- `ghost fn`: a function only clauses and other ghost functions may call (E0789 elsewhere).
+- `forall i in a..b { e }` and `exists i in a..b { e }` (and `a..=b`): `bool` expressions over
+  an integer range, lowered to a loop that stops at the first answer. Any expression may use
+  them; phases 2 and 3 read them in clauses as quantifiers.
 - `--contracts=check|off`: `check` (the default) lowers each clause to a test that calls the
   `panic` role with the clause and its position; `off` lowers nothing and keeps no ghost code.
 - Tests: unit programs whose clauses hold; e2e programs whose clauses fail and panic with the

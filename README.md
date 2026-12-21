@@ -263,6 +263,11 @@ fn isqrt(n: u32) -> u32
   before each test of the loop condition (after the step of a `for`); `decreases e`, an
   integer, must fall from each head to the next, and a signed one must have been at least 0
   on the head before. A `for x in` clause does not see `x`.
+- `forall i in a..b { cond }` and `exists i in a..b { cond }` (also `a..=b`) are `bool`
+  expressions over an integer range, tested in order and stopped at the first answer; an
+  empty range gives `true` and `false`. They may appear in any expression.
+- `ghost fn` declares a function that only clauses (and other ghost functions) may call; a
+  call elsewhere is E0789. With `--contracts off` no clause calls it, so it is not linked.
 - A clause that fails calls the registered `panic` with `contract failed: requires n < 1000000
   (file:line:column)`. In a program with no `panic` registered, nothing is tested.
 - `--contracts off` lowers no test; `--contracts check` is the default.
