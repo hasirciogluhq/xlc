@@ -254,7 +254,8 @@ fn isqrt(n: u32) -> u32
 ```
 
 - `requires cond` is tested on entry, `ensures cond` at each `return` and at the end of a
-  function that returns nothing; in `ensures`, `result` is the returned value. Each word may
+  function that returns nothing; in `ensures`, `result` is the returned value and `old(e)` the
+  value `e` had on entry (computed on entry; a type with a drop is E0709). Each word may
   repeat; a clause ends at the end of its line or at the `{` of the body. The words are no
   keywords: elsewhere they are plain names.
 - A loop takes clauses between its header and its body: `while i < n invariant s <= i
