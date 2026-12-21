@@ -303,6 +303,21 @@ While `release-please-config.json` sets `"prerelease": true`, the next version i
 `-rc.N`; a commit with the footer `Release-As: X.Y.Z` picks a version by hand (the first stable
 release also sets `"prerelease": false`). Merging the release pull request tags the merge
 commit, creates the release and starts the CI run that builds and uploads its assets.
+release-please runs only while the repository variable `RELEASE_PLEASE` is `on`
+(`.github/workflows/release-please.yml`).
+
+## Building xlang in GitHub Actions
+
+`hasirciogluhq/xlc/actions/build` builds xlang programs on Linux, macOS and Windows runners with
+a released xlc and stdlib, keeps compiled modules in the Actions cache across failed runs, and
+uploads the outputs. Its versions are the tags `action-vX.Y.Z` (`action-v0` for the newest 0.x).
+See [docs/build-action.md](docs/build-action.md).
+
+```yaml
+- uses: hasirciogluhq/xlc/actions/build@action-v0
+  with:
+    entries: src/main.xl
+```
 
 ## Contributing
 
@@ -359,4 +374,5 @@ src/cli/         the output step: `emit.xl` (the orchestration), `entry.xl` (ent
 test/native/     the arm64 and x86 encoders and the x86 `__builtin_asm` assembler checked against the
                  system assembler
 test/e2e/        the binary on the host OS: starts, links only the OS, builds and runs programs
+actions/build/   the GitHub Action that builds xlang projects with xlc (docs/build-action.md)
 ```
