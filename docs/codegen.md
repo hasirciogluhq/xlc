@@ -132,8 +132,9 @@ relies on, each with its source. Keep it current with every codegen change.
   pool for that function only, so a leaf function saves nothing. `x = y` copies prefer one
   register (coalescing); when registers run out the lightest interval (uses weighted by loop
   depth) is spilled to a stack slot for its whole life. A statement whose value reads no local
-  held in the destination's register is computed straight into it. A function with a `try` or a
-  landing pad keeps every local in memory. A register local declared without a value
+  held in the destination's register is computed straight into it. A local the landing pad
+  names (common/mirinfo.xl `padLocals`) stays in memory, and a function with a `try` keeps every
+  local there: the unwinder does not restore the callee-saved registers. A register local declared without a value
   (`local n: i32`) is a zeroing store the selector lowers as a scalar: `n` gets 0, or 0.0 for a
   float (genRvalueI, genRvalueF in isel/expr.xl); the W0772 analysis reports its use before an
   assignment. test/e2e/reg_alloc.xl, reg_locals.xl, zero_reg_local.xl.
@@ -228,8 +229,8 @@ relies on, each with its source. Keep it current with every codegen change.
   two (any two: each word moves alone), an aggregate parameter one for its address; an f64 takes
   a d register, an f32 the low half of one (s16, s18, ...). A narrow integer or bool is extended
   when it is written (expr.xl `writeHome`, parameters included), so the register holds what a
-  store and a load of its slot would give. A local whose address is taken, a memory value and
-  every local of a function with a `try` or a landing pad stay in memory; every other MIR local
+  store and a load of its slot would give. A local whose address is taken, a memory value, a
+  local the landing pad names and every local of a function with a `try` stay in memory; every other MIR local
   but a folded temporary has an fp-relative frame slot. An operand or rvalue leaves its value in
   r0 or r0:r1 (floats as bits), a memory value as its address in r0; a binary operation keeps the
   left value with `push {r0, r1}`. See "try" below for the snapshot and the landing pad. r2, r3,
@@ -523,8 +524,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   calling convention and registers") gives rbx and r12-r15 to scalar locals and to the address of
   an aggregate parameter, a float as its bits; the prolog saves the ones used in frame slots
   (x86_64/isel/func.xl `assignRegs`). No caller-saved register is free of the selector's scratch
-  use, so every register local is callee-saved. A function with a `try`, a landing pad or an `asm`
-  template keeps every local in memory (a template may write rbx unnamed, test/e2e/asm_widths.xl).
+  use, so every register local is callee-saved. A local the landing pad names stays in memory. A
+  function with a `try` or an `asm` template keeps every local in memory (a template may write rbx
+  unnamed, test/e2e/asm_widths.xl).
   A right operand that is a constant or a local's home is loaded straight into rcx or taken as an
   imm32 (`cmp`, `add`, `sub`, `and`, `or`, `xor`, `imul`, shifts) with no push and pop. A select
   (common/select.xl, as on arm64) on x86-64 becomes the flags, the two values in r10 and r11 and

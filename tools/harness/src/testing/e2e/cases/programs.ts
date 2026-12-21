@@ -14,6 +14,8 @@ interface Program {
   /** Runs on Windows too. */
   windows: boolean;
   flags?: string[];
+  /** The source under test/e2e, when it is not `name`. */
+  source?: string;
 }
 
 const p = (name: string, code = 0, more: Partial<Program> = {}): Program => ({ name, code, windows: true, ...more });
@@ -49,6 +51,8 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("zero_reg_local", 0, { flags: ["-O2"] }),
   p("reg_alloc", 0, { flags: ["-O2"] }),
   p("isel_forms", 0, { flags: ["-O2"] }),
+  // The locals a landing pad does not name are in registers, the ones it names are not.
+  p("try_panic_o2", 0, { flags: ["-O2"], source: "try_panic" }),
   p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
   p("incremental", 42, { flags: ["--incremental"] }),
   // The test entry takes argc and argv, which a Windows program without the stdlib cannot get
@@ -60,7 +64,7 @@ function hostProgram(row: Program): E2eCase {
   return single(row.name, async (env) => {
     const dir = await env.dir(`host-${row.name}`);
     const bin = join(dir, `${row.name}${env.exe}`);
-    const b = await env.build([env.src(`${row.name}.xl`), ...(row.flags ?? []), "-o", bin]);
+    const b = await env.build([env.src(`${row.source ?? row.name}.xl`), ...(row.flags ?? []), "-o", bin]);
     if (b.code !== 0) return bad("build", b.output);
     const r = await runProgram([bin]);
     if (r.code !== row.code) return bad(`exit ${r.code}, want ${row.code}`, r.output);
