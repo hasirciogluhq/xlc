@@ -197,7 +197,7 @@ function sharedRow(row: SharedRow): E2eCase {
 /** Section 3d, the Docker rows. */
 export async function dockerSharedCases(env: E2eEnv): Promise<E2eCase[]> {
   if (!(env.hasAll("docker", "ld.lld", "clang") && (await env.dockerUsable()))) {
-    return [skipCase("shared/linux", "needs docker, clang and ld.lld")];
+    return [skipCase("shared/linux-docker", "needs docker, clang and ld.lld")];
   }
   return SHARED_ROWS.map(sharedRow);
 }
