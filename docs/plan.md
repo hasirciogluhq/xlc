@@ -100,12 +100,13 @@ In order of the gain the benchmarks show:
 
 ### 7. DWARF line tables (`-g1`) for ELF and Mach-O
 
-- Sections: `.debug_info` (compile unit, one subprogram per function), `.debug_abbrev`,
-  `.debug_line` (version 5), `.debug_str`, `.debug_line_str`, `.debug_aranges`; `.debug_frame`
-  or `.eh_frame` call frame information for every function.
-- ELF linker: keeps and relocates the debug sections. Mach-O linker: writes the `.dSYM` bundle.
-- Tests: on the Mac, `lldb` sets a breakpoint at file:line, steps and prints a backtrace with
-  lines; `llvm-dwarfdump --verify` passes. CI runs the same with `gdb` on Linux.
+The line tables, both linkers and their tests are in place (docs/debug-info.md). Left:
+
+- The position table in the objects of a unit (src/codegen/obj/store.xl, reach.xl), so code from a
+  unit has lines.
+- `.debug_frame` or `.eh_frame` call frame information for every function.
+- Inlined calls as DW_TAG_inlined_subroutine, from the scopes of the position table.
+- `-g0`, `-g1` and `-g2` on the command line.
 
 ### 8. DWARF variables and types (`-g2`)
 
