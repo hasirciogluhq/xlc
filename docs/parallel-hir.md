@@ -72,7 +72,4 @@ call log and the lent events (expressions).
 
 ## Open
 
-- `scopeEpoch` (lower/state.xl) is one global that every lowering thread bumps with no lock, and
-  the memo of expression types (lower/typing.xl) trusts it. It belongs in the scope stack of each
-  `Lowerer`.
 - Primitive types are made again for each use, not once per module.
