@@ -407,6 +407,27 @@ u32      0
 - A function with no source position (compiler glue) has a name and no row.
 - test/e2e/backtrace.xl is a reader with no stdlib.
 
+## Switch dispatch
+
+- MIR has no multi-way branch: a `switch` or `match` on an integer or enum tag is a chain of
+  `subject == value` compares (src/lower/control.xl). The selectors find the chains and emit a
+  dispatch in their place (common/switch.xl). The MIR does not change.
+- Only at `-O1` and up. A 64-bit subject stays a chain on i686 and arm32.
+- A repeated value keeps its first case. The values are sorted and cut into runs; the limits are the
+  `SW_` constants of common/switch.xl:
+  - A run of at least 4 values, at most 4 slots per value and at most 1024 slots is a jump table.
+  - More than one run, or more than 3 single values, are split in halves by a less-than test (a
+    balanced tree); up to 3 single values are compared one after the other.
+  - A chain with no jump table and fewer than 8 values stays as it is.
+- A jump table: one unsigned range check of `subject - min`, then a jump through an entry. An entry
+  is 32 bits: the byte distance to its target from the table (arm64, x86-64) or from the address
+  the sequence takes from pc (arm32, i686). The code is position independent and needs no
+  relocation. The table is in the text section, right after the jump.
+- The entries are written once every label has its place (`patchTables` of each isel/index.xl). The
+  T32 rewrite (`toThumb`) leaves them alone.
+- The compares of a dispatch become no select (common/select.xl, `dispatch`).
+- test/e2e/switch_dispatch.xl covers the cases above.
+
 ## Linking
 
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,

@@ -23,18 +23,22 @@
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
-    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, OK_CONSTANT, CK_INT, CK_BOOL
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, OK_CONSTANT, OK_COPY, CK_INT, CK_BOOL, placeOf,
+    placeOperand
 from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b,
-    csel64, cset64
+    csel64, cset64, cmp64Imm, cmp64ImmHi, cmn64Imm, cmp64Reg, add64Reg, adr, br, bCond, cbz64, ldstReg, LDST_LDRSW, EQ,
+    HI, LT, CC
 from "call" import callUnwind, genCall, genDrop
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
-from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg
+from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg, movConst
 from "expr" import genCond, flagsOf, srcI, isZero, invert, localType
 from "gen" import Gen, Cold, PadRec
 from "../../common/layout" import K_INT, K_FLOAT
 from "../../common/mirinfo" import analyzeBody
 from "../../common/positions" import SCOPE_NONE
 from "../../common/select" import Arm, SelectPlan, findSelects, selectDest
+from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
+    SS_TABLE
 from "regs" import assignFrame, LK_REG, LK_SLOT, LK_MEM
 from "stmt" import genStatement, genReturn, genTry
 from "../../common/types" import scalarOf
@@ -271,13 +275,93 @@ fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
     jumpTo(g, yes.join, next)
 }
 
-/// Emits the blocks marked `mark` in `seen`, in block order; the arm blocks of selects are left out.
+// ---------------------------------------------------------------------------------------------
+// Dispatches (common/switch.xl)
+//
+// The subject is in a register in its canonical 64-bit form, so every compare is a 64-bit one.
+
+/// Compares register `x` with the canonical constant `v`. `t` is scratch.
+fn cmpConst(g: *Gen, x: u32, v: u64, t: u32) {
+    local n: u64 = 0 - v
+    if v < 0x1000 {
+        cmp64Imm(&g.code, x, v as u32)
+    } else if v < 0x1000000 && (v & 0xfff) == 0 {
+        cmp64ImmHi(&g.code, x, (v >> 12) as u32)
+    } else if n < 0x1000 {
+        cmn64Imm(&g.code, x, n as u32)
+    } else {
+        movConst(&g.code, t, v)
+        cmp64Reg(&g.code, x, t)
+    }
+}
+
+/// The jump table of step `s`: the range check of `x - lo` in `t`, then
+/// `adr u, table; ldrsw t, [u, i, lsl #2]; add u, u, t; br u` and the entries, each the byte
+/// distance from the table to its target.
+fn genTable(g: *Gen, sw: *SwitchPlan, s: *SwitchStep, x: u32, t: u32, u: u32) {
+    local i: u32 = x
+    if s.value != 0 {
+        addOff(&g.code, t, x, (0 - s.value) as i64)
+        i = t
+    }
+    cmp64Imm(&g.code, i, s.count - 1)
+    bCond(&g.code, HI, 0)
+    g.fixup(*g.blockLabel.get(sw.other as usize))
+    adr(&g.code, u, 4)
+    ldstReg(&g.code, LDST_LDRSW, t, u, i, true)
+    add64Reg(&g.code, u, u, t)
+    br(&g.code, u)
+    for k in 0..s.count {
+        g.tabFixups.push(TabFix { at: g.code.length() as u32,
+            label: *g.blockLabel.get(*sw.slots.get((s.to + k) as usize) as usize), add: (k * 4) as i32 })
+        g.code.push(0)
+    }
+}
+
+/// The dispatch that ends a block; `next` is the block laid out after it (-1 = none).
+fn genSwitch(g: *Gen, sw: *SwitchPlan, next: i32) {
+    local t: u32 = g.allocI()
+    local u: u32 = g.allocI()
+    local o: Operand = placeOperand(OK_COPY, placeOf(sw.subject))
+    local x: u32 = srcI(g, &o, t)
+    local labels = g.labels
+    g.labels += sw.labels
+    local n = sw.steps.length()
+    for k in 0..n {
+        local s: *SwitchStep = sw.steps.get(k)
+        if s.kind == SS_EQUAL {
+            if s.value == 0 {
+                cbz64(&g.code, x, 0)
+            } else {
+                cmpConst(g, x, s.value, u)
+                bCond(&g.code, EQ, 0)
+            }
+            g.fixup(*g.blockLabel.get(s.to as usize))
+        } else if s.kind == SS_BELOW {
+            cmpConst(g, x, s.value, u)
+            bCond(&g.code, sw.signed ? LT : CC, 0)
+            g.fixup(labels + s.to)
+        } else if s.kind == SS_LABEL {
+            g.bind(labels + s.to)
+        } else if s.kind == SS_TABLE {
+            genTable(g, sw, s, x, t, u)
+        } else {
+            jumpTo(g, sw.other, k + 1 == n ? next : -1)
+        }
+    }
+    g.freeI(u)
+    g.freeI(t)
+}
+
+/// Emits the blocks marked `mark` in `seen`, in block order; the arm blocks of selects and the
+/// compares a dispatch replaces are left out.
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
     local eligible: Vec<bool> = selectEligible(g)
-    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible)
+    local sw: SwitchFind = findSwitches(g.body, &g.info, &g.lay, seen, mark, g.target.optLevel, 64)
+    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible, &sw.at)
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
-        if *seen.get(i) == mark && !*plan.skip.get(i) {
+        if *seen.get(i) == mark && !*plan.skip.get(i) && !sw.gone(i) {
             order.push(i as u32)
         }
     }
@@ -290,6 +374,11 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         }
         g.enter(blk.terminator.span, blk.terminator.scope)
         local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
+        local dispatch: *SwitchPlan = sw.plan(bi as usize)
+        if dispatch != nil {
+            genSwitch(g, dispatch, next)
+            continue
+        }
         if *plan.isSel.get(bi as usize) {
             local top: u32 = g.tempTop
             genSelect(g, &plan, bi, next)

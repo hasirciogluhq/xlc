@@ -54,6 +54,9 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("operand_forms", 0, { flags: ["-O2"] }),
   p("array_repeat", 0, { flags: ["-O2"] }),
   p("arm32_operands", 0, { flags: ["-O2"] }),
+  // Jump tables and compare trees of switch (common/switch.xl) run from -O1 up.
+  p("switch_dispatch"),
+  p("switch_dispatch_o2", 0, { flags: ["-O2"], source: "switch_dispatch" }),
   // The locals a landing pad does not name are in registers, the ones it names are not.
   p("try_panic_o2", 0, { flags: ["-O2"], source: "try_panic" }),
   p("backtrace"),

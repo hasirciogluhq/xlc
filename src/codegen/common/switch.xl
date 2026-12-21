@@ -1,0 +1,341 @@
+// Multi-way dispatch for the native code generators (docs/codegen.md, "Switch dispatch").
+//
+// A `switch` or `match` on an integer or an enum tag, and a row of `if x == ...`, reach the MIR as a
+// chain of compares: `t = x == v; branch t -> Y, N`, where N is the next compare. The MIR has no
+// multi-way terminator, so the selectors find the chains here, at -O1 and up, and emit the steps of
+// a `SwitchPlan` in place of the first compare. The others are not laid out.
+//
+// What makes a chain. The first compare is the last statement of its block, folded into the branch
+// (mirinfo.xl). Each later one is the only statement of its block, folded too, the false edge
+// before it is the only way in, and it reads the same local. So nothing runs between two compares:
+// no store, no load and no call, and the local, which may have its address taken, is read once in
+// place of many times. A case value named twice goes to its first target, as in the chain.
+//
+// The plan. The values are sorted in the order of the subject's type and cut into runs. A run of at
+// least SW_TABLE_MIN values, at most SW_DENSITY slots per value and at most SW_MAX_SLOTS slots
+// becomes a jump table; a value outside such a run is compared. More than one run, or more than
+// SW_LEAF values, are split in halves by `x < v` (a balanced tree). A chain with no table and
+// fewer than SW_TREE_MIN values is left as it is.
+//
+// The case values and the subject are in the canonical form of types.xl.
+from "std" import Vec
+from "../../mir/model" import Body, BasicBlock, Terminator, Statement, Operand, TK_BRANCH, RK_BINARY,
+    OK_CONSTANT, CK_INT
+from "../../util/algo/sort" import sortPairs
+from "layout" import Layouts
+from "mirinfo" import BodyInfo
+from "select" import predCounts
+from "types" import Scalar, KIND_INT, canonical
+
+/// The fewest values of a jump table.
+const SW_TABLE_MIN: usize = 4
+/// The most slots of a jump table for each of its values.
+const SW_DENSITY: u64 = 4
+/// The most slots of one jump table.
+const SW_MAX_SLOTS: u64 = 1024
+/// The fewest values of a compare tree without a table.
+const SW_TREE_MIN: usize = 8
+/// The most values at a leaf of the tree, compared one after the other.
+const SW_LEAF: usize = 3
+
+/// When the subject is `value`, go to block `to`.
+export const SS_EQUAL: u8 = 0
+/// When the subject is below `value` (in the order of its type), go to the plan's label `to`.
+export const SS_BELOW: u8 = 1
+/// The plan's label `to` is here.
+export const SS_LABEL: u8 = 2
+/// Go to block `slots[to + x - value]` when `x - value`, as an unsigned number, is below `count`,
+/// and to the default otherwise. No step after it on this path reads the subject.
+export const SS_TABLE: u8 = 3
+/// Go to the default.
+export const SS_DEFAULT: u8 = 4
+
+/// One step of a dispatch. A step that does not leave goes on to the next one.
+export struct SwitchStep {
+    kind: u8
+    value: u64
+    to: u32
+    count: u32
+}
+
+/// A jump-table entry in the code: the 32-bit field at `at` (a word index or a byte offset, as in
+/// the backend's fixups) becomes the byte distance from itself to label `label`, plus `add`. No
+/// relocation is needed, and the table may move with its function.
+export struct TabFix {
+    at: u32
+    label: u32
+    add: i32
+}
+
+/// The dispatch that ends one block. The local `subject` is an integer of `bits` bits.
+export class SwitchPlan {
+    subject: u32
+    bits: u32
+    signed: bool
+    other: u32              ///< the block of a value that is no case
+    steps: Vec<SwitchStep>
+    labels: u32             ///< the labels SS_BELOW and SS_LABEL name are 0..labels
+    slots: Vec<u32>         ///< the target blocks of the jump tables, one table after the other
+
+    fn init(self, subject: u32, s: Scalar, other: u32) {
+        self.subject = subject
+        self.bits = s.bits
+        self.signed = s.signed
+        self.other = other
+        self.steps = Vec<SwitchStep>()
+        self.labels = 0
+        self.slots = Vec<u32>()
+    }
+}
+
+/// `SwitchFind.at` of a block with no dispatch, and of a compare a dispatch replaces.
+export const SW_NONE: i32 = -1
+export const SW_GONE: i32 = -2
+
+/// The dispatches of the blocks of one layout pass: per block an index into `plans`, SW_NONE or
+/// SW_GONE. `at` is empty when there is no dispatch.
+export class SwitchFind {
+    at: Vec<i32>
+    plans: Vec<SwitchPlan>
+
+    fn init(self) {
+        self.at = Vec<i32>()
+        self.plans = Vec<SwitchPlan>()
+    }
+
+    /// Whether block `b` is a compare that is not laid out.
+    fn gone(self, b: usize) -> bool {
+        return self.at.length() > 0 && *self.at.get(b) == SW_GONE
+    }
+
+    /// The dispatch that ends block `b`, or nil.
+    fn plan(self, b: usize) -> *SwitchPlan {
+        if self.at.length() == 0 || *self.at.get(b) < 0 {
+            return nil
+        }
+        return self.plans.get(*self.at.get(b) as usize)
+    }
+}
+
+/// One compare of the body: block `block` goes to `yes` when local `subject` is the constant `value`
+/// (as the MIR holds it) and to `no` otherwise. `next` is the compare that follows it in a chain,
+/// -1 for none, and `inner` says another one comes before it.
+struct Test {
+    block: u32
+    subject: u32
+    value: u64
+    yes: u32
+    no: u32
+    next: i32
+    inner: bool
+}
+
+/// Reads the compare that ends block `bi` into `out`; false when the block does not end in one.
+fn testOf(b: *Body, info: *BodyInfo, bi: u32, out: *Test) -> bool {
+    local blk: *BasicBlock = b.blocks.get(bi as usize)
+    local t: *Terminator = &blk.terminator
+    if t.kind != TK_BRANCH || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() {
+        return false
+    }
+    local c: u32 = t.operand.place.localId
+    local n = blk.statements.length()
+    if n == 0 || !info.isFolded(c) {
+        return false
+    }
+    local s: *Statement = blk.statements.get(n - 1)
+    if !s.place.isLocal() || s.place.localId != c || s.value.kind != RK_BINARY {
+        return false
+    }
+    local op: str = s.value.op.asStr()
+    if op != "==" && op != "!=" {
+        return false
+    }
+    local x: *Operand = s.value.operands.get(0)
+    local k: *Operand = s.value.operands.get(1)
+    if x.kind == OK_CONSTANT {
+        x = s.value.operands.get(1)
+        k = s.value.operands.get(0)
+    }
+    if x.kind == OK_CONSTANT || !x.place.isLocal() || info.isFolded(x.place.localId) || k.kind != OK_CONSTANT ||
+        k.constant.kind != CK_INT {
+        return false
+    }
+    local eq: usize = op == "==" ? 0 : 1
+    *out = Test { block: bi, subject: x.place.localId, value: k.constant.intBits, yes: *t.targets.get(eq),
+        no: *t.targets.get(1 - eq), next: -1, inner: false }
+    return true
+}
+
+/// The distinct case values of a chain in ascending order (`keys`: with the top bit flipped when
+/// the subject is signed, so their order is the unsigned one) and the target of each.
+class Cases {
+    keys: Vec<u64>
+    targets: Vec<u32>
+    flip: u64
+
+    fn init(self, signed: bool) {
+        self.keys = Vec<u64>()
+        self.targets = Vec<u32>()
+        self.flip = signed ? 0x8000000000000000 : 0
+    }
+
+    /// Sorts the cases, which are in the order of the chain, and keeps the first of each value.
+    fn order(self) {
+        sortPairs(&self.keys, &self.targets)
+        local n: usize = 0
+        for i in 0..self.keys.length() {
+            if n > 0 && *self.keys.get(i) == *self.keys.get(n - 1) {
+                continue
+            }
+            self.keys.set(n, *self.keys.get(i))
+            self.targets.set(n, *self.targets.get(i))
+            n += 1
+        }
+        self.keys.truncate(n)
+        self.targets.truncate(n)
+    }
+
+    fn value(self, i: usize) -> u64 {
+        return *self.keys.get(i) ^ self.flip
+    }
+
+    /// The end of the run that starts at case `lo`: the longest one a jump table holds, or `lo + 1`.
+    fn runEnd(self, lo: usize) -> usize {
+        local first: u64 = *self.keys.get(lo)
+        local end = lo + 1
+        for i in lo + 1..self.keys.length() {
+            local span: u64 = *self.keys.get(i) - first
+            if span >= SW_MAX_SLOTS {
+                break
+            }
+            local n = i + 1 - lo
+            if n >= SW_TABLE_MIN && span < n as u64 * SW_DENSITY {
+                end = i + 1
+            }
+        }
+        return end
+    }
+}
+
+/// Appends the steps for the runs `lo..hi`; run i holds the cases `runs[i]..runs[i + 1]`.
+fn addSteps(p: *SwitchPlan, c: *Cases, runs: *Vec<usize>, lo: usize, hi: usize) {
+    local first = *runs.get(lo)
+    local end = *runs.get(hi)
+    if hi - lo == 1 && end - first > 1 {
+        local count = *c.keys.get(end - 1) - *c.keys.get(first) + 1
+        local base = p.slots.length()
+        p.steps.push(SwitchStep { kind: SS_TABLE, value: c.value(first), to: base as u32, count: count as u32 })
+        for i in 0..count {
+            p.slots.push(p.other)
+        }
+        for i in first..end {
+            p.slots.set(base + (*c.keys.get(i) - *c.keys.get(first)) as usize, *c.targets.get(i))
+        }
+        return
+    }
+    if hi - lo == end - first && hi - lo <= SW_LEAF {
+        for i in first..end {
+            p.steps.push(SwitchStep { kind: SS_EQUAL, value: c.value(i), to: *c.targets.get(i), count: 0 })
+        }
+        p.steps.push(SwitchStep { kind: SS_DEFAULT, value: 0, to: 0, count: 0 })
+        return
+    }
+    local mid = lo + (hi - lo) / 2
+    local below: u32 = p.labels
+    p.labels += 1
+    p.steps.push(SwitchStep { kind: SS_BELOW, value: c.value(*runs.get(mid)), to: below, count: 0 })
+    addSteps(p, c, runs, mid, hi)
+    p.steps.push(SwitchStep { kind: SS_LABEL, value: 0, to: below, count: 0 })
+    addSteps(p, c, runs, lo, mid)
+}
+
+/// Plans the chain that starts at `tests[head]`; does nothing when the chain is better left.
+fn planChain(b: *Body, lay: *Layouts, tests: *Vec<Test>, head: usize, maxBits: u32, out: *SwitchFind) {
+    local subject: u32 = tests.get(head).subject
+    local s: Scalar = lay.scalar(b.locals.get(subject as usize).typeName.asStr())
+    if s.kind != KIND_INT || s.bits > maxBits {
+        return
+    }
+    local c = Cases(s.signed)
+    local other: u32 = 0
+    local i = head as i32
+    while i >= 0 {
+        local t: *Test = tests.get(i as usize)
+        c.keys.push(canonical(t.value, s) ^ c.flip)
+        c.targets.push(t.yes)
+        other = t.no
+        i = t.next
+    }
+    c.order()
+    local n = c.keys.length()
+    if n < SW_TABLE_MIN {
+        return
+    }
+    local runs = Vec<usize>()
+    local at: usize = 0
+    while at < n {
+        runs.push(at)
+        at = c.runEnd(at)
+    }
+    runs.push(n)
+    local count = runs.length() - 1
+    if count == n && n < SW_TREE_MIN {
+        return
+    }
+    local p = SwitchPlan(subject, s, other)
+    addSteps(&p, &c, &runs, 0, count)
+    if out.at.length() == 0 {
+        for k in 0..b.blocks.length() {
+            out.at.push(SW_NONE)
+        }
+    }
+    i = tests.get(head).next
+    while i >= 0 {
+        out.at.set(tests.get(i as usize).block as usize, SW_GONE)
+        i = tests.get(i as usize).next
+    }
+    out.at.set(tests.get(head).block as usize, out.plans.length() as i32)
+    out.plans.push(p)
+}
+
+/// The dispatches among the blocks marked `mark` in `seen` (the reached blocks are those not 0) at
+/// optimization level `level`, for subjects of at most `maxBits` bits.
+export fn findSwitches(b: *Body, info: *BodyInfo, lay: *Layouts, seen: *Vec<u8>, mark: u8, level: i64, maxBits: u32) -> SwitchFind {
+    local out = SwitchFind()
+    if level == 0 {
+        return out
+    }
+    local tests = Vec<Test>()
+    local t = Test { block: 0, subject: 0, value: 0, yes: 0, no: 0, next: -1, inner: false }
+    for i in 0..b.blocks.length() {
+        if *seen.get(i) == mark && testOf(b, info, i as u32, &t) {
+            tests.push(t)
+        }
+    }
+    if tests.length() < SW_TABLE_MIN {
+        return out
+    }
+    local testAt = Vec<i32>()
+    for i in 0..b.blocks.length() {
+        testAt.push(-1)
+    }
+    for i in 0..tests.length() {
+        testAt.set(tests.get(i).block as usize, i as i32)
+    }
+    local preds: Vec<u32> = predCounts(b, seen)
+    for i in 0..tests.length() {
+        local x: *Test = tests.get(i)
+        local w = *testAt.get(x.no as usize)
+        if w >= 0 && *preds.get(x.no as usize) == 1 && b.blocks.get(x.no as usize).statements.length() == 1 &&
+            tests.get(w as usize).subject == x.subject {
+            x.next = w
+            tests.get(w as usize).inner = true
+        }
+    }
+    for i in 0..tests.length() {
+        if !tests.get(i).inner {
+            planChain(b, lay, &tests, i, maxBits, &out)
+        }
+    }
+    return out
+}

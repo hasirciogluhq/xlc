@@ -27,17 +27,19 @@ from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
     TK_RETURN, TK_RESUME
-from "../encode" import R2, R3, R11, R12, SP, LR, PC, AL, OP_SUB, dpReg, dpImm, modImm, movReg, movw, movt, load, store, push,
-    pop, udf
+from "../encode" import R0, R1, R2, R3, R11, R12, SP, LR, PC, AL, EQ, HI, LT, CC, LSL, OP_SUB, OP_ADD, OP_CMP, OP_CMN, OP_MOV,
+    dpReg, dpImm, dpShiftImm, modImm, movReg, movw, movt, load, store, push, pop, udf, loadConst
 from "../encode/vfp" import vmovFromD, vmovFromS, vmovToD, vmovToS, vpush, vpop
 from "conv" import AC_CORE, AC_PAIR, AC_S, AC_D, AC_STACK, AC_COMP, AC_HFA, RC_MEM, ArgLoc, newConv, classify,
     resultClass
 from "gen" import Gen, Cold, PadRec
 from "../../common/mirinfo" import analyzeBody
 from "../../common/layout" import K_INT, K_FLOAT
+from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
+    SS_TABLE
 from "stmt" import genStatement, genReturn, genTry
 from "call" import genCall, genDrop, callUnwind
-from "expr" import genCond, localType, writeHome
+from "expr" import genCond, localType, localValue, writeHome
 from "../../common/types" import Scalar, KIND_INT, KIND_BOOL
 
 /// Moves the incoming parameters to their slots: the core registers first (the VFP and stack
@@ -156,11 +158,13 @@ fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
     }
 }
 
-/// Emits the blocks marked `mark` in `seen`, in block order.
+/// Emits the blocks marked `mark` in `seen`, in block order; the compares a dispatch replaces are
+/// left out.
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+    local sw: SwitchFind = findSwitches(g.body, &g.info, &g.lay, seen, mark, g.target.optLevel, 32)
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
-        if *seen.get(i) == mark {
+        if *seen.get(i) == mark && !sw.gone(i) {
             order.push(i as u32)
         }
     }
@@ -173,7 +177,101 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         }
         local next: i32 = k + 1 < order.length() ? *order.get(k + 1) as i32 : -1
         g.enter(blk.terminator.span, blk.terminator.scope)
+        local dispatch: *SwitchPlan = sw.plan(bi as usize)
+        if dispatch != nil {
+            genSwitch(g, dispatch, next)
+            continue
+        }
         genTerminator(g, &blk.terminator, next)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatches (common/switch.xl)
+//
+// The subject has 32 bits or fewer and is in its register, or loaded into r0, in its canonical
+// form. A 64-bit one stays a chain of compares. r1 and r2 are scratch.
+
+/// Compares register `x` with the canonical constant `v`.
+fn cmpConst(g: *Gen, x: u32, v: u32) {
+    local e: u32 = modImm(v)
+    local n: u32 = modImm(0 - v)
+    if e != 0xffffffff {
+        dpImm(&g.code, AL, OP_CMP, true, 0, x, e)
+    } else if n != 0xffffffff {
+        dpImm(&g.code, AL, OP_CMN, true, 0, x, n)
+    } else {
+        loadConst(&g.code, R1, v)
+        dpReg(&g.code, AL, OP_CMP, true, 0, x, R1)
+    }
+}
+
+/// r0 = `x` - `v`.
+fn subConst(g: *Gen, x: u32, v: u32) {
+    local e: u32 = modImm(v)
+    local n: u32 = modImm(0 - v)
+    if e != 0xffffffff {
+        dpImm(&g.code, AL, OP_SUB, false, R0, x, e)
+    } else if n != 0xffffffff {
+        dpImm(&g.code, AL, OP_ADD, false, R0, x, n)
+    } else {
+        loadConst(&g.code, R1, v)
+        dpReg(&g.code, AL, OP_SUB, false, R0, x, R1)
+    }
+}
+
+/// The jump table of step `s`: the range check of `x - lo`, then
+/// `mov r1, i, lsl #2; add r1, pc, r1; ldr r2, [r1, #d]; add r1, r1, r2; mov pc, r1` and the
+/// entries. The `add` reads pc as its own address plus 8 (T32: plus 4) and the table is 4 words
+/// after it, so d is 8 (T32: 12). An entry is the distance from r1, which is d before the entry, to
+/// its target; `mov pc` keeps the state, so a T32 target needs no bit 0.
+fn genTable(g: *Gen, sw: *SwitchPlan, s: *SwitchStep, x: u32) {
+    local i: u32 = x
+    if s.value != 0 {
+        subConst(g, x, s.value as u32)
+        i = R0
+    }
+    cmpConst(g, i, s.count - 1)
+    g.branch(HI, *g.blockLabel.get(sw.other as usize))
+    local d: i32 = g.thumb ? 12 : 8
+    dpShiftImm(&g.code, OP_MOV, false, R1, 0, i, LSL, 2)
+    dpReg(&g.code, AL, OP_ADD, false, R1, PC, R1)
+    load(&g.code, R2, R1, d, 4, false)
+    dpReg(&g.code, AL, OP_ADD, false, R1, R1, R2)
+    movReg(&g.code, PC, R1)
+    for k in 0..s.count {
+        g.tabFixups.push(TabFix { at: g.code.length() as u32,
+            label: *g.blockLabel.get(*sw.slots.get((s.to + k) as usize) as usize), add: d })
+        g.code.push(0)
+    }
+}
+
+/// The dispatch that ends a block; `next` is the block laid out after it (-1 = none).
+fn genSwitch(g: *Gen, sw: *SwitchPlan, next: i32) {
+    local x: u32 = R0
+    if *g.home.get(sw.subject as usize) >= 0 {
+        x = *g.home.get(sw.subject as usize) as u32
+    } else {
+        localValue(g, sw.subject)
+    }
+    local labels = g.labels
+    g.labels += sw.labels
+    local n = sw.steps.length()
+    for k in 0..n {
+        local s: *SwitchStep = sw.steps.get(k)
+        if s.kind == SS_EQUAL {
+            cmpConst(g, x, s.value as u32)
+            g.branch(EQ, *g.blockLabel.get(s.to as usize))
+        } else if s.kind == SS_BELOW {
+            cmpConst(g, x, s.value as u32)
+            g.branch(sw.signed ? LT : CC, labels + s.to)
+        } else if s.kind == SS_LABEL {
+            g.bind(labels + s.to)
+        } else if s.kind == SS_TABLE {
+            genTable(g, sw, s, x)
+        } else {
+            jumpTo(g, sw.other, k + 1 == n ? next : -1)
+        }
     }
 }
 

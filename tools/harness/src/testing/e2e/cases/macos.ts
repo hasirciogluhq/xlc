@@ -16,6 +16,7 @@ const ROSETTA: readonly [string, number][] = [
   ["entry_args", 0],
   ["asm_widths", 0],
   ["framework", 0],
+  ["switch_dispatch", 0],
 ];
 
 function rosetta([name, code]: [string, number]): E2eCase {
