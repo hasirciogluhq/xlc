@@ -66,9 +66,8 @@ In order of the gain the benchmarks show:
   keeps no `sub sp`; then a peephole pass over the machine code.
 - Memory operations: copies of structs and arrays, `Vec` clone, insert and remove become memcpy
   and memmove with the widest loads the target has; small copies of a known size are inlined.
-- Bounds checks: a range analysis (Go's `prove`) proves indexes that are sums or indexes into
-  fields; checks that cannot be removed are hoisted out of loops when the loop bound proves
-  them.
+- Bounds checks: checks bce (src/mir/opt/bce.xl) cannot remove are hoisted out of loops when the
+  loop bound proves them; differences `x - c` get facts; branches the facts decide are folded.
 - Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl). Left: LICM moves
   loads nothing in the loop writes; calls that write no memory keep what is known; dead code
   elimination after each round. No type-based aliasing: a program may read memory at another type.

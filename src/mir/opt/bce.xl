@@ -15,13 +15,27 @@
 // array (its type says it) or of the view `v` needs no check: its `checked` mark is cleared, and
 // the code generator emits no compare. Only unsigned comparisons make `lt` facts, the comparison
 // the check itself makes, so a negative signed index is never let through.
+//
+// A checked access leaves its index below the bound it passed, so later accesses with the same
+// index need no check. Results of unsigned arithmetic get `lt` facts too (all unsigned, `dest`
+// the result, `n` a constant bound):
+//
+//   x & c      c >= 0 (below 2^63): x & c <= c, whatever the signedness of x
+//   x % c      x unsigned, c >= 1: x % c < c
+//   x / c      x unsigned, c >= 1, x < n: x / c < n
+//   x >> c     x unsigned, c below the width, x < n: x >> c < n
+//   i + c      i unsigned, i < n, c >= 0 (below 2^63), n + c - 1 <= the maximum of the type: no
+//              wrap-around, since i + c <= n - 1 + c; then i + c < n + c
+//
+// The sum needs its overflow argument: a sum past the maximum of the type wraps to a small value,
+// so no fact is made for it.
 from "std" import String, Vec
 from "std/mem" import memcpy
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
     PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, CL_INDIRECT, CL_INTERFACE
 from "../../codegen/common/layout" import K_STR, K_SLICE, K_ARRAY, K_INT
-from "../../codegen/common/types" import KIND_INT
+from "../../codegen/common/types" import KIND_INT, Scalar
 from "context" import OptContext
 from "cfg" import buildCfg, countUses, Uses
 from "constprop" import intConst
@@ -257,7 +271,23 @@ class Prover {
     /// The effect of statement `s` on `st`.
     fn statement(self, st: *State, s: *Statement) {
         local dest = s.place.localId
+        // The accesses happen before the write: their facts are added first, and the write
+        // ends the ones that name `dest`. The arithmetic bound is read before the write too.
+        self.access(st, &s.place)
+        self.access(st, &s.value.place)
+        for i in 0..s.value.operands.length() {
+            local o = s.value.operands.get(i)
+            if o.kind != OK_CONSTANT {
+                self.access(st, &o.place)
+            }
+        }
+        local pend = fact(F_LT_CONST, 0, 0, 0)
+        local hasPend = s.place.isLocal() && self.tracked(dest) && self.arithFact(st, dest, &s.value, &pend)
         st.kill(dest)
+        if hasPend {
+            pend.a = dest
+            st.add(pend)
+        }
         if !s.place.isLocal() || !self.tracked(dest) {
             return
         }
@@ -322,6 +352,147 @@ class Prover {
         }
     }
 
+    /// The facts the checked element accesses of `p` leave: each checked index is below the bound
+    /// it was checked against, after the access (a failed check ends the program or unwinds).
+    fn access(self, st: *State, p: *Place) {
+        local ty: str = self.typeOf(p.localId)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX && pr.checked && self.tracked(pr.index) {
+                local k = self.cx.lay.kind(ty)
+                if k == K_ARRAY {
+                    st.add(fact(F_LT_CONST, pr.index, 0, self.cx.lay.arrayLen(ty)))
+                } else if (k == K_STR || k == K_SLICE) && i == 0 && self.tracked(p.localId) {
+                    st.add(fact(F_LT_LEN, pr.index, p.localId, 0))
+                }
+            }
+            ty = pr.typeName.asStr()
+        }
+    }
+
+    /// The least constant `n` with `k < n` in `st`; false when there is none.
+    fn constBound(self, st: *State, k: u32, n: *u64) -> bool {
+        local found = false
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.a == k && f.kind == F_LT_CONST && (!found || f.c < *n) {
+                *n = f.c
+                found = true
+            }
+        }
+        return found
+    }
+
+    /// The `lt` fact of `dest` from the arithmetic `v` (see the header), read from the state before
+    /// the write to `dest`; `out` gets its bound. False when `v` gives none.
+    fn arithFact(self, st: *State, dest: u32, v: *Rvalue, out: *Fact) -> bool {
+        if v.kind != RK_BINARY || v.operands.length() != 2 {
+            return false
+        }
+        local ds: Scalar = self.cx.lay.scalar(self.typeOf(dest))
+        if ds.kind != KIND_INT {
+            return false
+        }
+        local opText = v.op.asStr()
+        local lhs = v.operands.get(0)
+        local rhs = v.operands.get(1)
+        local c: u64 = 0
+        if opText == "&" {
+            // The mask is the constant side; a nonnegative mask bounds the result by itself.
+            if lhs.kind == OK_CONSTANT && intConst(self.cx, &lhs.constant, &c) && (c as i64) >= 0 {
+                out.c = c + 1
+                return true
+            }
+            if rhs.kind == OK_CONSTANT && intConst(self.cx, &rhs.constant, &c) && (c as i64) >= 0 {
+                out.c = c + 1
+                return true
+            }
+            return false
+        }
+        if opText == "%" || opText == "/" {
+            // An unsigned dividend, and a constant divisor that is not zero.
+            if lhs.kind == OK_CONSTANT || !lhs.place.isLocal() || !self.tracked(lhs.place.localId) {
+                return false
+            }
+            if !self.unsigned(self.placeType(&lhs.place)) || rhs.kind != OK_CONSTANT {
+                return false
+            }
+            if !intConst(self.cx, &rhs.constant, &c) || c == 0 {
+                return false
+            }
+            if opText == "%" {
+                out.c = c
+                return true
+            }
+            // x / c <= x < n when x < n is known.
+            local n: u64 = 0
+            if self.constBound(st, lhs.place.localId, &n) {
+                out.c = n
+                return true
+            }
+            return false
+        }
+        if opText == ">>" {
+            // x >> c <= x for an unsigned x and a shift below the width.
+            if lhs.kind == OK_CONSTANT || !lhs.place.isLocal() || !self.tracked(lhs.place.localId) {
+                return false
+            }
+            if rhs.kind != OK_CONSTANT || !intConst(self.cx, &rhs.constant, &c) {
+                return false
+            }
+            local lty = self.placeType(&lhs.place)
+            local ls: Scalar = self.cx.lay.scalar(lty)
+            if !self.unsigned(lty) || c >= ls.bits as u64 {
+                return false
+            }
+            local n: u64 = 0
+            if !self.constBound(st, lhs.place.localId, &n) {
+                return false
+            }
+            out.c = n
+            return true
+        }
+        if opText == "+" {
+            // An unsigned sum of the same width: a local i below n plus a constant c.
+            if ds.signed || lhs.kind == OK_CONSTANT && rhs.kind == OK_CONSTANT {
+                return false
+            }
+            // The local is the left operand, or the right one when the constant is on the left.
+            local id: u32 = 0
+            local leftVar = lhs.kind != OK_CONSTANT && lhs.place.isLocal() && self.tracked(lhs.place.localId)
+            local rightVar = rhs.kind != OK_CONSTANT && rhs.place.isLocal() && self.tracked(rhs.place.localId)
+            if leftVar && rhs.kind == OK_CONSTANT && intConst(self.cx, &rhs.constant, &c) {
+                id = lhs.place.localId
+            } else if rightVar && lhs.kind == OK_CONSTANT && intConst(self.cx, &lhs.constant, &c) {
+                id = rhs.place.localId
+            } else {
+                return false
+            }
+            if (c as i64) < 0 {
+                return false
+            }
+            local src = self.cx.lay.scalar(self.typeOf(id))
+            if src.kind != KIND_INT || src.signed || src.bits != ds.bits {
+                return false
+            }
+            local n: u64 = 0
+            if !self.constBound(st, id, &n) || n == 0 || (n as i64) < 0 {
+                return false
+            }
+            // i <= n - 1, so i + c <= n - 1 + c: it does not pass the maximum of the type.
+            local top: u64 = (0 as u64) - 1
+            if ds.bits < 64 {
+                top = ((1 as u64) << (ds.bits as u64)) - 1
+            }
+            if n - 1 + c > top {
+                return false
+            }
+            out.c = n + c
+            return true
+        }
+        return false
+    }
+
     fn placeType(self, p: *Place) -> str {
         local n = p.projections.length()
         if n > 0 {
@@ -332,6 +503,21 @@ class Prover {
 
     /// The effect of the terminator on `st` (the state every edge starts from).
     fn terminator(self, st: *State, t: *Terminator) {
+        // The accesses of the operands and arguments happen before the call or the branch.
+        if (t.kind == TK_BRANCH || t.kind == TK_RETURN) && t.operand.kind != OK_CONSTANT {
+            self.access(st, &t.operand.place)
+        }
+        if t.kind == TK_CALL {
+            for i in 0..t.args.length() {
+                local o = t.args.get(i)
+                if o.kind != OK_CONSTANT {
+                    self.access(st, &o.place)
+                }
+            }
+            if t.hasDestination {
+                self.access(st, &t.destination)
+            }
+        }
         if t.kind == TK_CALL && t.hasDestination {
             st.kill(t.destination.localId)
         } else if t.kind == TK_TRY {
@@ -477,8 +663,14 @@ class Prover {
     /// Clears the checks statement `s` makes that the state proves.
     fn checkStatement(self, st: *State, s: *Statement) -> bool {
         local changed = false
+        // An operand checked here leaves its facts for the operands after it (the statement reads
+        // its operands before it writes, and a failed check ends the program).
         for i in 0..s.value.operands.length() {
-            if self.operand(st, s.value.operands.get(i)) { changed = true }
+            local o = s.value.operands.get(i)
+            if self.operand(st, o) { changed = true }
+            if o.kind != OK_CONSTANT {
+                self.access(st, &o.place)
+            }
         }
         if self.place(st, &s.value.place) { changed = true }
         if self.place(st, &s.place) { changed = true }
@@ -519,6 +711,35 @@ fn hasChecks(b: *Body) -> bool {
                     return true
                 }
             }
+        }
+        if terminatorChecked(&blk.terminator) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a terminator makes a checked element access: in an operand, an argument, the callee,
+/// the destination of a call, or the place of a drop (the places `checkTerminator` visits).
+fn terminatorChecked(t: *Terminator) -> bool {
+    if (t.kind == TK_BRANCH || t.kind == TK_RETURN) && t.operand.kind != OK_CONSTANT && placeChecked(&t.operand.place) {
+        return true
+    }
+    if t.kind == TK_DROP && placeChecked(&t.place) {
+        return true
+    }
+    if t.kind == TK_CALL {
+        if (t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE) && t.callee.value.kind != OK_CONSTANT && placeChecked(&t.callee.value.place) {
+            return true
+        }
+        for i in 0..t.args.length() {
+            local o = t.args.get(i)
+            if o.kind != OK_CONSTANT && placeChecked(&o.place) {
+                return true
+            }
+        }
+        if t.hasDestination && placeChecked(&t.destination) {
+            return true
         }
     }
     return false
