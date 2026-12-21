@@ -52,6 +52,14 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
      fields, variants, enum members, symbols, constants, layouts, the synthesized AST) are
      `StableVec`s too, so a record a thread holds keeps its address while another thread
      instantiates. The chunk table has 64 x 128 entries, so a small list costs about 1.5 KB.
+   - Done: util/phaselock.xl, and every write the bodies make to state other threads read is
+     inside its exclusive part: instances, method instances, pack instances, closures, impl
+     copies, the impl index, enum values, `define` values, layouts by name, derived aliases,
+     the array-length scopes, the compile-time interpreter, `Peers.byKey` and every diagnostic
+     (`Sema.error`, the engine's builders). A cache is read first without the lock and looked
+     up again inside it. The constants, layouts and synthesized expressions are appended
+     without it (a stable list takes its own lock, and the index comes from `push`). The quiet
+     depth of the diagnostic engine is per thread. Outside a phase the lock does nothing.
    - The other tables (instances, method instances, impl copies, the caches by name) grow only
      at instantiation. A thread lowers a body holding a shared lock
      on the program and releases it only while it instantiates, which takes the lock
