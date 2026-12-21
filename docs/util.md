@@ -218,7 +218,7 @@ and `common(a, b)` climbs by depth.
 case raised the peak resident memory, in MiB. Rust's HashMap and HashSet use SipHash-1-3
 (foldhash reports SipHash at about 8.5 ns per u64 lookup on an Apple M2 against 1.8 ns for
 foldhash), and Go's map uses AES hashing on CPUs that have it. Rust's sort_unstable is ipnsort.
-The other session's builds shared the machine: a single number can move by 20 percent.
+Other builds shared the machine: a single number can move by 20 percent.
 
 ```
 case                    xl ms   rs ms   go ms   xl RAM  rs RAM  go RAM

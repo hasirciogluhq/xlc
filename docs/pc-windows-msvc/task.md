@@ -3,17 +3,6 @@
 The work items of plan.md. A task is checked when it has landed with its test. A task names
 the repository when it is not xlc.
 
-## Decisions
-
-- [x] D1 target names
-- [x] D2 own import tables generated from the system DLLs on the Windows CI runners
-- [x] D3 SEH seam is the role `register(personality)`
-- [x] D4 option names
-- [x] D5 every default is MSVC's
-- [x] D6 C++ exception interop is required
-- [x] D7 a PDB is required
-- [x] D8 done when every phase's exit test passes
-
 ## Phase 0. Docs first
 
 - [ ] x64 UNWIND_INFO, UNWIND_CODE and RUNTIME_FUNCTION layouts

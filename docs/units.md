@@ -143,8 +143,6 @@ When two units' instance objects define one symbol, the later unit's instance ob
 used: the program lowers that unit's bodies and makes its instances itself, so no symbol is
 defined twice. A unit built with `--unit` for the units it depends on avoids this.
 
-Measured on macOS arm64 with std v1.6.5: `hello.xl` with `--import std` builds in 0.16 s
-instead of 1.6 s; the std unit is 9.8 MB (23.5 MB when the AST arenas were stored raw). xlc
-itself builds faster too. An xlc built with the std unit compiles xlc to the same executable as
-one built without it. With std v1.6.6 (2026-12-11), taking only what is reached: `hello.xl`
-builds in 56 ms instead of 84 ms, and the executable is 36 KB instead of 1.15 MB.
+An xlc built with the std unit compiles xlc to the same executable as one built without it.
+Measured on macOS arm64 with std v1.6.6 (2026-12-11): a hello world with `--import std` builds in
+56 ms, and its executable is 36 KB.

@@ -43,8 +43,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   because esp is reset after the call, but the language has no form for a stdcall, fastcall or
   thiscall function of its own (callbacks such as a WndProc).
 - Missing:
-  - The language forms for the i686 conventions (xlang repository first; recorded in
-    known-limitations.md until then).
+  - The language forms for the i686 conventions (xlang repository first).
   - 16-byte saves of xmm6-15 and their unwind codes, needed as soon as the register allocator
     uses them (docs/plan.md step 4).
   - `vectorcall`, if a library needs it.
@@ -103,7 +102,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   - x86-64 unwind data for every function, the thunks and the boot stubs.
   - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
     unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
-    through a new `register` role (CLAUDE.md, "Compiler vs runtime"; xlang repository).
+    through a new `register` role (D3 in plan.md; xlang repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
   - C++ exception interop (required, D6 in plan.md): catching a C++ exception by type and
     raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs

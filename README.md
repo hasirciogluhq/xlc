@@ -14,12 +14,12 @@ code: the code generators of every CPU (`src/codegen/`), the object writers and 
 | `aarch64-apple-darwin` (default on a Mac) | macOS | Mach-O | built and run |
 | `aarch64-unknown-linux-gnu`, `aarch64-unknown` | Linux | ELF64 | built and run (static) |
 | `armv7-unknown-linux-gnueabihf`, `armv7-unknown` | Linux | ELF32 | built and run (static) |
-| `aarch64-pc-windows-msvc`, `aarch64-windows` | Windows | COFF | built and linked, not run yet |
+| `aarch64-pc-windows-msvc`, `aarch64-windows` | Windows | COFF | built and run |
 | `x86_64-apple-darwin` (default on an Intel Mac) | macOS | Mach-O | built and run |
 | `x86_64-unknown-linux-gnu`, `x86_64-unknown` | Linux | ELF64 | built and run (static) |
-| `x86_64-pc-windows-msvc` | Windows | COFF | built, linked and run under Wine |
+| `x86_64-pc-windows-msvc` | Windows | COFF | built and run |
 | `i686-unknown-linux-gnu`, `i686-unknown` | Linux | ELF32 | built and run (static) |
-| `i686-pc-windows-msvc` | Windows | COFF | built, linked and run under Wine |
+| `i686-pc-windows-msvc` | Windows | COFF | built and run |
 
 A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU;
 `x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
@@ -390,7 +390,8 @@ src/codegen/     the code generator (details in docs/codegen.md): target/ (tripl
                  selectors), common/ (layout and types shared by
                  the selectors), obj/ (the format-neutral object), macho/, elf/, coff/ (the
                  object writers), header.xl (the C header, `--emit=header`)
-src/driver/      the linker driver (`link.xl`): finds the libraries and feeds the linkers
+src/driver/      the linker driver (`link.xl`, one file per format): finds the libraries and feeds
+                 the linkers
 src/link/        xlc's own linkers: ELF, Mach-O, PE/COFF, and the archive writer
 src/util/        source files, diagnostics, timing, and the compiler's own fast tables
                  (`strindex.xl`, `rapidhash.xl`)

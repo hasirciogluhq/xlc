@@ -1,7 +1,7 @@
 # Linker
 
-xlc's own linker lives in src/link/. src/driver/link.xl hands it the
-objects, the libraries and the `--link-arg` options; no system tool (`cc`, `ld.lld`, `lld-link`,
+xlc's own linker lives in src/link/. src/driver (link.xl, and link_elf.xl, link_macho.xl and
+link_pe.xl per format; link_common.xl reads the options) hands it the objects, the libraries and the `--link-arg` options; no system tool (`cc`, `ld.lld`, `lld-link`,
 `llvm-dlltool`, an archiver) runs. This document describes what it does today.
 
 ## Driver
@@ -54,11 +54,11 @@ A long name is stored once in `//`; members with the same name share its offset.
 Every header has date 0, uid 0, gid 0 and mode 644, so the same objects give the same bytes.
 
 `readArchive` lists the members of an archive in any of the three flavors, without the index and
-long-name members; the linker will read each member's own symbol table.
+long-name members; the linkers read each member's own symbol table.
 
 ## ELF executables and shared libraries
 
-`--emit=exe` for Linux and the generic OS links a program with `ElfLinker` (driver/link.xl
+`--emit=exe` for Linux and the generic OS links a program with `ElfLinker` (driver/link_elf.xl
 `linkElf`) for x86-64, i386, aarch64 and arm (A32 and T32): static, or dynamic with `--crt`;
 `--emit=shared` links a shared library with it too.
 
@@ -157,7 +157,7 @@ long-name members; the linker will read each member's own symbol table.
 
 ## Mach-O executables and dylibs
 
-`--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link.xl
+`--emit=exe` and `--emit=shared` for macOS link with `MachoLinker` (driver/link_macho.xl
 `linkMacho`) for arm64 and x86-64.
 
 - Libraries: an `@library` or `-l` library that is not part of libSystem (`System`, `c`, `m`,
@@ -231,7 +231,7 @@ long-name members; the linker will read each member's own symbol table.
 
 ## PE executables and DLLs
 
-`--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link.xl `linkPe`)
+`--emit=exe` and `--emit=shared` for Windows link with `PeLinker` (driver/link_pe.xl `linkPe`)
 for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables itself, so no
 import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
 

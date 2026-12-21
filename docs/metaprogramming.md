@@ -81,8 +81,9 @@ compiler reads here; what `eq` or `clone` generate is up to the library that def
 
 ## Plan
 
+Phase 1 (`attr` lines, `[]str` arguments, `@derive`, `--dump-expanded`) is done.
+
 - Phase 0 (xlang-docs): document attribute functions, compile-time calls and macros.
-- Phase 1 (here, done): `attr` lines, `[]str` arguments, `@derive`, `--dump-expanded`.
 - Phase 2 (xl-std): `std/meta` (the description parsed into records, a source builder) and
   `std/derive` (`eq`, `clone`, `debug`, `hash`, `default`).
 - Phase 3: `macro` in place of `define` for macros, so `define` means a constant only; a

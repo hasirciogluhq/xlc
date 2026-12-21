@@ -1,8 +1,7 @@
 # Codegen notes
 
 The memory file of the native code generator: the layout of src/codegen, the target facts it
-relies on, each with its source, and what is done and what is open. Keep it current with every
-codegen change.
+relies on, each with its source. Keep it current with every codegen change.
 
 ## Layout
 
@@ -74,7 +73,7 @@ codegen change.
 - **i686/isel/** The i686 selector (32-bit, Linux and Windows): gen, conv, expr, call, stmt, func,
   data, asm.
 - **Mach-O x86_64, ELF64/ELF32 x86, COFF AMD64/I386:** the writers below.
-- The link step is src/driver/link.xl (per OS, see "Linking").
+- The link step is src/driver (one file per format, see "Linking").
 
 ## Targets
 
@@ -157,8 +156,7 @@ codegen change.
   arguments one 8-byte slot each.
 - The C convention (conv.xl, `export(c)`, `declare`) follows the OS for stack arguments: Apple
   packs them at natural size and alignment (an HFA aligned to its member), AAPCS64 (Linux, the
-  generic OS, Windows) gives every one an 8-byte slot (C.16). A stack f64 is read as f64 (it
-  was read as f32). test/e2e/c_abi.xl `cStack`/`xlStack` and many_args.xl check both directions.
+  generic OS, Windows) gives every one an 8-byte slot (C.16). test/e2e/c_abi.xl `cStack`/`xlStack` and many_args.xl check both directions.
 
 ## System calls
 
@@ -271,8 +269,7 @@ codegen change.
 - Float to 64-bit integer: no VFP instruction, so xl$f2l/xl$f2ul (data.xl) convert the f64 bits
   (an f32 is widened first), rounding toward zero and saturating like arm64 `fcvtzs`/`fcvtzu`;
   NaN gives 0.
-- f32 operands: the second goes to s1, the register the operation names (it went to s2, so every
-  f32 `+ - * /` and compare read a stale s1; test/e2e/f32_ops.xl).
+- f32 operands: the second goes to s1, the register the operation names (test/e2e/f32_ops.xl).
 - `__builtin_asm` (asm.xl): `reg` operands take r0-r3, then r12 (five at most), skipping the
   named and the clobbered ones. No expression value lives in a register across the template; a
   named operand or a clobber in r4-r10 (where register locals live) is saved around it (`push`,
@@ -289,8 +286,8 @@ codegen change.
   [fp] = the caller's fp, [fp + 4] = the return address. A function with a pad gets one after its
   cold blocks: `movw/movt ip, #frame; sub sp, r11, ip`, the pad's blocks, unwind(2), `udf`. The
   unwind table holds a (function, pad) pair per function (pad 0 for none). The stdlib unwinder
-  has no arm32 branch yet (an xl-std repository change; not here): test/e2e/try_panic.xl carries
-  its own, and runs on arm32 in Docker.
+  (std/runtime/unwind.xl) reads this snapshot; test/e2e/try_panic.xl uses no stdlib, so it carries
+  an unwinder of its own, and runs on arm32 in Docker.
 - 64-bit integer to float: no VFP instruction, so hi * 2^32 + lo, each half converted exactly
   (lo through s4: s2 lies under d1, which holds hi; test/e2e/int64_to_float.xl).
 
@@ -477,7 +474,6 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   every undefined record. A DLL exports its `export(c)` globals with `/EXPORT:x,DATA`.
   test/e2e/win_data.xl with win_data_lib.xl (3c-x86, all three targets, link-only off Windows;
   CI runs it on windows-amd64 and windows-11-arm, all three exit 42).
-  Before, a declared global was lowered as an ordinary definition of the program's object.
 - Imported addresses in global initializers (src/codegen/common/imports.xl): PE has no data
   relocation against another image, so a constant word holding `&x`, `&x[i]` or `&x.f` of a
   declared global is left 0 in the object; the global goes to writable data even when `const`;
@@ -485,15 +481,11 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   the offset, before it calls any `@init` function. The words are found by walking the
   initializers the way `writeConst` lays them out (struct, tuple and array literals, interface
   values, casts). The hooks of linked objects run first, so their `@init` functions see 0 there.
-  Before, the word was an ADDR64/DIR32 against `x`, which our linker resolved to the import's
-  code thunk. test/e2e/win_data.xl (`answerAt`, `answerRef`) checks that no relocation names
+  test/e2e/win_data.xl (`answerAt`, `answerRef`) checks that no relocation names
   `winDataAnswer` itself.
-- Verified here (macOS host): objects read back with llvm-readobj; exit.xl, packs.xl,
-  many_args.xl and a kernel32 WriteFile program link with lld-link into ARM64 PE images with the
-  right imports, and `llvm-readobj --unwind` decodes every record; shared_init.xl links into a DLL
-  that exports its functions and has an entry. CI runs the e2e suite on windows-11-arm, where 3c
-  runs exit, packs, many_args, try_leave, try_panic, entry_args, win_api and c_abi natively (the
-  first seven passed on the first run there, 2026-12-02); the DLL is only linked and checked.
+- Checked by CI: the e2e suite runs on windows-11-arm, where 3c runs exit, packs, many_args,
+  try_leave, try_panic, entry_args, win_api and c_abi natively; the DLL of shared_init.xl is only
+  linked and checked.
 
 ## x86-64 and i686
 
@@ -556,9 +548,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   (i686). A landing pad is entered with rsp = callee fp + 16 and rbp = the frame's fp, so the
   pad addresses the frame through rbp only. The i686 selector writes that snapshot in 4-byte
   words, calls unwind(1) on entry, and gives every function a pad: `lea esp, [ebp - F]`, the
-  defers, unwind(2), ud2. The pad table holds one (function, pad) pair per function. The
-  stdlib has no i686 branch yet (an xl-std repository change; not here): test/e2e/try_panic.xl
-  carries its own i686 unwinder.
+  defers, unwind(2), ud2. The pad table holds one (function, pad) pair per function.
+  test/e2e/try_panic.xl uses no stdlib and carries its own i686 unwinder.
 - **Relocations** (obj/index.xl): R_X86_PC32 (4-byte pc-relative field, value S + A - (P + 4),
   A the 4 bytes in place), R_X86_CALL32 (call/jmp rel32 to a function), R_X86_GOTPC32 (x86-64
   `mov r64, [rip + GOT]`: x86_64/isel gen.xl `gotAddr`, the address of a declared function
@@ -622,32 +613,17 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 - `type` and `str` are keywords and cannot name fields or variables.
 - `String` has no indexed store; build bytes in a `Vec<u8>` or in order.
 
-## Fixes over the first version
+## Layout attributes, initializers and arm64 `asm`
 
-- The selector no longer knows Mach-O: section kinds and neutral relocation kinds replace
-  `__text`/`ARM64_RELOC_*`; a stray literal `3` for PAGE21 in expr.xl is now `R_PAGE21`.
-- Mach-O symbols are written locals, defined externals, undefined, whatever order the selector
-  used.
-- `legalize` (emit.xl) no longer divides by a zero access size for an untyped HIR node.
-
-## Status
-
-- Done: macOS arm64 as before; Linux arm64 and the generic OS (ELF writer, Linux syscalls,
-  `_start`, static link), verified in Docker by the e2e suite section 3b; Linux arm32
-  and the generic OS (A32 selector, ELF32, `_start` with exit_group 248), verified the same way
-  (exit, write, packs; lazy_methods and impl_calls also pass by hand). layout_queries.xl takes
-  the pointer width from `sizeOf(*u8)` and runs on every Linux target of section 3b.
-- Windows arm64 (COFF): objects and linked images verified statically, not run (see
-  "Windows arm64"). Mach-O fix: the segment file image now mirrors its memory image, so
-  filesize == vmsize (nm rejected objects where the file padding differed); the e2e suite section 3
-  checks every object with llvm-readobj and the Mach-O one with nm.
 - Layout attributes: `@repr(c)`, `@packed`, `@align(N)` and `@layout(shuffle)` reach the codegen
   through the flat HIR (XlcHirAggregate reprC, packed, minAlign, shuffled, seed) and
   common/layout.xl lays them out as the sema does (the shuffle is util/shuffle.xl, shared by
-  both); a C header gets `__attribute__((packed))`/`((aligned(N)))`. Before, `@repr(c)` too was
-  laid out as v1 in the codegen. test/e2e/layout_attrs.xl, header_layout.xl.
+  both); a C header gets `__attribute__((packed))`/`((aligned(N)))`. test/e2e/layout_attrs.xl,
+  header_layout.xl.
 - Global initializers: lower/fold.xl folds arithmetic, casts and unary operators on literals
-  into one literal, which the code generators can write (`global h: i16 = -2` was E0714).
+  into one literal, which the code generators can write.
+- A Mach-O object's segment file image mirrors its memory image (filesize == vmsize): nm rejects
+  an object where the file padding differs.
 - arm64 `asm` (arm64/isel/asm.xl): a named operand is `xN` or `wN` (the register xN, the value
   extended by its type); any other name is an E0714 error. `{k}` expands to `wN` for an operand
   named `wN`, else to `xN`; `{k:w}` and `{k:x}` pick the width. The assembler has the 32-bit
@@ -657,7 +633,3 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   always an x register or sp. A clobbered x register takes no `reg` operand; clobbered x19-x28
   and d8-d15 are saved around the template; sp, x18 and x29 cannot be operands or clobbers.
   test/e2e/asm_clobbers.xl.
-- arm32 register locals (2026-12-05): narrow and 64-bit integers, aggregate parameter addresses
-  and floats live in registers too (r4-r10, d8-d15), not only 4-byte integers; see "arm32
-  selector". test/e2e/reg_locals.xl, asm_clobbers.xl.
-- Open: the Windows gaps above; the x86 assembler gaps in "x86-64 and i686".
