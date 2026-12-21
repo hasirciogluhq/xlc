@@ -12,6 +12,7 @@ const ROSETTA: readonly [string, number][] = [
   ["atomics", 0],
   ["try_leave", 0],
   ["try_panic", 0],
+  ["backtrace", 0],
   ["entry_args", 0],
   ["asm_widths", 0],
   ["framework", 0],

@@ -90,13 +90,11 @@ In order of the gain the benchmarks show:
 
 ### 6. Panic backtraces
 
-- xlc writes the run-time table of step 5 into a read-only section of the output and exposes it
-  through builtins. The linkers keep it; the table holds code offsets, so it is position
-  independent.
-- The stdlib (xl-std repository) walks the frame-pointer chain its unwinder already walks and
-  prints one line per frame: function, file:line. Frames outside xlang code print their
-  address.
-- Tests: an e2e program panics three calls deep and checks the printed frames on each OS.
+The compiler side is done: the table, its two builtins and `--backtrace=off` (docs/codegen.md
+"Backtrace table"). Left, in the xl-std repository, once a released xlc has the builtins:
+
+- `panic` with no `try` around it walks the frame-pointer chain its unwinder already walks and
+  prints one line per frame: function, file:line. Frames outside xlang code print their address.
 
 ### 7. Call frame information
 

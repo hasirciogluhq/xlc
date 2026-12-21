@@ -14,6 +14,7 @@ const WIN_PROGRAMS: readonly [string, number][] = [
   ["many_args", 0],
   ["try_leave", 0],
   ["try_panic", 0],
+  ["backtrace", 0],
   ["entry_args", 0],
   ["win_api", 0],
 ];

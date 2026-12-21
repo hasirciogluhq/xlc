@@ -218,6 +218,8 @@ const LINUX_PROGRAMS: readonly LinuxProgram[] = [
   ...["reg_locals", "reg_alloc", "isel_forms", "array_repeat", "operand_forms"].map((n): [string, number, string, string[]] => [n, 0, "", ["-O2"]]),
   // The locals a landing pad does not name are in registers, the ones it names are not.
   ["try_panic_o2", 0, "", ["-O2"], "try_panic"],
+  ["backtrace", 0, "", []],
+  ["backtrace_o2", 0, "", ["-O2"], "backtrace"],
   ["incremental", 42, "", ["--incremental"]],
 ];
 

@@ -55,6 +55,10 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("array_repeat", 0, { flags: ["-O2"] }),
   // The locals a landing pad does not name are in registers, the ones it names are not.
   p("try_panic_o2", 0, { flags: ["-O2"], source: "try_panic" }),
+  p("backtrace"),
+  p("backtrace_o2", 0, { flags: ["-O2"], source: "backtrace" }),
+  p("backtrace_incremental", 0, { flags: ["--incremental"], source: "backtrace" }),
+  p("backtrace_off", 60, { flags: ["--backtrace=off"], source: "backtrace" }),
   p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
   p("incremental", 42, { flags: ["--incremental"] }),
   // The test entry takes argc and argv, which a Windows program without the stdlib cannot get

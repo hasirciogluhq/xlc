@@ -361,6 +361,46 @@ relies on, each with its source. Keep it current with every codegen change.
   `name`. A program object names none; a program linked with a library object exports that
   library's functions and writes no import library.
 
+## Backtrace table
+
+- With `--backtrace=on` (the default), at every level and without `-g`, each object has a block that
+  names its functions and the source line of their code, inlined calls included
+  (common/backtrace.xl, native/backtrace.xl). `__builtin_backtraceStart()` and
+  `__builtin_backtraceEnd()` (`*u8`) are the bounds of the blocks of the image. With
+  `--backtrace=off` there is no block and both are nil.
+- A program made of one xlc object gets no block when nothing in it reads the bounds.
+- The blocks are in the section `xl_trace` (ELF), `__DATA,__xl_trace` (Mach-O) or `.rdata$xltrm`
+  (COFF). The bounds come from the linker as for the hook table; on COFF from a zero word in
+  `.rdata$xltra` and one in `.rdata$xltrz` of each object that reads them.
+- Size: about a quarter of the code (the compiler at `-O2` on arm64: 1.1 MB for 4.8 MB).
+- A block is aligned to a pointer. Every field is little-endian, every offset counts from the block:
+
+```
+u32      size of the block in bytes, a multiple of the pointer size
+u32      number of functions
+u32      offset of the texts
+u32      0
+         per function: its address (a pointer), the size of its code (u32), the offset of its
+         numbers (u32)
+         the numbers, then the texts, then zeros
+```
+
+- Between two blocks there may be zero words: a reader that finds size 0 steps one pointer on.
+- A text is its length (LEB128) and its bytes. The numbers of a function are unsigned LEB128, and a
+  text in them is its offset in the texts: the name; the count of files and their paths; the count
+  of inlined calls, each with the enclosing call (0 none, else 1 + index), the name of the inlined
+  function, the file (an index) and the line of the call; the count of rows.
+- A row is 2 * (bytes since the row before) + `moved`; when `moved` is 1, the file (an index) and
+  the inlined call the code is in (0 none, else 1 + index); then the line difference, zigzag (an
+  odd `d` is -(d + 1) / 2, an even one d / 2). A function starts at byte 0, file 0, no inlined call,
+  line 0. A row holds until the next one.
+- To name a frame: take the return address less 1 (a call may be the last code of its row), find the
+  function that holds it and the last row at or before it. Its line is in the innermost inlined
+  call; the frames above it are that call's line in the enclosing one, up to the function itself. On
+  a T32 target clear bit 0 of the return address and of the function's address first.
+- A function with no source position (compiler glue) has a name and no row.
+- test/e2e/backtrace.xl is a reader with no stdlib.
+
 ## Linking
 
 - Static libraries (`--emit=static`) are written by xlc itself on every OS (src/link/archive.xl,

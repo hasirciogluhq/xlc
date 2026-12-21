@@ -1,0 +1,142 @@
+// The run-time backtrace table: what a program reads to name the frames of its own stack. One
+// block per object, written from the position table (positions.xl) at every level and without
+// `-g`. The blocks of an image are the bytes between `__builtin_backtraceStart()` and
+// `__builtin_backtraceEnd()`; docs/codegen.md ("Backtrace table") has the format and how to read
+// it. Nothing here knows an object format; native/backtrace.xl puts the block into the object.
+//
+// The numbers of a function are unsigned LEB128. A text is named by its offset in the texts of the
+// block, where its length and its bytes are:
+//
+//   name                a text
+//   files   count, then the paths (texts)
+//   scopes  count, then per inlined call: the enclosing one (0 none, else 1 + index), the inlined
+//           function's name (a text), the file (an index) and line of the call
+//   rows    count, then per row: 2 * (bytes since the row before) + moved; when moved, the file
+//           (an index) and the scope (0 none, else 1 + index); the zigzag line difference
+//
+// The rows start from byte 0, file 0, scope 0 and line 0. Columns are left out, and a row that
+// only changes the column is no row. A scope no row is in is not written.
+from "std" import Vec
+from "../../util/strindex" import StrIndex
+from "positions" import Positions, FnPositions, InlineScope, PosRow, Pos, SCOPE_NONE
+from "../../mir/model" import BI_UNWIND_PADS, BI_UNWIND_PAD_COUNT, BI_BACKTRACE_START, BI_BACKTRACE_END
+
+/// The data words the two builtins read: the bounds of the image's blocks.
+export const BACKTRACE_START: str = "xl$backtraceStart"
+export const BACKTRACE_END: str = "xl$backtraceEnd"
+
+/// The file-local data word a builtin without operands reads, "" for another builtin.
+export fn builtinWord(builtin: u8) -> str {
+    return builtin == BI_UNWIND_PADS ? "xl$unwindPads" : builtin == BI_UNWIND_PAD_COUNT ? "xl$unwindPadCount"
+         : builtin == BI_BACKTRACE_START ? BACKTRACE_START : builtin == BI_BACKTRACE_END ? BACKTRACE_END : ""
+}
+
+fn putUleb(out: *Vec<u8>, v: u64) {
+    local left = v
+    while left >= 128 {
+        out.push((left & 127) as u8 | 128)
+        left >>= 7
+    }
+    out.push(left as u8)
+}
+
+/// The texts of a block, each once.
+export class Texts {
+    bytes: Vec<u8>
+    at: StrIndex
+
+    fn init(self) {
+        self.bytes = Vec<u8>()
+        self.at = StrIndex()
+    }
+
+    /// The offset of `s`, added when it is new.
+    fn of(self, s: str) -> u64 {
+        local have = self.at.find(s)
+        if have >= 0 { return have as u64 }
+        local made = self.bytes.length() as u64
+        self.at.put(s, made as u32)
+        putUleb(&self.bytes, s.len as u64)
+        for k in 0..s.len { self.bytes.push(s.ptr[k]) }
+        return made
+    }
+}
+
+/// The index of `id` in `list`, added when it is new.
+fn indexIn(list: *Vec<u32>, id: u32) -> u64 {
+    for i in 0..list.length() {
+        if *list.get(i) == id { return i as u64 }
+    }
+    list.push(id)
+    return list.length() as u64 - 1
+}
+
+/// Appends the numbers of `pos.fns[f]`; `pos` is described (native/debug.xl).
+export fn putFunction(out: *Vec<u8>, texts: *Texts, pos: *Positions, f: usize) {
+    local fp: FnPositions = *pos.fns.get(f)
+    local files = Vec<u32>()
+    // Per scope number: whether a row is in it, then its number in the block.
+    local scopes = Vec<u32>()
+    for i in 0..fp.scopeCount + 1 { scopes.push(0) }
+    for i in 0..fp.rowCount {
+        local at: Pos = pos.rows.get((fp.rowFirst + i) as usize).pos
+        indexIn(&files, at.file)
+        while at.scope != SCOPE_NONE && *scopes.get(at.scope as usize) == 0 {
+            scopes.set(at.scope as usize, 1)
+            at = pos.scopes.get((fp.scopeFirst + at.scope - 1) as usize).call
+            indexIn(&files, at.file)
+        }
+    }
+    // An enclosing call comes before the ones in it, so its number is known when it is named.
+    local count: u32 = 0
+    for i in 1..scopes.length() {
+        if *scopes.get(i) != 0 {
+            count++
+            scopes.set(i, count)
+        }
+    }
+
+    putUleb(out, texts.of(pos.names.get(f).asStr()))
+    putUleb(out, files.length() as u64)
+    for i in 0..files.length() {
+        local id = *files.get(i) as usize
+        putUleb(out, texts.of(id < pos.files.length() ? pos.files.get(id).asStr() : ""))
+    }
+    putUleb(out, count as u64)
+    for i in 1..scopes.length() {
+        if *scopes.get(i) == 0 { continue }
+        local s: InlineScope = *pos.scopes.get(fp.scopeFirst as usize + i - 1)
+        putUleb(out, *scopes.get(s.call.scope as usize) as u64)
+        putUleb(out, texts.of(s.callee.asStr()))
+        putUleb(out, indexIn(&files, s.call.file))
+        putUleb(out, s.call.line as u64)
+    }
+
+    local rows = Vec<u8>()
+    local rowCount: u64 = 0
+    local at: u32 = 0
+    local file: u64 = 0
+    local scope: u32 = 0
+    local line: u32 = 0
+    for i in 0..fp.rowCount {
+        local r: PosRow = *pos.rows.get((fp.rowFirst + i) as usize)
+        local toFile = indexIn(&files, r.pos.file)
+        local toScope = *scopes.get(r.pos.scope as usize)
+        local moved = toFile != file || toScope != scope
+        if !moved && r.pos.line == line { continue }
+        putUleb(&rows, (r.at - at) as u64 * 2 + (moved ? 1 : 0))
+        if moved {
+            putUleb(&rows, toFile)
+            putUleb(&rows, toScope as u64)
+        }
+        local d = r.pos.line as i64 - line as i64
+        putUleb(&rows, d < 0 ? (-d) as u64 * 2 - 1 : d as u64 * 2)
+        at = r.at
+        file = toFile
+        scope = toScope
+        line = r.pos.line
+        rowCount++
+    }
+    putUleb(out, rowCount)
+    for i in 0..rows.length() { out.push(*rows.get(i)) }
+}
