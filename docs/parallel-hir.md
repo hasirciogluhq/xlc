@@ -86,8 +86,10 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
 
 Measured after stage 5 (self-build, `-O0`, Linux x86-64, 4 CPUs): the bodies take 530 ms on 4
 threads (1.1 s on one), HIR lowering in all 1.1 s (1.65 s). The output of 15 builds at `-j 1`,
-`-j 4` and `-j 8` was the same bytes, and the same at `-O2`. Left on one thread: the join of the
-fragments (190 ms) and the pending generic instances (270 ms).
+`-j 4` and `-j 8` was the same bytes, and the same at `-O2`. The arenas of the fragments are
+copied on threads too (`HirBuilder.joinArenas`: the offsets are summed first, then each fragment
+writes its own range); the rest of the join runs in fragment order. Left on one thread: the
+pending generic instances (270 ms).
 
 The rule that makes the output the same for every `-j`: during the phase, a job reads only the
 state from before the phase and its own writes. So the set of drop glues made so far, the
