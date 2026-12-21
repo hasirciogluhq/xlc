@@ -36,13 +36,24 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
 1. Done (d73e689): the state of the operation a thread runs on a module (the generic body it
    lowers, constant evaluation, cycle guards) is in `SemaCtx`, one per thread and module
    (`Sema.cx`, util/alloc.xl `threadSlot`).
-2. Types as values: the span leaves the type record; a type is made once per module and found
-   again by its shape (hash-consed); `adopt` of a type already adopted returns the same index.
-   Resolution makes a new record instead of rewriting one. Fewer records also make the stage
-   faster on one thread.
-3. Stable tables: the tables bodies append to (types, items, declarations, parameters, fields,
-   instances, synthesized AST) are stored in chunks that never move, appended under one lock;
-   the caches bodies fill take the lock too.
+2. Fewer type records. Done in part: a type resolved outside a generic body is kept per index
+   (35cc49a), `adopt` copies a settled type once per source (55668c2), an AST type the lowering
+   reads is copied once (bfb0a27). The bodies now make 228,000 records, not 543,000, and HIR
+   lowering runs 15% fewer instructions. Left: primitive types made once per module.
+3. Shared state that threads may touch:
+   - The type arena (sema/types.xl) in chunks that never move, a fixed directory of chunk
+     pointers, and a spin lock taken by a push; a record and its inline children are reserved
+     as one block, so a range stays contiguous. The interned text (`intern`) takes the lock.
+   - The caches the bodies fill (`Sema.resolved`, `Types.adopted`, `Types.astTypes`,
+     `classOwners`, layouts, constants) per thread, in `SemaCtx`: their results are types of
+     the thread's own making, so no thread waits on another.
+   - The other tables (items, declarations, parameters, fields, symbols, instances, the
+     synthesized AST) grow only at instantiation. A thread lowers a body holding a shared lock
+     on the program and releases it only while it instantiates, which takes the lock
+     exclusively. So a table moves only where it already moves on one thread: inside the
+     thread's own call to `instantiate`. The compile-time interpreter runs under the exclusive
+     lock too.
+   - `scopeEpoch` (lower/state.xl) moves into the scope stack of each `Lowerer`.
 4. Deterministic order: instances made by a set of bodies are ordered as one thread would make
    them (by body, then by request), not by time; the lists iterated in creation order are
    iterated in that order.
