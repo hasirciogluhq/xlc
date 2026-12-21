@@ -205,6 +205,9 @@ relies on, each with its source. Keep it current with every codegen change.
   native/debug.xl): lines, inlined calls and call frames (`-g1`), variables, globals and types
   (`-g2`); in Mach-O `__DWARF,__debug_*`. The language is C11, since a debugger drops the functions
   of a language it does not know. For Windows the same records become CodeView (common/codeview.xl).
+  From `-O1` on a variable has a place only while its value is live (common/varplaces.xl), as location
+  lists or S_DEFRANGE_* records; the passes keep which local holds what of it (mir/opt/variables.xl).
+  `-g` changes no instruction.
   In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
   function symbol would set bit 0 of a T32 address. The objects of a unit
   built with `-g` carry the position table (obj/store.xl); the importer writes their sections.

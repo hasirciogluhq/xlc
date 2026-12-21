@@ -1,10 +1,11 @@
 # Plan
 
-What is left to build: the speed of the code xlc generates, debug info and panic backtraces.
+What is left to build: the speed of the code xlc generates and panic backtraces.
 Decided with the user on 2026-12-11. The steps are in the order they are built; each step lands
 with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). A finished
 step is deleted from this file; the numbers of the others stay, as other documents name them.
-Steps 1 to 3 (optimization levels, build speed), 7 to 9 (DWARF, CodeView and PDB) are done.
+Steps 1 to 3 (optimization levels, build speed), 7 to 9 (DWARF, CodeView and PDB) and 11 (variables
+in optimized code) are done.
 
 The compiler comes first. Until the stable v1 release xlc keeps no backward compatibility, and
 the `xl` tool (xlang repository) is changed to fit once the compiler is good enough.
@@ -105,9 +106,3 @@ The compiler side is done: the table, its two builtins and `--backtrace=off` (do
   and SSE2 (AVX2 with `--cpu`) on x86-64; then straight-line (SLP) vectorization.
 - A larger inline budget.
 - Tests: MIR and e2e tests per pass; `bench compare` matmul, sum-rows and index-sum.
-
-### 11. Variables in optimized code
-
-- `-g2` at `-O1`..`-O3`: location lists for values that move between registers and slots, and
-  "optimized out" for values that no longer exist. Inlined frames as inlined subroutines
-  (DWARF) and inlinee lines (CodeView).

@@ -14,10 +14,10 @@ from "../../util/source" import NO_FILE
 from "../../util/strindex" import StrIndex
 from "../../util/cvdefs" import CV_SIGNATURE, CV_FIRST_TYPE, CV_SYMBOLS, CV_LINES, CV_STRINGS, CV_FILES, CV_INLINEES,
     CV_FORWARD, S_END, S_FRAMEPROC, S_BLOCK32, S_UDT, S_GDATA32, S_GPROC32, S_COMPILE3, S_LOCAL,
-    S_DEFRANGE_FRAMEREL_FULL, S_INLINESITE, S_INLINESITE_END, LF_POINTER, LF_PROCEDURE, LF_ARGLIST, LF_FIELDLIST,
-    LF_INDEX, LF_ENUMERATE, LF_ARRAY, LF_STRUCTURE, LF_UNION, LF_ENUM, LF_MEMBER, LF_FUNC_ID
+    S_DEFRANGE_REGISTER, S_DEFRANGE_FRAMEPOINTER_REL, S_DEFRANGE_SUBFIELD_REGISTER, S_DEFRANGE_FRAMEREL_FULL,
+    S_DEFRANGE_REGISTER_REL, S_INLINESITE, S_INLINESITE_END, LF_POINTER, LF_PROCEDURE, LF_ARGLIST, LF_FIELDLIST, LF_INDEX, LF_ENUMERATE, LF_ARRAY, LF_STRUCTURE, LF_UNION, LF_ENUM, LF_MEMBER, LF_FUNC_ID
 from "dwarf" import DwPart, DwRef
-from "positions" import Positions, FnPositions, InlineScope, Pos, PosRow, VarPos, SCOPE_NONE
+from "positions" import Positions, FnPositions, InlineScope, Pos, PosRow, VarPos, VarPlace, SCOPE_NONE, ALWAYS, IN_FRAME
 from "scopes" import ScopeTree, ScopeCode
 from "debugtypes" import DebugType, DebugTypes, DT_BASE, DT_POINTER, DT_UNION, DT_ARRAY, DT_ENUM,
     ATE_BOOLEAN, ATE_FLOAT, ATE_SIGNED
@@ -36,6 +36,8 @@ export const CV_CPU_ARM64: u32 = 0xf6
 const NAME_LIMIT: usize = 0xf00
 /// Where a field list is cut and goes on in another record.
 const LIST_LIMIT: usize = 0xf000
+/// The most code one record of a place covers.
+const RANGE_LIMIT: u32 = 0xf000
 
 const T_VOID: u32 = 0x03
 
@@ -326,6 +328,22 @@ fn simple(t: *DebugType) -> u32 {
     return n == 1 ? 0x20 : n == 2 ? 0x21 : n == 4 ? 0x75 : n == 8 ? 0x23 : n == 16 ? 0x24 : 0
 }
 
+/// The number (CV_HREG_e) of the register with DWARF number `reg`, as one that holds `size` bytes.
+fn registerOf(cpu: u32, reg: u32, size: u64) -> u32 {
+    if cpu == CV_CPU_ARM64 {
+        if reg >= 64 { return (size > 4 ? 140 : 100) + reg - 64 }
+        return (size > 4 ? 50 : 10) + reg
+    }
+    // eax, ecx, edx, ebx, esp, ebp, esi, edi in the order of both.
+    if cpu == CV_CPU_X86 { return 17 + reg }
+    if reg >= 17 { return reg < 25 ? 154 + reg - 17 : 252 + reg - 25 }
+    if reg >= 8 { return (size > 4 ? 336 : 360) + reg - 8 }
+    // DWARF: rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp.
+    local wide: [u32; 8] = [328, 331, 330, 329, 332, 333, 334, 335]
+    local narrow: [u32; 8] = [17, 19, 18, 20, 23, 24, 22, 21]
+    return size > 4 ? wide[reg as usize] : narrow[reg as usize]
+}
+
 /// A function of `inlinees`: its record and the place its line numbers count from.
 struct Inlinee {
     id: u32
@@ -484,17 +502,54 @@ export class CodeView {
         for k in 0..f.varCount {
             local v: VarPos = *self.positions.vars.get((f.varFirst + k) as usize)
             if v.typeAt < 0 || tree.scopeOf(&v) != scope { continue }
-            local typeAt = v.placed && v.byRef ? self.types.reference(v.typeAt) : self.types.of(v.typeAt)
+            local typeAt = v.placeCount > 0 && v.byRef ? self.types.reference(v.typeAt) : self.types.of(v.typeAt)
             local at = self.begin(S_LOCAL)
             p.u32(typeAt)
-            p.u16((v.param ? 1 : 0) | (v.placed ? 0 : 0x100))
+            p.u16((v.param ? 1 : 0) | (v.placeCount > 0 ? 0 : 0x100))
             textOf(p, v.name.asStr())
             self.end(at)
-            if v.placed {
-                at = self.begin(S_DEFRANGE_FRAMEREL_FULL)
-                p.u32(v.at as u32)
-                self.end(at)
+            local pointer: u64 = self.cpu == CV_CPU_X86 ? 4 : 8
+            local size = v.byRef ? pointer : self.positions.types.types.get(v.typeAt as usize).size
+            for n in 0..v.placeCount { self.place(f, self.positions.places.get((v.placeFirst + n) as usize), size) }
+        }
+    }
+
+    /// Where the variable of the S_LOCAL before it, of `size` bytes, or a part of it is. A record
+    /// says it for less than 64 KiB of code.
+    fn place(self, f: *FnPositions, o: *VarPlace, size: u64) {
+        local p = &self.symbols
+        if o.reg == IN_FRAME && o.end == ALWAYS && o.size == 0 {
+            local at = self.begin(S_DEFRANGE_FRAMEREL_FULL)
+            p.u32(o.at as u32)
+            self.end(at)
+            return
+        }
+        // The formats have 12 bits for the offset of a part.
+        if o.offset > 0xfff { return }
+        local reg = o.reg == IN_FRAME ? 0 : registerOf(self.cpu, o.reg as u32, o.size > 0 ? o.size as u64 : size)
+        local lo = o.start
+        local hi = o.end < f.size ? o.end : f.size
+        while lo < hi {
+            local n: u32 = hi - lo > RANGE_LIMIT ? RANGE_LIMIT : hi - lo
+            local at: usize = 0
+            if o.reg == IN_FRAME && o.size == 0 {
+                at = self.begin(S_DEFRANGE_FRAMEPOINTER_REL)
+                p.u32(o.at as u32)
+            } else if o.reg == IN_FRAME {
+                at = self.begin(S_DEFRANGE_REGISTER_REL)
+                p.u16(self.cpu == CV_CPU_X86 ? 22 : self.cpu == CV_CPU_X64 ? 334 : 79)
+                p.u16(1 | (o.offset << 4))
+                p.u32(o.at as u32)
+            } else {
+                at = self.begin(o.size == 0 ? S_DEFRANGE_REGISTER : S_DEFRANGE_SUBFIELD_REGISTER)
+                p.u16(reg)
+                p.u16(0)
+                if o.size > 0 { p.u32(o.offset) }
             }
+            self.address(f.sym, lo)
+            p.u16(n)
+            self.end(at)
+            lo += n
         }
     }
 

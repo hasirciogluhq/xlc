@@ -27,7 +27,7 @@
 from "std" import String, Vec, HashMap
 from "../../util/source" import Span, NO_FILE
 from "../../util/sym" import Sym
-from "../../mir/model" import Body, InlinedCall, Local, LK_PARAM, LK_USER
+from "../../mir/model" import Body, InlinedCall, Local, LK_PARAM
 from "debugtypes" import DebugTypes, DT_NONE
 
 /// The scope of code that was not inlined: the function itself.
@@ -71,8 +71,26 @@ export struct SavedReg {
     at: i32
 }
 
-/// A variable or a parameter (`-g2`). `at` is its place from the frame pointer, which holds its
-/// address instead when `byRef` is set; without `placed` it has no place in memory.
+/// The `end` of a place that holds in the whole function.
+export const ALWAYS: u32 = 0xffffffff
+/// The `reg` of a place in memory.
+export const IN_FRAME: i32 = -1
+
+/// Where a variable, or `size` bytes of it from byte `offset` on (0: all of it), is while the code
+/// from byte `start` to `end` of the function runs: in register `reg`, by its DWARF number, or at
+/// `at` from the frame pointer.
+export struct VarPlace {
+    start: u32
+    end: u32
+    reg: i32
+    at: i32
+    offset: u32
+    size: u32
+}
+
+/// A variable or a parameter (`-g2`). `Positions.places` has a range of its places, by their start;
+/// places at one time are of different parts. Where there is none its value no longer exists. With
+/// `byRef` a place holds the address of the variable.
 export struct VarPos {
     name: Sym
     typeName: Sym
@@ -80,10 +98,22 @@ export struct VarPos {
     decl: Pos       ///< `decl.scope`: the inlined call it belongs to
     block: Span     ///< the source range it can be seen in; the file is as in `decl`
     param: bool
-    placed: bool
     byRef: bool
-    at: i32
+    placeFirst: u32
+    placeCount: u32
 }
+
+/// From byte `at` of the function on, its code is that of statement `index` of MIR block `block`
+/// (the terminator after the last one): common/varplaces.xl turns what is live there into places.
+/// `cold`: an out-of-line panic of it. STEP_NONE as the block: code of no statement.
+export struct Step {
+    at: u32
+    block: u32
+    index: u32
+    cold: bool
+}
+
+export const STEP_NONE: u32 = 0xffffffff
 
 /// A global of the object: `sym` is its symbol.
 export struct GlobalPos {
@@ -128,6 +158,9 @@ export class Positions {
     scopes: Vec<InlineScope>
     regs: Vec<SavedReg>
     vars: Vec<VarPos>
+    places: Vec<VarPlace>
+    steps: Vec<Step>            ///< of the current function, when `stepping`
+    stepping: bool              ///< variables are described and locals may be in registers
     globals: Vec<GlobalPos>
     types: DebugTypes
     names: Vec<String>          ///< the source name of each of `fns`; empty until described
@@ -137,6 +170,9 @@ export class Positions {
     fn init(self) {
         self.regs = Vec<SavedReg>()
         self.vars = Vec<VarPos>()
+        self.places = Vec<VarPlace>()
+        self.steps = Vec<Step>()
+        self.stepping = false
         self.globals = Vec<GlobalPos>()
         self.types = DebugTypes()
         self.names = Vec<String>()
@@ -154,7 +190,32 @@ export class Positions {
             regFirst: self.regs.length() as u32, regCount: 0, varFirst: self.vars.length() as u32, varCount: 0,
             ret: DT_NONE })
         self.cur = posNone()
+        self.steps.truncate(0)
         self.set(0, span, SCOPE_NONE)
+    }
+
+    /// The code from byte `at` of the function on is that of statement `index` of MIR block `block`.
+    fn step(self, at: u32, block: u32, index: u32) {
+        if self.stepping { self.steps.push(Step { at: at, block: block, index: index, cold: false }) }
+    }
+
+    /// The step the code is in, for `stepCold`.
+    fn lastStep(self) -> u32 {
+        return self.steps.length() as u32 - 1
+    }
+
+    /// The code from byte `at` on is of no statement: the epilog, the start of the landing pad.
+    fn stepNone(self, at: u32) {
+        self.step(at, STEP_NONE, 0)
+    }
+
+    /// The code from byte `at` on is an out-of-line panic of step `of`, an index into `steps`.
+    fn stepCold(self, at: u32, of: u32) {
+        if of as usize >= self.steps.length() { return }
+        local s: Step = *self.steps.get(of as usize)
+        s.at = at
+        s.cold = true
+        self.steps.push(s)
     }
 
     /// Ends the function begun last: its code is `size` bytes.
@@ -176,12 +237,16 @@ export class Positions {
         self.regs.push(SavedReg { reg: reg, at: at })
     }
 
-    /// Adds local `l` of the current function when it is one of the source.
-    fn addVar(self, l: *Local, placed: bool, byRef: bool, at: i32) {
-        if (l.kind != LK_PARAM && l.kind != LK_USER) || l.span.file == NO_FILE || l.name.n == 0 { return }
+    /// Adds variable `l` to the current function, with the places pushed to `places` after it.
+    fn addVar(self, l: *Local, byRef: bool) {
         self.vars.push(VarPos { name: l.name, typeName: l.typeName, typeAt: DT_NONE,
             decl: Pos { file: l.span.file, line: l.span.line, column: l.span.column, scope: l.inlined },
-            block: l.block, param: l.kind == LK_PARAM, placed: placed, byRef: byRef, at: at })
+            block: l.block, param: l.kind == LK_PARAM, byRef: byRef, placeFirst: self.places.length() as u32, placeCount: 0 })
+    }
+
+    fn addPlace(self, p: VarPlace) {
+        self.places.push(p)
+        self.vars.get(self.vars.length() - 1).placeCount += 1
     }
 
     /// Adds an inlined call to the current function and returns its scope number.
@@ -236,6 +301,7 @@ export class Positions {
         local scopeBase = self.scopes.length() as u32
         local regBase = self.regs.length() as u32
         local varBase = self.vars.length() as u32
+        local placeBase = self.places.length() as u32
         for i in 0..p.fns.length() {
             local f: FnPositions = *p.fns.get(i)
             f.rowFirst += rowBase
@@ -247,7 +313,12 @@ export class Positions {
         for i in 0..p.rows.length() { self.rows.push(*p.rows.get(i)) }
         for i in 0..p.scopes.length() { self.scopes.push(*p.scopes.get(i)) }
         for i in 0..p.regs.length() { self.regs.push(*p.regs.get(i)) }
-        for i in 0..p.vars.length() { self.vars.push(*p.vars.get(i)) }
+        for i in 0..p.vars.length() {
+            local v: VarPos = *p.vars.get(i)
+            v.placeFirst += placeBase
+            self.vars.push(v)
+        }
+        for i in 0..p.places.length() { self.places.push(*p.places.get(i)) }
     }
 
     /// Whether function `f` has a place: the compiler's own glue has none.
@@ -307,6 +378,9 @@ export class Positions {
             local v: VarPos = *p.vars.get((was.varFirst + k) as usize)
             v.decl.file = self.fileFrom(p, v.decl.file, fileOf, byPath)
             v.typeAt = self.types.take(&p.types, v.typeAt, typeOf)
+            local first = v.placeFirst
+            v.placeFirst = self.places.length() as u32
+            for n in 0..v.placeCount { self.places.push(*p.places.get((first + n) as usize)) }
             self.vars.push(v)
         }
         made.ret = self.types.take(&p.types, was.ret, typeOf)

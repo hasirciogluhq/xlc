@@ -7,12 +7,12 @@ import { type E2eEnv, exec, runProgram } from "../env";
 
 const WANT = [["debug_lines.xl:7", "inner"], ["counter.xl:10", "lib/counter::bump"]] as const;
 
-/** Builds and runs the program; its path, or what went wrong. */
-async function program(env: E2eEnv, name: string, flags: string[]): Promise<string | Verdict> {
-  const dir = await env.dir(`debug_lines-${name}`);
-  const bin = join(dir, `debug_lines${env.exe}`);
+/** Builds and runs a program; its path, or what went wrong. */
+async function program(env: E2eEnv, name: string, flags: string[], source = "debug_lines"): Promise<string | Verdict> {
+  const dir = await env.dir(`${source}-${name}`);
+  const bin = join(dir, `${source}${env.exe}`);
   const cache = name === "incremental" ? ["--incremental", "--cache-dir", join(dir, "cache")] : [];
-  const b = await env.build([env.src("debug_lines.xl"), "-g", ...flags, ...cache, "-o", bin]);
+  const b = await env.build([env.src(`${source}.xl`), "-g", ...flags, ...cache, "-o", bin]);
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([bin]);
   return r.code === 42 ? bin : bad(`exit ${r.code}, want 42`, r.output);
@@ -70,14 +70,51 @@ const windowsLines = single("debug_lines/native", async (env) => {
   return /main\S* \[.*debug_lines\.xl @ 12\]/.test(c.output) ? ok() : bad("cdb does not name the caller", c.output);
 });
 
+/** `-O2`: valid DWARF, and each variable of `work` has places, both halves of `p` at one time. */
+const macVars = (name: string, flags: string[]): E2eCase =>
+  single(`debug_vars/${name}`, async (env) => {
+    const bin = await program(env, name, ["-O2", ...flags], "debug_vars");
+    if (typeof bin !== "string") return bin;
+    const v = await exec("inspect", ["dwarfdump", "--verify", `${bin}.dSYM`]);
+    if (v.code !== 0) return bad("dwarfdump --verify", v.output);
+    for (const [variable, place] of [["seed", /DW_OP_reg/], ["total", /DW_OP_reg/], ["p", /DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4, DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4/]] as const) {
+      const d = await exec("inspect", ["dwarfdump", "--name", variable, `${bin}.dSYM`]);
+      if (!place.test(d.output)) return bad(`\`${variable}\` has no place`, d.output);
+    }
+    return ok();
+  });
+
+/** `-O2`: gdb shows the variables of `work` each time the loop comes round. */
+const linuxVars = single("debug_vars/native", async (env) => {
+  const bin = await program(env, "native", ["-O2"], "debug_vars");
+  if (typeof bin !== "string") return bin;
+  const g = await exec("inspect", ["gdb", "-nx", "-batch", "-ex", "break debug_vars.xl:17", "-ex", "run", "-ex", "info locals", "-ex", "continue", "-ex", "info locals", bin]);
+  for (const want of ["total = 7", "seed = 5", "i = 1", "p = {x = 5, y = 6}", "p = {x = 5, y = 11}"]) {
+    if (!g.output.includes(want)) return bad(`gdb does not show \`${want}\``, g.output);
+  }
+  return ok();
+});
+
+/** `-O2`: cdb shows the variables of `work` each time the loop comes round. */
+const windowsVars = single("debug_vars/native", async (env) => {
+  const bin = await program(env, "native", ["-O2"], "debug_vars");
+  if (typeof bin !== "string") return bin;
+  const c = await exec("inspect", [CDB, "-y", join(bin, ".."), "-c", [".lines -e", "bu `debug_vars.xl:17`", "g", "dv", "dt p", "g", "dv", "dt p", "q"].join("; "), bin]);
+  for (const want of [/^\s*total = (0n)?7\s*$/m, /^\s*seed = (0n)?5\s*$/m, /^\s*i = (0n)?1\s*$/m, /\bx\s+: (0n)?5\s*$/m, /\by\s+: (0n)?11\s*$/m]) {
+    if (!want.test(c.output)) return bad(`cdb does not show ${want}`, c.output);
+  }
+  return ok();
+});
+
 export function debugCases(env: E2eEnv): E2eCase[] {
   if (env.os === "macos") {
     if (!env.hasAll("lldb", "dwarfdump")) return [skipCase("debug_lines", "needs lldb and dwarfdump")];
-    return [macLines("native", []), macLines("incremental", []), macLines("x86_64", ["--target", "x86_64-apple-darwin"])];
+    const intel = ["--target", "x86_64-apple-darwin"];
+    return [macLines("native", []), macLines("incremental", []), macLines("x86_64", intel), macVars("native", []), macVars("x86_64", intel)];
   }
   if (env.os === "linux") {
-    return env.has("gdb") ? [linuxLines("native"), linuxLines("incremental")] : [skipCase("debug_lines", "needs gdb")];
+    return env.has("gdb") ? [linuxLines("native"), linuxLines("incremental"), linuxVars] : [skipCase("debug_lines", "needs gdb")];
   }
-  if (env.os === "windows") return [existsSync(CDB) ? windowsLines : skipCase("debug_lines", "needs cdb")];
+  if (env.os === "windows") return existsSync(CDB) ? [windowsLines, windowsVars] : [skipCase("debug_lines", "needs cdb")];
   return [];
 }

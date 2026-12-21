@@ -1,0 +1,410 @@
+// Where the variables of a function are while its code runs (`-g2`), for both writers of debug
+// information (dwarf.xl, codeview.xl), from the home its selector gave each local.
+//
+// A local whose address is taken, an aggregate in the frame and every local at `-O0` are in one
+// place for the whole function. Any other local is in its register or its slot only while its value
+// is live: later the register may hold another local, and a write no code reads may be gone, so the
+// slot may hold an older value than the source says. There the variable has no place and a debugger
+// says it was optimized out.
+//
+// The code of a statement is known as one piece (`Positions.steps`), not where in it a register is
+// written. So a register the statement writes keeps its old local for the first byte of that code
+// only, which is where a debugger stops; a call writes its result, and the caller-saved registers,
+// after its arguments are read, and what it finds in the others holds while the callee runs.
+//
+// A variable sroa split is in several places at once, one per field local (`Local.whole`). One that
+// has no local left (`Body.gone`) is where a variable of the same value is (`Body.same`), or nowhere.
+from "std" import Vec
+from "../../util/sym" import Sym
+from "../../util/strindex" import StrIndex
+from "../../util/source" import NO_FILE
+from "../../mir/model" import Body, Local, LK_PARAM, LK_USER
+from "mirinfo" import BodyInfo
+from "layout" import Layouts
+from "regalloc" import Scan, Flow, Access, stepBack, RA_NONE, RA_INT
+from "positions" import Positions, Step, VarPlace, ALWAYS, IN_FRAME, STEP_NONE
+
+/// The home of a local. Without `placed` it has none: a folded temporary.
+export struct Home {
+    placed: bool
+    reg: i32        ///< its register, by the DWARF number, or IN_FRAME
+    high: i32       ///< the register of its upper 4 bytes when it takes two (arm32), or -1
+    at: i32         ///< without a register: its slot, from the frame pointer
+    scratch: bool   ///< a call clobbers the register
+}
+
+export fn homeNone() -> Home {
+    return Home { placed: false, reg: IN_FRAME, high: -1, at: 0, scratch: false }
+}
+
+export fn homeFrame(at: i32) -> Home {
+    return Home { placed: true, reg: IN_FRAME, high: -1, at: at, scratch: false }
+}
+
+export fn homeReg(reg: u32, scratch: bool) -> Home {
+    return Home { placed: true, reg: reg as i32, high: -1, at: 0, scratch: scratch }
+}
+
+struct Range {
+    start: u32
+    end: u32
+}
+
+/// `size` bytes from `offset` on have the value of those from `at` on of variable `of`.
+struct Part {
+    of: u32
+    offset: u32
+    at: u32
+    size: u32
+}
+
+/// A variable of the source and the locals that hold it.
+class Variable {
+    decl: *Local
+    byRef: bool
+    size: u32
+    locals: Vec<u32>
+    same: Vec<Part>
+    places: Vec<VarPlace>   ///< of `locals`, each with its size
+    before: i32             ///< the variable of the same name before it, or -1
+
+    fn init(self, decl: *Local, before: i32) {
+        self.before = before
+        self.decl = decl
+        self.byRef = false
+        self.size = 0
+        self.locals = Vec<u32>()
+        self.same = Vec<Part>()
+        self.places = Vec<VarPlace>()
+    }
+}
+
+/// How far a chain of variables with equal values is followed.
+const CHAIN_LIMIT: u32 = 8
+
+/// The variables of a body. A pass that copies code may copy a local too (rotate): the copies are
+/// one variable.
+class Variables {
+    all: Vec<Variable>
+    byName: StrIndex    // name -> the last variable of that name
+
+    fn init(self) {
+        self.all = Vec<Variable>()
+        self.byName = StrIndex()
+    }
+
+    /// The index of the variable `l` declares, or -1 when it is none of the source.
+    fn of(self, l: *Local) -> i32 {
+        if (l.kind != LK_PARAM && l.kind != LK_USER) || l.span.file == NO_FILE || l.name.n == 0 { return -1 }
+        local same = self.byName.find(l.name.asStr()) as i32
+        local last = same
+        while same >= 0 {
+            local v = self.all.get(same as usize)
+            local d = v.decl
+            if d.typeName == l.typeName && d.span.file == l.span.file && d.span.line == l.span.line &&
+                d.span.column == l.span.column && d.inlined == l.inlined {
+                return same
+            }
+            same = v.before
+        }
+        local at = self.all.length() as u32
+        self.byName.put(l.name.asStr(), at)
+        self.all.push(Variable(l, last))
+        return at as i32
+    }
+
+    /// Adds to `out` the places of the `size` bytes from `at` on of variable `v`, as the bytes from
+    /// `offset` on of another.
+    fn collect(self, v: usize, at: u32, size: u32, offset: u32, out: *Vec<VarPlace>, depth: u32) {
+        local one = self.all.get(v)
+        for k in 0..one.places.length() {
+            local p: VarPlace = *one.places.get(k)
+            local lo = p.offset > at ? p.offset : at
+            local hi = p.offset + p.size < at + size ? p.offset + p.size : at + size
+            // Of a register only all of it can be named.
+            if lo >= hi || ((p.reg != IN_FRAME || one.byRef) && hi - lo != p.size) { continue }
+            p.at += (lo - p.offset) as i32
+            p.offset = offset + lo - at
+            p.size = hi - lo
+            out.push(p)
+        }
+        if depth == CHAIN_LIMIT { return }
+        for k in 0..one.same.length() {
+            local s = one.same.get(k)
+            local lo = s.offset > at ? s.offset : at
+            local hi = s.offset + s.size < at + size ? s.offset + s.size : at + size
+            // The place of the other one would be of its address.
+            if lo >= hi || self.all.get(s.of as usize).byRef { continue }
+            self.collect(s.of as usize, s.at + lo - s.offset, hi - lo, offset + lo - at, out, depth + 1)
+        }
+    }
+}
+
+/// Adds the variables of the current function of `pos`, whose code is `size` bytes, to it. `homes`
+/// and `byRef` (the local holds the address of its value) are per local of `b`.
+export fn describeVars(pos: *Positions, lay: *Layouts, b: *Body, info: *BodyInfo, homes: *Vec<Home>, byRef: *Vec<bool>, size: u32) {
+    // In the order of the locals, so the parameters stay in theirs.
+    local vars = Variables()
+    for i in 0..b.locals.length() {
+        local l = b.locals.get(i)
+        local v = vars.of(l.whole != 0 ? b.gone.get((l.whole - 1) as usize) : l)
+        if v < 0 { continue }
+        vars.all.get(v as usize).locals.push(i as u32)
+        if *byRef.get(i) { vars.all.get(v as usize).byRef = true }
+    }
+    for i in 0..b.same.length() {
+        local s = b.same.get(i)
+        local v = vars.of(b.gone.get((s.whole - 1) as usize))
+        local o = vars.of(b.gone.get((s.of - 1) as usize))
+        if v < 0 || o < 0 { continue }
+        vars.all.get(v as usize).same.push(Part { of: o as u32, offset: s.offset, at: s.at, size: sizeOf(lay, s.typeName) })
+    }
+    for i in 0..b.gone.length() { vars.of(b.gone.get(i)) }
+    if vars.all.length() == 0 { return }
+
+    // The locals that are in their home only while they are live.
+    local wanted = Vec<bool>()
+    for i in 0..b.locals.length() { wanted.push(false) }
+    for i in 0..vars.all.length() {
+        local v = vars.all.get(i)
+        for k in 0..v.locals.length() { wanted.set(*v.locals.get(k) as usize, true) }
+    }
+    local cls = Vec<u8>()
+    for i in 0..b.locals.length() {
+        local h = homes.get(i)
+        local id = i as u32
+        local inSlot = *wanted.get(i) && !*byRef.get(i) && !info.isTaken(id) && !info.isInPad(id) &&
+            !lay.isMem(b.locals.get(i).typeName.asStr())
+        cls.push(pos.stepping && !info.tries && h.placed && (h.reg != IN_FRAME || inSlot) ? RA_INT : RA_NONE)
+    }
+    local scan = Scan(b, info, &cls, byRef)
+    local live = Live(b, &scan, homes, &wanted)
+    if scan.cand.length() > 0 { live.walk(pos, size) }
+
+    for i in 0..vars.all.length() {
+        local v = vars.all.get(i)
+        v.size = sizeOf(lay, v.decl.typeName)
+        for k in 0..v.locals.length() {
+            local id = *v.locals.get(k) as usize
+            local h: Home = *homes.get(id)
+            if !h.placed { continue }
+            local l = b.locals.get(id)
+            local bytes = l.whole != 0 ? sizeOf(lay, l.typeName) : v.size
+            local d = *scan.dense.get(id)
+            if d < 0 {
+                addPlaces(&v.places, &h, Range { start: 0, end: ALWAYS }, l.offset, bytes)
+                continue
+            }
+            local ranges = live.ranges.get(d as usize)
+            joinRanges(ranges)
+            for q in 0..ranges.length() { addPlaces(&v.places, &h, *ranges.get(q), l.offset, bytes) }
+        }
+    }
+    for i in 0..vars.all.length() {
+        local v = vars.all.get(i)
+        pos.addVar(v.decl, v.byRef)
+        local found = Vec<VarPlace>()
+        vars.collect(i, 0, v.size, 0, &found, 0)
+        sortPlaces(&found)
+        local kept = Vec<VarPlace>()
+        for k in 0..found.length() {
+            local p: VarPlace = *found.get(k)
+            uncover(&kept, &p)
+            if p.start < p.end { kept.push(p) }
+        }
+        sortPlaces(&kept)
+        for k in 0..kept.length() {
+            local p: VarPlace = *kept.get(k)
+            if p.offset == 0 && p.size == v.size { p.size = 0 }
+            pos.addPlace(p)
+        }
+    }
+}
+
+fn sizeOf(lay: *Layouts, ty: Sym) -> u32 {
+    local size: u64 = 0
+    local align: u64 = 1
+    lay.sizeAlign(ty.asStr(), &size, &align)
+    return size as u32
+}
+
+fn addPlaces(out: *Vec<VarPlace>, h: *Home, r: Range, offset: u32, size: u32) {
+    local p = VarPlace { start: r.start, end: r.end, reg: h.reg, at: h.at, offset: offset, size: size }
+    if h.high >= 0 {
+        p.size = 4
+        out.push(p)
+        p.reg = h.high
+        p.offset += 4
+    }
+    out.push(p)
+}
+
+/// Moves the start of `p` behind the places in `kept` that give bytes of the same part: two locals
+/// may hold them at one time, of which one is enough.
+fn uncover(kept: *Vec<VarPlace>, p: *VarPlace) {
+    for k in 0..kept.length() {
+        local o = kept.get(k)
+        if o.offset < p.offset + p.size && p.offset < o.offset + o.size && o.end > p.start { p.start = o.end }
+    }
+}
+
+fn placeBefore(a: *VarPlace, b: *VarPlace) -> bool {
+    return a.start < b.start || (a.start == b.start && a.offset < b.offset)
+}
+
+/// By start, then by offset. The lists are short and nearly in order.
+fn sortPlaces(v: *Vec<VarPlace>) {
+    for i in 1..v.length() {
+        local p: VarPlace = *v.get(i)
+        local k = i
+        while k > 0 && placeBefore(&p, v.get(k - 1)) {
+            v.set(k, *v.get(k - 1))
+            k -= 1
+        }
+        v.set(k, p)
+    }
+}
+
+/// Sorts `v` by start and joins the ranges that touch.
+fn joinRanges(v: *Vec<Range>) {
+    for i in 1..v.length() {
+        local r: Range = *v.get(i)
+        local k = i
+        while k > 0 && r.start < v.get(k - 1).start {
+            v.set(k, *v.get(k - 1))
+            k -= 1
+        }
+        v.set(k, r)
+    }
+    local n: usize = 0
+    for i in 0..v.length() {
+        local r: Range = *v.get(i)
+        if n > 0 && v.get(n - 1).end >= r.start {
+            if r.end > v.get(n - 1).end { v.get(n - 1).end = r.end }
+        } else {
+            v.set(n, r)
+            n += 1
+        }
+    }
+    v.truncate(n)
+}
+
+/// The code each candidate of `scan` is in its home for.
+class Live {
+    b: *Body
+    scan: *Scan
+    homes: *Vec<Home>
+    ranges: Vec<Vec<Range>>     ///< per candidate, in no order
+    mask: Vec<u64>              // the candidates that hold a variable
+    block: u32                  // the block `before` is of
+    before: Vec<u64>            // per instruction of it: the candidates live before it
+
+    fn init(self, b: *Body, scan: *Scan, homes: *Vec<Home>, wanted: *Vec<bool>) {
+        self.b = b
+        self.scan = scan
+        self.homes = homes
+        self.ranges = Vec<Vec<Range>>()
+        self.mask = Vec<u64>()
+        self.block = STEP_NONE
+        self.before = Vec<u64>()
+        for _ in 0..scan.words { self.mask.push(0) }
+        for c in 0..scan.cand.length() {
+            self.ranges.push(Vec<Range>())
+            if *wanted.get(*scan.cand.get(c) as usize) {
+                self.mask.set(c / 64, *self.mask.get(c / 64) | ((1 as u64) << (c % 64) as u64))
+            }
+        }
+    }
+
+    fn walk(self, pos: *Positions, size: u32) {
+        local flow = Flow(self.scan)
+        local laidOut = Vec<bool>()
+        for _ in 0..self.b.blocks.length() { laidOut.push(false) }
+        for i in 0..pos.steps.length() {
+            local s = pos.steps.get(i)
+            if s.block != STEP_NONE { laidOut.set(s.block as usize, true) }
+        }
+        for i in 0..pos.steps.length() {
+            local s: Step = *pos.steps.get(i)
+            local end: u32 = i + 1 < pos.steps.length() ? pos.steps.get(i + 1).at : size
+            // The flow does not reach the landing pad, where every local is in the frame.
+            if s.block == STEP_NONE || end <= s.at || *flow.first.get(s.block as usize) == 0 { continue }
+            self.enter(&flow, s.block)
+            local first = *flow.first.get(s.block as usize) - 1
+            local a = flow.acc.get((first + s.index) as usize)
+            local written = Vec<u32>()
+            for q in 0..a.defs.length() { written.push(*a.defs.get(q)) }
+            local t = &self.b.blocks.get(s.block as usize).terminator
+            if s.index as usize == self.b.blocks.get(s.block as usize).statements.length() {
+                // A select (select.xl) does the work of the arms that are not laid out.
+                local succ = t.successors()
+                for k in 0..succ.length() {
+                    local arm = *succ.get(k) as usize
+                    if *laidOut.get(arm) { continue }
+                    local base = (*flow.first.get(arm) - 1) as usize
+                    for n in 0..self.b.blocks.get(arm).statements.length() {
+                        local w = flow.acc.get(base + n)
+                        for q in 0..w.defs.length() { written.push(*w.defs.get(q)) }
+                    }
+                }
+            }
+            self.step(&s, end, a, &written)
+        }
+    }
+
+    /// Fills `before` for block `block`.
+    fn enter(self, flow: *Flow, block: u32) {
+        if self.block == block { return }
+        self.block = block
+        local w = self.scan.words
+        local n = self.b.blocks.get(block as usize).statements.length() + 1
+        local live = Vec<u64>()
+        for q in 0..w { live.push(*flow.liveOut.get(block as usize * w + q)) }
+        while self.before.length() < n * w { self.before.push(0) }
+        local first = (*flow.first.get(block as usize) - 1) as usize
+        local j = n
+        while j > 0 {
+            j -= 1
+            stepBack(flow.acc.get(first + j), &live, 0)
+            for q in 0..w { self.before.set(j * w + q, *live.get(q)) }
+        }
+    }
+
+    fn step(self, s: *Step, end: u32, a: *Access, written: *Vec<u32>) {
+        local w = self.scan.words
+        for q in 0..w {
+            local bits: u64 = *self.before.get(s.index as usize * w + q) & *self.mask.get(q)
+            local c = q * 64
+            while bits != 0 {
+                if (bits & 1) != 0 {
+                    local whole = self.keeps(c as u32, s, a, written)
+                    if whole {
+                        self.ranges.get(c).push(Range { start: s.at, end: end })
+                    } else if !s.cold {
+                        self.ranges.get(c).push(Range { start: s.at, end: s.at + 1 })
+                    }
+                }
+                bits >>= 1
+                c += 1
+            }
+        }
+    }
+
+    /// Whether candidate `c` is in its home through all the code of step `s`.
+    fn keeps(self, c: u32, s: *Step, a: *Access, written: *Vec<u32>) -> bool {
+        local h = self.homeOf(c)
+        if h.reg == IN_FRAME { return true }
+        if h.scratch && (a.call || s.cold) { return false }
+        for q in 0..written.length() {
+            local d = *written.get(q)
+            if d == c && a.call { continue }
+            local o = self.homeOf(d)
+            if o.reg != IN_FRAME && (o.reg == h.reg || (h.high >= 0 && (o.reg == h.high || o.high == h.reg))) { return false }
+        }
+        return true
+    }
+
+    fn homeOf(self, c: u32) -> *Home {
+        return self.homes.get(*self.scan.cand.get(c as usize) as usize)
+    }
+}
