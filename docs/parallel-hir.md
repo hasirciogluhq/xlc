@@ -88,8 +88,22 @@ Measured after stage 5 (self-build, `-O0`, Linux x86-64, 4 CPUs): the bodies tak
 threads (1.1 s on one), HIR lowering in all 1.1 s (1.65 s). The output of 15 builds at `-j 1`,
 `-j 4` and `-j 8` was the same bytes, and the same at `-O2`. The arenas of the fragments are
 copied on threads too (`HirBuilder.joinArenas`: the offsets are summed first, then each fragment
-writes its own range); the rest of the join runs in fragment order. Left on one thread: the
-pending generic instances (270 ms).
+writes its own range); the rest of the join runs in fragment order.
+
+6. Done: the pending work in rounds (session/program.xl). Before a round each module's pending
+   instance items and method instances are taken from its `Sema` (lower/instances.xl
+   `takePending`); a round is a phase like stage 5 whose job lowers its batch, the lazy methods
+   and functions called so far (`HirBuilder.isCalled` reads the fragment and its base) and the
+   generic impls of the instances made before the round (`instanceEnd`). What a round requests
+   waits for the next; rounds run until one lowers nothing. A batch over 16 entries is split in
+   contiguous parts over helper lowerers of the module (at most 7, constants, so the split does
+   not depend on `-j`): a helper keeps the lazy methods of the classes it lowered, and its
+   closures are numbered from `k << 20`. The self-build takes 12 rounds; the first holds most of
+   the work (std's `Vec` module alone requests 269 instances).
+
+Measured after stage 6 and the allocator's chunks (docs/util.md): HIR lowering of the self-build
+takes 720 ms on 4 threads (1.05 s before stage 6 with the same allocator, 1.6 s on one thread).
+16 builds at `-j 1`, `-j 2`, `-j 4` and `-j 8` gave the same bytes, and the same at `-O2`.
 
 The rule that makes the output the same for every `-j`: during the phase, a job reads only the
 state from before the phase and its own writes. So the set of drop glues made so far, the

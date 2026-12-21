@@ -14,7 +14,7 @@ from "../util/strindex" import StrIndex
 from "../lower/builder" import HirBuilder, HirKeep
 from "../lower/state" import Lowerer
 from "../lower/items" import lowerBatch
-from "../lower/instances" import lowerPendingInstances
+from "../lower/instances" import takePending, lowerPendingRound
 from "../lower/impls" import lowerImpls, implTwice
 from "../sema/phase" import phaseMark, phaseSettle
 from "../util/phaselock" import phaseBegin, phaseEnd, jobEnter, jobLeave
@@ -49,14 +49,112 @@ fn loweringOrder(comp: *Compilation) -> Vec<*Module> {
     return out
 }
 
-/// One job of the parallel phase: the items and impls of module `i`, holding the phase lock
-/// shared (util/phaselock.xl).
+/// The context of a job of a lowering phase: the module lowerers, and per module whether the job
+/// lowered anything.
+struct PhaseJob {
+    lowerers: *Vec<*Lowerer>
+    did: *Vec<bool>
+}
+
+/// A job of the first phase: the items and impls of module `i`, holding the phase lock shared
+/// (util/phaselock.xl).
 fn lowerModule(ctx: *void, i: usize) {
-    local l = *(ctx as *Vec<*Lowerer>).get(i)
+    local job = ctx as *PhaseJob
+    local l = *job.lowerers.get(i)
     jobEnter()
     lowerBatch(l)
     lowerImpls(l)
     jobLeave()
+    *job.did.get(i) = true
+}
+
+/// A job of a later round: the instances, methods and impls module `i` had pending.
+fn lowerPending(ctx: *void, i: usize) {
+    local job = ctx as *PhaseJob
+    local l = *job.lowerers.get(i)
+    jobEnter()
+    local any = lowerPendingRound(l)
+    jobLeave()
+    *job.did.get(i) = any
+}
+
+/// A round's batch of a module larger than `SHARE` entries is shared by helper lowerers of the
+/// module, at most `MAX_HELPERS`. Both are constants, so the split, and the output, are the same
+/// for every `-j`.
+const SHARE: usize = 16
+const MAX_HELPERS: usize = 7
+
+/// Takes the work module `m` requested for one round and spreads it over its lowerer `l` and
+/// the helpers, in contiguous ranges; appends `l` and every helper to `jobs`. A helper keeps the
+/// lazy methods of the classes it lowered, so it runs in every later round.
+fn spreadPending(l: *Lowerer, m: *Module, jobs: *Vec<*Lowerer>) {
+    takePending(l)
+    local insts = l.instanceBatch.clone()
+    local meths = l.methodBatch.clone()
+    local wanted = (insts.length() + meths.length()) / SHARE
+    local parts = (wanted < MAX_HELPERS ? wanted : MAX_HELPERS) + 1
+    while l.helpers.length() + 1 < parts {
+        local h = new Lowerer(l.s, l.b, m.isLibrary)
+        h.helper = true
+        h.bodiesExternal = l.bodiesExternal
+        h.lazyBodies = l.lazyBodies
+        h.contracts = l.contracts
+        // The closures a helper makes are named apart from the module lowerer's.
+        h.closureCount = ((l.helpers.length() + 1) << 20) as i32
+        h.buildModuleScope()
+        l.helpers.push(h)
+    }
+    jobs.push(l)
+    for k in 0..l.helpers.length() { jobs.push(*l.helpers.get(k)) }
+    for k in 0..parts {
+        local into = k == 0 ? l : *l.helpers.get(k - 1)
+        into.instanceBatch = slicePart(&insts, k, parts)
+        into.methodBatch = slicePart(&meths, k, parts)
+    }
+}
+
+/// Part `k` of `parts` contiguous parts of `v`.
+fn slicePart(v: *Vec<i32>, k: usize, parts: usize) -> Vec<i32> {
+    local out = Vec<i32>()
+    for i in k * v.length() / parts..(k + 1) * v.length() / parts { out.push(*v.get(i)) }
+    return out
+}
+
+/// Runs `body` for every lowerer of `jobs` on `-j` threads, each into a fragment of the builder
+/// that reads the builder as it is now. The fragments are joined in job order (HirBuilder.join)
+/// and what the phase appended to the shared lists is put in name order (sema/phase.xl), so the
+/// result is the same for every thread count (docs/parallel-hir.md). True when a job lowered
+/// anything.
+fn runPhase(p: *Program, mods: *Vec<*Module>, lowerers: *Vec<*Lowerer>, body: fn(*void, usize)) -> bool {
+    local frags = Vec<*HirBuilder>()
+    local did = Vec<bool>()
+    for i in 0..lowerers.length() {
+        local l = *lowerers.get(i)
+        frags.push(p.builder.fragment())
+        did.push(false)
+        l.b = *frags.get(i)
+        l.callSeen = 0
+    }
+    for i in 0..mods.length() { phaseMark(&(*mods.get(i)).sema) }
+    local job = PhaseJob { lowerers: lowerers, did: &did }
+    phaseBegin()
+    parallelFor(lowerers.length(), &job as *void, body)
+    phaseEnd()
+    for i in 0..mods.length() { phaseSettle(&(*mods.get(i)).sema) }
+    p.builder.joinArenas(&frags)
+    local any = false
+    for i in 0..lowerers.length() {
+        local l = *lowerers.get(i)
+        local twice = p.builder.join(*frags.get(i))
+        for k in 0..twice.length() {
+            local im = *twice.get(k)
+            implTwice(l, (*im).span, (*im).typeName.asStr(), (*im).interfaceName.asStr())
+        }
+        l.b = &p.builder
+        l.callSeen = p.builder.callLog.length()
+        if *did.get(i) { any = true }
+    }
+    return any
 }
 
 /// Lowers every module of the compilation into one HIR module.
@@ -81,41 +179,15 @@ export fn lowerProgram(comp: *Compilation) -> *Program {
         checkHooks(*lowerers.get(i))
         checkComparisons(*lowerers.get(i))
     }
-    // The items and impls of the modules are lowered on `-j` threads, one module a job, each
-    // into a fragment of the builder that reads the builder as it is now; the fragments are
-    // joined in lowering order (HirBuilder.join) and what the phase appended to the shared
-    // lists is put in name order (sema/phase.xl), so the result is the same for every thread
-    // count (docs/parallel-hir.md).
-    local frags = Vec<*HirBuilder>()
-    for i in 0..lowerers.length() {
-        local l = *lowerers.get(i)
-        frags.push(p.builder.fragment())
-        l.b = *frags.get(i)
-        l.callSeen = 0
-    }
-    for i in 0..mods.length() { phaseMark(&(*mods.get(i)).sema) }
-    phaseBegin()
-    parallelFor(lowerers.length(), &lowerers as *void, lowerModule)
-    phaseEnd()
-    for i in 0..mods.length() { phaseSettle(&(*mods.get(i)).sema) }
-    p.builder.joinArenas(&frags)
-    for i in 0..lowerers.length() {
-        local l = *lowerers.get(i)
-        local twice = p.builder.join(*frags.get(i))
-        for k in 0..twice.length() {
-            local im = *twice.get(k)
-            implTwice(l, (*im).span, (*im).typeName.asStr(), (*im).interfaceName.asStr())
-        }
-        l.b = &p.builder
-        l.callSeen = p.builder.callLog.length()
-    }
-    // An instance requested by one module can belong to another: lower until none is left.
+    // The items and impls of the modules, one module a job.
+    runPhase(p, &mods, &lowerers, lowerModule)
+    // Then rounds of what the modules requested: an instance requested by one module can belong
+    // to another, and what a round requests waits for the next (instances.xl `takePending`).
     local more = true
     while more {
-        more = false
-        for i in 0..lowerers.length() {
-            if lowerPendingInstances(*lowerers.get(i)) { more = true }
-        }
+        local jobs = Vec<*Lowerer>()
+        for i in 0..lowerers.length() { spreadPending(*lowerers.get(i), *mods.get(i), &jobs) }
+        more = runPhase(p, &mods, &jobs, lowerPending)
     }
     for i in 0..lowerers.length() { (*(*lowerers.get(i))).scopes.pop() }
     p.module = p.builder.materialize(&p.keep)
