@@ -263,6 +263,9 @@ fn isqrt(n: u32) -> u32
   before each test of the loop condition (after the step of a `for`); `decreases e`, an
   integer, must fall from each head to the next, and a signed one must have been at least 0
   on the head before. A `for x in` clause does not see `x`.
+- A class member `invariant cond` (with `self`) is tested on the way out of `init` and of every
+  other method but `drop`, after its `ensures`; not on entry, and not in a closure. A field
+  may still be named `invariant` (`invariant: i32`).
 - `forall i in a..b { cond }` and `exists i in a..b { cond }` (also `a..=b`) are `bool`
   expressions over an integer range, tested in order and stopped at the first answer; an
   empty range gives `true` and `false`. They may appear in any expression.
