@@ -27,7 +27,8 @@
 from "std" import String, Vec, HashMap
 from "../../util/source" import Span, NO_FILE
 from "../../util/sym" import Sym
-from "../../mir/model" import Body, InlinedCall
+from "../../mir/model" import Body, InlinedCall, Local, LK_PARAM, LK_USER
+from "debugtypes" import DebugTypes, DT_NONE
 
 /// The scope of code that was not inlined: the function itself.
 export const SCOPE_NONE: u32 = 0
@@ -53,7 +54,45 @@ export struct InlineScope {
     call: Pos
 }
 
-/// The rows and scopes of one function: ranges of `Positions.rows` and `Positions.scopes`.
+/// The prolog and epilog of a function, as byte offsets, for the call frame information. Every
+/// backend builds the same frame: the caller's frame pointer and the return address are the two
+/// words under the caller's stack pointer, and the frame pointer points at the first of them.
+export struct FrameMarks {
+    pushed: u32     ///< the two words are on the stack
+    framed: u32     ///< the frame pointer is set
+    saved: u32      ///< the callee-saved registers are stored
+    popped: u32     ///< the caller's frame pointer is back; 0 when the instruction that does it returns
+    returned: u32   ///< after the return: what follows runs in the frame again
+}
+
+/// A callee-saved register, by its DWARF number, stored at `at` from the frame pointer.
+export struct SavedReg {
+    reg: u32
+    at: i32
+}
+
+/// A variable or a parameter (`-g2`). `at` is its place from the frame pointer, which holds its
+/// address instead when `byRef` is set; without `placed` it has no place in memory.
+export struct VarPos {
+    name: Sym
+    typeName: Sym
+    typeAt: i32     ///< its type in `Positions.types`, set by `describePositions`
+    decl: Pos       ///< `decl.scope`: the inlined call it belongs to
+    block: Span     ///< the source range it can be seen in; the file is as in `decl`
+    param: bool
+    placed: bool
+    byRef: bool
+    at: i32
+}
+
+/// A global of the object: `sym` is its symbol.
+export struct GlobalPos {
+    name: Sym
+    typeAt: i32
+    sym: u32
+}
+
+/// One function: ranges of `Positions.rows`, `scopes`, `regs` and `vars`.
 export struct FnPositions {
     fnIndex: u32    ///< its index in the HIR; meaningless once the table left its program
     sym: u32        ///< its symbol in the object, set by `describePositions`
@@ -62,6 +101,16 @@ export struct FnPositions {
     rowCount: u32
     scopeFirst: u32
     scopeCount: u32
+    marks: FrameMarks
+    regFirst: u32
+    regCount: u32
+    varFirst: u32
+    varCount: u32
+    ret: i32        ///< its result in `Positions.types`, DT_NONE for none
+}
+
+fn marksNone() -> FrameMarks {
+    return FrameMarks { pushed: 0, framed: 0, saved: 0, popped: 0, returned: 0 }
 }
 
 /// The place that marks nothing.
@@ -77,11 +126,19 @@ export class Positions {
     fns: Vec<FnPositions>       ///< in the order the functions were generated
     rows: Vec<PosRow>
     scopes: Vec<InlineScope>
+    regs: Vec<SavedReg>
+    vars: Vec<VarPos>
+    globals: Vec<GlobalPos>
+    types: DebugTypes
     names: Vec<String>          ///< the source name of each of `fns`; empty until described
     files: Vec<String>          ///< once described, the path of each `Pos.file`
     cur: Pos
 
     fn init(self) {
+        self.regs = Vec<SavedReg>()
+        self.vars = Vec<VarPos>()
+        self.globals = Vec<GlobalPos>()
+        self.types = DebugTypes()
         self.names = Vec<String>()
         self.files = Vec<String>()
         self.fns = Vec<FnPositions>()
@@ -93,7 +150,9 @@ export class Positions {
     /// Starts function `fnIndex`, whose own place is `span`, at its byte 0.
     fn begin(self, fnIndex: u32, span: Span) {
         self.fns.push(FnPositions { fnIndex: fnIndex, sym: 0, size: 0, rowFirst: self.rows.length() as u32, rowCount: 0,
-            scopeFirst: self.scopes.length() as u32, scopeCount: 0 })
+            scopeFirst: self.scopes.length() as u32, scopeCount: 0, marks: marksNone(),
+            regFirst: self.regs.length() as u32, regCount: 0, varFirst: self.vars.length() as u32, varCount: 0,
+            ret: DT_NONE })
         self.cur = posNone()
         self.set(0, span, SCOPE_NONE)
     }
@@ -104,6 +163,25 @@ export class Positions {
         f.size = size
         f.rowCount = self.rows.length() as u32 - f.rowFirst
         f.scopeCount = self.scopes.length() as u32 - f.scopeFirst
+        f.regCount = self.regs.length() as u32 - f.regFirst
+        f.varCount = self.vars.length() as u32 - f.varFirst
+    }
+
+    /// The frame of the current function, for its selector to fill in.
+    fn marks(self) -> *FrameMarks {
+        return &self.fns.get(self.fns.length() - 1).marks
+    }
+
+    fn savedReg(self, reg: u32, at: i32) {
+        self.regs.push(SavedReg { reg: reg, at: at })
+    }
+
+    /// Adds local `l` of the current function when it is one of the source.
+    fn addVar(self, l: *Local, placed: bool, byRef: bool, at: i32) {
+        if (l.kind != LK_PARAM && l.kind != LK_USER) || l.span.file == NO_FILE || l.name.n == 0 { return }
+        self.vars.push(VarPos { name: l.name, typeName: l.typeName, typeAt: DT_NONE,
+            decl: Pos { file: l.span.file, line: l.span.line, column: l.span.column, scope: l.inlined },
+            block: l.block, param: l.kind == LK_PARAM, placed: placed, byRef: byRef, at: at })
     }
 
     /// Adds an inlined call to the current function and returns its scope number.
@@ -156,14 +234,20 @@ export class Positions {
     fn absorb(self, p: *Positions) {
         local rowBase = self.rows.length() as u32
         local scopeBase = self.scopes.length() as u32
+        local regBase = self.regs.length() as u32
+        local varBase = self.vars.length() as u32
         for i in 0..p.fns.length() {
             local f: FnPositions = *p.fns.get(i)
             f.rowFirst += rowBase
             f.scopeFirst += scopeBase
+            f.regFirst += regBase
+            f.varFirst += varBase
             self.fns.push(f)
         }
         for i in 0..p.rows.length() { self.rows.push(*p.rows.get(i)) }
         for i in 0..p.scopes.length() { self.scopes.push(*p.scopes.get(i)) }
+        for i in 0..p.regs.length() { self.regs.push(*p.regs.get(i)) }
+        for i in 0..p.vars.length() { self.vars.push(*p.vars.get(i)) }
     }
 
     /// Whether function `f` has a place: the compiler's own glue has none.
@@ -183,6 +267,10 @@ export class Positions {
             local s = self.scopes.get(i)
             if s.call.file != NO_FILE { s.call.file = self.fileAt(paths, &at, s.call.file) }
         }
+        for i in 0..self.vars.length() {
+            local v = self.vars.get(i)
+            v.decl.file = self.fileAt(paths, &at, v.decl.file)
+        }
     }
 
     fn fileAt(self, paths: *Vec<String>, at: *Vec<i32>, id: u32) -> u32 {
@@ -193,9 +281,10 @@ export class Positions {
         return *at.get(id as usize) as u32
     }
 
-    /// Appends function `f` of the described table `p` as symbol `sym`. `fileOf` maps the files of
-    /// `p` to the ones here, -1 for one not met yet; `byPath` holds the paths here.
-    fn take(self, p: *Positions, f: usize, sym: u32, fileOf: *Vec<i32>, byPath: *HashMap<String, u32>) {
+    /// Appends function `f` of the described table `p` as symbol `sym`. `fileOf` and `typeOf` map
+    /// the files and types of `p` to the ones here, -1 for one not met yet; `byPath` holds the paths
+    /// here.
+    fn take(self, p: *Positions, f: usize, sym: u32, fileOf: *Vec<i32>, typeOf: *Vec<i32>, byPath: *HashMap<String, u32>) {
         local was: FnPositions = *p.fns.get(f)
         local made: FnPositions = was
         made.sym = sym
@@ -211,6 +300,16 @@ export class Positions {
             if s.call.file != NO_FILE { s.call.file = self.fileFrom(p, s.call.file, fileOf, byPath) }
             self.scopes.push(s)
         }
+        made.regFirst = self.regs.length() as u32
+        for k in 0..was.regCount { self.regs.push(*p.regs.get((was.regFirst + k) as usize)) }
+        made.varFirst = self.vars.length() as u32
+        for k in 0..was.varCount {
+            local v: VarPos = *p.vars.get((was.varFirst + k) as usize)
+            v.decl.file = self.fileFrom(p, v.decl.file, fileOf, byPath)
+            v.typeAt = self.types.take(&p.types, v.typeAt, typeOf)
+            self.vars.push(v)
+        }
+        made.ret = self.types.take(&p.types, was.ret, typeOf)
         self.fns.push(made)
         self.names.push(p.names.get(f).clone())
     }

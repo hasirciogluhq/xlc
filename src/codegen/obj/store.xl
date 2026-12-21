@@ -10,13 +10,15 @@
 //              value u64, flags u8 (bit 0 defined, bit 1 hidden, bit 2 exported)
 //   positions  the described position table (common/positions.xl), all zero without `-g`; each number
 //              is a LEB128 varint, a row is the difference from the row before it (zigzag for the
-//              line): files, functions with their scopes and rows
+//              line): files, functions with their scopes, rows, frame and variables, then globals
+//              and types
 from "std" import String, Vec
 from "std/mem" import memcpy
 from "index" import ObjectFile, Section, Sym, Reloc
-from "../common/positions" import Positions, FnPositions, InlineScope, Pos, PosRow
+from "../common/positions" import Positions, FnPositions, InlineScope, Pos, PosRow, SavedReg, VarPos, GlobalPos
+from "../common/debugtypes" import DebugTypes, DebugMember
 from "../../util/sym" import sym
-from "../../util/source" import NO_FILE
+from "../../util/source" import NO_FILE, spanNone
 
 const MAGIC: str = "XLO1"
 
@@ -81,6 +83,11 @@ fn putVar(out: *String, v: u32) {
     out.push(x as u8)
 }
 
+/// A 32-bit number as its zigzag code.
+fn putSigned(out: *String, v: i64) {
+    putVar(out, (v < 0 ? -2 * v - 1 : 2 * v) as u32)
+}
+
 fn putText(out: *String, s: str) {
     putVar(out, s.len as u32)
     out.append(s)
@@ -89,8 +96,7 @@ fn putText(out: *String, s: str) {
 /// The file is stored plus one, 0 for none; the line as its zigzag distance from `line`.
 fn putPos(out: *String, p: Pos, line: u32) {
     putVar(out, p.file == NO_FILE ? 0 : p.file + 1)
-    local step: i64 = p.line as i64 - line as i64
-    putVar(out, (step < 0 ? -2 * step - 1 : 2 * step) as u32)
+    putSigned(out, p.line as i64 - line as i64)
     putVar(out, p.column)
     putVar(out, p.scope)
 }
@@ -120,6 +126,49 @@ fn putPositions(out: *String, p: *Positions) {
             putPos(out, r.pos, line)
             at = r.at
             line = r.pos.line
+        }
+        for v in [f.marks.pushed, f.marks.framed, f.marks.saved, f.marks.popped, f.marks.returned, f.regCount, f.varCount] {
+            putVar(out, *v)
+        }
+        putSigned(out, f.ret as i64)
+        for k in 0..f.regCount {
+            local r = p.regs.get((f.regFirst + k) as usize)
+            putVar(out, r.reg)
+            putSigned(out, r.at as i64)
+        }
+        for k in 0..f.varCount {
+            local v = p.vars.get((f.varFirst + k) as usize)
+            putText(out, v.name.asStr())
+            putSigned(out, v.typeAt as i64)
+            putPos(out, v.decl, 0)
+            putVar(out, (v.param ? 1 : 0) + (v.placed ? 2 : 0) + (v.byRef ? 4 : 0) + (v.block.file != NO_FILE ? 8 : 0))
+            putSigned(out, v.at as i64)
+            if v.block.file != NO_FILE {
+                for n in [v.block.line, v.block.column, v.block.endLine, v.block.endColumn] { putVar(out, *n) }
+            }
+        }
+    }
+    putVar(out, p.globals.length() as u32)
+    for i in 0..p.globals.length() {
+        local g = p.globals.get(i)
+        putText(out, g.name.asStr())
+        putSigned(out, g.typeAt as i64)
+        putVar(out, g.sym)
+    }
+    putVar(out, p.types.types.length() as u32)
+    for i in 0..p.types.types.length() {
+        local t = p.types.types.get(i)
+        putVar(out, t.kind)
+        putText(out, t.name.asStr())
+        put64(out, t.size)
+        putSigned(out, t.of as i64)
+        put64(out, t.detail)
+        putVar(out, t.memberCount)
+        for k in 0..t.memberCount {
+            local m = p.types.members.get((t.memberFirst + k) as usize)
+            putText(out, m.name.asStr())
+            putSigned(out, m.typeAt as i64)
+            put64(out, m.at as u64)
         }
     }
 }
@@ -175,14 +224,18 @@ class Reader {
         return 0
     }
 
+    fn signed(self) -> i64 {
+        local z = self.varint() as i64
+        return z % 2 != 0 ? -((z + 1) / 2) : z / 2
+    }
+
     fn text(self) -> str {
         return self.bytes(self.varint() as usize)
     }
 
     fn pos(self, line: u32) -> Pos {
         local file = self.varint()
-        local z = self.varint() as i64
-        local step: i64 = z % 2 != 0 ? -(z + 1) / 2 : z / 2
+        local step = self.signed()
         local column = self.varint()
         return Pos { file: file == 0 ? NO_FILE : file - 1, line: (line as i64 + step) as u32, column: column,
             scope: self.varint() }
@@ -198,8 +251,13 @@ class Reader {
         for _ in 0..fns {
             if self.bad { return }
             p.names.push(String(self.text()))
-            local f = FnPositions { fnIndex: 0, sym: self.varint(), size: self.varint(),
-                rowFirst: p.rows.length() as u32, rowCount: 0, scopeFirst: p.scopes.length() as u32, scopeCount: 0 }
+            local f = FnPositions { }
+            f.sym = self.varint()
+            f.size = self.varint()
+            f.rowFirst = p.rows.length() as u32
+            f.scopeFirst = p.scopes.length() as u32
+            f.regFirst = p.regs.length() as u32
+            f.varFirst = p.vars.length() as u32
             f.scopeCount = self.varint()
             for _ in 0..f.scopeCount {
                 if self.bad { return }
@@ -216,7 +274,74 @@ class Reader {
                 line = where.line
                 p.rows.push(PosRow { at: at, pos: where })
             }
+            self.frame(p, &f)
             p.fns.push(f)
+        }
+        local globals = self.varint()
+        for _ in 0..globals {
+            if self.bad { return }
+            local name = sym(self.text())
+            local typeAt = self.signed() as i32
+            p.globals.push(GlobalPos { name: name, typeAt: typeAt, sym: self.varint() })
+        }
+        self.types(&p.types)
+    }
+
+    fn frame(self, p: *Positions, f: *FnPositions) {
+        f.marks.pushed = self.varint()
+        f.marks.framed = self.varint()
+        f.marks.saved = self.varint()
+        f.marks.popped = self.varint()
+        f.marks.returned = self.varint()
+        f.regCount = self.varint()
+        f.varCount = self.varint()
+        f.ret = self.signed() as i32
+        for _ in 0..f.regCount {
+            if self.bad { return }
+            local reg = self.varint()
+            p.regs.push(SavedReg { reg: reg, at: self.signed() as i32 })
+        }
+        for _ in 0..f.varCount {
+            if self.bad { return }
+            local v = VarPos { }
+            v.name = sym(self.text())
+            v.typeAt = self.signed() as i32
+            v.decl = self.pos(0)
+            local flags = self.varint()
+            v.param = (flags & 1) != 0
+            v.placed = (flags & 2) != 0
+            v.byRef = (flags & 4) != 0
+            v.at = self.signed() as i32
+            v.block = spanNone()
+            if (flags & 8) != 0 {
+                v.block.file = v.decl.file
+                v.block.line = self.varint()
+                v.block.column = self.varint()
+                v.block.endLine = self.varint()
+                v.block.endColumn = self.varint()
+            }
+            p.vars.push(v)
+        }
+    }
+
+    fn types(self, out: *DebugTypes) {
+        local n = self.varint()
+        for _ in 0..n {
+            if self.bad { return }
+            local kind = self.varint()
+            local name = self.text()
+            local at = out.add(kind, name, self.u64())
+            out.types.get(at as usize).of = self.signed() as i32
+            out.types.get(at as usize).detail = self.u64()
+            local count = self.varint()
+            local m = Vec<DebugMember>()
+            for _ in 0..count {
+                if self.bad { return }
+                local member = self.text()
+                local typeAt = self.signed() as i32
+                m.push(DebugMember(member, typeAt, self.u64() as i64))
+            }
+            out.setMembers(at, &m)
         }
     }
 

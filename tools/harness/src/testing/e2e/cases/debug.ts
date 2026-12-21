@@ -36,16 +36,20 @@ const macLines = (name: string, flags: string[]): E2eCase =>
     return missing.length === 0 ? ok() : bad(`lldb does not find ${missing.map(([at]) => at).join(", ")}`, l.output);
   });
 
-/** The DWARF in an ELF program: gdb stops at each line and names the function and its caller. */
+/**
+ * The DWARF in an ELF program: gdb stops at each line, names the function and its caller and shows
+ * the variables.
+ */
 const linuxLines = (name: string): E2eCase =>
   single(`debug_lines/${name}`, async (env) => {
     const bin = await program(env, name, []);
     if (typeof bin !== "string") return bin;
     const g = await exec("inspect", [
-      "gdb", "-nx", "-batch", ...WANT.flatMap(([at]) => ["-ex", `break ${at}`]), "-ex", "run", "-ex", "bt", "-ex", "continue", "-ex", "bt", bin,
+      "gdb", "-nx", "-batch", ...WANT.flatMap(([at]) => ["-ex", `break ${at}`]), "-ex", "run", "-ex", "bt", "-ex", "info locals", "-ex", "info args", "-ex", "continue", "-ex", "bt", bin,
     ]);
     const missing = WANT.filter(([at, fn]) => !new RegExp(`^#0 .*${fn} \\(.*${at.replace(".", "\\.")}$`, "m").test(g.output));
     if (missing.length > 0) return bad(`gdb does not stop at ${missing.map(([at]) => at).join(", ")}`, g.output);
+    if (!/^y = 2$/m.test(g.output) || !/^x = 0$/m.test(g.output)) return bad("gdb does not show the variables of `inner`", g.output);
     return /^#1 .*debug_lines\.xl:12$/m.test(g.output) ? ok() : bad("gdb does not name the caller", g.output);
   });
 

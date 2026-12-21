@@ -201,11 +201,10 @@ relies on, each with its source. Keep it current with every codegen change.
   hold a NUL: the linker cuts that section at every NUL and folds equal pieces into one, so
   `"x\x00y"` could come back with other bytes after its first NUL. Those go to SEC_CONST
   (obj `hasNul`, each selector's `literal`; test/unit/nul_literals.test.xl).
-- `-g` (ELF and Mach-O): DWARF 5 line information made from the position table of the object
-  (common/dwarf.xl, native/debug.xl): a compile unit, a subprogram per function, an inlined
-  subroutine per inlined call; in Mach-O `__DWARF,__debug_*`.
-  Strings are inline. The language is C11, since a debugger drops the functions of a language it
-  does not know. A local label `xl$debug_*` starts each section, for the offsets between them.
+- `-g` (ELF and Mach-O): DWARF 5 from what the selector records (common/positions.xl, dwarf.xl,
+  native/debug.xl): lines, inlined calls and call frames (`-g1`), variables, globals and types
+  (`-g2`); in Mach-O `__DWARF,__debug_*`. The language is C11, since a debugger drops the functions
+  of a language it does not know.
   In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
   function symbol would set bit 0 of a T32 address. The objects of a unit
   built with `-g` carry the position table (obj/store.xl); the importer writes their sections.

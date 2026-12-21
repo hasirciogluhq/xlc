@@ -4,7 +4,7 @@ What is left to build: the speed of the code xlc generates, debug info and panic
 Decided with the user on 2026-12-11. The steps are in the order they are built; each step lands
 with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). A finished
 step is deleted from this file; the numbers of the others stay, as other documents name them.
-Steps 1 to 3 (optimization levels, build speed) are done.
+Steps 1 to 3 (optimization levels, build speed), 7 and 8 (DWARF) are done.
 
 The compiler comes first. Until the stable v1 release xlc keeps no backward compatibility, and
 the `xl` tool (xlang repository) is changed to fit once the compiler is good enough.
@@ -95,17 +95,6 @@ The compiler side is done: the table, its two builtins and `--backtrace=off` (do
 
 - `panic` with no `try` around it walks the frame-pointer chain its unwinder already walks and
   prints one line per frame: function, file:line. Frames outside xlang code print their address.
-
-### 7. Call frame information
-
-- `.debug_frame` for every function (ELF and Mach-O), so a debugger unwinds from any instruction.
-
-### 8. DWARF variables and types (`-g2`)
-
-- Types: integers, floats, bool, pointers, arrays, slices, strings, structs, classes, enums,
-  tagged unions, function pointers, generic instances under their instance names.
-- Variables and parameters with their frame slots at `-O0`; lexical blocks for scopes.
-- Tests: `lldb` prints locals and struct fields at a breakpoint (`frame variable`).
 
 ### 9. CodeView and PDB (`-g1`, then `-g2`)
 
