@@ -51,6 +51,9 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("isel_forms", 0, { flags: ["-O2"] }),
   p("config_values", 0, { flags: ["-D", "port=4433", "-D", "tag=xl", "-D", "fast"] }),
   p("incremental", 42, { flags: ["--incremental"] }),
+  // The test entry takes argc and argv, which a Windows program without the stdlib cannot get
+  // (E0755).
+  p("inline_tests", 42, { flags: ["--test"], windows: false }),
 ];
 
 function hostProgram(row: Program): E2eCase {
