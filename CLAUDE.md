@@ -85,5 +85,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 - This repository tracks only clear compiler bugs and compiler features. Stdlib issues belong
   in the xl-std repository, everything else in the xlang repository.
 - Commit and push only when asked.
+- The repository has one branch, `main`. Commit messages MUST be Conventional Commits with the
+  area as the scope (`fix(codegen): ...`); release-please derives the version from them.
+- XLC_VERSION, .release-please-manifest.json and CHANGELOG.md MUST NOT be edited by hand;
+  release-please sets them in its release pull request.
 - Commits and pull requests MUST NOT carry Co-Authored-By trailers or any AI attribution.
 - Published history MUST NOT be rewritten or force-pushed without an explicit request.
