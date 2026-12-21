@@ -31,8 +31,9 @@ after phase 2.
 
 ### 0. Contracts checked at run time
 
-Status: `requires`, `ensures` with `result` and `--contracts` are done (src/lower/contracts.xl);
-the rest of this phase is not.
+Status: `requires`, `ensures` with `result`, loop `invariant` and `decreases`, and
+`--contracts` are done (src/lower/contracts.xl); `old`, class invariants, ghost functions and
+`forall`/`exists` are not.
 
 - Function clauses between the signature and the body:
 

@@ -257,6 +257,11 @@ fn isqrt(n: u32) -> u32
   function that returns nothing; in `ensures`, `result` is the returned value. Each word may
   repeat; a clause ends at the end of its line or at the `{` of the body. The words are no
   keywords: elsewhere they are plain names.
+- A loop takes clauses between its header and its body: `while i < n invariant s <= i
+  decreases n - i { ... }`, the same after every `for` header. `invariant cond` is tested
+  before each test of the loop condition (after the step of a `for`); `decreases e`, an
+  integer, must fall from each head to the next, and a signed one must have been at least 0
+  on the head before. A `for x in` clause does not see `x`.
 - A clause that fails calls the registered `panic` with `contract failed: requires n < 1000000
   (file:line:column)`. In a program with no `panic` registered, nothing is tested.
 - `--contracts off` lowers no test; `--contracts check` is the default.
