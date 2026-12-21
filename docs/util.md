@@ -16,6 +16,7 @@ src/util/collections/textmap.xl    TextIndex, TextMap<V>: tables keyed by text
 src/util/collections/bitset.xl     BitSet, BitIter, BitMatrix: dense sets of ids
 src/util/collections/sparse.xl     SparseSet, IdQueue, Worklist
 src/util/collections/unionfind.xl  UnionFind
+src/util/collections/stable.xl     StableVec<T>: a list whose elements never move, appends locked
 src/util/algo/sort.xl              radix sorts, argsorts, sort by key, binary search
 src/util/algo/graph.xl             Csr, DFS orders, dominators, DomTree, SCC
 src/util/bytes/bytebuf.xl          ByteBuf: binary and text output, LEB128

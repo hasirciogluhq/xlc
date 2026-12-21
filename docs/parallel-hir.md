@@ -41,9 +41,10 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
    reads is copied once (bfb0a27). The bodies now make 228,000 records, not 543,000, and HIR
    lowering runs 15% fewer instructions. Left: primitive types made once per module.
 3. Shared state that threads may touch:
-   - The type arena (sema/types.xl) in chunks that never move, a fixed directory of chunk
-     pointers, and a spin lock taken by a push; a record and its inline children are reserved
-     as one block, so a range stays contiguous. The interned text (`intern`) takes the lock.
+   - Done: the type arena (sema/types.xl) is three `StableVec`s (util/collections/stable.xl):
+     records, string views and bytes keep their address, a push takes a spin lock, and the
+     inline children of a record are claimed as one block, so a range stays contiguous.
+     `intern` takes a lock of its own.
    - The caches the bodies fill (`Sema.resolved`, `Types.adopted`, `Types.astTypes`,
      `classOwners`, layouts, constants) per thread, in `SemaCtx`: their results are types of
      the thread's own making, so no thread waits on another.

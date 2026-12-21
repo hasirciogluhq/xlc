@@ -11,6 +11,25 @@ from "../lang/ast/ast" import XType, XStr, XExpr
 from "./flat" import Flat
 from "../util/strindex" import StrIndex
 from "../util/collections/idmap" import IdMap
+from "../util/collections/stable" import StableVec
+from "std/mem" import memcpy
+from "std/cpu" import cpuRelax
+
+// The chunk sizes (log2) of the stable lists: 1024 records, 4096 views, 64 KiB of text. A
+// record's children and an interned text each fit one chunk.
+const TYPE_CHUNK: usize = 10
+const STR_CHUNK: usize = 12
+const BYTE_CHUNK: usize = 16
+
+/// An empty record of `kind`; its index fields name nothing.
+fn blank(kind: i32) -> XType {
+    local t: XType = XType { }
+    t.kind = kind
+    t.elem = -1
+    t.ret = -1
+    t.length = -1
+    return t
+}
 
 // The type kinds, the same values as the `XT_*` constants the parser writes into `XType.kind`
 // (lang/ast/ast.xl); do not reorder.
@@ -36,11 +55,16 @@ export const XE_INT_LITERAL: i32 = 0
 export const XE_NAME: i32 = 5
 
 /// The type arena of one module. Everything it returns is an index; `-1` is no type.
+///
+/// The records, the string views and the bytes are stable lists (util/collections/stable.xl): a
+/// record keeps its address while other threads add records, and the inline children of a
+/// record are claimed as one block, so their range stays contiguous. `intern` takes `lock`.
 export class Types {
-    types: Vec<XType>
-    strs: Vec<XStr>
-    bytes: Vec<u8>
+    types: StableVec<XType>
+    strs: StableVec<XStr>
+    bytes: StableVec<u8>
     index: StrIndex ///< interned text -> its offset in `bytes`
+    lock: u32       ///< held by `intern`
     ast: *Flat ///< the module's parse result; array lengths read their expressions here
     // The value of a length expression of this module (`lengthOf(lengthCtx, expr)`, -1 when it
     // is not a constant); set by the module's Sema, nil without one.
@@ -53,10 +77,11 @@ export class Types {
     astTypes: Vec<i32> ///< per AST type index: 1 + its copy (`astType`), 0 before its first use
 
     fn init(self, flat: *Flat) {
-        self.types = Vec<XType>()
-        self.strs = Vec<XStr>()
-        self.bytes = Vec<u8>()
+        self.types = StableVec<XType>(TYPE_CHUNK)
+        self.strs = StableVec<XStr>(STR_CHUNK)
+        self.bytes = StableVec<u8>(BYTE_CHUNK)
         self.index = StrIndex()
+        self.lock = 0
         self.ast = flat
         self.lengthCtx = nil
         self.adoptSrcs = Vec<*Types>()
@@ -74,18 +99,27 @@ export class Types {
 
     /// interns `text` and returns its view into this store's byte table.
     fn intern(self, text: str) -> XStr {
+        while __builtin_atomicCas(&self.lock, 0, 1, MemoryOrder.acquire) != 0 { cpuRelax() }
         local at = self.index.find(text)
         if at >= 0 {
+            __builtin_atomicStore(&self.lock, 0, MemoryOrder.release)
             return XStr { off: at as u32, len: text.len as u32 }
         }
-        local off = self.bytes.length() as u32
-        for i in 0..text.len as usize {
-            self.bytes.push(text[i])
-        }
-        local s = XStr { off: off, len: text.len as u32 }
+        // One text lies in one chunk of `bytes`, so `textAt` reads it as one run.
+        if text.len as usize > self.bytes.chunk() { panic("xlc: an interned text longer than a chunk") }
+        local off = self.bytes.claim(text.len as usize, 0)
+        if text.len > 0 { memcpy(self.bytes.get(off) as *void, text.ptr as *void, text.len as usize) }
+        local s = XStr { off: off as u32, len: text.len as u32 }
         self.strs.push(s)
-        self.index.put(text, off)
+        self.index.put(text, off as u32)
+        __builtin_atomicStore(&self.lock, 0, MemoryOrder.release)
         return s
+    }
+
+    /// The text of the view `s`.
+    fn textAt(self, s: XStr) -> str {
+        if s.len == 0 { return "" }
+        return fromParts(self.bytes.get(s.off as usize), s.len as usize)
     }
 
     /// interns a path of segments in order and ranges them in the string arena.
@@ -96,26 +130,35 @@ export class Types {
         for i in 0..segs.length() {
             views.push(self.intern(segs.get(i).asStr()))
         }
-        local first = self.strs.length() as u32
+        return (self.pushViews(&views), views.length() as u32)
+    }
+
+    /// Appends the views as one contiguous range of `strs`; returns its first index.
+    fn pushViews(self, views: *Vec<XStr>) -> u32 {
+        local first = self.strs.claim(views.length(), XStr { off: 0, len: 0 })
         for i in 0..views.length() {
-            self.strs.push(*views.get(i))
+            self.strs.set(first + i, *views.get(i))
         }
-        return (first, views.length() as u32)
+        return first as u32
+    }
+
+    /// Appends a copy of each record in `ids` as one contiguous range; returns its first index.
+    /// The inline children of a record are such a range.
+    fn pushCopies(self, ids: *Vec<i32>) -> u32 {
+        local first = self.types.claim(ids.length(), blank(T_VOID))
+        for i in 0..ids.length() {
+            self.types.set(first + i, self.get(*ids.get(i)))
+        }
+        return first as u32
     }
 
     /// pushes an empty record of `kind` and returns its index; index fields default to none.
     fn push(self, kind: i32) -> i32 {
-        local t: XType = XType { }
-        t.kind = kind
-        t.elem = -1
-        t.ret = -1
-        t.length = -1
-        self.types.push(t)
-        return (self.types.length() - 1) as i32
+        return self.types.push(blank(kind)) as i32
     }
 
     fn at(self, idx: i32) -> *XType {
-        return (self.types.data as usize + idx as usize * sizeOf(XType)) as *XType
+        return self.types.get(idx as usize)
     }
 
     /// The record as a value, for reading fields cheaply.
@@ -128,9 +171,7 @@ export class Types {
         local out = String()
         for i in 0..t.pathCount as usize {
             if i != 0 { out.append(".") }
-            local s = self.strs.get(t.pathFirst + i as u32)
-            local p = (self.bytes.data as usize + (*s).off as usize) as *u8
-            out.append(fromParts(p, (*s).len as usize))
+            out.append(self.textAt(*self.strs.get(t.pathFirst + i as u32)))
         }
         return out
     }
@@ -180,14 +221,9 @@ export class Types {
 
     fn makeFnPtr(self, params: Vec<i32>, ret: i32) -> i32 {
         local idx = self.push(T_FN_PTR)
-        local first = self.types.length() as u32
-        for i in 0..params.length() {
-            self.types.push(self.get(*params.get(i)))
-        }
-        // The record is addressed again: the pushes above may have moved the arena.
         local t = self.at(idx)
-        (*t).paramsFirst = first
-        (*t).paramsCount = (self.types.length() as u32) - first
+        (*t).paramsFirst = self.pushCopies(&params)
+        (*t).paramsCount = params.length() as u32
         (*t).ret = ret
         return idx
     }
@@ -210,13 +246,9 @@ export class Types {
 
     fn makeTuple(self, args: Vec<i32>) -> i32 {
         local idx = self.push(T_TUPLE)
-        local first = self.types.length() as u32
-        for i in 0..args.length() {
-            self.types.push(self.get(*args.get(i)))
-        }
         local t = self.at(idx)
-        (*t).argsFirst = first
-        (*t).argsCount = (self.types.length() as u32) - first
+        (*t).argsFirst = self.pushCopies(&args)
+        (*t).argsCount = args.length() as u32
         return idx
     }
 
@@ -234,29 +266,18 @@ export class Types {
     fn makeAggregate(self, kind: i32, segs: Vec<String>, args: Vec<i32>) -> i32 {
         local idx = self.push(kind)
         local range = self.internPath(segs)
-        local first = self.types.length() as u32
-        for i in 0..args.length() {
-            self.types.push(self.get(*args.get(i)))
-        }
         local t = self.at(idx)
         (*t).pathFirst = range.0
         (*t).pathCount = range.1
-        (*t).argsFirst = first
-        (*t).argsCount = (self.types.length() as u32) - first
+        (*t).argsFirst = self.pushCopies(&args)
+        (*t).argsCount = args.length() as u32
         return idx
-    }
-
-    /// Appends a copy of the record at `idx` without touching any parent record; the payload
-    /// lists of instances are built this way.
-    fn pushRaw(self, idx: i32) {
-        self.types.push(self.get(idx))
     }
 
     /// A shallow copy of the record at `idx`: the inline children (fnptr parameters, generic
     /// arguments) are ranges of this same arena and stay valid.
     fn internType(self, idx: i32) -> i32 {
-        self.types.push(self.get(idx))
-        return (self.types.length() - 1) as i32
+        return self.types.push(self.get(idx)) as i32
     }
 
     /// Rebuilds a record of `kind` with substituted children; the shape of every kind is the
@@ -264,24 +285,15 @@ export class Types {
     fn rebuild(self, kind: i32, elem: i32, ret: i32, args: Vec<i32>, params: Vec<i32>,
                isMutable: bool, length: i32) -> i32 {
         local idx = self.push(kind)
-        // The pushes below may move the arena: the record is addressed again after them.
-        local argsFirst = self.types.length() as u32
-        for i in 0..args.length() {
-            self.types.push(self.get(*args.get(i)))
-        }
-        local paramsFirst = self.types.length() as u32
-        for i in 0..params.length() {
-            self.types.push(self.get(*params.get(i)))
-        }
         local t = self.at(idx)
         (*t).elem = elem
         (*t).ret = ret
         (*t).length = length
         (*t).isMutable = isMutable ? 1 : 0
-        (*t).argsFirst = argsFirst
-        (*t).argsCount = paramsFirst - argsFirst
-        (*t).paramsFirst = paramsFirst
-        (*t).paramsCount = (self.types.length() as u32) - paramsFirst
+        (*t).argsFirst = self.pushCopies(&args)
+        (*t).argsCount = args.length() as u32
+        (*t).paramsFirst = self.pushCopies(&params)
+        (*t).paramsCount = params.length() as u32
         return idx
     }
 
@@ -341,15 +353,12 @@ export class Types {
     /// `count` consecutive records; returns the index of the first one. Each record is a copy of
     /// the interned type, so the list is contiguous even when the types it names have parts.
     fn internList(self, first: u32, count: u32) -> u32 {
-        local at = self.types.length() as u32
-        for i in 0..count as usize {
-            self.push(T_VOID)
-        }
+        local at = self.types.claim(count as usize, blank(T_VOID))
         for i in 0..count as usize {
             local r = self.internAst(self.ast.ref(self.ast.r.typeRefs, first + i as u32))
-            self.types.set((at + i as u32) as usize, self.get(r))
+            self.types.set(at + i, self.get(r))
         }
-        return at
+        return at as u32
     }
 
     /// Copies the resolved type `idx` of another module's arena into this one and returns its
@@ -397,9 +406,7 @@ export class Types {
         local src = other.get(idx)
         local segs = Vec<String>()
         for i in 0..src.pathCount as usize {
-            local s = other.strs.get(src.pathFirst + i as u32)
-            local p = (other.bytes.data as usize + (*s).off as usize) as *u8
-            segs.push(String(fromParts(p, (*s).len as usize)))
+            segs.push(String(other.textAt(*other.strs.get(src.pathFirst + i as u32))))
         }
         local range = self.internPath(segs)
         local elem = self.adopt(other, src.elem)
