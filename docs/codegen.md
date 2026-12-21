@@ -586,8 +586,11 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   function with a `try` or an `asm` template keeps every local in memory (a template may write rbx
   unnamed, test/e2e/asm_widths.xl).
   On x86-64 (x86_64/isel/expr.xl) an operand that is a register local is used in place, a constant
-  is an imm32 where it fits, and a frame local is loaded straight into rcx; only when both
-  operands need code does the left one wait on the machine stack. `genPlace` gives a place as one
+  is an imm32 where it fits, and a frame local, a simple place and an operation on one with an
+  immediate or a register local are computed straight in rcx; only when both operands need more
+  code does the left one wait, in r8, then r9, then on the machine stack (gen.xl `hold`; `callRt`
+  saves the held registers). An operation that commutes and a compare then take the operands the
+  other way round. `genPlace` gives a place as one
   memory operand: base the frame pointer, a register local or a scratch register, index a
   register local or rcx. `genInto` computes a copy, a load, an integer conversion or an integer
   operation in the register of its destination. On i686 (i686/isel/expr.xl) a place is one memory
