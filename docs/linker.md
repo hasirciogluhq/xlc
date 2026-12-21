@@ -152,6 +152,9 @@ long-name members; the linkers read each member's own symbol table.
     A Linux host is needed: the files are the host's.
 - Not done: thread-local sections (refused), string merging, section garbage collection,
   veneers (a Thumb tail call to an Arm stub is an error), lazy binding.
+- Debug information: under `-g` the `.debug_*` sections of every input, a C object's too, are
+  joined by name, relocated and written after the loaded contents, at address 0. A file with a
+  compressed one gives none. Without `-g` they are left out.
 - Output: `.symtab` with the global symbols and the section headers come after the contents. The
   same inputs give the same bytes.
 

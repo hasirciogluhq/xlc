@@ -2,7 +2,7 @@
 // operating system, the CPU or a real toolchain:
 //   1. the binary starts, reports XLC_VERSION, and links only against the OS (cases/binary.ts);
 //   2. it builds, links and runs native programs with no stdlib (programs, units, incremental,
-//      host, macos);
+//      host, macos), and a debugger reads their debug information (debug);
 //   3. it writes an object file for every target, and links and reads back PE, ELF and Mach-O
 //      programs and libraries of every target, running them where the host can: natively, under
 //      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker);
@@ -14,6 +14,7 @@ import { remove, tempDir } from "../../lib/fs";
 import { log } from "../../lib/output";
 import type { Outcome, Suite } from "../types";
 import { binaryCases } from "./cases/binary";
+import { debugCases } from "./cases/debug";
 import { cAbiCases, headerCases, linuxCrtCases, stdArgsCases } from "./cases/host";
 import { incrementalCases } from "./cases/incremental";
 import { dockerCAbiCases, dockerNeeded, dockerProbeCases, dockerProgramCases, dockerSharedCases } from "./cases/linux-docker";
@@ -38,6 +39,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...stdArgsCases(),
     ...macCases(env),
     ...linuxCrtCases(env),
+    ...debugCases(env),
     ...cAbiCases(env),
     ...(docker ? dockerProbeCases() : []),
     ...(await dockerCAbiCases(env)),

@@ -230,6 +230,7 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    worker threads with the stdlib;
    the C convention with a C peer and the C header (host.ts); on macOS x86-64 under Rosetta,
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.
+   With `-g`, lldb on macOS and gdb on Linux find the lines of a program (debug.ts).
 3. An object file of every target, read back by llvm-readobj (and nm on macOS); the PE programs,
    DLLs and the static MSVC runtime of Windows x64, i686 and arm64, linked and read back on every
    host and run on Windows, where an output another process still holds is replaced once it is

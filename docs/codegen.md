@@ -206,7 +206,8 @@ relies on, each with its source. Keep it current with every codegen change.
   `.debug_abbrev`, `.debug_line`, `.debug_rnglists`, `.debug_aranges`, in Mach-O `__DWARF,__debug_*`.
   Strings are inline. The language is C11, since a debugger drops the functions of a language it
   does not know. A local label `xl$debug_*` starts each section, for the offsets between them.
-  The ELF and PE linkers leave the sections out, and the objects of a unit have none.
+  In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
+  function symbol would set bit 0 of a T32 address. The objects of a unit have no debug sections.
 - ELF32 (arm): ELFCLASS32, EM_ARM 40, REL (RELA is also allowed; REL keeps the addend in the
   instruction or data word), e_flags 0x05000000 (EABI v5) | 0x400 (EF_ARM_ABI_FLOAT_HARD).
   R_ARM_ABS32 2, CALL 28 (`bl`, encoded 0xebfffffe so the REL addend is -8), JUMP24 29,
