@@ -28,8 +28,9 @@
 //   SHA-256 page hashes) arm64 macOS requires before it runs a binary.
 // With `unwind` (`--crt`, for C++ code) `__eh_frame` is kept and `__unwind_info` is written from
 // the objects' `__compact_unwind` (`planUnwind`, `writeUnwind`); without it both are dropped
-// (xlang code unwinds with its own tables). Not done: debug sections, thread-local variables
-// (refused), section garbage collection, string merging. An undefined name its dylib does not export is found missing by dyld at load time,
+// (xlang code unwinds with its own tables). The debug sections never go into the image:
+// `debugFile` makes the file of the `.dSYM` bundle from those xlc wrote (`-g`). Not done:
+// thread-local variables (refused), section garbage collection, string merging. An undefined name its dylib does not export is found missing by dyld at load time,
 // not here.
 // @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 // @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
@@ -63,6 +64,9 @@ const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
 const LC_ID_DYLIB: u32 = 0xd
 const LC_RPATH: u32 = 0x8000001c
 const MH_DYLIB: u32 = 6
+const MH_DSYM: u32 = 10
+/// The label xlc puts at the start of an object's `__debug_info` (codegen/native/debug.xl).
+const DEBUG_LABEL: str = "_xl$debug_info"
 const FAT_MAGIC: u32 = 0xcafebabe
 // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE.
 const EXE_FLAGS: u32 = 0x00200085
@@ -601,8 +605,17 @@ export class MachoLinker {
     unwind: bool
     unwindOut: i64
     unwindSize: u64
+    // What `debugFile` takes over from the image `link` made.
+    linkSize: u64
+    uuid: String
+    defSyms: String             // the nlist entries of the defined symbols
+    defNames: String            // the string table they index
 
     fn init(self) {
+        self.linkSize = 0
+        self.uuid = String()
+        self.defSyms = String()
+        self.defNames = String()
         self.flatLookup = false
         self.unwind = false
         self.unwindOut = -1
@@ -2095,7 +2108,145 @@ export class MachoLinker {
         memcpy((out.asStr().ptr as usize + uuidAt) as *void, dp as *void, 16)
 
         out.append(self.signature(&out, ident, sigOff, nslots).asStr())
+        self.linkSize = linkSize
+        self.uuid = digest
+        self.defSyms = String(sliceAt(symtab.asStr(), 0, ((nlocal + nextdef) * 16) as usize))
+        self.defNames = strtab
         return out
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // The debug companion.
+
+    /// The debug sections of the objects xlc wrote with `-g`, after `link`: the Mach-O file of the
+    /// `.dSYM` bundle (MH_DSYM), empty when no object has any. It has the UUID, the segments, the
+    /// sections and the defined symbols of the image, with no contents of its own for them, and a
+    /// `__DWARF` segment with the debug sections, joined by name and relocated to the image's
+    /// addresses. The debug sections of other objects are left out: clang writes the offsets
+    /// between them without relocations, so they cannot be joined.
+    fn debugFile(self) -> String {
+        local names = Vec<String>()
+        local parts = Vec<String>()
+        local ours = Vec<bool>()
+        for _ in 0..self.fileName.length() { ours.push(false) }
+        for flat in 0..self.symName.length() {
+            if self.symName.get(flat).asStr() == DEBUG_LABEL { ours.set(*self.symFile.get(flat) as usize, true) }
+        }
+        // The place of each section in its joined one first: a relocation may name any of them.
+        local kept = Vec<u32>()
+        local keptPart = Vec<u32>()
+        for si in 0..self.secs.length() {
+            local s = self.secs.get(si)
+            if s.segname.asStr() != "__DWARF" || !*ours.get(s.file as usize) { continue }
+            local at: usize = 0
+            while at < names.length() && names.get(at).asStr() != s.sectname.asStr() { at += 1 }
+            if at == names.length() {
+                names.push(s.sectname.clone())
+                parts.push(String())
+            }
+            s.addr = parts.get(at).length() as u64
+            parts.get(at).append(sliceAt(self.fileData.get(s.file as usize).asStr(), s.dataOff, s.size as usize))
+            kept.push(si as u32)
+            keptPart.push(at as u32)
+        }
+        if names.length() == 0 { return String() }
+        for k in 0..kept.length() {
+            local s = self.secs.get(*kept.get(k) as usize)
+            local out = parts.get(*keptPart.get(k) as usize)
+            for i in 0..s.nrel {
+                local w = self.relWord(s, i)
+                local at = (s.addr + self.relAddr(s, i) as u64) as usize
+                local wide = ((w >> 25) & 3) == 3
+                // Both CPUs: type 0 is an absolute address, the addend in place.
+                if (w >> 28) != 0 || ((w >> 27) & 1) == 0 || at + (wide ? 8 : 4) > out.length() {
+                    self.fail(format("{}: relocation in {} is not supported",
+                        self.fileName.get(s.file as usize).asStr(), s.sectname.asStr()))
+                    return String()
+                }
+                local target = self.targetAddr(*self.fileSymBase.get(s.file as usize) + (w & 0xffffff) as usize)
+                if wide {
+                    patch64(out, at, target + le64(out.asStr(), at))
+                } else {
+                    patch32(out, at, (target + le32(out.asStr(), at) as u64) as u32)
+                }
+            }
+        }
+
+        local nt: u32 = 0
+        local nd: u32 = 0
+        for o in self.outs {
+            if o.seg == 0 { nt += 1 } else { nd += 1 }
+        }
+        local n = names.length() as u32
+        local zero: u32 = self.dylib ? 0 : 1
+        local commands: u32 = 24 + 24 + 24 + 72 * (4 + zero) + 80 * (nt + nd + n)
+        local symOff = alignUp((32 + commands) as u64, 8)
+        local strOff = symOff + self.defSyms.length() as u64
+        local dwarfOff = alignUp(strOff + self.defNames.length() as u64, 4096)
+        local dwarfVm = self.linkVm + alignUp(self.linkSize, self.page)
+        local size: u64 = 0
+        for p in parts { size += p.length() as u64 }
+
+        local h = String()
+        put32(&h, MH_MAGIC_64)
+        put32(&h, self.cpu)
+        put32(&h, self.arm() ? 0 : 3)
+        put32(&h, MH_DSYM)
+        put32(&h, 3 + 4 + zero)
+        put32(&h, commands)
+        put32(&h, 0)
+        put32(&h, 0)
+        put32(&h, LC_UUID)
+        put32(&h, 24)
+        h.append(self.uuid.asStr())
+        put32(&h, LC_BUILD_VERSION)
+        put32(&h, 24)
+        put32(&h, 1)
+        put32(&h, 0x000c0000)
+        put32(&h, 0x000e0000)
+        put32(&h, 0)
+        put32(&h, LC_SYMTAB)
+        put32(&h, 24)
+        put32(&h, symOff as u32)
+        put32(&h, (self.defSyms.length() / 16) as u32)
+        put32(&h, strOff as u32)
+        put32(&h, self.defNames.length() as u32)
+        if !self.dylib { self.putSegment(&h, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, 0) }
+        // The image's sections keep their addresses and have no bytes here.
+        for o in self.outs { o.off = 0 }
+        self.putSegment(&h, "__TEXT", self.base, self.textSize, 0, 0, 5, 5, 0)
+        self.putSections(&h, 0)
+        self.putSegment(&h, "__DATA", self.dataVm, self.dataVmSize, 0, 0, 3, 3, 1)
+        self.putSections(&h, 1)
+        self.putSegment(&h, "__LINKEDIT", self.linkVm, alignUp(self.linkSize, self.page), symOff,
+            strOff + self.defNames.length() as u64 - symOff, 1, 1, 2)
+        put32(&h, LC_SEGMENT_64)
+        put32(&h, 72 + 80 * n)
+        putField(&h, "__DWARF", 16, 0)
+        put64(&h, dwarfVm)
+        put64(&h, alignUp(size, self.page))
+        put64(&h, dwarfOff)
+        put64(&h, size)
+        put32(&h, 7)
+        put32(&h, 3)
+        put32(&h, n)
+        put32(&h, 0)
+        local at: u64 = 0
+        for i in 0..names.length() {
+            putField(&h, names.get(i).asStr(), 16, 0)
+            putField(&h, "__DWARF", 16, 0)
+            put64(&h, dwarfVm + at)
+            put64(&h, parts.get(i).length() as u64)
+            put32(&h, (dwarfOff + at) as u32)
+            fill(&h, 28, 0)
+            at += parts.get(i).length() as u64
+        }
+        alignTo(&h, 8)
+        h.append(self.defSyms.asStr())
+        h.append(self.defNames.asStr())
+        alignTo(&h, 4096)
+        for p in parts { h.append(p.asStr()) }
+        return h
     }
 
     fn putSym(self, symtab: *String, strtab: *String, name: str, ty: u32, sect: u32, desc: u32, value: u64) {
