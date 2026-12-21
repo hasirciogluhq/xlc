@@ -275,6 +275,27 @@ fn isqrt(n: u32) -> u32
   (file:line:column)`. In a program with no `panic` registered, nothing is tested.
 - `--contracts off` lowers no test; `--contracts check` is the default.
 
+## Inline tests
+
+A test sits next to the code it tests (docs/tests.md):
+
+```xlang
+fn add(a: i32, b: i32) -> i32 { return a + b }
+
+@test fn addWorks() {
+    assert!(add(1, 2) == 3)
+}
+```
+
+- `@test fn name()`: module level, no generics, no parameters, no return type; else E0790. It
+  may be private and call private functions.
+- `xlc --test` builds a test program: each module of the program's own hands its tests to the
+  function registered for role `test` (`fn(name: *u8, site: *u8, body: fn())`), and the entry
+  is the function registered for role `testMain` (`fn(argc: i32, argv: **u8) -> i32`); the
+  program's own `@entry` is not called. std/testing registers both; E0791 when one is missing.
+- The builtin definition `test` is true under `--test`: `#if test` keeps code for the test
+  build. An ordinary build does not link the tests: nothing calls them.
+
 ## Build
 
 The repository needs only [Bun](https://bun.sh) and git. The harness (`tools/harness`,
