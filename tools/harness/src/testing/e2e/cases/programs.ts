@@ -51,6 +51,7 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("zero_reg_local", 0, { flags: ["-O2"] }),
   p("reg_alloc", 0, { flags: ["-O2"] }),
   p("isel_forms", 0, { flags: ["-O2"] }),
+  p("operand_forms", 0, { flags: ["-O2"] }),
   p("array_repeat", 0, { flags: ["-O2"] }),
   // The locals a landing pad does not name are in registers, the ones it names are not.
   p("try_panic_o2", 0, { flags: ["-O2"], source: "try_panic" }),

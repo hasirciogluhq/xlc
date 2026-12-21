@@ -544,8 +544,13 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   operands need code does the left one wait on the machine stack. `genPlace` gives a place as one
   memory operand: base the frame pointer, a register local or a scratch register, index a
   register local or rcx. `genInto` computes a copy, a load, an integer conversion or an integer
-  operation in the register of its destination. On i686 a right operand that is a constant or a
-  local's home is loaded straight into ecx or taken as an imm32 with no push and pop. A select
+  operation in the register of its destination. On i686 (i686/isel/expr.xl) a place is one memory
+  operand too: a simple index (a constant or a local's home) loads straight into ecx, and a complex
+  one waits in a frame temporary only when the base is a register. A 64-bit add, sub, and, or, xor
+  or compare takes a simple right operand as an imm32 or a memory operand; a 32-bit or narrower one
+  as an imm32, a memory operand (32 bits only) or ecx. A store whose place needs no register but
+  ecx (`storeInPlace`) leaves the value in eax[:edx]; any other operand is staged in a frame
+  temporary. A select
   (common/select.xl, as on arm64) on x86-64 becomes the flags, the two values in r10 and r11 and
   `cmov` (or `setcc` for 1 and 0); the `jmp` of a `return` to an epilog that follows is left out.
 - **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,

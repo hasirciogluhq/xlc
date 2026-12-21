@@ -4,9 +4,10 @@
 // temporary (common/mirinfo.xl) has no slot: reading it evaluates its definition right there.
 //
 // Integer semantics: wrapping arithmetic at the type's width; `<<`/`>>` by the width or more give 0
-// (the sign fill for a signed `>>`); a checked division by zero panics. 64-bit multiply, shifts,
-// compares and division use edx:eax with the right operand in a frame temporary (memory operands);
-// 64-bit division calls the runtime routine xl$udivmod64 (data.xl).
+// (the sign fill for a signed `>>`); a checked division by zero panics. A simple right operand (a
+// constant or a local's home) of an integer operation is an immediate or a memory operand; any
+// other 64-bit multiply, shift and division keeps the right operand in a frame temporary; 64-bit
+// division calls the runtime routine xl$udivmod64 (data.xl).
 // Floats travel as bits in eax (f32) or edx:eax (f64). An operation stores both operands into
 // frame temporaries, loads them into xmm0 and xmm1 (SSE2), computes and stores the result back.
 // Float to integer and integer to float conversions use x87 `fild`/`fistp` (no SSE2 64-bit
@@ -21,13 +22,19 @@ from "../../common/layout" import K_STR, K_SLICE, K_ARRAY, K_STRUCT
 from "../../common/mirinfo" import placeType, operandType
 from "../../common/repeat" import REPEAT_UNROLLED, isZeroConstant, repeatSeed
 from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
-from "../../x86/encode" import EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, Mem, mem, memIdx, CC_O, CC_B, CC_AE, CC_E,
+from "../../x86/encode" import EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, Mem, mem, memIdx, NOREG, CC_O, CC_B, CC_AE, CC_E,
     CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G, ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB,
     ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP, SH_SHL, SH_SHR, SH_SAR, SSE_ADD, SSE_SUB, SSE_MUL, movRR, movRM, movMR,
-    movMI, movRI, movzxRR, movsxRR, movzxRM, lea, aluRR, aluRM, aluMR, aluRI, aluMI, testRR, testRI, notR,
+    movMI, movRI, movzxRR, movsxRR, movzxRM, movsxRM, lea, aluRR, aluRM, aluMR, aluRI, aluMI, testRR, testRI, notR,
     negR, mulR, imulRR, imulRRI, divR, shiftCl, shiftI, shldCl, shrdCl, setcc, signExtAx, idivR, cvtsi2s,
     cvts2s, ucomis, movsRM, movsMR, sseOp, sseOpM, xorpd, fldM, fstpM, fildM64, fistpM64, fnstcw, fldcw
-from "gen" import Gen, RT_UDIVMOD64, RT_STREQ
+from "gen" import Gen, RT_UDIVMOD64, RT_STREQ, loadSized
+
+// The right operand of an integer operation, read with the left one in eax (edx:eax): an
+// immediate (RO_IMM), a memory operand (RO_MEM) or, for a narrow operand, ecx (RO_REG).
+const RO_REG: u32 = 0
+const RO_IMM: u32 = 1
+const RO_MEM: u32 = 2
 
 // Operator codes, decoded once from the spelling in the MIR.
 const OP_PLUS: u32 = 1
@@ -163,76 +170,198 @@ fn scaleAdd(g: *Gen, es: u64) {
 
 /// eax = the address of place `p`.
 export fn genAddr(g: *Gen, p: *MPlace) {
+    leaInto(g, EAX, genPlace(g, p, EAX))
+}
+
+/// d = the address `m` names (a lea, or a move when `m` is a register alone).
+fn leaInto(g: *Gen, d: u32, m: Mem) {
+    if m.index != NOREG || m.disp != 0 {
+        lea(&g.code, 4, d, m)
+    } else if m.base != d {
+        movRR(&g.code, 4, d, m.base)
+    }
+}
+
+/// The word of `m` 4 bytes up: the high half of a 64-bit value.
+fn hiWord(m: Mem) -> Mem {
+    local h: Mem = m
+    h.disp += 4
+    return h
+}
+
+/// The memory operand of place `p`. `t` is the scratch register of its base (eax for a load, ecx
+/// for a store that `storeInPlace` allows). An index is in ecx; the caller uses the operand before
+/// it writes ecx or `t`.
+fn genPlace(g: *Gen, p: *MPlace, t: u32) -> Mem {
     local id: u32 = p.localId
     local ty: str = localType(g, id)
-    // A scalar root (a pointer) is a value until a step reads through it.
-    local have: bool = g.isMem(ty)
+    // A folded scalar is a value, not a location: it is loaded into `t` when a step reads it.
+    local have: bool = !g.info.isFolded(id)
+    local m: Mem = mem(t, 0)
     if have {
-        g.localAddr(EAX, id)
+        m = localPlace(g, id, t)
     }
     for i in 0..p.projections.length() {
         local pr: *Projection = p.projections.get(i)
         if pr.kind == PK_FIELD {
-            addOff(g, EAX, g.lay.fieldOff(ty, pr.field) as i32)
+            m.disp += g.lay.fieldOff(ty, pr.field) as i32
         } else if pr.kind == PK_DEREF {
             if have {
-                movRM(&g.code, 4, EAX, mem(EAX, 0))
+                movRM(&g.code, 4, t, m)
             } else {
-                localValue(g, id)
+                loadPointer(g, id, t)
             }
+            m = mem(t, 0)
+            have = true
         } else {
-            indexStep(g, have, id, ty, pr)
+            local lk: u32 = g.lay.kind(ty)
+            // At m is the pointer of a pointer step; an array or a view is at m itself.
+            local ptrAt: bool = have && lk != K_STR && lk != K_SLICE && lk != K_ARRAY
+            if !have {
+                loadPointer(g, id, t)
+                m = mem(t, 0)
+                have = true
+            }
+            m = indexStep(g, m, ptrAt, ty, pr, t)
         }
-        have = true
         ty = pr.typeName.asStr()
     }
-    if !have {
-        g.localAddr(EAX, id)
+    return m
+}
+
+/// The memory operand of local `id`: its slot, or for a by-reference parameter the address that
+/// `t` loads from the slot.
+fn localPlace(g: *Gen, id: u32, t: u32) -> Mem {
+    local off: i32 = *g.slot.get(id as usize)
+    if *g.byRef.get(id as usize) {
+        movRM(&g.code, 4, t, mem(EBP, off))
+        return mem(t, 0)
+    }
+    return mem(EBP, off)
+}
+
+/// `t` = the value of the folded pointer local `id` (eax, then moved).
+fn loadPointer(g: *Gen, id: u32, t: u32) {
+    localValue(g, id)
+    if t != EAX {
+        movRR(&g.code, 4, t, EAX)
     }
 }
 
-/// eax = the address of `base[index]`: an array, a `str`/slice view or a pointer, bounds-checked
-/// when the access is checked (an unsigned compare also rejects a negative index). On entry eax is
-/// the base's address when `have`, else the base is the pointer value of local `root`.
-fn indexStep(g: *Gen, have: bool, root: u32, ty: str, pr: *Projection) {
+/// The memory operand of `base[index]`: an array, a `str`/slice view or a pointer, bounds-checked
+/// when the access is checked (an unsigned compare also rejects a negative index). `at` is the
+/// base: the array or the view itself, or with `ptrAt` the location of the pointer. The index ends
+/// in ecx; `t` as in `genPlace`.
+fn indexStep(g: *Gen, at: Mem, ptrAt: bool, ty: str, pr: *Projection, t: u32) -> Mem {
     local lk: u32 = g.lay.kind(ty)
     local es: u64 = lk == K_STR ? 1 : g.sizeOf(pr.typeName.asStr())
     local viewLike = lk == K_STR || lk == K_SLICE
     local ci: u64 = 0
+    local m: Mem = at
     if lk == K_ARRAY && foldedConst(g, pr.index, &ci) && (ci < g.lay.arrayLen(ty) || !pr.checked) {
-        addOff(g, EAX, (ci * es) as i32)
-        return
+        m.disp += (ci * es) as i32
+        return m
     }
-    if !have {
-        localValue(g, root)
-    } else if !viewLike && lk != K_ARRAY {
-        movRM(&g.code, 4, EAX, mem(EAX, 0))
+    // A memory operand has one index register: the base moves into `t` first.
+    if m.index != NOREG {
+        leaInto(g, t, m)
+        m = mem(t, 0)
     }
-    local t: i32 = g.tempSlot(4, 4)
-    movMR(&g.code, 4, mem(EBP, t), EAX)
-    localValue(g, pr.index)
-    movRR(&g.code, 4, ECX, EAX)
-    movRM(&g.code, 4, EAX, mem(EBP, t))
+    // A simple index loads into ecx alone. Any other index is computed with every scratch
+    // register, so a base in `t` waits in a frame temporary meanwhile.
+    if isSimpleId(g, pr.index) {
+        loadSimpleId(g, pr.index, ECX)
+    } else if m.base == t {
+        local tb: i32 = g.tempSlot(4, 4)
+        movMR(&g.code, 4, mem(EBP, tb), t)
+        localValue(g, pr.index)
+        movRR(&g.code, 4, ECX, EAX)
+        movRM(&g.code, 4, t, mem(EBP, tb))
+    } else {
+        localValue(g, pr.index)
+        movRR(&g.code, 4, ECX, EAX)
+    }
+    if ptrAt {
+        movRM(&g.code, 4, t, m)
+        m = mem(t, 0)
+    }
     local was = g.atCheck(pr)
     if viewLike {
         if pr.checked {
-            aluRM(&g.code, 4, ALU_CMP, ECX, mem(EAX, 4))
+            local len: Mem = m
+            len.disp += 4
+            aluRM(&g.code, 4, ALU_CMP, ECX, len)
             g.branch(CC_AE, g.coldPanic(lk == K_STR ? "str index out of bounds" : "slice index out of bounds"))
         }
-        movRM(&g.code, 4, EAX, mem(EAX, 0))
+        movRM(&g.code, 4, t, m)
+        m = mem(t, 0)
     } else if lk == K_ARRAY && pr.checked {
         aluRI(&g.code, 4, ALU_CMP, ECX, g.lay.arrayLen(ty) as i32)
         g.branch(CC_AE, g.coldPanic("array index out of bounds"))
     }
     g.leave(was)
-    scaleAdd(g, es)
+    if es == 1 || es == 2 || es == 4 || es == 8 {
+        return memIdx(m.base, ECX, es as u32, m.disp)
+    }
+    imulRRI(&g.code, 4, ECX, ECX, es as i32)
+    return memIdx(m.base, ECX, 1, m.disp)
+}
+
+/// Whether `genPlace(p, ecx)` needs no register but ecx, so the value in eax[:edx] stays: no
+/// index on a base register, no view, no pointer load under an index.
+fn storeInPlace(g: *Gen, p: *MPlace) -> bool {
+    local id: u32 = p.localId
+    if g.info.isFolded(id) {
+        return false
+    }
+    local ty: str = localType(g, id)
+    local reg: bool = *g.byRef.get(id as usize)   // the base address is in ecx
+    local idx: bool = false                        // the index is in ecx
+    for i in 0..p.projections.length() {
+        local pr: *Projection = p.projections.get(i)
+        if pr.kind == PK_DEREF {
+            reg = true
+            idx = false
+        } else if pr.kind != PK_FIELD {
+            local lk: u32 = g.lay.kind(ty)
+            local ci: u64 = 0
+            if !(lk == K_ARRAY && foldedConst(g, pr.index, &ci) && (ci < g.lay.arrayLen(ty) || !pr.checked)) {
+                if lk != K_ARRAY || reg || idx || !isSimpleId(g, pr.index) {
+                    return false
+                }
+                idx = true
+            }
+        }
+        ty = pr.typeName.asStr()
+    }
+    return true
 }
 
 /// Stores eax[:edx] (a scalar of type `ty`, or the address of a memory value of that type) at
-/// place `p`. The place is computed after the value, which waits in a frame temporary meanwhile.
+/// place `p`. The place is computed after the value, which waits in a frame temporary meanwhile
+/// unless `storeInPlace` lets the place use ecx alone.
 export fn storeToPlace(g: *Gen, p: *MPlace, ty: str) {
     if p.isLocal() && !*g.byRef.get(p.localId as usize) {
         g.storeValue(ty, EBP, *g.slot.get(p.localId as usize))
+        return
+    }
+    if storeInPlace(g, p) {
+        local m: Mem = genPlace(g, p, ECX)
+        if g.isMem(ty) {
+            leaInto(g, EDX, m)
+            g.copy(EDX, EAX, g.sizeOf(ty))
+            return
+        }
+        local s: Scalar = g.scalar(ty)
+        if s.kind == KIND_OTHER {
+            return
+        }
+        if s.bits == 64 {
+            movMR(&g.code, 4, m, EAX)
+            movMR(&g.code, 4, hiWord(m), EDX)
+            return
+        }
+        movMR(&g.code, s.kind == KIND_BOOL ? 1 : s.bits / 8, m, EAX)
         return
     }
     local t: i32 = valueSlot(g, ty)
@@ -314,9 +443,33 @@ export fn genOperand(g: *Gen, o: *Operand) {
         localValue(g, o.place.localId)
         return
     }
-    genAddr(g, &o.place)
-    movRR(&g.code, 4, ECX, EAX)
-    g.loadValue(placeType(g.body, &o.place), ECX, 0)
+    loadPlace(g, placeType(g.body, &o.place), genPlace(g, &o.place, EAX))
+}
+
+/// eax[:edx] = the value of type `ty` at `m` (for a memory type, eax = its address).
+fn loadPlace(g: *Gen, ty: str, m: Mem) {
+    if g.isMem(ty) {
+        leaInto(g, EAX, m)
+        return
+    }
+    local s: Scalar = g.scalar(ty)
+    if s.kind == KIND_OTHER {
+        g.loadValue(ty, EBP, 0)   // nothing for `void`, else the error
+        return
+    }
+    if s.bits == 64 {
+        movRM(&g.code, 4, EDX, hiWord(m))
+        movRM(&g.code, 4, EAX, m)
+        return
+    }
+    local bytes: u32 = s.kind == KIND_BOOL ? 1 : s.bits / 8
+    if bytes == 4 {
+        movRM(&g.code, 4, EAX, m)
+    } else if s.kind == KIND_INT && s.signed {
+        movsxRM(&g.code, 4, bytes, EAX, m)
+    } else {
+        movzxRM(&g.code, 4, bytes, EAX, m)
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -494,14 +647,153 @@ fn genUnary(g: *Gen, r: *Rvalue, ty: str) {
     }
 }
 
-/// Narrow operands: eax = left, ecx = right (both 32-bit words).
-fn narrowOperands(g: *Gen, lhs: *Operand, rhs: *Operand) {
-    genOperand(g, lhs)
+/// The constant value of folded local `id`, as canonical bits, through folded copies.
+fn immId(g: *Gen, id: u32, out: *u64) -> bool {
+    if !g.info.isFolded(id) {
+        return false
+    }
+    local r: *Rvalue = &foldedDef(g, id).value
+    return r.kind == RK_USE && immOperand(g, r.operands.get(0), out)
+}
+
+/// The constant value of operand `o` (an integer, bool or nil) as canonical bits; false otherwise.
+fn immOperand(g: *Gen, o: *Operand, out: *u64) -> bool {
+    if o.kind == OK_CONSTANT {
+        local k = o.constant.kind
+        if k == CK_INT {
+            *out = canonical(o.constant.intBits, g.scalar(o.constant.typeName.asStr()))
+            return true
+        }
+        if k == CK_BOOL {
+            *out = o.constant.boolValue ? 1 : 0
+            return true
+        }
+        if k == CK_NIL {
+            *out = 0
+            return true
+        }
+        return false
+    }
+    return o.place.isLocal() && immId(g, o.place.localId, out)
+}
+
+/// The local whose frame slot holds the value of local `id`: `id`, or the local a folded copy
+/// reads. -1 when there is none (a folded constant, a by-reference parameter).
+fn homeId(g: *Gen, id: u32) -> i32 {
+    if g.info.isFolded(id) {
+        local r: *Rvalue = &foldedDef(g, id).value
+        return r.kind == RK_USE ? homeOperand(g, r.operands.get(0)) : -1
+    }
+    return *g.byRef.get(id as usize) ? -1 : id as i32
+}
+
+/// `homeId` of operand `o`; -1 for a constant or a place with projections.
+fn homeOperand(g: *Gen, o: *Operand) -> i32 {
+    return o.kind != OK_CONSTANT && o.place.isLocal() ? homeId(g, o.place.localId) : -1
+}
+
+/// Whether local `id` is loaded with no code but the load itself: a constant, or a scalar home.
+fn isSimpleId(g: *Gen, id: u32) -> bool {
+    local v: u64 = 0
+    if immId(g, id, &v) {
+        return true
+    }
+    local h: i32 = homeId(g, id)
+    return h >= 0 && g.scalar(localType(g, h as u32)).kind != KIND_OTHER
+}
+
+/// Loads local `id` (isSimpleId) into `d`: the low 32 bits of its value, a narrow one extended.
+fn loadSimpleId(g: *Gen, id: u32, d: u32) {
+    local v: u64 = 0
+    if immId(g, id, &v) {
+        movRI(&g.code, 4, d, (v & 0xffffffff) as i64)
+        return
+    }
+    local h: u32 = homeId(g, id) as u32
+    local s: Scalar = g.scalar(localType(g, h))
+    local bytes: u32 = s.kind == KIND_BOOL ? 1 : (s.bits >= 32 ? 4 : s.bits / 8)
+    loadSized(&g.code, d, EBP, *g.slot.get(h as usize), bytes, s.kind == KIND_INT && s.signed)
+}
+
+/// Whether operand `o` is loaded with no code but the load itself (see isSimpleId).
+fn isSimple(g: *Gen, o: *Operand) -> bool {
+    local v: u64 = 0
+    if immOperand(g, o, &v) {
+        return true
+    }
+    return o.kind != OK_CONSTANT && o.place.isLocal() && isSimpleId(g, o.place.localId)
+}
+
+/// Loads operand `o` (isSimple) into `d`, leaving every other register alone.
+fn loadSimple(g: *Gen, o: *Operand, d: u32) {
+    local v: u64 = 0
+    if immOperand(g, o, &v) {
+        movRI(&g.code, 4, d, (v & 0xffffffff) as i64)
+        return
+    }
+    loadSimpleId(g, o.place.localId, d)
+}
+
+/// Whether operand `o` is a local of `bits` bits in its own slot (an integer or a pointer); when
+/// so, *m is that slot.
+fn homeMem(g: *Gen, o: *Operand, bits: u32, m: *Mem) -> bool {
+    local h: i32 = homeOperand(g, o)
+    if h < 0 {
+        return false
+    }
+    local s: Scalar = g.scalar(localType(g, h as u32))
+    if s.bits != bits || (s.kind != KIND_INT && s.kind != KIND_PTR) {
+        return false
+    }
+    *m = mem(EBP, *g.slot.get(h as usize))
+    return true
+}
+
+/// The right operand `rhs` of a narrow (32-bit or less) integer operation whose left operand is
+/// `lhs`: eax = the left operand when this returns. The result says where the right one is.
+fn narrowRight(g: *Gen, lhs: *Operand, rhs: *Operand, v: *u64, m: *Mem) -> u32 {
+    if immOperand(g, rhs, v) {
+        genOperand(g, lhs)
+        return RO_IMM
+    }
+    if homeMem(g, rhs, 32, m) {
+        genOperand(g, lhs)
+        return RO_MEM
+    }
+    if isSimple(g, rhs) {
+        genOperand(g, lhs)
+        loadSimple(g, rhs, ECX)
+        return RO_REG
+    }
+    if isSimple(g, lhs) {
+        genOperand(g, rhs)
+        movRR(&g.code, 4, ECX, EAX)
+        loadSimple(g, lhs, EAX)
+        return RO_REG
+    }
     local tl: i32 = g.tempSlot(4, 4)
+    genOperand(g, lhs)
     movMR(&g.code, 4, mem(EBP, tl), EAX)
     genOperand(g, rhs)
     movRR(&g.code, 4, ECX, EAX)
     movRM(&g.code, 4, EAX, mem(EBP, tl))
+    return RO_REG
+}
+
+/// The right operand `rhs` of a 64-bit operation: edx:eax = the left operand when this returns;
+/// the right one is an immediate (RO_IMM, in *v) or a memory operand (RO_MEM, in *m).
+fn wideRight(g: *Gen, lhs: *Operand, rhs: *Operand, v: *u64, m: *Mem) -> u32 {
+    if immOperand(g, rhs, v) {
+        genOperand(g, lhs)
+        return RO_IMM
+    }
+    if homeMem(g, rhs, 64, m) {
+        genOperand(g, lhs)
+        return RO_MEM
+    }
+    local tr: i32 = wideOperands(g, lhs, rhs)
+    *m = mem(EBP, tr)
+    return RO_MEM
 }
 
 /// Wide operands: edx:eax = left; right stored at the returned slot.
@@ -519,45 +811,74 @@ fn wideOperands(g: *Gen, lhs: *Operand, rhs: *Operand) -> i32 {
     return tr
 }
 
-/// Compares the operands (see narrowOperands / wideOperands) of type `t` and returns the condition
-/// code under which `op` holds. The 64-bit forms compare with memory operands at `tr`.
-fn compareInt(g: *Gen, t: str, op: u32, tr: i32) -> u32 {
-    local s: Scalar = g.scalar(t)
-    local signed = s.kind == KIND_INT && s.signed
+/// The condition code of integer comparison `op` on `lhs` and `rhs` of type `lt`, the flags set.
+fn intCompare(g: *Gen, lhs: *Operand, rhs: *Operand, lt: str, op: u32) -> u32 {
+    local v: u64 = 0
+    local m: Mem = mem(EBP, 0)
+    local s: Scalar = g.scalar(lt)
     if s.bits == 64 {
-        if op == OP_EQ || op == OP_NE {
-            aluRM(&g.code, 4, ALU_XOR, EAX, mem(EBP, tr))
-            aluRM(&g.code, 4, ALU_XOR, EDX, mem(EBP, tr + 4))
-            aluRR(&g.code, 4, ALU_OR, EAX, EDX)
-            return op == OP_EQ ? CC_E : CC_NE
-        }
-        // a - b through the borrow chain sets SF/OF (signed) and CF (unsigned) of the 64-bit
-        // difference; `>` and `<=` swap the operands (b - a from memory).
-        local swap = op == OP_GT || op == OP_LE
-        if swap {
-            aluMR(&g.code, 4, ALU_CMP, mem(EBP, tr), EAX)
-            aluMR(&g.code, 4, ALU_SBB, mem(EBP, tr + 4), EDX)
-        } else {
-            aluRM(&g.code, 4, ALU_CMP, EAX, mem(EBP, tr))
-            aluRM(&g.code, 4, ALU_SBB, EDX, mem(EBP, tr + 4))
-        }
-        local less: bool = op == OP_LT || op == OP_GT
-        return signed ? (less ? CC_L : CC_GE) : (less ? CC_B : CC_AE)
+        local rk: u32 = wideRight(g, lhs, rhs, &v, &m)
+        return compareWide(g, s, op, rk, v, m)
     }
-    aluRR(&g.code, 4, ALU_CMP, EAX, ECX)
+    local rn: u32 = narrowRight(g, lhs, rhs, &v, &m)
+    if rn == RO_IMM {
+        aluRI(&g.code, 4, ALU_CMP, EAX, (v & 0xffffffff) as u32 as i32)
+    } else if rn == RO_MEM {
+        aluRM(&g.code, 4, ALU_CMP, EAX, m)
+    } else {
+        aluRR(&g.code, 4, ALU_CMP, EAX, ECX)
+    }
+    local signed = s.kind == KIND_INT && s.signed
     if op == OP_EQ { return CC_E }
     if op == OP_NE { return CC_NE }
     if signed { return op == OP_LT ? CC_L : op == OP_LE ? CC_LE : op == OP_GT ? CC_G : CC_GE }
     return op == OP_LT ? CC_B : op == OP_LE ? CC_BE : op == OP_GT ? CC_A : CC_AE
 }
 
-/// The condition code of integer comparison `op` on `lhs` and `rhs` of type `lt`, the flags set.
-fn intCompare(g: *Gen, lhs: *Operand, rhs: *Operand, lt: str, op: u32) -> u32 {
-    if g.scalar(lt).bits == 64 {
-        return compareInt(g, lt, op, wideOperands(g, lhs, rhs))
+/// The 64-bit compare of `op` on edx:eax and the right operand (see wideRight); returns the
+/// condition code under which `op` holds, the flags set.
+fn compareWide(g: *Gen, s: Scalar, op: u32, rk: u32, v: u64, m: Mem) -> u32 {
+    local lo: i32 = (v & 0xffffffff) as u32 as i32
+    local hi: i32 = (v >> 32) as u32 as i32
+    if op == OP_EQ || op == OP_NE {
+        if rk == RO_IMM {
+            aluRI(&g.code, 4, ALU_XOR, EAX, lo)
+            aluRI(&g.code, 4, ALU_XOR, EDX, hi)
+        } else {
+            aluRM(&g.code, 4, ALU_XOR, EAX, m)
+            aluRM(&g.code, 4, ALU_XOR, EDX, hiWord(m))
+        }
+        aluRR(&g.code, 4, ALU_OR, EAX, EDX)
+        return op == OP_EQ ? CC_E : CC_NE
     }
-    narrowOperands(g, lhs, rhs)
-    return compareInt(g, lt, op, 0)
+    // a - b through the borrow chain sets SF/OF (signed) and CF (unsigned) of the 64-bit
+    // difference; `>` and `<=` swap the operands (b - a from memory, an immediate first stored).
+    local swap = op == OP_GT || op == OP_LE
+    local mm: Mem = m
+    local kind: u32 = rk
+    if swap && kind == RO_IMM {
+        local tk: i32 = g.tempSlot(8, 8)
+        movMI(&g.code, 4, mem(EBP, tk), lo)
+        movMI(&g.code, 4, mem(EBP, tk + 4), hi)
+        mm = mem(EBP, tk)
+        kind = RO_MEM
+    }
+    if swap {
+        // `sbb` writes its left operand, which may be a local's own slot: the high word goes
+        // through ecx (the base of `mm`, if it is ecx, is not needed after it).
+        aluMR(&g.code, 4, ALU_CMP, mm, EAX)
+        movRM(&g.code, 4, ECX, hiWord(mm))
+        aluRR(&g.code, 4, ALU_SBB, ECX, EDX)
+    } else if kind == RO_IMM {
+        aluRI(&g.code, 4, ALU_CMP, EAX, lo)
+        aluRI(&g.code, 4, ALU_SBB, EDX, hi)
+    } else {
+        aluRM(&g.code, 4, ALU_CMP, EAX, mm)
+        aluRM(&g.code, 4, ALU_SBB, EDX, hiWord(mm))
+    }
+    local less: bool = op == OP_LT || op == OP_GT
+    local signed: bool = s.kind == KIND_INT && s.signed
+    return signed ? (less ? CC_L : CC_GE) : (less ? CC_B : CC_AE)
 }
 
 /// Floats: eax = the bool of `a op b` (the operands in the frame slots `tl`, `tr`). An unordered
@@ -681,19 +1002,24 @@ fn wideOp(g: *Gen, r: *Rvalue, op: u32, s: Scalar) {
         wideShift(g, lhs, rhs, op, s)
         return
     }
+    if op == OP_PLUS || op == OP_MINUS || op == OP_BAND || op == OP_BOR || op == OP_BXOR {
+        local v: u64 = 0
+        local m: Mem = mem(EBP, 0)
+        local rk: u32 = wideRight(g, lhs, rhs, &v, &m)
+        local lo: u32 = op == OP_PLUS ? ALU_ADD : op == OP_MINUS ? ALU_SUB : op == OP_BAND ? ALU_AND : op == OP_BOR ? ALU_OR : ALU_XOR
+        local hi: u32 = op == OP_PLUS ? ALU_ADC : op == OP_MINUS ? ALU_SBB : lo
+        if rk == RO_IMM {
+            aluRI(&g.code, 4, lo, EAX, (v & 0xffffffff) as u32 as i32)
+            aluRI(&g.code, 4, hi, EDX, (v >> 32) as u32 as i32)
+        } else {
+            aluRM(&g.code, 4, lo, EAX, m)
+            aluRM(&g.code, 4, hi, EDX, hiWord(m))
+        }
+        return
+    }
     local tr: i32 = wideOperands(g, lhs, rhs)
-    if op == OP_PLUS {
-        aluRM(&g.code, 4, ALU_ADD, EAX, mem(EBP, tr))
-        aluRM(&g.code, 4, ALU_ADC, EDX, mem(EBP, tr + 4))
-    } else if op == OP_MINUS {
-        aluRM(&g.code, 4, ALU_SUB, EAX, mem(EBP, tr))
-        aluRM(&g.code, 4, ALU_SBB, EDX, mem(EBP, tr + 4))
-    } else if op == OP_MUL {
+    if op == OP_MUL {
         wideMul(g, tr)
-    } else if op == OP_BAND || op == OP_BOR || op == OP_BXOR {
-        local o: u32 = op == OP_BAND ? ALU_AND : op == OP_BOR ? ALU_OR : ALU_XOR
-        aluRM(&g.code, 4, o, EAX, mem(EBP, tr))
-        aluRM(&g.code, 4, o, EDX, mem(EBP, tr + 4))
     } else if op == OP_DIV || op == OP_MOD {
         wideDivide(g, r.checked, op, s, tr)
     } else {
@@ -864,39 +1190,98 @@ fn wideShift(g: *Gen, lhs: *Operand, rhs: *Operand, op: u32, s: Scalar) {
     g.bind(done)
 }
 
-fn narrowOp(g: *Gen, r: *Rvalue, op: u32, s: Scalar) {
-    local lhs: *Operand = r.operands.get(0)
-    local rhs: *Operand = r.operands.get(1)
-    if op == OP_SHL || op == OP_SHR {
-        // A count of 32 or more gives 0 (or the sign fill for a signed `>>`).
+/// A narrow shift: eax = the left operand shifted by the count; a count of 32 or more gives 0 (or
+/// the sign fill for a signed `>>`). A constant count is an immediate shift.
+fn narrowShift(g: *Gen, lhs: *Operand, rhs: *Operand, op: u32, s: Scalar) {
+    local cv: u64 = 0
+    if immOperand(g, rhs, &cv) {
+        genOperand(g, lhs)
+        if cv < 32 {
+            if cv > 0 {
+                shiftI(&g.code, 4, op == OP_SHL ? SH_SHL : (s.signed ? SH_SAR : SH_SHR), EAX, cv as u32)
+            }
+        } else if op == OP_SHR && s.signed {
+            shiftI(&g.code, 4, SH_SAR, EAX, 31)
+        } else {
+            movRI(&g.code, 4, EAX, 0)
+        }
+        norm(g, s)
+        return
+    }
+    if scalarOf(g, rhs) <= 32 && isSimple(g, rhs) {
+        genOperand(g, lhs)
+        loadSimple(g, rhs, ECX)
+    } else {
         local tl: i32 = g.tempSlot(4, 4)
         genOperand(g, lhs)
         movMR(&g.code, 4, mem(EBP, tl), EAX)
         shiftCount(g, rhs)
         movRM(&g.code, 4, EAX, mem(EBP, tl))
-        local inRange: u32 = g.newLabel()
-        local done: u32 = g.newLabel()
-        aluRI(&g.code, 4, ALU_CMP, ECX, 32)
-        g.branch(CC_B, inRange)
-        if op == OP_SHR && s.signed {
-            shiftI(&g.code, 4, SH_SAR, EAX, 31)
-        } else {
-            movRI(&g.code, 4, EAX, 0)
-        }
-        g.jump(done)
-        g.bind(inRange)
-        shiftCl(&g.code, 4, op == OP_SHL ? SH_SHL : s.signed ? SH_SAR : SH_SHR, EAX)
-        g.bind(done)
-        norm(g, s)
+    }
+    local inRange: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    aluRI(&g.code, 4, ALU_CMP, ECX, 32)
+    g.branch(CC_B, inRange)
+    if op == OP_SHR && s.signed {
+        shiftI(&g.code, 4, SH_SAR, EAX, 31)
+    } else {
+        movRI(&g.code, 4, EAX, 0)
+    }
+    g.jump(done)
+    g.bind(inRange)
+    shiftCl(&g.code, 4, op == OP_SHL ? SH_SHL : s.signed ? SH_SAR : SH_SHR, EAX)
+    g.bind(done)
+    norm(g, s)
+}
+
+/// The width in bits of the type of operand `o`.
+fn scalarOf(g: *Gen, o: *Operand) -> u32 {
+    return g.scalar(operandType(g.body, o)).bits
+}
+
+/// eax = eax `alu` the right operand (see narrowRight).
+fn aluNarrow(g: *Gen, alu: u32, rk: u32, v: u64, m: Mem) {
+    if rk == RO_IMM {
+        aluRI(&g.code, 4, alu, EAX, (v & 0xffffffff) as u32 as i32)
+    } else if rk == RO_MEM {
+        aluRM(&g.code, 4, alu, EAX, m)
+    } else {
+        aluRR(&g.code, 4, alu, EAX, ECX)
+    }
+}
+
+fn narrowOp(g: *Gen, r: *Rvalue, op: u32, s: Scalar) {
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    if op == OP_SHL || op == OP_SHR {
+        narrowShift(g, lhs, rhs, op, s)
         return
     }
-    narrowOperands(g, lhs, rhs)
-    if op == OP_PLUS { aluRR(&g.code, 4, ALU_ADD, EAX, ECX) }
-    else if op == OP_MINUS { aluRR(&g.code, 4, ALU_SUB, EAX, ECX) }
-    else if op == OP_MUL { imulRR(&g.code, 4, EAX, ECX) }
-    else if op == OP_BAND { aluRR(&g.code, 4, ALU_AND, EAX, ECX) }
-    else if op == OP_BOR { aluRR(&g.code, 4, ALU_OR, EAX, ECX) }
-    else if op == OP_BXOR { aluRR(&g.code, 4, ALU_XOR, EAX, ECX) }
+    local v: u64 = 0
+    local m: Mem = mem(EBP, 0)
+    local rk: u32 = narrowRight(g, lhs, rhs, &v, &m)
+    local alu: bool = op == OP_PLUS || op == OP_MINUS || op == OP_BAND || op == OP_BOR || op == OP_BXOR
+    // Only the ALU forms take a memory operand; the others need the divisor or the factor in ecx.
+    if rk == RO_MEM && !alu {
+        movRM(&g.code, 4, ECX, m)
+        rk = RO_REG
+    }
+    if rk == RO_IMM && !alu && op != OP_MUL {
+        movRI(&g.code, 4, ECX, (v & 0xffffffff) as i64)
+        rk = RO_REG
+    }
+    if op == OP_PLUS { aluNarrow(g, ALU_ADD, rk, v, m) }
+    else if op == OP_MINUS { aluNarrow(g, ALU_SUB, rk, v, m) }
+    else if op == OP_BAND { aluNarrow(g, ALU_AND, rk, v, m) }
+    else if op == OP_BOR { aluNarrow(g, ALU_OR, rk, v, m) }
+    else if op == OP_BXOR { aluNarrow(g, ALU_XOR, rk, v, m) }
+    else if op == OP_MUL {
+        if rk == RO_IMM {
+            imulRRI(&g.code, 4, EAX, EAX, (v & 0xffffffff) as u32 as i32)
+        } else {
+            imulRR(&g.code, 4, EAX, ECX)
+        }
+    }
     else if op == OP_DIV || op == OP_MOD {
         if r.checked {
             testRR(&g.code, 4, ECX, ECX)
