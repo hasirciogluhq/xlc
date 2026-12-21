@@ -63,3 +63,17 @@ The self-build at `-O0 -j 1` on Linux x86-64 (2026-12-21, callgrind and `--time-
    in job order (indices moved by each fragment's offsets, a drop glue kept once), and the
    diagnostics of each job are reported in job order. With `-j 1` the jobs run in order on the
    calling thread.
+
+The rule that makes the output the same for every `-j`: during the phase, a job reads only the
+state from before the phase and its own writes. So the set of drop glues made so far, the
+`called` set and the diagnostics already reported are per job, and joined after the phase in job
+order (the first job's glue of a name is kept). Writes every job may make (an instance) are the
+same whoever makes them first, and what is ordered by them (the pending instances) is ordered by
+job after the phase. The caches of stage 3 hold results that do not depend on which job asked.
+
+The join moves these indices of a fragment by the sizes of the arenas before it: in an
+expression `lhs`, `rhs` (expressions), `argFirst` (`refs`), `fieldFirst` (field inits),
+`operandFirst` (asm operands), `clobberFirst` (strings); in a statement `target`, `value`
+(expressions) and the body, else and step ranges (statements); a `refs` entry, a field init's
+and an operand's `value` (expressions); a function's body and unwind ranges (statements); the
+call log and the lent events (expressions).
