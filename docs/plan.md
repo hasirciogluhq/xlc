@@ -98,15 +98,9 @@ In order of the gain the benchmarks show:
   address.
 - Tests: an e2e program panics three calls deep and checks the printed frames on each OS.
 
-### 7. DWARF line tables (`-g1`) for ELF and Mach-O
+### 7. Call frame information
 
-The line tables, both linkers and their tests are in place (docs/debug-info.md). Left:
-
-- The position table in the objects of a unit (src/codegen/obj/store.xl, reach.xl), so code from a
-  unit has lines.
-- `.debug_frame` or `.eh_frame` call frame information for every function.
-- Inlined calls as DW_TAG_inlined_subroutine, from the scopes of the position table.
-- `-g0`, `-g1` and `-g2` on the command line.
+- `.debug_frame` for every function (ELF and Mach-O), so a debugger unwinds from any instruction.
 
 ### 8. DWARF variables and types (`-g2`)
 

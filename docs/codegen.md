@@ -202,12 +202,13 @@ relies on, each with its source. Keep it current with every codegen change.
   `"x\x00y"` could come back with other bytes after its first NUL. Those go to SEC_CONST
   (obj `hasNul`, each selector's `literal`; test/unit/nul_literals.test.xl).
 - `-g` (ELF and Mach-O): DWARF 5 line information made from the position table of the object
-  (common/dwarf.xl, native/debug.xl): `.debug_info` (a unit, a subprogram per function),
-  `.debug_abbrev`, `.debug_line`, `.debug_rnglists`, `.debug_aranges`, in Mach-O `__DWARF,__debug_*`.
+  (common/dwarf.xl, native/debug.xl): a compile unit, a subprogram per function, an inlined
+  subroutine per inlined call; in Mach-O `__DWARF,__debug_*`.
   Strings are inline. The language is C11, since a debugger drops the functions of a language it
   does not know. A local label `xl$debug_*` starts each section, for the offsets between them.
   In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
-  function symbol would set bit 0 of a T32 address. The objects of a unit have no debug sections.
+  function symbol would set bit 0 of a T32 address. The objects of a unit
+  built with `-g` carry the position table (obj/store.xl); the importer writes their sections.
 - ELF32 (arm): ELFCLASS32, EM_ARM 40, REL (RELA is also allowed; REL keeps the addend in the
   instruction or data word), e_flags 0x05000000 (EABI v5) | 0x400 (EF_ARM_ABI_FLOAT_HARD).
   R_ARM_ABS32 2, CALL 28 (`bl`, encoded 0xebfffffe so the REL addend is -8), JUMP24 29,
