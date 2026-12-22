@@ -65,8 +65,9 @@ In order of the gain the benchmarks show:
   arm32 and i686 get the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
 - Instruction selection: arm64 `ccmp` for `&&` and `||`, `tbz`; a frame with no slots and no saves
   keeps no `sub sp`; then a peephole pass over the machine code.
-- Memory operations: copies of structs and arrays, `Vec` clone, insert and remove become memcpy
-  and memmove with the widest loads the target has; small copies of a known size are inlined.
+- Memory operations: copies of structs and arrays move 32 bytes per turn on arm64 and x86-64.
+  Left: loops that copy or move elements (`Vec` clone, insert and remove) become memcpy and
+  memmove; arm32 copies several words at once.
 - Bounds checks: checks bce (src/mir/opt/bce.xl) cannot remove are hoisted out of loops when the
   loop bound proves them; differences `x - c` get facts.
 - Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl), and licm moves

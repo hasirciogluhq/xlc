@@ -53,6 +53,7 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("isel_forms", 0, { flags: ["-O2"] }),
   p("operand_forms", 0, { flags: ["-O2"] }),
   p("array_repeat", 0, { flags: ["-O2"] }),
+  p("aggregate_copy", 0, { flags: ["-O2"] }),
   p("arm32_operands", 0, { flags: ["-O2"] }),
   // Jump tables and compare trees of switch (common/switch.xl) run from -O1 up.
   p("switch_dispatch"),

@@ -636,7 +636,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   the sret pointer takes rcx and comes back in rax; rdi and rsi are saved by the C functions and
   by the DLL entry. The selector writes only xmm0 and xmm1 in its own code and a Win64 float
   argument is in xmm0-3, so the callee-saved xmm6-15 need no save; a change that writes them must
-  add 16-byte saves (the encoder has no 16-byte move yet). i686: stack arguments, cdecl; ebx, esi
+  add 16-byte saves (`movups`). i686: stack arguments, cdecl; ebx, esi
   and edi are saved wherever the selector writes them. esp is reset from ebp after every C call,
   so a stdcall callee (the Windows API, which pops its arguments) is harmless
   (test/e2e/win_api.xl); the DLL entry is itself stdcall (`ret 12`). The language has no form for
