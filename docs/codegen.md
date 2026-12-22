@@ -663,6 +663,19 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   temporary. A select
   (common/select.xl, as on arm64) on x86-64 becomes the flags, the two values in r10 and r11 and
   `cmov` (or `setcc` for 1 and 0); the `jmp` of a `return` to an epilog that follows is left out.
+- **Peephole pass, x86-64** (x86_64/isel/peephole.xl, from `-O1`): it reads the bytes of one function
+  back (decode.xl), changes instructions inside a block and writes the function again, before its
+  branches are resolved. Copies and addresses move into the instructions that read them, a value is
+  computed where it is copied to, a call's operand staged in a frame slot stays in a register, a load
+  goes into the operation after it and a constant into the store, `mov r, 0` becomes `xor`, a compare
+  with 0 becomes `test` or goes after a `sub` of the same register, and a near branch takes the short
+  form. `> 0` unsigned is tested as `!= 0`: `test; ja` cost 22% in a short loop under Rosetta.
+  - The register of a local is never dropped or renamed. The bytes of `__builtin_asm` and forms the
+    pass does not look into read everything; a function with bytes `decode` cannot read stays as it is.
+  - The selector tells it which registers a call reads (`Gen.calls`), which stores hold a word one load
+    reads (`Gen.staged`) and where the `asm` bytes are (`Gen.opaque`).
+  - A frame of 0 bytes has no `sub rsp`.
+  - test/unit/x86_decode.test.xl, test/unit/condition_chains.test.xl, test/e2e/machine_code.xl.
 - **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,
   aggregates by pointer, sret in rdi. The C convention (`export(c)`, `declare`) is SysV on Linux and
   macOS (eightbyte classes). Win64 C (x86_64 windows): the four positions rcx, rdx, r8, r9 (or
@@ -716,9 +729,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   argc there and returns argv; then it calls the entry with argc and argv, `_xl_finiAll`, and
   `ExitProcess` with the entry's result. `_DllMainCRTStartup`: reason 1 (attach) runs
   `_xl_initAll`, reason 0 (detach) runs `_xl_finiAll`; it returns TRUE, and saves rdi and rsi
-  around the hooks (callee-saved under Win64; the e2e suite 3d checks it). Every frame is probed by
+  around the hooks (callee-saved under Win64; the e2e suite 3d checks it). A frame is probed by
   `xl$chkstk` (rax = frame size; it touches each page from the top) before rsp moves, so the
-  guard page grows the stack in order.
+  guard page grows the stack in order; from `-O1` one below 2048 bytes is not, as it cannot pass the
+  guard page.
 - **syscall on Windows (x86-64):** the NT stub sequence, `mov r10, rcx; mov eax, N; syscall`.
   N is a constant from 0 to 0xffff: a tree of literals or one that names a `const`, which the
   lowering folds into one literal (src/lower/call.xl `lowerSyscall`; a `const` is otherwise read

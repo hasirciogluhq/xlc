@@ -289,7 +289,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (43)
+### @spec (44)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -313,7 +313,8 @@ src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/
 src/codegen/native/debug.xl:48:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
 src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
-src/codegen/x86_64/isel/index.xl:13:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+src/codegen/x86_64/isel/index.xl:14:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
 src/link/elf.xl:34:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
@@ -371,5 +372,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 203 tag lines.
+Total: 204 tag lines.
 <!-- END COLLECTED TAGS -->

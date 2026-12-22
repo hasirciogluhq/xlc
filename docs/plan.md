@@ -32,10 +32,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
-### 3. Instruction selection
-
-- x86-64: a frame with no slots and no saves keeps no `sub rsp`; a peephole pass over the machine code.
-
 ### 4. Loops and memory
 
 - Bounds checks bce cannot remove leave the loop when the loop bound proves them; differences `x - c`

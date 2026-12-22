@@ -1,0 +1,782 @@
+// The peephole pass of the x86-64 backend: at -O1 and up it rewrites the machine code of one function
+// after all of it is emitted and before its branches are resolved (func.xl `genFunction`). It reads
+// the bytes back (decode.xl), changes instructions inside one block and writes the function again:
+//   mov t, r ... op t              -> op r
+//   op t ...; mov r, t             -> op r ...
+//   lea t, [m] ... op [t + i]      -> op [m + i]
+//   mov [s], a ... mov d, [s]      -> mov d, a        (s: a slot that holds one operand of a call)
+//   mov [m], a; mov b, [m]         -> mov [m], a; mov b, a
+//   mov t, [m]; op a, t            -> op a, [m]
+//   mov t, imm; mov [m], t         -> mov [m], imm
+//   mov r32, r32                   -> gone when the upper half is 0 already
+//   mov r, 0; cmp r, 0             -> xor r, r; test r, r, or nothing after `sub r, x` for `==`, `!=`
+//   sub rsp, 0                     -> gone, and on Windows the call that probes a small frame
+//   jcc, jmp                       -> the short form when the target is near
+// and a value no one reads. `t` is a temporary: never the home of a local, as the debug information
+// says the local is there.
+//
+// The bytes of `__builtin_asm` and a form `decode` does not look into read everything, so nothing is
+// moved over them or found dead before them. A function with bytes `decode` cannot read is left as
+// it is.
+from "std" import Vec
+from "../../../util/collections/vecs" import refill
+from "../../x86/encode" import Mem, NOREG, RIP, RAX, RCX, RDX, RBP, RSP, RSI, RDI, R8, R9, R10, R11, ALU_CMP, ALU_XOR, ALU_SUB,
+    CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, fits8, fits32
+from "decode" import Ins, decode, encode, facts, opaque, movIns, bit, FLAGS, ALL, REG_IN, REG_OUT, RM_IN, RM_OUT, FLAGS_IN,
+    FLAGS_OUT, PURE, IN_OP, MODRM, CLEARS, KNOWN, F_NEXT, F_STOP, F_COND, F_JUMP, F_EXIT, F_ANY, OP_LOAD, OP_STORE, OP_LEA,
+    OP_MOVI, OP_CALL
+from "gen" import Gen, Rel, Fixup
+
+/// How far a rewrite looks for the uses of a value, and for the load of a staged word.
+const WINDOW: usize = 16
+const FAR: usize = 48
+
+/// The most loads and stores that take over an address.
+const MOST_USES: usize = 3
+
+/// A Windows frame below this needs no probe: the call or push after it touches the guard page.
+const NO_PROBE: u32 = 2048
+
+/// A call the selector told more about: the registers it reads for its arguments (`uses`), or `ALL` for
+/// a routine of data.xl, which has a convention of its own. Any other call reads every argument
+/// register.
+export struct CallAt {
+    end: u32    ///< the byte after the call
+    uses: u32
+}
+
+/// Bytes the pass must not look into: `lo` to `hi`.
+export struct Bytes {
+    lo: u32
+    hi: u32
+}
+
+/// The state of the pass on one function; the vectors are kept from function to function.
+export class Peephole {
+    start: usize       ///< the function's first byte in `Gen.code`
+    n: usize           ///< instructions
+    temps: u32         ///< the registers that are the home of no local
+    ins: Vec<Ins>
+    index: Vec<u32>    ///< per byte: the instruction it is in
+    live: Vec<u32>     ///< what is read after the instruction before it is written again
+    entry: Vec<u32>    ///< the same before the instruction, for a block start
+    leads: Vec<bool>   ///< something jumps here
+    fixed: Vec<bool>
+    gone: Vec<bool>
+    changed: Vec<bool> ///< `ins` differs from the bytes
+    staged: Vec<bool>  ///< a store of a word one later load reads
+    short: Vec<bool>
+    rel: Vec<i32>      ///< its relocation in `Gen.rels`, -1 for none
+    fix: Vec<i32>      ///< its fixup in `Gen.fixups`, -1 for none
+    to: Vec<i32>       ///< the instruction a branch goes to, -1 for none
+    used: Vec<u32>
+    enc: Vec<u8>       ///< the bytes of the changed instructions
+    encAt: Vec<u32>
+    at: Vec<u32>       ///< where each instruction goes
+    out: Vec<u8>
+    moved: Vec<u32>    ///< per byte: where the instruction that began there went
+
+    fn init(self) {
+        self.start = 0
+        self.n = 0
+        self.temps = 0
+        self.ins = Vec<Ins>()
+        self.index = Vec<u32>()
+        self.live = Vec<u32>()
+        self.entry = Vec<u32>()
+        self.leads = Vec<bool>()
+        self.fixed = Vec<bool>()
+        self.gone = Vec<bool>()
+        self.changed = Vec<bool>()
+        self.staged = Vec<bool>()
+        self.short = Vec<bool>()
+        self.rel = Vec<i32>()
+        self.fix = Vec<i32>()
+        self.to = Vec<i32>()
+        self.used = Vec<u32>()
+        self.enc = Vec<u8>()
+        self.encAt = Vec<u32>()
+        self.at = Vec<u32>()
+        self.out = Vec<u8>()
+        self.moved = Vec<u32>()
+    }
+}
+
+/// Where the lists of `Gen` stood when the function began.
+export struct FnStart {
+    fixups: usize
+    tabs: usize
+    rels: usize
+    binds: usize
+}
+
+export fn fnStart(g: *Gen) -> FnStart {
+    g.opaque.truncate(0)
+    g.calls.truncate(0)
+    g.staged.truncate(0)
+    return FnStart { fixups: g.fixups.length(), tabs: g.tabFixups.length(), rels: g.rels.length(), binds: g.binds.length() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The function
+
+/// Decodes the function; false when some bytes are not known.
+fn load(g: *Gen, p: *Peephole, from0: *FnStart) -> bool {
+    local size = g.code.length() - p.start
+    local base = p.start as u32
+    p.ins.truncate(0)
+    refill<u32>(&p.index, size + 1, 0)
+    local tab = from0.tabs
+    local raw: usize = 0
+    local call: usize = 0
+    local at: usize = 0
+    while at < size {
+        local d: Ins = opaque(at as u32, 4)
+        if raw < g.opaque.length() && g.opaque.get(raw).lo as usize == p.start + at {
+            local r = g.opaque.get(raw)
+            raw++
+            if r.hi == r.lo { continue }
+            d.len = r.hi - r.lo
+        } else if tab < g.tabFixups.length() && g.tabFixups.get(tab).at as usize == p.start + at {
+            tab++
+        } else {
+            d = decode(&g.code, p.start + at, at as u32)
+            if d.len == 0 { return false }
+        }
+        if call < g.calls.length() && g.calls.get(call).end as usize == p.start + at + d.len as usize {
+            local uses = g.calls.get(call).uses
+            if uses != ALL {
+                d.impIn = uses | bit(RSP) | bit(RBP)
+                facts(&d)
+            } else {
+                d.uses = ALL
+                d.defs = 0
+            }
+            call++
+        }
+        for k in at..at + d.len as usize { p.index.set(k, p.ins.length() as u32) }
+        at += d.len as usize
+        p.ins.push(d)
+    }
+    if at != size || call != g.calls.length() || raw != g.opaque.length() { return false }
+    p.n = p.ins.length()
+    p.index.set(size, p.n as u32)
+    local n = p.n + 1
+    refill<bool>(&p.leads, n, false)
+    refill<bool>(&p.fixed, n, false)
+    refill<bool>(&p.gone, n, false)
+    refill<bool>(&p.changed, n, false)
+    refill<bool>(&p.staged, n, false)
+    refill<bool>(&p.short, n, false)
+    refill<i32>(&p.rel, n, -1)
+    refill<i32>(&p.fix, n, -1)
+    refill<i32>(&p.to, n, -1)
+    refill<u32>(&p.live, n, 0)
+    refill<u32>(&p.entry, n, 0)
+    p.leads.set(0, true)
+    if g.padLabel != 0 { p.leads.set(insAt(p, *g.labelPos.get(g.padLabel as usize)), true) }
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        local k = insAt(p, f.at)
+        p.fix.set(k, i as i32)
+        local to = *g.labelPos.get(f.label as usize) as i64 - base as i64
+        if to < 0 || to > size as i64 { continue }
+        p.to.set(k, *p.index.get(to as usize) as i32)
+        p.leads.set(*p.index.get(to as usize) as usize, true)
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        p.leads.set(insAt(p, *g.labelPos.get(g.tabFixups.get(i).label as usize)), true)
+    }
+    for i in from0.rels..g.rels.length() { p.rel.set(insAt(p, g.rels.get(i).addr), i as i32) }
+    for i in 0..g.staged.length() { p.staged.set(insAt(p, *g.staged.get(i) - 1), true) }
+    return true
+}
+
+/// The instruction that holds byte `at` of `Gen.code`.
+fn insAt(p: *Peephole, at: u32) -> usize {
+    return *p.index.get(at as usize - p.start) as usize
+}
+
+/// Fills `live`: backwards over the instructions until the block starts no longer change.
+fn liveness(p: *Peephole) {
+    local always = bit(RSP) | bit(RBP)
+    local again = true
+    while again {
+        again = false
+        local now: u32 = ALL
+        local i = p.n
+        while i > 0 {
+            i--
+            local d = p.ins.get(i)
+            local to = *p.to.get(i)
+            if d.flow == F_JUMP {
+                now = to >= 0 ? *p.entry.get(to as usize) : ALL
+            } else if d.flow == F_COND {
+                now = to >= 0 ? now | *p.entry.get(to as usize) : ALL
+            } else if d.flow == F_EXIT || d.flow == F_ANY {
+                now = 0
+            }
+            now |= always
+            p.live.set(i, now)
+            now = (now & ~d.defs) | d.uses
+            if *p.leads.get(i) && *p.entry.get(i) != now {
+                p.entry.set(i, now)
+                again = true
+            }
+        }
+    }
+}
+
+/// The instruction after `i` in its block, -1 when the block ends or the instruction is fixed.
+fn next(p: *Peephole, i: usize) -> i64 {
+    local k = i + 1
+    while k < p.n {
+        if *p.leads.get(k) { return -1 }
+        if !*p.gone.get(k) { return *p.fixed.get(k) ? -1 : k as i64 }
+        k++
+    }
+    return -1
+}
+
+/// The instruction before `i` in its block, in the same way.
+fn before(p: *Peephole, i: usize) -> i64 {
+    local k = i
+    while k > 0 && !*p.leads.get(k) {
+        k--
+        if !*p.gone.get(k) { return *p.fixed.get(k) ? -1 : k as i64 }
+    }
+    return -1
+}
+
+fn put(p: *Peephole, i: usize, d: Ins) {
+    local x = d
+    facts(&x)
+    p.ins.set(i, x)
+    p.changed.set(i, true)
+}
+
+fn dead(p: *Peephole, i: usize, t: u32) -> bool {
+    return (*p.live.get(i) & bit(t)) == 0
+}
+
+/// `r` is read up to `to` now, from `i` on.
+fn keep(p: *Peephole, i: usize, to: usize, r: u32) {
+    for k in i..to { p.live.set(k, *p.live.get(k) | r) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The forms
+
+/// `mov d, s` of 64 bits: d = `rm`, s = `reg`.
+fn isMove(d: *Ins) -> bool {
+    return d.op == OP_STORE && d.wide && d.rm != NOREG && d.pfx == 0
+}
+
+fn isLoad(d: *Ins) -> bool {
+    return d.op == OP_LOAD && d.wide && d.rm == NOREG && d.pfx == 0
+}
+
+fn isStore(d: *Ins) -> bool {
+    return d.op == OP_STORE && d.wide && d.rm == NOREG && d.pfx == 0
+}
+
+fn same(a: Mem, b: Mem) -> bool {
+    return a.base == b.base && a.disp == b.disp && a.index == b.index && (a.index == NOREG || a.scale == b.scale)
+}
+
+/// `d` with register `r` wherever it reads `t`; false when a field cannot take it.
+fn renameUses(d: *Ins, t: u32, r: u32) -> bool {
+    if ((d.impIn | d.impOut) & bit(t)) != 0 || (d.form & KNOWN) == 0 { return false }
+    if (d.form & REG_IN) != 0 && d.reg == t {
+        if (d.form & REG_OUT) != 0 { return false }
+        d.reg = r
+    }
+    if (d.form & RM_IN) != 0 && d.rm == t {
+        if (d.form & RM_OUT) != 0 { return false }
+        d.rm = r
+    }
+    if (d.form & MODRM) != 0 && d.rm == NOREG {
+        if d.m.base == t { d.m.base = r }
+        if d.m.index == t { d.m.index = r }
+    }
+    return true
+}
+
+/// `d` with the memory `[b + i]` where it names `[t + i]`; false when it reads `t` in another way.
+fn renameBase(d: *Ins, t: u32, b: Mem) -> bool {
+    if (d.form & KNOWN) == 0 || (d.form & MODRM) == 0 || d.rm != NOREG || d.m.base != t || d.m.index == t { return false }
+    if ((d.impIn | d.impOut) & bit(t)) != 0 || ((d.form & REG_IN) != 0 && d.reg == t) { return false }
+    if b.index != NOREG && d.m.index != NOREG { return false }
+    if !fits32(d.m.disp as i64 + b.disp as i64) { return false }
+    // The relocation is in the last four bytes.
+    if b.base == RIP && (d.m.disp != 0 || d.m.index != NOREG || d.immLen != 0) { return false }
+    d.m.base = b.base
+    d.m.disp += b.disp
+    if b.index != NOREG {
+        d.m.index = b.index
+        d.m.scale = b.scale
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rewrites
+
+/// Instruction `i` sets the temporary `t` to register `r`, or (`addr`) to the address in its memory
+/// operand: every instruction that reads `t` takes that, and `i` goes. All of them must be in the
+/// block, near, and before the value changes.
+fn forward(p: *Peephole, i: usize, t: u32, r: u32, addr: bool) -> bool {
+    local m: Mem = p.ins.get(i).m
+    local held = addr ? bit(m.base) | bit(m.index) : bit(r)
+    if addr && (held & bit(t)) != 0 { return false }
+    p.used.truncate(0)
+    local k = i
+    for step in 0..WINDOW {
+        local j = next(p, k)
+        if j < 0 { return false }
+        k = j as usize
+        local d: Ins = *p.ins.get(k)
+        if (d.uses & bit(t)) != 0 {
+            if addr {
+                if p.used.length() >= MOST_USES || !renameBase(&d, t, m) { return false }
+                if m.base == RIP && (p.used.length() > 0 || *p.rel.get(k) >= 0 || *p.fix.get(k) >= 0) { return false }
+            } else if !renameUses(&d, t, r) {
+                return false
+            }
+            p.used.push(k as u32)
+        }
+        local last = (d.defs & bit(t)) != 0 || dead(p, k, t)
+        if last { break }
+        if d.flow != F_NEXT || (d.defs & held) != 0 || step + 1 == WINDOW { return false }
+    }
+    for u in 0..p.used.length() {
+        local at = *p.used.get(u) as usize
+        local d: Ins = *p.ins.get(at)
+        if addr { renameBase(&d, t, m) } else { renameUses(&d, t, r) }
+        put(p, at, d)
+        if addr && m.base == RIP { p.rel.set(at, *p.rel.get(i)) }
+    }
+    keep(p, i, k, held)
+    p.rel.set(i, -1)
+    p.gone.set(i, true)
+    return true
+}
+
+/// Instruction `j` is `mov r, t` and nothing reads the temporary `t` after it: the instructions that
+/// compute `t` compute `r`, from the first one, which does not read `t` as an operand it changes.
+/// Returns that first one, -1 when it cannot be done.
+fn retarget(p: *Peephole, j: usize, r: u32, t: u32) -> i64 {
+    local k = j
+    for step in 0..WINDOW {
+        local b = before(p, k)
+        if b < 0 { return -1 }
+        k = b as usize
+        local d = p.ins.get(k)
+        if d.flow != F_NEXT || (d.form & KNOWN) == 0 || ((d.impIn | d.impOut) & bit(t)) != 0 { return -1 }
+        local regOnly = (d.form & (REG_IN | REG_OUT)) == REG_OUT && d.reg == t
+        local rmOnly = (d.form & (RM_IN | RM_OUT)) == RM_OUT && d.rm == t
+        if regOnly || rmOnly {
+            local x: Ins = *d
+            if regOnly { x.reg = r } else { x.rm = r }
+            put(p, k, x)
+            local i = k + 1
+            while i < j {
+                if !*p.gone.get(i) {
+                    x = *p.ins.get(i)
+                    renameAll(&x, t, r)
+                    if ((p.ins.get(i).uses | p.ins.get(i).defs) & bit(t)) != 0 { put(p, i, x) }
+                }
+                i++
+            }
+            for u in k..j { p.live.set(u, (*p.live.get(u) & ~bit(t)) | bit(r)) }
+            p.gone.set(j, true)
+            return k as i64
+        }
+        if ((d.uses | d.defs) & bit(r)) != 0 { return -1 }
+    }
+    return -1
+}
+
+fn renameAll(d: *Ins, t: u32, r: u32) {
+    if (d.form & (REG_IN | REG_OUT)) != 0 && d.reg == t { d.reg = r }
+    if (d.form & (RM_IN | RM_OUT)) != 0 && d.rm == t { d.rm = r }
+    if (d.form & MODRM) != 0 && d.rm == NOREG {
+        if d.m.base == t { d.m.base = r }
+        if d.m.index == t { d.m.index = r }
+    }
+}
+
+/// Instruction `i` stores register `a` in a slot that one later load reads: the register that load
+/// writes takes the value now, when nothing names it on the way.
+fn unstage(p: *Peephole, i: usize) -> bool {
+    local s: Ins = *p.ins.get(i)
+    local named: u32 = 0
+    local k = i
+    for step in 0..FAR {
+        local j = next(p, k)
+        if j < 0 { return false }
+        k = j as usize
+        local d = p.ins.get(k)
+        if isLoad(d) && same(d.m, s.m) {
+            local to = d.reg
+            if (named & bit(to)) != 0 { return false }
+            put(p, i, movIns(s.at, to, s.reg))
+            // `at` and `len` name the old bytes.
+            p.ins.get(i).len = s.len
+            keep(p, i, k, bit(to))
+            p.gone.set(k, true)
+            return true
+        }
+        if d.flow == F_COND {
+            if *p.to.get(k) < 0 { return false }
+            named |= *p.entry.get(*p.to.get(k) as usize)
+        } else if d.flow != F_NEXT {
+            return false
+        }
+        named |= d.uses | d.defs
+    }
+    return false
+}
+
+/// Whether the upper half of `r` is 0 before instruction `i`: a near one before it wrote 32 bits.
+fn upperClear(p: *Peephole, i: usize, r: u32) -> bool {
+    local k = i
+    for step in 0..WINDOW {
+        local b = before(p, k)
+        if b < 0 { return false }
+        k = b as usize
+        local d = p.ins.get(k)
+        if d.flow != F_NEXT { return false }
+        if (d.defs & bit(r)) != 0 { return (d.form & CLEARS) != 0 && (d.impOut & bit(r)) == 0 }
+    }
+    return false
+}
+
+/// Rewrites instruction `i` with what is around it. Returns where to go on, -1 when nothing changed.
+fn rewrite(p: *Peephole, i: usize) -> i64 {
+    local d: Ins = *p.ins.get(i)
+    if d.flow != F_NEXT || (d.form & KNOWN) == 0 { return -1 }
+    local live = *p.live.get(i)
+    if isMove(&d) && d.rm == d.reg { return drop(p, i) }
+    if d.op == OP_STORE && !d.wide && d.pfx == 0 && d.rm == d.reg && upperClear(p, i, d.rm) { return drop(p, i) }
+    if (d.form & PURE) != 0 && d.defs != 0 && (d.defs & (live | ~(p.temps | FLAGS))) == 0 && *p.fix.get(i) < 0 {
+        p.rel.set(i, -1)
+        return drop(p, i)
+    }
+    if d.op == OP_LEA && d.wide && d.m.index == NOREG && d.m.disp == 0 && d.m.base < 16 {
+        local m = movIns(d.at, d.reg, d.m.base)
+        m.len = d.len
+        put(p, i, m)
+        return i as i64
+    }
+    if isMove(&d) && d.reg != RSP {
+        if (p.temps & bit(d.rm)) != 0 && forward(p, i, d.rm, d.reg, false) { return back(p, i) }
+        if (p.temps & bit(d.reg)) != 0 && dead(p, i, d.reg) && d.rm != RSP && d.rm != RBP {
+            local at = retarget(p, i, d.rm, d.reg)
+            if at >= 0 { return back(p, at as usize) }
+        }
+    }
+    if d.op == OP_LEA && d.wide && (p.temps & bit(d.reg)) != 0 && *p.fix.get(i) < 0 && d.m.base != NOREG {
+        local plain = *p.rel.get(i) < 0
+        if forward(p, i, d.reg, 0, true) {
+            if plain { return back(p, i) }
+            return i as i64 + 1
+        }
+    }
+    if *p.staged.get(i) {
+        if isStore(&d) && unstage(p, i) {
+            p.staged.set(i, false)
+            return back(p, i)
+        }
+        return -1
+    }
+    local j0 = next(p, i)
+    if j0 < 0 { return -1 }
+    local j = j0 as usize
+    local e: Ins = *p.ins.get(j)
+    if isStore(&d) && isLoad(&e) && same(d.m, e.m) && *p.rel.get(i) < 0 && *p.rel.get(j) < 0 {
+        local m = movIns(e.at, e.reg, d.reg)
+        m.len = e.len
+        put(p, j, m)
+        keep(p, i, j, bit(d.reg))
+        return j as i64
+    }
+    if isLoad(&d) && (p.temps & bit(d.reg)) != 0 && foldLoad(p, i, j, &d, &e) { return back(p, i) }
+    if d.op == OP_MOVI && (p.temps & bit(d.rm)) != 0 && foldImmediate(p, i, j, &d, &e) { return back(p, i) }
+    return -1
+}
+
+fn drop(p: *Peephole, i: usize) -> i64 {
+    p.gone.set(i, true)
+    return back(p, i)
+}
+
+/// `mov t, [m]`, then an operation that reads `t` once and is its last use: it reads `[m]`.
+fn foldLoad(p: *Peephole, i: usize, j: usize, d: *Ins, e: *Ins) -> bool {
+    local t = d.reg
+    if (e.defs & bit(t)) != 0 || !dead(p, j, t) || !e.wide || e.pfx != 0 || e.rm == NOREG || e.immLen != 0 { return false }
+    if e.op > 0x3f || (e.op & 7) != 1 || e.rm == e.reg { return false }
+    local x: Ins = *e
+    if e.reg == t {
+        // op a, t: the form whose `reg` is the first operand.
+        x.op = e.op | 2
+        x.reg = e.rm
+        x.form = (e.form & ~(REG_IN | RM_IN | RM_OUT)) | REG_IN | ((e.form & RM_OUT) != 0 ? REG_OUT : 0)
+    } else if e.rm == t && (e.op >> 3) == ALU_CMP {
+        x.form = e.form & ~RM_IN
+    } else {
+        return false
+    }
+    x.rm = NOREG
+    x.m = d.m
+    if d.m.base != RBP && d.m.base != RIP { x.form = x.form & ~PURE }
+    put(p, j, x)
+    p.rel.set(j, *p.rel.get(i))
+    p.rel.set(i, -1)
+    p.gone.set(i, true)
+    return true
+}
+
+/// `mov t, imm`, then a store of `t` that is its last use: the store takes the immediate.
+fn foldImmediate(p: *Peephole, i: usize, j: usize, d: *Ins, e: *Ins) -> bool {
+    local t = d.rm
+    if (e.op != OP_STORE && e.op != 0x88) || e.rm != NOREG || e.reg != t || !dead(p, j, t) { return false }
+    if e.m.base == t || e.m.index == t || e.m.base == RIP || *p.staged.get(j) { return false }
+    if d.pfx != 0 || d.immLen < 4 { return false }
+    // A mov of 32 bits clears the upper half.
+    local v: i64 = d.immLen == 4 ? (d.imm as u32) as i64 : d.imm
+    if e.wide && !fits32(v) { return false }
+    local x: Ins = *e
+    x.reg = 0
+    x.form = MODRM | KNOWN
+    if e.op == 0x88 {
+        x.op = 0xc6
+        x.immLen = 1
+    } else {
+        x.op = 0xc7
+        x.immLen = e.pfx == 0x66 ? 2 : 4
+    }
+    x.imm = v
+    put(p, j, x)
+    p.gone.set(i, true)
+    return true
+}
+
+/// Two instructions back in the block of `i`: a change there may make another one possible.
+fn back(p: *Peephole, i: usize) -> i64 {
+    local k = i
+    for step in 0..2 {
+        local b = before(p, k)
+        if b < 0 { break }
+        k = b as usize
+    }
+    return k as i64
+}
+
+/// The compare with 0 at `i`, `cmp r, 0` or `test r, r`, when one instruction after it reads the flags. An
+/// unsigned `> 0` is `!= 0`: `test` with a condition that reads the carry flag is slow under Rosetta.
+/// After a sum or a logical operation that leaves `r` the compare is not needed for `==` and `!=`.
+fn compareZero(p: *Peephole, i: usize, r: u32) {
+    local d: Ins = *p.ins.get(i)
+    local j = next(p, i)
+    if j < 0 || (*p.live.get(j as usize) & FLAGS) != 0 { return }
+    local e: Ins = *p.ins.get(j as usize)
+    local kind = e.op & 0xfff0
+    if kind != 0x0f40 && kind != 0x0f80 && kind != 0x0f90 { return }
+    local cc = e.op & 15
+    if cc == CC_A || cc == CC_BE {
+        cc = cc == CC_A ? CC_NE : CC_E
+        e.op = kind | cc
+        put(p, j as usize, e)
+    } else if cc == CC_B || cc == CC_AE {
+        return
+    }
+    local b = before(p, i)
+    if (cc == CC_E || cc == CC_NE) && b >= 0 {
+        local s = p.ins.get(b as usize)
+        local sum = (s.op < 0x40 && (s.op & 1) != 0 && s.op >> 3 != ALU_CMP) || ((s.op == 0x81 || s.op == 0x83) && s.reg != ALU_CMP)
+        local out = ((s.form & RM_OUT) != 0 && s.rm == r) || ((s.form & REG_OUT) != 0 && s.reg == r)
+        if sum && out && s.pfx == 0 && s.wide == d.wide {
+            keep(p, b as usize, i, FLAGS)
+            p.gone.set(i, true)
+            return
+        }
+    }
+    if d.op == 0x85 { return }
+    d.op = 0x85
+    d.reg = r
+    d.immLen = 0
+    d.form = REG_IN | RM_IN | FLAGS_OUT | MODRM | KNOWN
+    put(p, i, d)
+}
+
+/// The shorter forms of a zero and of a compare with 0, once nothing else changes.
+fn shorten(p: *Peephole, i: usize) {
+    local d: Ins = *p.ins.get(i)
+    if (d.form & KNOWN) == 0 { return }
+    if d.op == OP_MOVI && d.imm == 0 && d.pfx == 0 && (*p.live.get(i) & FLAGS) == 0 {
+        d.op = ALU_XOR << 3 | 1
+        d.wide = false
+        d.reg = d.rm
+        d.immLen = 0
+        // Its operands are no reads.
+        d.form = RM_OUT | FLAGS_OUT | MODRM | KNOWN | CLEARS
+        put(p, i, d)
+    } else if d.rm != NOREG && d.pfx == 0 && ((d.op == 0x83 && d.reg == ALU_CMP && d.imm == 0) || (d.op == 0x85 && d.rm == d.reg)) {
+        compareZero(p, i, d.rm)
+    }
+}
+
+/// The instructions that make the frame, from `k`: `sub rsp, total`, on Windows `mov eax, total; call
+/// xl$chkstk; sub rsp, rax`.
+fn frame(p: *Peephole, k: usize, total: u32, windows: bool) {
+    if windows && total >= NO_PROBE { return }
+    local d: Ins = *p.ins.get(k)
+    if windows {
+        p.gone.set(k + 1, true)
+        p.gone.set(k + 2, true)
+        p.rel.set(k + 1, -1)
+    }
+    if total == 0 {
+        p.gone.set(k, true)
+        return
+    }
+    d.op = fits8(total as i64) ? 0x83 : 0x81
+    d.wide = true
+    d.reg = ALU_SUB
+    d.rm = RSP
+    d.imm = total as i64
+    d.immLen = d.op == 0x83 ? 1 : 4
+    d.form = RM_IN | RM_OUT | FLAGS_OUT | MODRM | KNOWN
+    put(p, k, d)
+}
+
+/// Runs the pass on the function that began at `from0` with a frame of `total` bytes.
+export fn peephole(g: *Gen, from0: *FnStart, total: u32, windows: bool) {
+    local p = &g.peep
+    p.start = g.fnStart as usize
+    if !load(g, p, from0) { return }
+    p.temps = bit(RAX) | bit(RCX) | bit(RDX) | bit(RSI) | bit(RDI) | bit(R8) | bit(R9) | bit(R10) | bit(R11)
+    for i in 0..g.reg.length() {
+        if *g.reg.get(i) >= 0 { p.temps = p.temps & ~bit(*g.reg.get(i) as u32) }
+    }
+    local prolog = insAt(p, g.fnStart + g.pos.marks().saved)
+    for i in 0..prolog { p.fixed.set(i, true) }
+    liveness(p)
+    local i: usize = prolog
+    while i < p.n {
+        local to: i64 = *p.gone.get(i) || *p.fixed.get(i) ? -1 : rewrite(p, i)
+        i = to < 0 ? i + 1 : to as usize
+    }
+    for k in prolog..p.n {
+        if !*p.gone.get(k) { shorten(p, k) }
+    }
+    frame(p, insAt(p, g.fnStart + g.pos.marks().framed), total, windows)
+    // `lea rsp, [rbp - total]` of the pad was written with four bytes for the frame.
+    if g.padLabel != 0 { p.changed.set(insAt(p, *g.labelPos.get(g.padLabel as usize)), true) }
+    layout(g, p)
+    write(g, p, from0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The new bytes
+
+/// The length of instruction `i` in the new code.
+fn newLen(p: *Peephole, i: usize) -> u32 {
+    if *p.gone.get(i) { return 0 }
+    if *p.short.get(i) { return 2 }
+    if *p.changed.get(i) { return *p.encAt.get(i + 1) - *p.encAt.get(i) }
+    return p.ins.get(i).len
+}
+
+/// Encodes the changed instructions and places all of them: every branch in the function is short at
+/// first, and the ones that do not reach get four bytes until all do.
+fn layout(g: *Gen, p: *Peephole) {
+    p.enc.truncate(0)
+    p.encAt.truncate(0)
+    for i in 0..p.n {
+        p.encAt.push(p.enc.length() as u32)
+        if p.ins.get(i).flow == F_JUMP && *p.to.get(i) > i as i32 && *p.fix.get(i) >= 0 {
+            // A jump over nothing.
+            local k = i + 1
+            while k < *p.to.get(i) as usize && *p.gone.get(k) { k++ }
+            if k == *p.to.get(i) as usize { p.gone.set(i, true) }
+        }
+        if *p.changed.get(i) && !*p.gone.get(i) { encode(&p.enc, p.ins.get(i)) }
+        local flow = p.ins.get(i).flow
+        if (flow == F_JUMP || flow == F_COND) && *p.to.get(i) >= 0 && *p.fix.get(i) >= 0 { p.short.set(i, true) }
+    }
+    p.encAt.push(p.enc.length() as u32)
+    local again = true
+    while again {
+        again = false
+        p.at.truncate(0)
+        local at: u32 = 0
+        for i in 0..p.n {
+            p.at.push(at)
+            at += newLen(p, i)
+        }
+        p.at.push(at)
+        for i in 0..p.n {
+            if !*p.short.get(i) { continue }
+            local far = *p.at.get(*p.to.get(i) as usize) as i64 - *p.at.get(i + 1) as i64
+            if !fits8(far) {
+                p.short.set(i, false)
+                again = true
+            }
+        }
+    }
+}
+
+/// Writes the new code over the old one and moves everything that names a place in it.
+fn write(g: *Gen, p: *Peephole, from0: *FnStart) {
+    local size = g.code.length() - p.start
+    local base = p.start as u32
+    p.out.truncate(0)
+    refill<u32>(&p.moved, size + 1, 0)
+    local rels = Vec<Rel>()
+    local fixups = Vec<Fixup>()
+    for i in 0..p.n {
+        local d = p.ins.get(i)
+        local at = *p.at.get(i)
+        for k in d.at..d.at + d.len { p.moved.set(k as usize, at) }
+        if *p.gone.get(i) { continue }
+        local end = *p.at.get(i + 1) + base
+        if *p.fix.get(i) >= 0 {
+            local f: Fixup = *g.fixups.get(*p.fix.get(i) as usize)
+            f.short = *p.short.get(i)
+            f.at = f.short ? end - 1 : end - 4
+            fixups.push(f)
+        }
+        if *p.rel.get(i) >= 0 {
+            local r: Rel = *g.rels.get(*p.rel.get(i) as usize)
+            // The field is the last of the instruction but an immediate after a memory operand.
+            r.addr = end - 4 - ((d.form & MODRM) != 0 ? d.immLen : 0)
+            rels.push(r)
+        }
+        if *p.short.get(i) {
+            p.out.push(d.flow == F_JUMP ? 0xeb : (0x70 | (d.op & 15)) as u8)
+            p.out.push(0)
+        } else if *p.changed.get(i) {
+            for k in *p.encAt.get(i)..*p.encAt.get(i + 1) { p.out.push(*p.enc.get(k as usize)) }
+        } else {
+            for k in d.at..d.at + d.len { p.out.push(*g.code.get(p.start + k as usize)) }
+        }
+    }
+    p.moved.set(size, *p.at.get(p.n))
+    for i in 0..p.out.length() { g.code.set(p.start + i, *p.out.get(i)) }
+    g.code.truncate(p.start + p.out.length())
+    g.fixups.truncate(from0.fixups)
+    for i in 0..fixups.length() { g.fixups.push(*fixups.get(i)) }
+    g.rels.truncate(from0.rels)
+    for i in 0..rels.length() { g.rels.push(*rels.get(i)) }
+    for i in from0.binds..g.binds.length() {
+        local l = *g.binds.get(i) as usize
+        g.labelPos.set(l, base + *p.moved.get((*g.labelPos.get(l) - base) as usize))
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        local f = g.tabFixups.get(i)
+        f.at = base + *p.moved.get((f.at - base) as usize)
+    }
+    g.pos.moved(&p.moved, 1)
+}
