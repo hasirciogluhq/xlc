@@ -1,0 +1,356 @@
+// Floats of the x86-64 selector over MIR. `genFloat` and `floatInto` compute an f32 or f64 in the xmm
+// register the caller names: xmm0, xmm1, a register of `holdXmm`, or the home of the local it is
+// assigned to. The expression MAY read a local held in that register: it is written after the last
+// such read. An evaluation writes xmm0, xmm1, the registers of the holds it makes and the integer
+// scratch registers (gen.xl); a leaf (`leafOf`) writes its own register, rax and rcx only.
+//
+// `ucomis` sets the flags of an unsigned compare and the parity flag when a side is a NaN. `<`, `<=`,
+// `>` and `>=` are "above" tests with the sides in the order that makes a NaN answer false; `==` and
+// `!=` read the parity too.
+from "std" import String
+from "../../../mir/model" import Place as MPlace, Operand, Rvalue, Constant, Statement, PK_INDEX, OK_CONSTANT,
+    CK_INT, CK_FLOAT, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST
+from "../../common/mirinfo" import operandType
+from "../../common/types" import Scalar, KIND_INT, KIND_FLOAT
+from "../../x86/encode" import RAX, RCX, RBP, Mem, mem, CC_S, CC_E, CC_NE, CC_A, CC_AE, CC_P, CC_NP, ALU_AND, ALU_OR, SH_SHR,
+    SSE_ADD, SSE_SUB, SSE_MUL, SSE_DIV, movRR, movRI, aluRR, aluRI, testRR, setcc, movzxRR, shiftI, movqToXmm,
+    movqFromXmm, movsRM, movsMR, movaps, sseOp, sseOpM, ucomis, cvtsi2s, cvts2s, xorps
+from "expr" import localType, foldedDef, genOperand, genPlace, placeIsSimple, inRegister, storeToPlace, opCode, floatBits,
+    OP_PLUS, OP_MINUS, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT
+from "gen" import Gen
+
+// How a float operand is read.
+const LEAF_NONE: u32 = 0    ///< by code that may use every scratch register
+const LEAF_REG: u32 = 1     ///< from the home of a local
+const LEAF_CONST: u32 = 2   ///< a constant, through rax
+const LEAF_SLOT: u32 = 3    ///< from the frame slot of a local
+const LEAF_PLACE: u32 = 4   ///< from a place that needs rax and rcx at most
+
+fn leafOf(g: *Gen, o: *Operand) -> u32 {
+    if o.kind == OK_CONSTANT { return LEAF_CONST }
+    if !o.place.isLocal() { return placeIsSimple(g, &o.place) ? LEAF_PLACE : LEAF_NONE }
+    local id: u32 = o.place.localId
+    if g.info.isFolded(id) {
+        local r: *Rvalue = &foldedDef(g, id).value
+        return r.kind == RK_USE ? leafOf(g, r.operands.get(0)) : LEAF_NONE
+    }
+    return *g.xmm.get(id as usize) >= 0 ? LEAF_REG : LEAF_SLOT
+}
+
+/// The xmm register that holds the value of operand `o` with no code; -1 when none does.
+export fn floatHome(g: *Gen, o: *Operand) -> i32 {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() { return -1 }
+    local id: u32 = o.place.localId
+    if g.info.isFolded(id) {
+        local r: *Rvalue = &foldedDef(g, id).value
+        return r.kind == RK_USE ? floatHome(g, r.operands.get(0)) : -1
+    }
+    return *g.xmm.get(id as usize)
+}
+
+/// The memory operand of a LEAF_SLOT or LEAF_PLACE operand; its address may take rax and rcx.
+fn leafMem(g: *Gen, o: *Operand) -> Mem {
+    if !o.place.isLocal() { return genPlace(g, &o.place, RAX) }
+    local id: u32 = o.place.localId
+    if g.info.isFolded(id) { return leafMem(g, foldedDef(g, id).value.operands.get(0)) }
+    return mem(RBP, *g.slot.get(id as usize))
+}
+
+fn isDouble(g: *Gen, o: *Operand) -> bool {
+    return g.scalar(operandType(g.body, o)).bits == 64
+}
+
+/// x = float constant `c`.
+fn constInto(g: *Gen, c: *Constant, x: u32) {
+    local dbl: bool = g.scalar(c.typeName.asStr()).bits == 64
+    local bits: u64 = c.kind == CK_FLOAT ? floatBits(c.floatValue, dbl)
+        : c.kind == CK_INT ? floatBits((c.intBits as i64) as f64, dbl) : 0
+    if bits == 0 {
+        xorps(&g.code, x, x)
+        return
+    }
+    movRI(&g.code, 8, RAX, bits as i64)
+    movqToXmm(&g.code, dbl ? 8 : 4, x, RAX)
+}
+
+/// The constant a LEAF_CONST operand is, directly or through folded copies.
+fn leafConst(g: *Gen, o: *Operand) -> *Constant {
+    if o.kind == OK_CONSTANT { return &o.constant }
+    return leafConst(g, foldedDef(g, o.place.localId).value.operands.get(0))
+}
+
+fn moveXmm(g: *Gen, d: u32, s: u32) {
+    if d != s { movaps(&g.code, d, s) }
+}
+
+/// x = float operand `o`.
+export fn floatInto(g: *Gen, o: *Operand, x: u32) {
+    local leaf: u32 = leafOf(g, o)
+    if leaf == LEAF_REG {
+        moveXmm(g, x, floatHome(g, o) as u32)
+    } else if leaf == LEAF_CONST {
+        constInto(g, leafConst(g, o), x)
+    } else if leaf != LEAF_NONE {
+        movsRM(&g.code, isDouble(g, o), x, leafMem(g, o))
+    } else if !o.place.isLocal() {
+        movsRM(&g.code, isDouble(g, o), x, genPlace(g, &o.place, RAX))
+    } else {
+        local def: *Statement = foldedDef(g, o.place.localId)
+        local was = g.enter(def.span, def.scope)
+        genFloat(g, &def.value, localType(g, o.place.localId), x)
+        g.leave(was)
+    }
+}
+
+/// x = x `op` the leaf operand `o`; a constant goes through `s`.
+fn opLeaf(g: *Gen, dbl: bool, op: u32, x: u32, o: *Operand, s: u32) {
+    local leaf: u32 = leafOf(g, o)
+    if leaf == LEAF_REG {
+        sseOp(&g.code, dbl, op, x, floatHome(g, o) as u32)
+    } else if leaf == LEAF_CONST {
+        constInto(g, leafConst(g, o), s)
+        sseOp(&g.code, dbl, op, x, s)
+    } else {
+        sseOpM(&g.code, dbl, op, x, leafMem(g, o))
+    }
+}
+
+/// Whether reading operand `o` reads a local held in xmm register `x`.
+fn readsXmm(g: *Gen, o: *Operand, x: u32) -> bool {
+    return o.kind != OK_CONSTANT && placeReadsXmm(g, &o.place, x)
+}
+
+fn placeReadsXmm(g: *Gen, p: *MPlace, x: u32) -> bool {
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && localReadsXmm(g, pr.index, x) { return true }
+    }
+    return localReadsXmm(g, p.localId, x)
+}
+
+fn localReadsXmm(g: *Gen, id: u32, x: u32) -> bool {
+    if !g.info.isFolded(id) { return *g.xmm.get(id as usize) == x as i32 }
+    local r: *Rvalue = &foldedDef(g, id).value
+    if r.kind == RK_ADDRESS_OF { return placeReadsXmm(g, &r.place, x) }
+    for i in 0..r.operands.length() {
+        if readsXmm(g, r.operands.get(i), x) { return true }
+    }
+    return false
+}
+
+/// x = the float rvalue `r` of type `ty`.
+export fn genFloat(g: *Gen, r: *Rvalue, ty: str, x: u32) {
+    local dbl: bool = g.scalar(ty).bits == 64
+    if r.kind == RK_USE {
+        floatInto(g, r.operands.get(0), x)
+    } else if r.kind == RK_UNARY {
+        // Flip the sign bit.
+        local s: u32 = x == 1 ? 0 : 1
+        floatInto(g, r.operands.get(0), x)
+        movRI(&g.code, 8, RAX, (dbl ? 0x8000000000000000 : 0x80000000) as i64)
+        movqToXmm(&g.code, dbl ? 8 : 4, s, RAX)
+        xorps(&g.code, x, s)
+    } else if r.kind == RK_BINARY {
+        floatBinary(g, r, dbl, x)
+    } else if r.kind == RK_CAST {
+        castToFloat(g, r.operands.get(0), dbl, x)
+    } else {
+        // A local declared without a value.
+        xorps(&g.code, x, x)
+    }
+}
+
+/// x = the arithmetic of `r`. The left side is computed first when both need code that may panic.
+fn floatBinary(g: *Gen, r: *Rvalue, dbl: bool, x: u32) {
+    local code: u32 = opCode(r.op.asStr())
+    if code != OP_PLUS && code != OP_MINUS && code != OP_MUL && code != OP_DIV {
+        g.fail("this float operator")
+        return
+    }
+    local op: u32 = code == OP_PLUS ? SSE_ADD : code == OP_MINUS ? SSE_SUB : code == OP_MUL ? SSE_MUL : SSE_DIV
+    local commutes: bool = op == SSE_ADD || op == SSE_MUL
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    local left: u32 = leafOf(g, lhs)
+    local right: u32 = leafOf(g, rhs)
+    local s: u32 = x == 1 ? 0 : 1
+    if right == LEAF_REG {
+        local b: u32 = floatHome(g, rhs) as u32
+        if b != x || floatHome(g, lhs) == b as i32 {
+            floatInto(g, lhs, x)
+            sseOp(&g.code, dbl, op, x, b)
+        } else if commutes && left != LEAF_NONE {
+            opLeaf(g, dbl, op, x, lhs, s)
+        } else {
+            floatInto(g, lhs, s)
+            sseOp(&g.code, dbl, op, s, b)
+            moveXmm(g, x, s)
+        }
+        return
+    }
+    if right != LEAF_NONE {
+        floatInto(g, lhs, x)
+        opLeaf(g, dbl, op, x, rhs, s)
+        return
+    }
+    if left != LEAF_NONE && left != LEAF_PLACE {
+        if commutes && floatHome(g, lhs) != x as i32 {
+            floatInto(g, rhs, x)
+            opLeaf(g, dbl, op, x, lhs, s)
+            return
+        }
+        floatInto(g, rhs, s)
+        floatInto(g, lhs, x)
+        sseOp(&g.code, dbl, op, x, s)
+        return
+    }
+    if x > 1 && !readsXmm(g, rhs, x) {
+        floatInto(g, lhs, x)
+        floatInto(g, rhs, s)
+        sseOp(&g.code, dbl, op, x, s)
+        return
+    }
+    local h: i32 = g.holdXmm()
+    if h >= 0 {
+        floatInto(g, lhs, h as u32)
+        floatInto(g, rhs, s)
+        g.releaseXmm()
+        sseOp(&g.code, dbl, op, h as u32, s)
+        moveXmm(g, x, h as u32)
+        return
+    }
+    local at: Mem = mem(RBP, g.tempSlot(8, 8))
+    floatInto(g, lhs, 0)
+    movsMR(&g.code, dbl, at, 0)
+    floatInto(g, rhs, s)
+    movsRM(&g.code, dbl, x, at)
+    sseOp(&g.code, dbl, op, x, s)
+}
+
+/// x = operand `o` as an f64 (`dbl`) or an f32.
+fn castToFloat(g: *Gen, o: *Operand, dbl: bool, x: u32) {
+    local src: Scalar = g.scalar(operandType(g.body, o))
+    if src.kind == KIND_FLOAT {
+        floatInto(g, o, x)
+        if (src.bits == 64) != dbl { cvts2s(&g.code, dbl, x, x) }
+        return
+    }
+    if src.bits != 64 || (src.kind == KIND_INT && src.signed) {
+        // Canonical 64-bit: a signed conversion is exact for every narrower integer. The conversion
+        // keeps the upper part of x: clearing it cuts the dependency on the old value.
+        local i: u32 = inRegister(g, o)
+        xorps(&g.code, x, x)
+        cvtsi2s(&g.code, dbl, 8, x, i)
+        return
+    }
+    // u64 above 2^63: halve (keeping the low bit for rounding), convert, double.
+    local big: u32 = g.newLabel()
+    local done: u32 = g.newLabel()
+    genOperand(g, o)
+    xorps(&g.code, x, x)
+    testRR(&g.code, 8, RAX, RAX)
+    g.branch(CC_S, big)
+    cvtsi2s(&g.code, dbl, 8, x, RAX)
+    g.jump(done)
+    g.bind(big)
+    movRR(&g.code, 8, RCX, RAX)
+    shiftI(&g.code, 8, SH_SHR, RCX, 1)
+    aluRI(&g.code, 4, ALU_AND, RAX, 1)
+    aluRR(&g.code, 8, ALU_OR, RCX, RAX)
+    cvtsi2s(&g.code, dbl, 8, x, RCX)
+    sseOp(&g.code, dbl, SSE_ADD, x, x)
+    g.bind(done)
+}
+
+/// Compares the floats of comparison `r` and returns the condition code under which it holds. `==` and
+/// `!=` give CC_E and CC_NE, which are right for ordered sides only: with a NaN the parity is set.
+export fn floatFlags(g: *Gen, r: *Rvalue) -> u32 {
+    local op: u32 = opCode(r.op.asStr())
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    local dbl: bool = isDouble(g, lhs)
+    local a: i32 = floatHome(g, lhs)
+    local b: i32 = floatHome(g, rhs)
+    if leafOf(g, rhs) != LEAF_NONE {
+        if a < 0 {
+            floatInto(g, lhs, 0)
+            a = 0
+        }
+        if b < 0 {
+            floatInto(g, rhs, 1)
+            b = 1
+        }
+    } else {
+        // The left side waits in a register or a frame slot.
+        local h: i32 = a >= 0 ? -1 : g.holdXmm()
+        local at: i32 = a >= 0 || h >= 0 ? 0 : g.tempSlot(8, 8)
+        if a < 0 { floatInto(g, lhs, h >= 0 ? h as u32 : 0) }
+        if at != 0 { movsMR(&g.code, dbl, mem(RBP, at), 0) }
+        floatInto(g, rhs, 1)
+        b = 1
+        if h >= 0 {
+            g.releaseXmm()
+            a = h
+        } else if at != 0 {
+            movsRM(&g.code, dbl, 0, mem(RBP, at))
+            a = 0
+        }
+    }
+    if op == OP_LT || op == OP_LE {
+        ucomis(&g.code, dbl, b as u32, a as u32)
+        return op == OP_LT ? CC_A : CC_AE
+    }
+    ucomis(&g.code, dbl, a as u32, b as u32)
+    return op == OP_EQ ? CC_E : op == OP_NE ? CC_NE : op == OP_GT ? CC_A : CC_AE
+}
+
+/// Branches to `label` when comparison `r` of floats equals `jumpIf`.
+export fn floatBranch(g: *Gen, r: *Rvalue, label: u32, jumpIf: bool) {
+    local cc: u32 = floatFlags(g, r)
+    if cc != CC_E && cc != CC_NE {
+        g.branch(jumpIf ? cc : cc ^ 1, label)
+        return
+    }
+    if (cc == CC_NE) == jumpIf {
+        // Not equal: also when a side is a NaN.
+        g.branch(CC_NE, label)
+        g.branch(CC_P, label)
+        return
+    }
+    local differ: u32 = g.newLabel()
+    g.branch(CC_P, differ)
+    g.branch(CC_E, label)
+    g.bind(differ)
+}
+
+/// rax = comparison `r` of floats as a bool.
+export fn floatCompare(g: *Gen, r: *Rvalue) {
+    local cc: u32 = floatFlags(g, r)
+    setcc(&g.code, cc, RAX)
+    if cc == CC_E || cc == CC_NE {
+        setcc(&g.code, cc == CC_E ? CC_NP : CC_P, RCX)
+        aluRR(&g.code, 1, cc == CC_E ? ALU_AND : ALU_OR, RAX, RCX)
+    }
+    movzxRR(&g.code, 4, 1, RAX, RAX)
+}
+
+/// Assigns the float rvalue `r` of type `ty` to the place `p` in memory; false (nothing emitted) for a
+/// constant or a copy from memory, which need no xmm register.
+export fn storeFloat(g: *Gen, p: *MPlace, ty: str, r: *Rvalue) -> bool {
+    local dbl: bool = g.scalar(ty).bits == 64
+    local own: i32 = r.kind == RK_USE ? floatHome(g, r.operands.get(0)) : -1
+    if own < 0 && r.kind == RK_USE && leafOf(g, r.operands.get(0)) != LEAF_NONE { return false }
+    local direct: bool = p.isLocal() || placeIsSimple(g, p)
+    local h: i32 = own >= 0 || direct ? -1 : g.holdXmm()
+    local v: u32 = own >= 0 ? own as u32 : h >= 0 ? h as u32 : 0
+    if own < 0 { genFloat(g, r, ty, v) }
+    if own < 0 && !direct && h < 0 {
+        movqFromXmm(&g.code, dbl ? 8 : 4, RAX, v)
+        storeToPlace(g, p, ty)
+        return true
+    }
+    local m: Mem = p.isLocal() ? mem(RBP, *g.slot.get(p.localId as usize)) : genPlace(g, p, RAX)
+    movsMR(&g.code, dbl, m, v)
+    if h >= 0 { g.releaseXmm() }
+    return true
+}

@@ -27,14 +27,14 @@ from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
     TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, CL_SYSCALL, CL_INTERFACE, BI_ASM, OK_CONSTANT, CK_INT,
     CK_BOOL, CK_NIL, OK_COPY, placeOf, placeOperand
-from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, allocate
+from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, RA_FLOAT, allocate
 from "../../common/varplaces" import Home, homeNone, homeFrame, homeReg, describeVars
 from "../../common/select" import Arm, SelectPlan, findSelects, selectDest
 from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
     SS_TABLE
 from "../../common/layout" import K_INT
-from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R9, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
-    movRM, movMR, movRI, movqMX, movqFromXmm, movqToXmm, aluRI, aluRR, movsxRM, memIdx, lea, jmpR, leave, ret, push,
+from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R8, R9, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
+    movRM, movMR, movRI, movqMX, movqFromXmm, movqToXmm, movaps, movsMR, movupsMX, movupsXM, aluRI, aluRR, movsxRM, memIdx, lea, jmpR, leave, ret, push,
     pop, imm32, patch32, fits32, ud2, cmov, ALU_SUB, ALU_ADD, ALU_CMP, CC_E, CC_A, CC_B, CC_L
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
     resultClass, slotSize, sretReg, wordIsInt, winC, intArgReg
@@ -52,17 +52,26 @@ from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleInt
 /// costs more than a local in a callee-saved register.
 const SCRATCH_LOCALS: [u32; 3] = [8, 6, 7]
 
+/// The first callee-saved xmm register of Windows; the last is xmm15.
+const FIRST_XMM_SAVED: u32 = 6
+
 /// A move between two registers; done when both are the same.
 struct RegMove {
     to: u32
     source: u32
 }
 
+/// The source of a move that waits in rax.
+const PARKED: u32 = 255
+
 /// Stores rax, the canonical form of parameter `i`, in its home: its register or its slot.
 fn toHome(g: *Gen, i: u32) {
     local r: i32 = *g.reg.get(i as usize)
+    local x: i32 = *g.xmm.get(i as usize)
     if r >= 0 {
         movRR(&g.code, 8, r as u32, RAX)
+    } else if x >= 0 {
+        movqToXmm(&g.code, 8, x as u32, RAX)
     } else {
         movMR(&g.code, 8, mem(RBP, *g.slot.get(i as usize)), RAX)
     }
@@ -111,7 +120,10 @@ fn genRegisterParams(g: *Gen, locs: *Vec<ArgLoc>, moves: *Vec<RegMove>) {
             }
         }
         local home: i32 = *g.reg.get(i)
-        if home < 0 {
+        if *g.xmm.get(i) >= 0 {
+            // The xlang convention passes a float as its bits; no parameter arrives in an xmm register.
+            movqToXmm(&g.code, 8, *g.xmm.get(i) as u32, l.r0)
+        } else if home < 0 {
             movMR(&g.code, 8, mem(RBP, off), l.r0)
         } else if home as u32 != l.r0 {
             moves.push(RegMove { to: home as u32, source: l.r0 })
@@ -120,8 +132,8 @@ fn genRegisterParams(g: *Gen, locs: *Vec<ArgLoc>, moves: *Vec<RegMove>) {
 }
 
 /// Does `moves` as if all at once: a register is written after its last read, and a cycle goes
-/// through rax. No register is the target of two of them.
-fn moveAll(g: *Gen, moves: *Vec<RegMove>) {
+/// through rax. No register is the target of two of them. `xmm` says they are all xmm registers.
+fn moveAll(g: *Gen, moves: *Vec<RegMove>, xmm: bool) {
     local left: usize = moves.length()
     while left > 0 {
         local moved: bool = false
@@ -134,7 +146,13 @@ fn moveAll(g: *Gen, moves: *Vec<RegMove>) {
                 if k != i && o.to != o.source && o.source == m.to { read = true }
             }
             if read { continue }
-            movRR(&g.code, 8, m.to, m.source)
+            if m.source == PARKED {
+                if xmm { movqToXmm(&g.code, 8, m.to, RAX) } else { movRR(&g.code, 8, m.to, RAX) }
+            } else if xmm {
+                movaps(&g.code, m.to, m.source)
+            } else {
+                movRR(&g.code, 8, m.to, m.source)
+            }
             m.source = m.to
             left -= 1
             moved = true
@@ -143,16 +161,16 @@ fn moveAll(g: *Gen, moves: *Vec<RegMove>) {
         for i in 0..moves.length() {
             local m: *RegMove = moves.get(i)
             if m.to != m.source {
-                movRR(&g.code, 8, RAX, m.source)
-                m.source = RAX
+                if xmm { movqFromXmm(&g.code, 8, RAX, m.source) } else { movRR(&g.code, 8, RAX, m.source) }
+                m.source = PARKED
                 break
             }
         }
     }
 }
 
-/// Moves the incoming parameters to their homes: the integer registers first, as a home may be the
-/// register another parameter arrives in, then the stack words and the xmm registers.
+/// Moves the incoming parameters to their homes: the registers first, as a home may be the register
+/// another parameter arrives in, then the stack words.
 fn genParams(g: *Gen) {
     local rmem: bool = g.sretSlot != 0
     local conv: Conv = newConv(g.cabi, rmem)
@@ -162,16 +180,23 @@ fn genParams(g: *Gen) {
     }
     local moves = Vec<RegMove>()
     genRegisterParams(g, &locs, &moves)
-    moveAll(g, &moves)
+    moveAll(g, &moves, false)
+    local floats = Vec<RegMove>()
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        if !inXmm(g, l, i as u32) { continue }
+        local home: i32 = *g.xmm.get(i)
+        if home < 0 {
+            movsMR(&g.code, g.scalar(localType(g, i as u32)).bits == 64, mem(RBP, *g.slot.get(i)), l.r0)
+        } else if home as u32 != l.r0 {
+            floats.push(RegMove { to: home as u32, source: l.r0 })
+        }
+    }
+    moveAll(g, &floats, true)
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
         local ty: str = localType(g, i as u32)
         local off: i32 = *g.slot.get(i as usize)
-        if inXmm(g, l, i as u32) {
-            movqFromXmm(&g.code, g.scalar(ty).bits == 64 ? 8 : 4, RAX, l.r0)
-            toHome(g, i as u32)
-            continue
-        }
         if l.cls != AC_STACK { continue }
         if l.viaAddr && g.cabi {
             // Win64 C: the stack word is the address of the caller's copy.
@@ -210,15 +235,16 @@ fn genParams(g: *Gen) {
 }
 
 /// Per local, the scratch register it arrives in as a parameter or leaves in as an argument by the
-/// xlang convention (conv.xl); -1 = none. A wrong one costs a move, no more.
-fn wanted(g: *Gen) -> Vec<i32> {
+/// xlang convention (conv.xl); -1 = none, as for every local that is no RA_INT in `cls`. A wrong one
+/// costs a move, no more.
+fn wanted(g: *Gen, cls: *Vec<u8>) -> Vec<i32> {
     local want = Vec<i32>()
     for i in 0..g.body.locals.length() {
         want.push(-1)
     }
     local first: u32 = g.isMem(g.body.ret.asStr()) ? 1 : 0
     for i in 0..g.body.paramCount {
-        want.set(i as usize, argScratch(first + i))
+        if *cls.get(i as usize) == RA_INT { want.set(i as usize, argScratch(first + i)) }
     }
     for bi in 0..g.body.blocks.length() {
         local t: *Terminator = &g.body.blocks.get(bi).terminator
@@ -229,7 +255,7 @@ fn wanted(g: *Gen) -> Vec<i32> {
             local o: *Operand = t.args.get(i)
             if o.kind == OK_CONSTANT || !o.place.isLocal() { continue }
             local id: usize = o.place.localId as usize
-            if *want.get(id) < 0 { want.set(id, argScratch(at + i as u32)) }
+            if *want.get(id) < 0 && *cls.get(id) == RA_INT { want.set(id, argScratch(at + i as u32)) }
         }
     }
     return want
@@ -245,20 +271,38 @@ fn argScratch(i: u32) -> i32 {
     return -1
 }
 
+/// The xmm registers a float local may take. None is callee-saved in the SysV C convention, so a local
+/// whose range crosses a call stays in memory there; on Windows xmm6-xmm15 are, in both conventions.
+/// xmm0 and xmm1 are scratch, and two registers (Windows: xmm5) are always left to `holdXmm`.
+fn xmmSet(windows: bool) -> RegSet {
+    local s = RegSet()
+    for x in 2..(windows ? 5 : 14) as u32 { s.scratch.push(x) }
+    if windows {
+        for x in FIRST_XMM_SAVED..16 as u32 { s.saved.push(x) }
+    }
+    return s
+}
+
 /// Gives registers to the locals (common/regalloc.xl): a scalar local whose address is never
 /// taken, or the address of an aggregate parameter (`byRef`), may take rbx or r12-r15, saved by
 /// the prolog when used, or a register of SCRATCH_LOCALS when its range crosses no call; `hold`
-/// keeps the ones of these no local takes. Floats travel as their bits in general registers, so they take the same
-/// ones. The unwinder enters a catch block and a landing pad without restoring the callee-saved
-/// registers its callees changed, so a local the pad names (common/mirinfo.xl `padLocals`) stays in
-/// memory, and a function with a `try` keeps every local there. So
-/// does a function with an `asm` template: a template may push a callee-saved register and write
-/// it without naming it, to read it in a later template (test/e2e/asm_widths.xl). At `-O0` every
-/// local keeps its frame slot.
+/// keeps the ones of these no local takes. A float local may take a register of `xmmSet`. The
+/// unwinder enters a catch block and a landing pad without restoring the callee-saved registers its
+/// callees changed, so a local the pad names (common/mirinfo.xl `padLocals`) stays in memory, and a
+/// function with a `try` keeps every local there. So does a function with an `asm` template: a
+/// template may push a callee-saved register and write it without naming it, to read it in a later
+/// template (test/e2e/asm_widths.xl). At `-O0` every local keeps its frame slot.
 fn assignRegs(g: *Gen) {
     local n = g.body.locals.length()
     g.reg = Vec<i32>()
+    g.xmm = Vec<i32>()
     g.saved = Vec<u32>()
+    g.xmmSaved = Vec<u32>()
+    local windows: bool = g.target.os.asStr() == "windows"
+    if windows && g.info.tries {
+        // A caught panic leaves callees that saved these registers without their epilogs.
+        for x in FIRST_XMM_SAVED..16 as u32 { g.xmmSaved.push(x) }
+    }
     local cls = Vec<u8>()
     local memOnly: bool = g.info.tries || g.target.optLevel == 0
     for bi in 0..g.body.blocks.length() {
@@ -269,21 +313,32 @@ fn assignRegs(g: *Gen) {
     }
     for i in 0..n {
         g.reg.push(-1)
+        g.xmm.push(-1)
         local ty: str = localType(g, i as u32)
         local c: u8 = RA_NONE
         if !memOnly && !g.info.isFolded(i as u32) && !g.info.isTaken(i as u32) && !g.info.isInPad(i as u32) {
             if *g.byRef.get(i) {
                 c = RA_INT
             } else if !g.isMem(ty) && g.scalar(ty).kind != KIND_OTHER {
-                c = RA_INT
+                c = g.scalar(ty).kind == KIND_FLOAT ? RA_FLOAT : RA_INT
             }
         }
         cls.push(c)
     }
     g.holds = Vec<u32>()
     g.holds.push(R9)
+    local floats: RegSet = xmmSet(windows)
+    g.xmmHeld = 0
+    g.xmmHolds = Vec<u32>()
+    if windows {
+        g.xmmHolds.push(5)
+    } else {
+        g.xmmHolds.push(14)
+        g.xmmHolds.push(15)
+    }
     if memOnly {
         for k in 0..3 { g.holds.push(SCRATCH_LOCALS[k]) }
+        for k in 0..floats.scratch.length() { g.xmmHolds.push(*floats.scratch.get(k)) }
         return
     }
     local sets = Vec<RegSet>()
@@ -295,9 +350,26 @@ fn assignRegs(g: *Gen) {
     si.saved.push(R15)
     for k in 0..3 { si.scratch.push(SCRATCH_LOCALS[k]) }
     sets.push(si)
-    sets.push(RegSet())
-    local want: Vec<i32> = wanted(g)
+    sets.push(floats)
+    local want: Vec<i32> = wanted(g, &cls)
     g.reg = allocate(g.body, &g.info, &cls, &g.byRef, &sets, &want)
+    local usedXmm: u32 = 0
+    for i in 0..n {
+        if *cls.get(i) != RA_FLOAT { continue }
+        local x: i32 = *g.reg.get(i)
+        g.xmm.set(i, x)
+        g.reg.set(i, -1)
+        if x >= 0 { usedXmm |= (1 as u32) << x as u32 }
+    }
+    local spare: *Vec<u32> = &sets.get(1).scratch
+    for k in 0..spare.length() {
+        if (usedXmm & ((1 as u32) << *spare.get(k))) == 0 { g.xmmHolds.push(*spare.get(k)) }
+    }
+    if windows {
+        for x in FIRST_XMM_SAVED..16 as u32 {
+            if (usedXmm & ((1 as u32) << x)) != 0 { g.xmmSaved.push(x) }
+        }
+    }
     local used: u32 = 0
     for i in 0..n {
         local r: i32 = *g.reg.get(i)
@@ -598,6 +670,9 @@ fn dwarfReg(r: u32) -> u32 {
     return r == RCX ? 2 : r == RDX ? 1 : r == RSP ? 7 : r == RBP ? 6 : r == RSI ? 4 : r == RDI ? 5 : r
 }
 
+/// The DWARF number of xmm0; the others follow.
+const DWARF_XMM: u32 = 17
+
 /// Generates function `fi`, which has a body.
 export fn genFunction(g: *Gen, fi: u32) {
     local f: *XlcHirFunction = &g.m.functions[fi as usize]
@@ -627,7 +702,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     for i in 0..g.body.locals.length() {
         local ty: str = localType(g, i as u32)
         local ref: bool = *g.byRef.get(i)
-        if g.info.isFolded(i as u32) || *g.reg.get(i) >= 0 {
+        if g.info.isFolded(i as u32) || *g.reg.get(i) >= 0 || *g.xmm.get(i) >= 0 {
             g.slot.push(0)
             continue
         }
@@ -637,6 +712,8 @@ export fn genFunction(g: *Gen, fi: u32) {
     }
     g.sretSlot = resultClass(g, g.body.ret.asStr(), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
     g.savedAt = g.saved.length() > 0 ? g.tempSlot((g.saved.length() * 8) as u64, 8) : 0
+    // Whole registers: the C convention of Windows keeps all 16 bytes.
+    local xmmAt: i32 = g.xmmSaved.length() > 0 ? g.tempSlot((g.xmmSaved.length() * 16) as u64, 8) : 0
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
@@ -659,7 +736,8 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.pos.marks().pushed = g.here()
     movRR(&g.code, 8, RBP, RSP)
     g.pos.marks().framed = g.here()
-    if g.target.os.asStr() == "windows" {
+    local windows: bool = g.target.os.asStr() == "windows"
+    if windows {
         // mov eax, imm32 (b8 imm32): the frame size, patched below; call xl$chkstk probes the
         // frame's pages; sub rsp, rax (48 29 c4).
         g.code.push(0xb8)
@@ -677,9 +755,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.prologAt = g.code.length() as u32
         for k in 0..4 { g.code.push(0) }
     }
-    // Win64 C: rdi and rsi are callee-saved and the selector uses them, so they are saved. The
-    // selector never writes xmm6-15: its SSE code uses xmm0 and xmm1, and a Win64 float argument
-    // is in xmm0-3 at most. So those registers need no save (and a partial save would be wrong).
+    // Win64 C: rdi and rsi are callee-saved and the selector uses them, so they are saved.
     local saves: i32 = 0
     if winC(g, g.cabi) {
         saves = g.tempSlot(16, 8)
@@ -689,6 +765,10 @@ export fn genFunction(g: *Gen, fi: u32) {
     for k in 0..g.saved.length() {
         movMR(&g.code, 8, mem(RBP, g.savedAt + (k * 8) as i32), *g.saved.get(k))
         g.pos.savedReg(dwarfReg(*g.saved.get(k)), g.savedAt + (k * 8) as i32)
+    }
+    for k in 0..g.xmmSaved.length() {
+        movupsMX(&g.code, mem(RBP, xmmAt + (k * 16) as i32), *g.xmmSaved.get(k))
+        g.pos.savedReg(DWARF_XMM + *g.xmmSaved.get(k), xmmAt + (k * 16) as i32)
     }
     g.pos.marks().saved = g.here()
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
@@ -701,6 +781,9 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.leave(home)
     for k in 0..g.saved.length() {
         movRM(&g.code, 8, *g.saved.get(k), mem(RBP, g.savedAt + (k * 8) as i32))
+    }
+    for k in 0..g.xmmSaved.length() {
+        movupsXM(&g.code, *g.xmmSaved.get(k), mem(RBP, xmmAt + (k * 16) as i32))
     }
     if saves != 0 {
         movRM(&g.code, 8, RDI, mem(RBP, saves))
@@ -732,7 +815,15 @@ export fn genFunction(g: *Gen, fi: u32) {
         local homes = Vec<Home>()
         for i in 0..g.body.locals.length() {
             local slot = *g.slot.get(i)
-            homes.push(*g.reg.get(i) >= 0 ? homeReg(dwarfReg(*g.reg.get(i) as u32), false) : slot != 0 ? homeFrame(slot) : homeNone())
+            local r: i32 = *g.reg.get(i)
+            local x: i32 = *g.xmm.get(i)
+            if r >= 0 {
+                homes.push(homeReg(dwarfReg(r as u32), r == R8 as i32 || r == RSI as i32 || r == RDI as i32))
+            } else if x >= 0 {
+                homes.push(homeReg(DWARF_XMM + x as u32, !windows || x < FIRST_XMM_SAVED as i32))
+            } else {
+                homes.push(slot != 0 ? homeFrame(slot) : homeNone())
+            }
         }
         describeVars(&g.pos, &g.lay, g.body, &g.info, &homes, &g.byRef, g.here())
     }

@@ -38,14 +38,14 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     `_f@N`, `@f@N`).
   - `@repr(c)` layout as cl.exe: scalars aligned to their size (an i64 in a struct is 8-aligned
     on i686, unlike SysV i386), `long` is 32 bits (LLP64) for bindings, `long double` is f64.
-- Today: x86-64 Win64 C and arm64 are done for calls into and out of C. The selectors write
-  only xmm0 and xmm1, so xmm6-15 need no save. i686 has cdecl only; a stdcall callee works
+- Today: x86-64 Win64 C and arm64 are done for calls into and out of C. An x86-64
+  function saves the xmm6-15 its float locals use as 16 bytes each, and one with a `try` saves all
+  of them; the i686 selector writes only xmm0 and xmm1. i686 has cdecl only; a stdcall callee works
   because esp is reset after the call, but the language has no form for a stdcall, fastcall or
   thiscall function of its own (callbacks such as a WndProc).
 - Missing:
   - The language forms for the i686 conventions (xlang repository first).
-  - 16-byte saves of xmm6-15 and their unwind codes, needed as soon as the register allocator
-    uses them (docs/plan.md step 1).
+  - The unwind codes of the xmm6-15 saves, with the other x86-64 unwind data.
   - `vectorcall`, if a library needs it.
 
 ## 3. Objects (COFF)

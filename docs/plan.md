@@ -6,8 +6,9 @@ deleted from this file. No other document holds steps, tasks or progress.
 - Each step lands with the tests that fail without it and keeps the self-host fixpoint
   (docs/harness.md).
 - Until the stable v1 release xlc keeps no backward compatibility.
-- macOS comes first: steps 1 to 9 are built and tested on macOS arm64, and on macOS x86-64 under
-  Rosetta. The other systems and CPUs follow in step 10, and CI is looked at after that.
+- macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
+  Rosetta, Windows x86-64 with `cxrun`. Windows arm64 is written with them and runs only in CI. i686,
+  arm32 and Linux follow in step 10. CI is the last check.
 
 ## Measurements
 
@@ -33,7 +34,6 @@ macOS arm64, 2026-12-22.
 
 ### 1. Register allocation
 
-- x86-64: float locals live in xmm registers instead of as bits in general ones.
 - arm64: call arguments go straight to x0-x7.
 
 ### 2. Build speed
@@ -106,7 +106,7 @@ The output stays the same, byte for byte, for every target.
 
 - arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
 - arm32 copies several words at once.
-- Windows: the unit and e2e tests of steps 1 to 9 run locally with `cxrun`; what fails is fixed.
+- Windows on arm64 and i686: what steps 1 to 9 changed still has to be run; what fails is fixed.
 - Linux on x86-64, arm64, i686 and arm32: what steps 1 to 9 changed is checked and fixed.
 
 ### 11. CI

@@ -151,6 +151,10 @@ xorps xmm0, xmm0
 xorpd xmm1, xmm2
 andps xmm3, xmm4
 andpd xmm5, xmm6
+movaps xmm7, xmm2
+movaps xmm8, xmm15
+movq xmm12, r9
+addsd xmm9, qword ptr [r13 + 8*rcx + 16]
 fld qword ptr [rsp]
 fld dword ptr [rbp - 4]
 fstp dword ptr [rbp - 4]

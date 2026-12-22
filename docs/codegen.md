@@ -602,12 +602,12 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   register takes no `reg` operand, and a named or clobbered callee-saved one is pushed around the
   template. test/e2e/asm_widths.xl (cpuid with 32-bit operands) and test/native/x86_asm.xl.
 - **Value model:** every MIR local but a folded temporary in a frame-pointer slot; an operand or
-  rvalue in rax (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm0 on both (i686
+  rvalue in rax (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm registers (i686: xmm0; it
   returns a float result in st0 at the C boundary only). Frames keep `push rbp; mov rbp, rsp`.
   Calls keep the stack 16-byte aligned (x86-64 all OSes, i686 Linux); the pushed depth is tracked
   statically. x86-64 register locals: the linear scan of arm64 (common/regalloc.xl, see "arm64
-  calling convention and registers") gives rbx and r12-r15 to scalar locals and to the address of
-  an aggregate parameter, a float as its bits; the prolog saves the ones used in frame slots
+  calling convention and registers") gives rbx and r12-r15 to integer locals and to the address of
+  an aggregate parameter; the prolog saves the ones used in frame slots
   (x86_64/isel/func.xl `assignRegs`). A local whose range crosses no call may take r8, rsi or rdi,
   first the one it arrives in as a parameter or leaves in as an argument; the parameters and the
   register arguments then move as one parallel move (func.xl `moveAll`, call.xl `lateArgs`), and the
@@ -615,6 +615,16 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   no local. A local the landing pad names stays in memory. A
   function with a `try` or an `asm` template keeps every local in memory (a template may write rbx
   unnamed, test/e2e/asm_widths.xl).
+  A float local whose range crosses no call takes one of xmm2-xmm13 (`xmmSet`); one that crosses a
+  call stays in memory, as no xmm register is callee-saved in SysV. On Windows xmm6-xmm15 are
+  callee-saved in both conventions: they hold any float local, the prolog saves the used ones as 16
+  bytes (`movups`), a function with a `try` saves all of them because a caught panic skips the
+  epilogs below it, and xmm2-xmm4 hold the locals that cross no call. The registers no local has
+  keep a left side that waits (gen.xl `holdXmm`); xmm0 and xmm1 are scratch. x86_64/isel/float.xl
+  computes an operation in the register of its destination, a right side that is a register, a slot
+  or a simple place in place, and a compare as one `ucomis` before the branch (`==` and `!=` test the
+  parity flag too: a NaN sets it). The xlang convention still passes and returns a float as its bits
+  in general registers.
   On x86-64 (x86_64/isel/expr.xl) an operand that is a register local is used in place, a constant
   is an imm32 where it fits, and a frame local, a simple place and an operation on one with an
   immediate or a register local are computed straight in rcx; only when both operands need more
@@ -638,9 +648,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   xmm0-3 for a float) by argument position, 32 bytes of shadow space, a composite of 1, 2, 4 or 8
   bytes as its bits in one register or stack word, any other composite as a pointer to a copy;
   the sret pointer takes rcx and comes back in rax; rdi and rsi are saved by the C functions and
-  by the DLL entry. The selector writes only xmm0 and xmm1 in its own code and a Win64 float
-  argument is in xmm0-3, so the callee-saved xmm6-15 need no save; a change that writes them must
-  add 16-byte saves (`movups`). i686: stack arguments, cdecl; ebx, esi
+  by the DLL entry, xmm6-15 by every function whose float locals use them. i686: stack arguments, cdecl; ebx, esi
   and edi are saved wherever the selector writes them. esp is reset from ebp after every C call,
   so a stdcall callee (the Windows API, which pops its arguments) is harmless
   (test/e2e/win_api.xl); the DLL entry is itself stdcall (`ret 12`). The language has no form for

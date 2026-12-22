@@ -89,8 +89,21 @@ int xlStack(long long a0, long long a1, long long a2, long long a3, long long a4
             long long a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
             signed char s1, short s2, float f1, int s4, double f2, unsigned char u1);
 
+double xlChurn(double x, long long n);
+
+/* Doubles the compiler keeps in registers across the call where the convention has callee-saved ones
+ * (xmm6-15 on Windows x86-64, d8-15 on arm64). */
+static int keeps(const volatile double *v) {
+    double a = v[0], b = v[1], c = v[2], d = v[3], e = v[4], f = v[5], g = v[6], h = v[7], i = v[8], j = v[9];
+    double r = xlChurn(a, 3) + xlChurn(b, 3);
+    return a == v[0] && b == v[1] && c == v[2] && d == v[3] && e == v[4] && f == v[5] && g == v[6] && h == v[7] &&
+           i == v[8] && j == v[9] && r == xlChurn(v[0], 3) + xlChurn(v[1], 3);
+}
+
 /* 0 when every call came back right, else the number of the first wrong one. */
 int c_abi_run(void) {
+    static const volatile double kept[10] = {1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5};
+    if (!keeps(kept)) return 111;
     struct Pair p = xlPair((struct Pair){3, 4});
     if (p.a != 4 || p.b != 3) return 101;
     struct Vec2 v = xlVec2((struct Vec2){1.5f, 2.25f});
