@@ -56,11 +56,11 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   also add an e2e test.
 - Run the tests of what changed while working, and each full suite once at the end.
 - A release MUST be built only from a tree whose tests pass on the OS being built.
-- Local tests run on the Mac only: macOS arm64 natively and macOS x86-64 under Rosetta. Windows
-  (CrossOver, `cxrun`), MSVC, Linux in Docker and the full e2e suite MUST NOT be run locally;
-  CI runs them. When a script runs such legs because `cxrun` or `docker` is on PATH, run it with
-  them off PATH. One targeted test MAY be run on Windows (`cxrun`) to check a single feature.
-  This holds in this repository and in xl-std.
+- Work is tested locally: macOS arm64 natively, macOS x86-64 under Rosetta. Windows tests MAY run
+  locally with `cxrun` (CrossOver) when the work is about Windows. Linux in Docker and the full e2e
+  suite MUST NOT be run locally; when a script runs such legs because `docker` is on PATH, run it
+  with `docker` off PATH. This holds in this repository and in xl-std.
+- CI is the last check of finished work. Work MUST NOT wait for a CI run.
 
 ## Grammar and tags
 

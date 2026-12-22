@@ -102,9 +102,9 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   - x86-64 unwind data for every function, the thunks and the boot stubs.
   - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
     unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
-    through a new `register` role (D3 in plan.md; xlang repository).
+    through a new `register` role (section 12; xlang repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
-  - C++ exception interop (required, D6 in plan.md): catching a C++ exception by type and
+  - C++ exception interop (required, section 12): catching a C++ exception by type and
     raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs
     vcruntime at run time.
 
@@ -116,14 +116,14 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   i686.
 - Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA. CFG names are resolved to 0.
 - Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; every default is
-  MSVC's (D5 in plan.md): `/GS` and `/SAFESEH` on, `/guard:cf` and `/CETCOMPAT` off unless
+  MSVC's (section 12): `/GS` and `/SAFESEH` on, `/guard:cf` and `/CETCOMPAT` off unless
   given.
 
 ## 7. Debug information
 
 - Contract: `-g1` and `-g2` write CodeView into the objects and a PDB next to the image that
   Visual Studio, WinDbg and cdb read.
-- Required (D7 in plan.md): the target is not done without the PDB.
+- Required: the target is not done without the PDB.
 - Today: xlc writes both (docs/linker.md); cdb reads them in the e2e tests on Windows x86-64. The
   comparison with cl.exe (section 11) is left.
 
@@ -161,7 +161,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     DLLs: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase and the
     api-ms-win-crt-* sets, and for drivers ntoskrnl.exe, hal.dll, fltmgr.sys. With them a
     `none` or `ucrt` program, and a driver, links with no sysroot. The lists are generated from
-    the DLLs themselves on the Windows CI runners (D2 in plan.md).
+    the DLLs themselves on the Windows CI runners (section 12).
 - Today: `-L`, `/libpath:` and `LIB`; the e2e harness reads XLC_WIN_CRT (an xwin splat). No
   `--sysroot`, no own tables beyond the `@library` imports.
 
@@ -171,7 +171,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   Windows 10 only), passes the checks of the loader and of HVCI (memory integrity), and can be
   test-signed or attestation-signed.
   - Options: `--emit=driver` (link.exe `/DRIVER`) and `--kernel` (cl.exe `/kernel`) for the
-    code (D4 in plan.md).
+    code (section 12).
   - Code under `--kernel`: no `syscall` builtin (an error), no user-mode CRT, no implicit
     floating point state use beyond what the floating point rules for drivers allow, every frame
     probed and a frame larger than a limit refused (kernel stacks are small; the limit is
@@ -198,3 +198,24 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
 - Run tests: the e2e suite on windows-amd64 and windows-11-arm; i686 on Windows x64.
 - Drivers: a test driver loaded in a Windows VM with test signing (QEMU or Hyper-V), run outside
   the per-commit CI; per commit only the image checks run.
+
+## 12. Decisions
+
+- There is no `-windows-gnu` target; a `mingw` triple keeps meaning this target.
+- xlc's own import tables are generated, not copied: a harness command run on the Windows CI runners
+  reads the export tables of the system DLLs, ntoskrnl.exe, hal.dll and fltmgr.sys and writes them as
+  xlang source under src/link/. The tables are committed, a unit test checks their shape, and the command
+  runs again when a Windows release adds exports. mingw-w64 `.def` files are not used.
+- The SEH seam is a role `register(personality)`, added to the language docs and the closed role list in
+  the xlang repository first. Its function has the signature of an EXCEPTION_ROUTINE; the compiler names
+  it in the unwind data of every frame with a `try` or a `defer` and knows nothing else of it. A raise
+  goes through the `panic` and `unwind` roles. The snapshot and the (function, pad) table go away on
+  Windows; other systems keep them.
+- Options: `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`; the current `--crt` is
+  removed); `--subsystem=console|windows|native` (default `console`, `native` for a driver);
+  `--emit=driver`; `--kernel`; `--gs=on|off`; `--guard=cf|off`; `--cet=on|off`; `--safeseh=on|off`
+  (i686); `--integrity-check`.
+- Every default is the default of cl.exe and link.exe, and follows MSVC when MSVC changes it.
+- C++ exception interop and the PDB are part of the target, not optional.
+- The target is done when the checks of section 11 pass; until then this file lists every difference from
+  MSVC.
