@@ -4,7 +4,8 @@
 //   push rbp                      the frame record; rbp points at it (the unwinder walks [rbp])
 //   mov rbp, rsp
 //   sub rsp, imm32                the frame size, patched after the body (a multiple of 16)
-//   mov [rbp - k], rbx ...        the callee-saved registers the locals use (`assignRegs`)
+//   mov [rbp - k], rbx ...        the callee-saved registers the locals use (`assignRegs`); a leaf
+//                                 function mostly uses none, its locals live in caller-saved ones
 //   ... the result address and the parameters to their homes, the blocks ...
 // epilog:
 //   mov rbx, [rbp - k] ...
@@ -24,7 +25,7 @@
 from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
-    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, BI_ASM, OK_CONSTANT, CK_INT,
+    TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, CL_SYSCALL, CL_INTERFACE, BI_ASM, OK_CONSTANT, CK_INT,
     CK_BOOL, CK_NIL, OK_COPY, placeOf, placeOperand
 from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, allocate
 from "../../common/varplaces" import Home, homeNone, homeFrame, homeReg, describeVars
@@ -32,18 +33,30 @@ from "../../common/select" import Arm, SelectPlan, findSelects, selectDest
 from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
     SS_TABLE
 from "../../common/layout" import K_INT
-from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
+from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R9, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
     movRM, movMR, movRI, movqMX, movqFromXmm, movqToXmm, aluRI, aluRR, movsxRM, memIdx, lea, jmpR, leave, ret, push,
     pop, imm32, patch32, fits32, ud2, cmov, ALU_SUB, ALU_ADD, ALU_CMP, CC_E, CC_A, CC_B, CC_L
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
-    resultClass, slotSize, sretReg, wordIsInt, winC
+    resultClass, slotSize, sretReg, wordIsInt, winC, intArgReg
 from "gen" import Gen, Cold, PadRec, RT_CHKSTK
 from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
-from "../../common/mirinfo" import analyzeBody
+from "../../common/mirinfo" import analyzeBody, placeType
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop
 from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleInto, simpleLocalInto, storeToPlace,
     inRegister
+
+/// The caller-saved registers a local may take when its range crosses no call: r8, rsi, rdi (a
+/// `const` takes no names). r8 comes first: the locals that arrive or leave in rdi and rsi find them
+/// free more often. r9 is always left to `hold`: a held value on the machine stack in a hot loop
+/// costs more than a local in a callee-saved register.
+const SCRATCH_LOCALS: [u32; 3] = [8, 6, 7]
+
+/// A move between two registers; done when both are the same.
+struct RegMove {
+    to: u32
+    source: u32
+}
 
 /// Stores rax, the canonical form of parameter `i`, in its home: its register or its slot.
 fn toHome(g: *Gen, i: u32) {
@@ -55,30 +68,91 @@ fn toHome(g: *Gen, i: u32) {
     }
 }
 
-/// Stores the canonical 8-byte form of the scalar parameter `i` of type `ty` held in register `reg`
-/// (an integer register, or an xmm register when `sse`) in its home.
-fn storeScalarReg(g: *Gen, ty: str, reg: u32, sse: bool, i: u32) {
-    local s: Scalar = g.scalar(ty)
-    if sse {
-        movqFromXmm(&g.code, s.bits == 64 ? 8 : 4, RAX, reg)
-        toHome(g, i)
-        return
-    }
-    // The argument register is read only here, so it is normalized in place.
-    if s.kind == KIND_FLOAT && s.bits == 32 {
-        movRR(&g.code, 4, reg, reg)
-    } else {
-        normReg(g, s, reg)
-    }
-    local home: i32 = *g.reg.get(i as usize)
-    if home >= 0 {
-        movRR(&g.code, 8, home as u32, reg)
-    } else {
-        movMR(&g.code, 8, mem(RBP, *g.slot.get(i as usize)), reg)
+/// Whether parameter `i` at `l` arrives as a scalar in an xmm register.
+fn inXmm(g: *Gen, l: *ArgLoc, i: u32) -> bool {
+    return l.cls == AC_REGS && l.k0 == PK_SSE && !g.isMem(localType(g, i))
+}
+
+/// Stores the parameters that arrive in integer registers and live in memory, and brings the others
+/// into canonical form in the register they arrive in. Only rax is written besides those.
+fn genRegisterParams(g: *Gen, locs: *Vec<ArgLoc>, moves: *Vec<RegMove>) {
+    for i in 0..locs.length() {
+        local l: *ArgLoc = locs.get(i)
+        if l.cls == AC_STACK || inXmm(g, l, i as u32) { continue }
+        local ty: str = localType(g, i as u32)
+        local off: i32 = *g.slot.get(i)
+        if l.viaAddr && g.cabi {
+            // Win64 C: the caller's copy of an aggregate, copied into the slot.
+            for w in 0..(l.size / 8) {
+                movRM(&g.code, 8, RAX, mem(l.r0, (w * 8) as i32))
+                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
+            }
+            continue
+        }
+        if !l.viaAddr && g.isMem(ty) {
+            // A C aggregate in registers: its eightbytes into the slot.
+            for p in 0..l.n {
+                local kind2: u32 = p == 0 ? l.k0 : l.k1
+                local reg: u32 = p == 0 ? l.r0 : l.r1
+                if kind2 == PK_INT {
+                    movMR(&g.code, 8, mem(RBP, off + (p * 8) as i32), reg)
+                } else {
+                    movqMX(&g.code, mem(RBP, off + (p * 8) as i32), reg)
+                }
+            }
+            continue
+        }
+        if !l.viaAddr {
+            local s: Scalar = g.scalar(ty)
+            if s.kind == KIND_FLOAT && s.bits == 32 {
+                movRR(&g.code, 4, l.r0, l.r0)
+            } else {
+                normReg(g, s, l.r0)
+            }
+        }
+        local home: i32 = *g.reg.get(i)
+        if home < 0 {
+            movMR(&g.code, 8, mem(RBP, off), l.r0)
+        } else if home as u32 != l.r0 {
+            moves.push(RegMove { to: home as u32, source: l.r0 })
+        }
     }
 }
 
-/// Moves the incoming parameters to their homes.
+/// Does `moves` as if all at once: a register is written after its last read, and a cycle goes
+/// through rax. No register is the target of two of them.
+fn moveAll(g: *Gen, moves: *Vec<RegMove>) {
+    local left: usize = moves.length()
+    while left > 0 {
+        local moved: bool = false
+        for i in 0..moves.length() {
+            local m: *RegMove = moves.get(i)
+            if m.to == m.source { continue }
+            local read: bool = false
+            for k in 0..moves.length() {
+                local o: *RegMove = moves.get(k)
+                if k != i && o.to != o.source && o.source == m.to { read = true }
+            }
+            if read { continue }
+            movRR(&g.code, 8, m.to, m.source)
+            m.source = m.to
+            left -= 1
+            moved = true
+        }
+        if moved { continue }
+        for i in 0..moves.length() {
+            local m: *RegMove = moves.get(i)
+            if m.to != m.source {
+                movRR(&g.code, 8, RAX, m.source)
+                m.source = RAX
+                break
+            }
+        }
+    }
+}
+
+/// Moves the incoming parameters to their homes: the integer registers first, as a home may be the
+/// register another parameter arrives in, then the stack words and the xmm registers.
 fn genParams(g: *Gen) {
     local rmem: bool = g.sretSlot != 0
     local conv: Conv = newConv(g.cabi, rmem)
@@ -86,11 +160,20 @@ fn genParams(g: *Gen) {
     for i in 0..g.body.paramCount {
         locs.push(classify(g, localType(g, i), &conv))
     }
+    local moves = Vec<RegMove>()
+    genRegisterParams(g, &locs, &moves)
+    moveAll(g, &moves)
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
         local ty: str = localType(g, i as u32)
         local off: i32 = *g.slot.get(i as usize)
-        if l.cls == AC_STACK && l.viaAddr && g.cabi {
+        if inXmm(g, l, i as u32) {
+            movqFromXmm(&g.code, g.scalar(ty).bits == 64 ? 8 : 4, RAX, l.r0)
+            toHome(g, i as u32)
+            continue
+        }
+        if l.cls != AC_STACK { continue }
+        if l.viaAddr && g.cabi {
             // Win64 C: the stack word is the address of the caller's copy.
             movRM(&g.code, 8, RCX, mem(RBP, (16 + l.stack) as i32))
             for w in 0..(l.size / 8) {
@@ -99,7 +182,7 @@ fn genParams(g: *Gen) {
             }
             continue
         }
-        if l.cls == AC_STACK && l.viaAddr {
+        if l.viaAddr {
             // The xlang convention: the stack word is the address of the value, and the slot
             // holds that address, as for a register. `size` is the size of the value, not of
             // the word: copying `size` bytes would run into the slots of the next parameters.
@@ -107,7 +190,7 @@ fn genParams(g: *Gen) {
             toHome(g, i as u32)
             continue
         }
-        if l.cls == AC_STACK && !g.isMem(ty) {
+        if !g.isMem(ty) {
             // A stack scalar: a narrow one is normalized (a C caller may leave its upper bits
             // undefined).
             movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack) as i32))
@@ -118,51 +201,54 @@ fn genParams(g: *Gen) {
             toHome(g, i as u32)
             continue
         }
-        if l.cls == AC_STACK {
-            // A stack argument: its words from [rbp + 16 + offset] into the slot.
-            for w in 0..(l.size / 8) {
-                movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack + w * 8) as i32))
-                if w == 0 && !g.isMem(ty) { norm(g, g.scalar(ty)) }
-                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
-            }
-            continue
-        }
-        if l.viaAddr && g.cabi {
-            // Win64 C: the caller's copy of an aggregate, copied into the slot.
-            for w in 0..(l.size / 8) {
-                movRM(&g.code, 8, RAX, mem(l.r0, (w * 8) as i32))
-                movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
-            }
-            continue
-        }
-        if l.viaAddr {
-            if *g.reg.get(i) >= 0 {
-                movRR(&g.code, 8, *g.reg.get(i) as u32, l.r0)
-            } else {
-                movMR(&g.code, 8, mem(RBP, off), l.r0)
-            }
-            continue
-        }
-        if !g.isMem(ty) {
-            storeScalarReg(g, ty, l.r0, l.k0 == PK_SSE, i as u32)
-            continue
-        }
-        // A C aggregate in registers: its eightbytes into the slot.
-        for p in 0..l.n {
-            local kind2: u32 = p == 0 ? l.k0 : l.k1
-            local reg: u32 = p == 0 ? l.r0 : l.r1
-            if kind2 == PK_INT {
-                movMR(&g.code, 8, mem(RBP, off + (p * 8) as i32), reg)
-            } else {
-                movqMX(&g.code, mem(RBP, off + (p * 8) as i32), reg)
-            }
+        // A stack argument: its words from [rbp + 16 + offset] into the slot.
+        for w in 0..(l.size / 8) {
+            movRM(&g.code, 8, RAX, mem(RBP, (16 + l.stack + w * 8) as i32))
+            movMR(&g.code, 8, mem(RBP, off + (w * 8) as i32), RAX)
         }
     }
 }
 
+/// Per local, the scratch register it arrives in as a parameter or leaves in as an argument by the
+/// xlang convention (conv.xl); -1 = none. A wrong one costs a move, no more.
+fn wanted(g: *Gen) -> Vec<i32> {
+    local want = Vec<i32>()
+    for i in 0..g.body.locals.length() {
+        want.push(-1)
+    }
+    local first: u32 = g.isMem(g.body.ret.asStr()) ? 1 : 0
+    for i in 0..g.body.paramCount {
+        want.set(i as usize, argScratch(first + i))
+    }
+    for bi in 0..g.body.blocks.length() {
+        local t: *Terminator = &g.body.blocks.get(bi).terminator
+        if t.kind != TK_CALL || t.callee.kind == CL_BUILTIN || t.callee.kind == CL_SYSCALL { continue }
+        local at: u32 = t.callee.kind == CL_INTERFACE ? 1 : 0
+        if t.hasDestination && g.isMem(placeType(g.body, &t.destination)) { at += 1 }
+        for i in 0..t.args.length() {
+            local o: *Operand = t.args.get(i)
+            if o.kind == OK_CONSTANT || !o.place.isLocal() { continue }
+            local id: usize = o.place.localId as usize
+            if *want.get(id) < 0 { want.set(id, argScratch(at + i as u32)) }
+        }
+    }
+    return want
+}
+
+/// Integer argument register `i` when locals may take it, else -1.
+fn argScratch(i: u32) -> i32 {
+    if i >= 6 { return -1 }
+    local r: u32 = intArgReg(i)
+    for k in 0..3 {
+        if SCRATCH_LOCALS[k] == r { return r as i32 }
+    }
+    return -1
+}
+
 /// Gives registers to the locals (common/regalloc.xl): a scalar local whose address is never
 /// taken, or the address of an aggregate parameter (`byRef`), may take rbx or r12-r15, saved by
-/// the prolog when used. Floats travel as their bits in general registers, so they take the same
+/// the prolog when used, or a register of SCRATCH_LOCALS when its range crosses no call; `hold`
+/// keeps the ones of these no local takes. Floats travel as their bits in general registers, so they take the same
 /// ones. The unwinder enters a catch block and a landing pad without restoring the callee-saved
 /// registers its callees changed, so a local the pad names (common/mirinfo.xl `padLocals`) stays in
 /// memory, and a function with a `try` keeps every local there. So
@@ -194,7 +280,10 @@ fn assignRegs(g: *Gen) {
         }
         cls.push(c)
     }
+    g.holds = Vec<u32>()
+    g.holds.push(R9)
     if memOnly {
+        for k in 0..3 { g.holds.push(SCRATCH_LOCALS[k]) }
         return
     }
     local sets = Vec<RegSet>()
@@ -204,15 +293,21 @@ fn assignRegs(g: *Gen) {
     si.saved.push(R13)
     si.saved.push(R14)
     si.saved.push(R15)
+    for k in 0..3 { si.scratch.push(SCRATCH_LOCALS[k]) }
     sets.push(si)
     sets.push(RegSet())
-    g.reg = allocate(g.body, &g.info, &cls, &g.byRef, &sets)
+    local want: Vec<i32> = wanted(g)
+    g.reg = allocate(g.body, &g.info, &cls, &g.byRef, &sets, &want)
     local used: u32 = 0
     for i in 0..n {
         local r: i32 = *g.reg.get(i)
         if r >= 0 {
             used |= (1 as u32) << r as u32
         }
+    }
+    for k in 0..3 {
+        if (used & ((1 as u32) << SCRATCH_LOCALS[k])) == 0 { g.holds.push(SCRATCH_LOCALS[k]) }
+        used &= ~((1 as u32) << SCRATCH_LOCALS[k])
     }
     for r in 0..16 as u32 {
         if (used & ((1 as u32) << r)) != 0 {

@@ -608,15 +608,18 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   statically. x86-64 register locals: the linear scan of arm64 (common/regalloc.xl, see "arm64
   calling convention and registers") gives rbx and r12-r15 to scalar locals and to the address of
   an aggregate parameter, a float as its bits; the prolog saves the ones used in frame slots
-  (x86_64/isel/func.xl `assignRegs`). No caller-saved register is free of the selector's scratch
-  use, so every register local is callee-saved. A local the landing pad names stays in memory. A
+  (x86_64/isel/func.xl `assignRegs`). A local whose range crosses no call may take r8, rsi or rdi,
+  first the one it arrives in as a parameter or leaves in as an argument; the parameters and the
+  register arguments then move as one parallel move (func.xl `moveAll`, call.xl `lateArgs`), and the
+  runtime routines write only rax, rcx, rdx, r10, r11, xmm0 and xmm1. rax, rcx, rdx, r10 and r11 hold
+  no local. A local the landing pad names stays in memory. A
   function with a `try` or an `asm` template keeps every local in memory (a template may write rbx
   unnamed, test/e2e/asm_widths.xl).
   On x86-64 (x86_64/isel/expr.xl) an operand that is a register local is used in place, a constant
   is an imm32 where it fits, and a frame local, a simple place and an operation on one with an
   immediate or a register local are computed straight in rcx; only when both operands need more
-  code does the left one wait, in r8, then r9, then on the machine stack (gen.xl `hold`; `callRt`
-  saves the held registers). An operation that commutes and a compare then take the operands the
+  code does the left one wait, in r9, which no local takes, then in r8, rsi and rdi where no local of
+  the function has them, then on the machine stack (gen.xl `hold`). An operation that commutes and a compare then take the operands the
   other way round. `genPlace` gives a place as one
   memory operand: base the frame pointer, a register local or a scratch register, index a
   register local or rcx. `genInto` computes a copy, a load, an integer conversion or an integer
