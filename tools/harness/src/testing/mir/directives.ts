@@ -18,10 +18,15 @@ export interface MirDirectives {
   checks: Check[];
 }
 
+/** The flags of the first `// flags:` comment of a test program. */
+export function parseFlags(text: string): string[] {
+  return /\/\/ flags: (.*)/.exec(text)?.[1]?.trim().split(/\s+/).filter(Boolean) ?? [];
+}
+
 export function parseDirectives(text: string): MirDirectives {
   return {
     pass: /\/\/ pass: (\S+)/.exec(text)?.[1] ?? "opt",
-    flags: /\/\/ flags: (.*)/.exec(text)?.[1]?.trim().split(/\s+/).filter(Boolean) ?? [],
+    flags: parseFlags(text),
     checks: [...text.matchAll(/\/\/ (check|check-next|check-not): (.*)/g)].map((m) => ({
       kind: m[1] as CheckKind,
       text: m[2]!.trim(),

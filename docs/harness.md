@@ -203,7 +203,8 @@ picks suites.
 
 3. test/unit/**/*.test.xl: programs on std/testing, built with the stdlib and
    `-DxlTestNoColor`, then run from the repository root; a program passes when it exits 0. Its
-   steps are build and run.
+   steps are build and run. They are built at `-O0`; `// flags: -O3` gives a program more flags, and
+   then std is compiled from its source.
 
 The test programs read the stdlib from its unit: the harness writes it once with
 `xlc --emit=unit std` and passes `--unit std=FILE`, so std is not compiled again for every
@@ -281,7 +282,7 @@ compare` every statistic and every sample.
 
 ## Self-host
 
-`selfhost [-o FILE] [--xl DIR] [--stage1] [--digests FILE] [-j N] [--only PARTS] [--stage3 FILE]
+`selfhost [-o FILE] [--stage1] [--digests FILE] [-j N] [--only PARTS] [--stage3 FILE]
 [--shard K/N] [XLC]`: the compiler under test, XLC, builds xlc from this tree at `-O3` (stage
 2), and stage 2 builds it again (stage 3). Stage 2 already runs code this tree generated, so
 stages 2 and 3 must be the same bytes (the fixpoint). A stage 4 would add nothing: it is stage 3
@@ -325,11 +326,8 @@ The parts (`--only`, separated by commas):
   files of every runner: the same tree must compile to the same bytes for a target whatever
   host, CPU and code generator lineage made the compiler (diverse double-compiling). It needs
   stage 3 only, no stage 1.
-- xl: with the source of the `xl` tool (`--xl DIR`, else XL_SOURCE; a checkout of
-  github.com/hasirciogluhq/xlang), stage 3 builds `xl` from its src/main.xl with the stdlib, and
-  the program must start and print its version. Without the source this prints a skip.
 
-Default: chain, stage3 and xl; `--stage1` adds stage1 and diff, `--digests` adds digests, and
+Default: chain and stage3; `--stage1` adds stage1 and diff, `--digests` adds digests, and
 diff given with `--digests` runs digests too. Without chain, `--stage3 FILE` names the stage 3
 to check and nothing is built. Refused, with exit 2: an unknown part; stage1 or diff without
 `--stage1`; `--stage3` with chain; no `--stage3` without chain when a part needs stage 3; `-o`
@@ -337,12 +335,12 @@ without chain; digests without `--digests` or `--digests` without digests; `--sh
 diff.
 
 The checks after the chain run at the same time and share the `-j N` CPUs (default: one per
-CPU): a check that runs one process at a time (i686, xl) holds one, and the checks that run
+CPU): a check that runs one process at a time (i686) holds one, and the checks that run
 many (unit, diff, digests) share the rest equally. The e2e tests run as many at once as the
 share, but hold one CPU: their processes mostly wait. Every phase prints a start line
 (`==> stage 2: stage 1 builds this tree`) and an end line with its result and its cost
 (`<== ok   [selfhost/stage2] built | wall 10.9s, cpu 10.7s, peak 2.05 GiB`): each stage, the
-fixpoint, each check, the xl build and its start, the copy. Each diff input and digest target
+fixpoint, each check, the copy. Each diff input and digest target
 prints the lines of a test case (see "Test results"). The cost of a phase is its wall time, the
 CPU time of its processes (and of the harness itself for a phase that runs in it, such as a
 compare) and the largest peak memory of one of them. The output of a check is printed as it
@@ -355,7 +353,7 @@ CI (.github/workflows/_chain.yml) runs the parts on runners of their own, for ex
 ```
 selfhost --only chain -o build/stage3/xlc build/xlc
 selfhost --only stage3 --stage3 build/stage3/xlc build/xlc
-selfhost --only digests,xl --xl build/xlang --stage3 build/stage3/xlc --digests build/digests/OS-ARCH.txt
+selfhost --only digests --stage3 build/stage3/xlc --digests build/digests/OS-ARCH.txt
 selfhost --stage1 --only diff --stage3 build/stage3/xlc build/xlc
 ```
 

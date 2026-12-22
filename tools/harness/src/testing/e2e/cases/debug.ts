@@ -77,7 +77,7 @@ const macVars = (name: string, flags: string[]): E2eCase =>
     if (typeof bin !== "string") return bin;
     const v = await exec("inspect", ["dwarfdump", "--verify", `${bin}.dSYM`]);
     if (v.code !== 0) return bad("dwarfdump --verify", v.output);
-    for (const [variable, place] of [["seed", /DW_OP_reg/], ["total", /DW_OP_reg/], ["p", /DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4, DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4/]] as const) {
+    for (const [variable, place] of [["seed", /DW_OP_reg/], ["total", /DW_OP_reg/], ["turns", /DW_OP_implicit_value 0x4 0x03 0x00 0x00 0x00/],["p", /DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4, DW_OP_(reg|fbreg)[^,]*, DW_OP_piece 0x4/]] as const) {
       const d = await exec("inspect", ["dwarfdump", "--name", variable, `${bin}.dSYM`]);
       if (!place.test(d.output)) return bad(`\`${variable}\` has no place`, d.output);
     }
@@ -88,8 +88,8 @@ const macVars = (name: string, flags: string[]): E2eCase =>
 const linuxVars = single("debug_vars/native", async (env) => {
   const bin = await program(env, "native", ["-O2"], "debug_vars");
   if (typeof bin !== "string") return bin;
-  const g = await exec("inspect", ["gdb", "-nx", "-batch", "-ex", "break debug_vars.xl:17", "-ex", "run", "-ex", "info locals", "-ex", "continue", "-ex", "info locals", bin]);
-  for (const want of ["total = 7", "seed = 5", "i = 1", "p = {x = 5, y = 6}", "p = {x = 5, y = 11}"]) {
+  const g = await exec("inspect", ["gdb", "-nx", "-batch", "-ex", "break debug_vars.xl:18", "-ex", "run", "-ex", "info locals", "-ex", "continue", "-ex", "info locals", bin]);
+  for (const want of ["total = 7", "turns = 3","seed = 5", "i = 1", "p = {x = 5, y = 6}", "p = {x = 5, y = 11}"]) {
     if (!g.output.includes(want)) return bad(`gdb does not show \`${want}\``, g.output);
   }
   return ok();
@@ -99,7 +99,7 @@ const linuxVars = single("debug_vars/native", async (env) => {
 const windowsVars = single("debug_vars/native", async (env) => {
   const bin = await program(env, "native", ["-O2"], "debug_vars");
   if (typeof bin !== "string") return bin;
-  const c = await exec("inspect", [CDB, "-y", join(bin, ".."), "-c", [".lines -e", "bu `debug_vars.xl:17`", "g", "dv", "dt p", "g", "dv", "dt p", "q"].join("; "), bin]);
+  const c = await exec("inspect", [CDB, "-y", join(bin, ".."), "-c", [".lines -e", "bu `debug_vars.xl:18`", "g", "dv", "dt p", "g", "dv", "dt p", "q"].join("; "), bin]);
   for (const want of [/^\s*total = (0n)?7\s*$/m, /^\s*seed = (0n)?5\s*$/m, /^\s*i = (0n)?1\s*$/m, /\bx\s+: (0n)?5\b/, /\by\s+: (0n)?11\b/]) {
     if (!want.test(c.output)) return bad(`cdb does not show ${want}`, c.output);
   }

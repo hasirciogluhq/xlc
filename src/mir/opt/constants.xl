@@ -1,0 +1,162 @@
+// loop-constants: a constant that takes several instructions to build is built once before the loop that
+// uses it, in a local, and not in every turn. The outermost loop goes first, so a constant leaves all the
+// loops around its use.
+//
+// What is wide depends on the target. The instructions of arm64 are 32 bits long and carry 12 to 16 bits of
+// a constant; those of x86-64 carry 32. Both have registers to spare for it, the 32-bit targets do not.
+//
+// It runs after the last pass that copies constants into their uses.
+from "std" import Vec
+from "../../codegen/common/types" import Scalar, KIND_INT, canonical
+from "../model" import Body, Statement, Operand, Rvalue, Local, OK_COPY, OK_CONSTANT, CK_INT, RK_USE,
+    RK_BINARY, LK_TEMP, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Cfg, buildCfg, blocksOfLoop, mayLoop
+from "loops" import headers, preheader
+
+/// The most constants one loop gets a local for: each holds a register for the whole loop.
+const LOOP_LIMIT: usize = 4
+
+/// The 16-bit parts of `v` that differ from `rest`.
+fn parts(v: u64, rest: u64) -> u32 {
+    local n: u32 = 0
+    for i in 0..4 as u64 {
+        if ((v >> (i * 16)) & 0xffff) != rest {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// Whether `v` is one run of ones, from any bit on: an immediate of the logical instructions.
+fn isRun(v: u64) -> bool {
+    if v == 0 {
+        return false
+    }
+    local x = v
+    while (x & 1) == 0 {
+        x >>= 1
+    }
+    return (x & (x + 1)) == 0
+}
+
+/// Whether the right operand `o` of `v` is worth a local.
+fn isWide(cx: *OptContext, v: *Rvalue, o: *Operand) -> bool {
+    if o.kind != OK_CONSTANT || o.constant.kind != CK_INT {
+        return false
+    }
+    local t: Scalar = cx.lay.scalar(o.constant.typeName.asStr())
+    if t.kind != KIND_INT {
+        return false
+    }
+    local c = canonical(o.constant.intBits, t)
+    if !cx.opts.fixedWidth {
+        // The sign-extended 32-bit immediate.
+        return c + 0x80000000 > 0xffffffff
+    }
+    local op = v.op.asStr()
+    if op == "<<" || op == ">>" || parts(c, 0) < 2 || parts(c, 0xffff) < 2 {
+        return false
+    }
+    if isRun(c) || isRun(~c) {
+        return false
+    }
+    // `add`, `sub` and `cmp` take 12 bits, or 12 bits with 12 zeros below.
+    return op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || c >= 0x1000000 || (c & 0xfff) != 0
+}
+
+/// Moves the wide constants of the loop headed by `h` before it.
+fn hoist(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
+    local inLoop = blocksOfLoop(b, g, h)
+    local ph: i64 = -1
+    local ids = Vec<u32>()
+    local values = Vec<u64>()
+    for bi in 0..g.n {
+        if !*inLoop.get(bi) {
+            continue
+        }
+        for si in 0..b.blocks.get(bi).statements.length() {
+            local s = b.blocks.get(bi).statements.get(si)
+            if s.value.kind != RK_BINARY || s.value.operands.length() != 2 {
+                continue
+            }
+            local o = s.value.operands.get(1)
+            if !isWide(cx, &s.value, o) {
+                continue
+            }
+            local id: i64 = -1
+            for k in 0..ids.length() {
+                local l = b.locals.get(*ids.get(k) as usize)
+                if *values.get(k) == o.constant.intBits && l.typeName.equals(&o.constant.typeName) {
+                    id = *ids.get(k) as i64
+                }
+            }
+            if id < 0 {
+                if ids.length() == LOOP_LIMIT {
+                    continue
+                }
+                if ph < 0 {
+                    ph = preheader(b, g, h, &inLoop)
+                    if ph < 0 {
+                        return false
+                    }
+                    // A new block may have moved the others.
+                    s = b.blocks.get(bi).statements.get(si)
+                    o = s.value.operands.get(1)
+                }
+                local l = Local()
+                l.kind = LK_TEMP
+                l.typeName = o.constant.typeName.clone()
+                b.locals.push(l)
+                id = b.locals.length() as i64 - 1
+                local d = Statement()
+                d.place = placeOf(id as u32)
+                d.value.kind = RK_USE
+                d.value.typeName = o.constant.typeName.clone()
+                d.value.operands.push(o.clone())
+                d.span = s.span
+                d.scope = s.scope
+                ids.push(id as u32)
+                values.push(o.constant.intBits)
+                b.blocks.get(ph as usize).statements.push(d)
+            }
+            s.value.operands.set(1, placeOperand(OK_COPY, placeOf(id as u32)))
+        }
+    }
+    return ids.length() > 0
+}
+
+/// Whether some statement of `b` has a wide constant.
+fn hasWide(cx: *OptContext, b: *Body) -> bool {
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local v = &blk.statements.get(si).value
+            if v.kind == RK_BINARY && v.operands.length() == 2 && isWide(cx, v, v.operands.get(1)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// `loop-constants`.
+export fn loopConstants(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) || !hasWide(cx, b) {
+        return false
+    }
+    local g = buildCfg(b)
+    local hs = headers(&g)
+    local changed = false
+    local i = hs.length()
+    while i > 0 {
+        i--
+        if b.blocks.length() != g.n {
+            g = buildCfg(b)
+        }
+        if hoist(cx, b, &g, *hs.get(i)) {
+            changed = true
+        }
+    }
+    return changed
+}

@@ -277,10 +277,10 @@ src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:519:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
-src/mir/model.xl:411:    /// @invariant `declareCount` is never below the number of statements of the body whose
-src/mir/model.xl:412:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
-src/mir/model.xl:413:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
-src/mir/model.xl:414:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
+src/mir/model.xl:414:    /// @invariant `declareCount` is never below the number of statements of the body whose
+src/mir/model.xl:415:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
+src/mir/model.xl:416:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
+src/mir/model.xl:417:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
 src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
 src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
 src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
@@ -289,7 +289,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (42)
+### @spec (43)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -332,6 +332,7 @@ src/link/reloc.xl:9:// @spec https://github.com/ARM-software/abi-aa/blob/main/aa
 src/link/symbols.xl:6:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.symtab.html (ELF symbol table)
 src/link/symbols.xl:7:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/nlist.h (nlist_64)
 src/link/symbols.xl:8:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-symbol-table
+src/mir/opt/divide.xl:14:// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
 src/util/cvdefs.xl:3:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 ```
@@ -370,5 +371,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 202 tag lines.
+Total: 203 tag lines.
 <!-- END COLLECTED TAGS -->

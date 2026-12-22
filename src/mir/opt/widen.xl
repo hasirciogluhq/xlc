@@ -1,0 +1,808 @@
+// widen: a loop that copies or fills memory one element at a time moves 32 bytes per turn.
+//
+//   bb1: q[i] = p[i]; i = i + 1; c = i < n; if c bb1 else bb2
+//
+// The loop is one block that jumps back to itself (rotate.xl makes it so) and holds one store: of
+// what one load reads (a copy) or of a value the loop does not change (a fill). Both addresses move
+// by the size of the element each turn, up or down, and a counter that moves by one ends the loop.
+// Blocks put before it compute the addresses, the turns left and whether the wide form is right:
+//
+//   - a wide turn reads 32 bytes, then writes them. That is what the narrow turns do when no byte is
+//     read after one of them wrote it: the destination is 32 or more bytes behind the source, in the
+//     direction of the loop, or before it;
+//   - a value the loop reads again each turn (a data pointer or a length in memory) must not lie in
+//     the bytes the loop writes.
+//
+// When a check fails, or fewer than 32 bytes are left, the loop runs as it was. It also runs after the
+// wide turns, for at least one turn, so everything it leaves behind is computed by the loop itself. An
+// element under 8 bytes takes 8-byte turns in between.
+//
+// Only for 64-bit targets: their selectors read all 32 bytes of a `WIDE` copy before they write one, and
+// an access may have any alignment there.
+from "std" import String, Vec, format
+from "../../util/sym" import sym, Sym
+from "../../codegen/common/layout" import K_INT, K_ARRAY
+from "../../codegen/common/repeat" import WIDE, WIDE_BYTES
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Local, Projection,
+    Constant, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, RK_USE, RK_ADDRESS_OF,
+    RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, TK_TRY, LK_TEMP, placeOf, placeOperand,
+    constantOperand
+from "context" import OptContext
+from "cfg" import Uses, countUses, reachableBlocks
+from "loops" import landsAt, samePlace
+from "rewrite" import mapPlace, mapRvalue
+
+/// The most values a widened loop may read again each turn.
+const LOAD_LIMIT: usize = 4
+
+/// What a local of the block holds, from one turn to the next.
+const V_UNSEEN: u8 = 0  ///< defined in the block, further down
+const V_STEP: u8 = 1    ///< a value that grows by `step`
+const V_LOADED: u8 = 2  ///< the element the copy moves
+const V_OTHER: u8 = 3   ///< anything else: only the branch may read it
+
+/// A place read at statement `at`.
+class Read {
+    at: usize
+    place: Place
+
+    fn init(self, at: usize, place: Place) {
+        self.at = at
+        self.place = place
+    }
+}
+
+class Shape {
+    cx: *OptContext
+    b: *Body
+    u: *Uses
+    blk: u32
+    ok: bool
+    defined: Vec<bool>
+    state: Vec<u8>
+    step: Vec<i64>
+    ivs: Vec<u32>
+    loads: Vec<Read>      ///< what every turn reads again at one address
+    source: Vec<Read>     ///< the element a copy reads; empty for a fill
+    sourceStep: i64
+    store: i64            ///< the statement that writes the element, -1 before it was seen
+    storeStep: i64
+    size: u64             ///< the size of the element
+    compare: i64          ///< the statement that computes the condition
+
+    fn init(self, cx: *OptContext, b: *Body, u: *Uses, blk: u32) {
+        self.cx = cx
+        self.b = b
+        self.u = u
+        self.blk = blk
+        self.ok = true
+        self.defined = Vec<bool>()
+        self.state = Vec<u8>()
+        self.step = Vec<i64>()
+        self.ivs = Vec<u32>()
+        self.loads = Vec<Read>()
+        self.source = Vec<Read>()
+        self.sourceStep = 0
+        self.store = -1
+        self.storeStep = 0
+        self.size = 0
+        self.compare = -1
+    }
+
+    fn no(self) -> i64 {
+        self.ok = false
+        return 0
+    }
+
+    fn typeOf(self, id: u32) -> str {
+        return self.b.locals.get(id as usize).typeName.asStr()
+    }
+
+    /// Whether `ty` is a 64-bit integer or a pointer: a value whose growth is that of an address.
+    fn wordSized(self, ty: str) -> bool {
+        if self.cx.lay.kind(ty) != K_INT { return false }
+        local s: Scalar = self.cx.lay.scalar(ty)
+        return s.kind == KIND_PTR || (s.kind == KIND_INT && s.bits == 64)
+    }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    /// The first `n` steps of `p`, read at statement `at`, are read again every turn.
+    fn again(self, p: *Place, n: usize, at: usize) {
+        local head = p.clone()
+        head.projections.truncate(n)
+        for i in 0..self.loads.length() {
+            if samePlace(&self.loads.get(i).place, &head) { return }
+        }
+        if self.loads.length() == LOAD_LIMIT {
+            self.no()
+            return
+        }
+        self.loads.push(Read(at, head))
+    }
+
+    /// The growth of scalar local `id`, read as a value at statement `at`.
+    fn localStep(self, id: u32, at: usize) -> i64 {
+        if *self.defined.get(id as usize) {
+            if *self.state.get(id as usize) != V_STEP { return self.no() }
+            return *self.step.get(id as usize)
+        }
+        if self.u.isTaken(id) { self.again(&placeOf(id), 0, at) }
+        return 0
+    }
+
+    /// The growth of the address of `p`, which has steps.
+    fn placeStep(self, p: *Place, at: usize) -> i64 {
+        local ty: str = self.typeOf(p.localId)
+        local sum: i64 = 0
+        local value = self.cx.lay.kind(ty) == K_INT
+        if value {
+            // The root is a pointer the first step goes through.
+            sum = self.localStep(p.localId, at)
+        } else if *self.defined.get(p.localId as usize) {
+            return self.no()
+        }
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            local pointer = ty.len > 0 && ty.ptr[0] == b'*'
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && pointer) {
+                if i > 0 {
+                    // The pointer itself is read from memory.
+                    if sum != 0 { return self.no() }
+                    self.again(p, i, at)
+                }
+            }
+            if pr.kind == PK_INDEX {
+                local ity = self.typeOf(pr.index)
+                if pr.checked || (!pointer && self.cx.lay.kind(ty) != K_ARRAY) { return self.no() }
+                local by = self.localStep(pr.index, at)
+                if by != 0 && !self.wordSized(ity) { return self.no() }
+                sum += by * self.sizeOf(pr.typeName.asStr()) as i64
+            }
+            ty = pr.typeName.asStr()
+        }
+        return sum
+    }
+
+    /// The growth of operand `o` at statement `at`; not `ok` when it has none.
+    fn operandStep(self, o: *Operand, at: usize) -> i64 {
+        if o.kind == OK_CONSTANT { return 0 }
+        if o.place.projections.length() == 0 {
+            if self.cx.lay.kind(self.typeOf(o.place.localId)) != K_INT { return self.no() }
+            return self.localStep(o.place.localId, at)
+        }
+        local last = o.place.projections.get(o.place.projections.length() - 1)
+        if self.cx.lay.kind(last.typeName.asStr()) != K_INT || self.placeStep(&o.place, at) != 0 {
+            return self.no()
+        }
+        self.again(&o.place, o.place.projections.length(), at)
+        return 0
+    }
+
+    /// The element `o` reads at statement `at`, when its address moves: the source of the copy.
+    fn takeSource(self, o: *Operand, at: usize) -> bool {
+        if o.kind == OK_CONSTANT || o.place.projections.length() == 0 { return false }
+        local by = self.placeStep(&o.place, at)
+        if !self.ok || by == 0 || self.source.length() > 0 { return false }
+        self.source.push(Read(at, o.place.clone()))
+        self.sourceStep = by
+        return true
+    }
+
+    /// Whether `o` reads memory: a place with steps.
+    fn moves(self, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT || o.place.projections.length() == 0 { return false }
+        for i in 0..o.place.projections.length() {
+            local pr = o.place.projections.get(i)
+            if pr.kind == PK_INDEX && *self.defined.get(pr.index as usize) { return true }
+        }
+        return *self.defined.get(o.place.localId as usize)
+    }
+
+    /// The growth of rvalue `v` of type `ty`.
+    fn valueStep(self, v: *Rvalue, ty: str, at: usize) -> i64 {
+        if v.kind == RK_USE { return self.operandStep(v.operands.get(0), at) }
+        if v.kind == RK_ADDRESS_OF {
+            if v.place.projections.length() == 0 {
+                return *self.defined.get(v.place.localId as usize) ? self.no() : 0
+            }
+            return self.placeStep(&v.place, at)
+        }
+        if v.kind == RK_CAST {
+            local o = v.operands.get(0)
+            local by = self.operandStep(o, at)
+            if by != 0 && (!self.wordSized(ty) || !self.wordSized(self.operandType(o))) { return self.no() }
+            return by
+        }
+        if v.kind == RK_UNARY {
+            return self.operandStep(v.operands.get(0), at) != 0 ? self.no() : 0
+        }
+        if v.kind != RK_BINARY || v.checked || self.cx.lay.kind(self.operandType(v.operands.get(0))) != K_INT { return self.no() }
+        local op = v.op.asStr()
+        if op == "/" || op == "%" { return self.no() }
+        local x = self.operandStep(v.operands.get(0), at)
+        local y = self.operandStep(v.operands.get(1), at)
+        if op == "+" { return x + y }
+        if op == "-" { return x - y }
+        if x == 0 && y == 0 { return 0 }
+        local k = v.operands.get(1)
+        if y == 0 && k.kind == OK_CONSTANT && k.constant.kind == CK_INT && self.wordSized(ty) {
+            if op == "*" { return x * k.constant.intBits as i64 }
+            if op == "<<" && k.constant.intBits < 32 { return x << (k.constant.intBits as i64) }
+        }
+        return self.no()
+    }
+
+    fn operandType(self, o: *Operand) -> str {
+        if o.kind == OK_CONSTANT { return o.constant.typeName.asStr() }
+        local n = o.place.projections.length()
+        return n > 0 ? o.place.projections.get(n - 1).typeName.asStr() : self.typeOf(o.place.localId)
+    }
+
+    /// Finds the counters: the locals whose one definition here is `x = x + c` or `x = x - c`.
+    fn findCounters(self) {
+        local n = self.b.locals.length()
+        for i in 0..n {
+            self.defined.push(false)
+            self.state.push(V_UNSEEN)
+            self.step.push(0)
+        }
+        local blk = self.b.blocks.get(self.blk as usize)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() > 0 { continue }
+            local id = s.place.localId
+            if *self.defined.get(id as usize) || self.u.isTaken(id) {
+                self.ok = false
+                return
+            }
+            self.defined.set(id as usize, true)
+            local by: i64 = 0
+            if self.counts(s, &by) {
+                self.ivs.push(id)
+                self.state.set(id as usize, V_STEP)
+                self.step.set(id as usize, by)
+            }
+        }
+    }
+
+    /// Whether `s` is `x = x + c` or `x = x - c` on an integer; `by` is the signed step.
+    fn counts(self, s: *Statement, by: *i64) -> bool {
+        local v = &s.value
+        if v.kind != RK_BINARY || v.operands.length() != 2 { return false }
+        local op = v.op.asStr()
+        local x = v.operands.get(0)
+        local k = v.operands.get(1)
+        if (op != "+" && op != "-") || x.kind == OK_CONSTANT || x.place.projections.length() > 0 ||
+            x.place.localId != s.place.localId || k.kind != OK_CONSTANT || k.constant.kind != CK_INT {
+            return false
+        }
+        local t: Scalar = self.cx.lay.scalar(self.typeOf(s.place.localId))
+        if t.kind != KIND_INT || (t.bits != 64 && t.bits != 32) { return false }
+        // `x + 0xffffffff` on a `u32` is a step of -1.
+        local c = canonical(k.constant.intBits, Scalar { kind: KIND_INT, bits: t.bits, signed: true }) as i64
+        *by = op == "+" ? c : -c
+        return c != 0
+    }
+
+    /// The one store: `(*q) = value`.
+    fn takeStore(self, s: *Statement, si: usize) {
+        if self.store >= 0 || s.value.kind != RK_USE {
+            self.ok = false
+            return
+        }
+        local through = false
+        local ty: str = self.typeOf(s.place.localId)
+        for i in 0..s.place.projections.length() {
+            local pr = s.place.projections.get(i)
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && ty.len > 0 && ty.ptr[0] == b'*') { through = true }
+            ty = pr.typeName.asStr()
+        }
+        self.size = self.sizeOf(ty)
+        self.store = si as i64
+        self.storeStep = self.placeStep(&s.place, si)
+        if !through || self.size == 0 || self.size > 16 || (self.size & (self.size - 1)) != 0 ||
+            (self.storeStep != self.size as i64 && self.storeStep != -(self.size as i64)) {
+            self.ok = false
+            return
+        }
+        local o = s.value.operands.get(0)
+        if self.moves(o) {
+            if !self.takeSource(o, si) { self.ok = false }
+        } else if o.kind == OK_CONSTANT || o.place.projections.length() > 0 || *self.state.get(o.place.localId as usize) != V_LOADED {
+            // A fill: an integer, a bool or a pointer that stays the same.
+            local k = self.cx.lay.scalar(ty).kind
+            if self.size > 8 || self.cx.lay.kind(ty) != K_INT || (k != KIND_INT && k != KIND_BOOL && k != KIND_PTR) ||
+                self.operandStep(o, si) != 0 {
+                self.ok = false
+            }
+            return
+        }
+        if self.source.length() != 1 || self.sourceStep != self.storeStep { self.ok = false }
+    }
+
+    /// Reads the block; true when it is a loop to widen.
+    fn read(self) -> bool {
+        self.findCounters()
+        if !self.ok || self.ivs.length() == 0 { return false }
+        local blk = self.b.blocks.get(self.blk as usize)
+        local t = &blk.terminator
+        if t.operand.kind == OK_CONSTANT || t.operand.place.projections.length() > 0 { return false }
+        local cond = t.operand.place.localId
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() > 0 {
+                self.takeStore(s, si)
+                if !self.ok { return false }
+                continue
+            }
+            local id = s.place.localId
+            if *self.state.get(id as usize) == V_STEP { continue }
+            if id == cond {
+                self.compare = si as i64
+                self.state.set(id as usize, V_OTHER)
+                continue
+            }
+            if s.value.kind == RK_USE && self.moves(s.value.operands.get(0)) && s.value.operands.get(0).place.projections.length() > 0 {
+                // The element of a copy that goes through a local.
+                if self.store >= 0 || !self.takeSource(s.value.operands.get(0), si) { return false }
+                self.state.set(id as usize, V_LOADED)
+                continue
+            }
+            local by = self.valueStep(&s.value, self.typeOf(id), si)
+            if !self.ok { return false }
+            self.state.set(id as usize, V_STEP)
+            self.step.set(id as usize, by)
+        }
+        return self.ok && self.store >= 0 && self.compare >= 0
+    }
+}
+
+/// How the loop ends: it goes on while `x op y`, where `x` (operand `side` of the compare) moves by
+/// `by`, 1 or -1, and `y` stays.
+struct Ending {
+    side: usize
+    by: i64
+    equal: bool   ///< `x != y`: no order to test first
+}
+
+fn endingOf(sh: *Shape, out: *Ending) -> bool {
+    local blk = sh.b.blocks.get(sh.blk as usize)
+    local t = &blk.terminator
+    local at = sh.compare as usize
+    local v = &blk.statements.get(at).value
+    if v.kind != RK_BINARY || v.checked || v.operands.length() != 2 { return false }
+    local ty = sh.operandType(v.operands.get(0))
+    if sh.cx.lay.kind(ty) != K_INT { return false }
+    local s: Scalar = sh.cx.lay.scalar(ty)
+    if s.kind != KIND_INT || (s.bits != 64 && s.bits != 32) { return false }
+    local x = sh.operandStep(v.operands.get(0), at)
+    local y = sh.operandStep(v.operands.get(1), at)
+    if !sh.ok || (x != 0) == (y != 0) { return false }
+    local side: usize = x != 0 ? 0 : 1
+    local by = x + y
+    if by != 1 && by != -1 { return false }
+    local op = v.op.asStr()
+    // The spelling of the condition that goes on, with `x` on the left.
+    local goes = *t.targets.get(0) == sh.blk
+    local up = false
+    local down = false
+    if op == "<" { up = goes }
+    if op == ">" { down = goes }
+    if op == ">=" { up = !goes }
+    if op == "<=" { down = !goes }
+    if side == 1 {
+        local w = up
+        up = down
+        down = w
+    }
+    local equal = (op == "!=" && goes) || (op == "==" && !goes)
+    if !equal && !(up && by == 1) && !(down && by == -1) { return false }
+    local bound = v.operands.get(1 - side)
+    if by == 1 && bound.kind == OK_CONSTANT && bound.constant.intBits < 2 * WIDE_BYTES / sh.size {
+        // Too few turns to gain anything.
+        return false
+    }
+    *out = Ending { side: side, by: by, equal: equal }
+    return true
+}
+
+/// Writes the blocks before a widened loop. New blocks go to the end of the body; `at` is the one
+/// statements go to.
+class Writer {
+    b: *Body
+    like: Statement   ///< the store: its source position is that of all the new code
+    at: u32
+
+    fn init(self, b: *Body, like: Statement) {
+        self.b = b
+        self.like = like
+        self.at = 0
+    }
+
+    fn block(self) -> u32 {
+        self.b.blocks.push(BasicBlock())
+        self.at = self.b.blocks.length() as u32 - 1
+        return self.at
+    }
+
+    fn temp(self, ty: str) -> u32 {
+        local l = Local()
+        l.kind = LK_TEMP
+        l.typeName = sym(ty)
+        self.b.locals.push(l)
+        return self.b.locals.length() as u32 - 1
+    }
+
+    fn push(self, p: Place, v: Rvalue) {
+        local s = Statement()
+        s.place = p
+        s.value = v
+        s.span = self.like.span
+        s.scope = self.like.scope
+        self.b.blocks.get(self.at as usize).statements.push(s)
+    }
+
+    fn set(self, id: u32, v: Rvalue) {
+        self.push(placeOf(id), v)
+    }
+
+    fn typeOf(self, id: u32) -> Sym {
+        return self.b.locals.get(id as usize).typeName.clone()
+    }
+
+    fn constant(self, ty: str, v: u64) -> Operand {
+        local c = Constant()
+        c.kind = CK_INT
+        c.typeName = sym(ty)
+        c.intBits = v
+        return constantOperand(c)
+    }
+
+    fn binaryInto(self, id: u32, ty: str, x: u32, op: str, y: Operand) {
+        local r = Rvalue()
+        r.kind = RK_BINARY
+        r.op = sym(op)
+        r.typeName = sym(ty)
+        r.operands.push(copyOf(x))
+        r.operands.push(y)
+        self.set(id, r)
+    }
+
+    fn binary(self, ty: str, x: u32, op: str, y: Operand) -> u32 {
+        local id = self.temp(ty)
+        self.binaryInto(id, ty, x, op, y)
+        return id
+    }
+
+    /// `x op v` on words.
+    fn word(self, x: u32, op: str, v: u64) -> u32 {
+        return self.binary("usize", x, op, self.constant("usize", v))
+    }
+
+    fn cast(self, x: u32, ty: str) -> u32 {
+        local id = self.temp(ty)
+        local r = Rvalue()
+        r.kind = RK_CAST
+        r.typeName = sym(ty)
+        r.operands.push(copyOf(x))
+        self.set(id, r)
+        return id
+    }
+
+    /// A new local of type `ty` with the value of `o`.
+    fn hold(self, ty: str, o: Operand) -> u32 {
+        local id = self.temp(ty)
+        self.set(id, use_(ty, o))
+        return id
+    }
+
+    /// The address of `p`, whose type is `ty`, as a word.
+    fn address(self, p: Place, ty: str) -> u32 {
+        local pointer = format("*{}", ty)
+        local id = self.temp(pointer.asStr())
+        local r = Rvalue()
+        r.kind = RK_ADDRESS_OF
+        r.typeName = sym(pointer.asStr())
+        r.place = p
+        self.set(id, r)
+        return self.cast(id, "usize")
+    }
+
+    /// Ends the block: to a new block when `x op y`, else to `other`. The new block is `at`.
+    fn check(self, x: u32, op: str, y: Operand, other: u32) {
+        local c = self.compare(x, op, y)
+        local here = self.at
+        local next = self.block()
+        self.branch(here, c, next, other)
+    }
+
+    fn compare(self, x: u32, op: str, y: Operand) -> u32 {
+        local id = self.temp("bool")
+        self.binaryInto(id, "bool", x, op, y)
+        return id
+    }
+
+    fn branch(self, at: u32, c: u32, yes: u32, no: u32) {
+        local t = &self.b.blocks.get(at as usize).terminator
+        t.kind = TK_BRANCH
+        t.operand = placeOperand(OK_MOVE, placeOf(c))
+        t.targets.push(yes)
+        t.targets.push(no)
+        t.span = self.like.span
+        t.scope = self.like.scope
+    }
+
+    fn goto_(self, at: u32, to: u32) {
+        local t = &self.b.blocks.get(at as usize).terminator
+        t.kind = TK_GOTO
+        t.targets.push(to)
+        t.span = self.like.span
+        t.scope = self.like.scope
+    }
+}
+
+fn copyOf(id: u32) -> Operand {
+    return placeOperand(OK_COPY, placeOf(id))
+}
+
+fn use_(ty: str, o: Operand) -> Rvalue {
+    local r = Rvalue()
+    r.kind = RK_USE
+    r.typeName = sym(ty)
+    r.operands.push(o)
+    return r
+}
+
+fn deref(pointer: u32, ty: str) -> Place {
+    local p = placeOf(pointer)
+    local pr = Projection()
+    pr.kind = PK_DEREF
+    pr.typeName = sym(ty)
+    p.projections.push(pr)
+    return p
+}
+
+fn log2(v: u64) -> u64 {
+    local n: u64 = 0
+    local x = v
+    while x > 1 {
+        x >>= 1
+        n += 1
+    }
+    return n
+}
+
+/// The type of what `p` names.
+fn endType(b: *Body, p: *Place) -> Sym {
+    local n = p.projections.length()
+    return n > 0 ? p.projections.get(n - 1).typeName.clone() : b.locals.get(p.localId as usize).typeName.clone()
+}
+
+/// A loop over units of `bytes` bytes of type `ty`, `turns` of them: the words `dst` and `src` hold the
+/// address of the next element and are left at the one after the units; `turns` counts down to 0. `value`
+/// is what a fill stores (a local of type `ty`), -1 for a copy. The writer is left in the block after the
+/// loop. It writes the locals it is given in place: each new one would take a register from the function.
+fn unitLoop(w: *Writer, up: bool, size: u64, bytes: u64, ty: str, turns: u32, dst: u32, src: i64, value: i64) {
+    // Going down the unit ends with the next element, so it starts below it.
+    local back = up ? 0 as u64 : bytes - size
+    local s: u32 = src as u32
+    if back != 0 {
+        w.binaryInto(dst, "usize", dst, "-", w.constant("usize", back))
+        if src >= 0 { w.binaryInto(s, "usize", s, "-", w.constant("usize", back)) }
+    }
+    local before = w.at
+    local top = w.block()
+    w.goto_(before, top)
+    local pointer = format("*{}", ty)
+    local step: str = up ? "+" : "-"
+    local item = value >= 0 ? copyOf(value as u32) : placeOperand(OK_COPY, deref(w.cast(s, pointer.asStr()), ty))
+    w.push(deref(w.cast(dst, pointer.asStr()), ty), use_(ty, item))
+    if src >= 0 { w.binaryInto(s, "usize", s, step, w.constant("usize", bytes)) }
+    w.binaryInto(dst, "usize", dst, step, w.constant("usize", bytes))
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local c = w.compare(turns, "!=", w.constant("usize", 0))
+    local next = w.block()
+    w.branch(top, c, top, next)
+    if back != 0 {
+        w.binaryInto(dst, "usize", dst, "+", w.constant("usize", back))
+        if src >= 0 { w.binaryInto(s, "usize", s, "+", w.constant("usize", back)) }
+    }
+}
+
+/// The word a fill repeats: the bytes of `v`, a local of type `ty` and `size` bytes.
+fn pattern(w: *Writer, cx: *OptContext, v: u32, ty: str, size: u64) -> u32 {
+    local x = v
+    local s: Scalar = cx.lay.scalar(ty)
+    if s.kind == KIND_INT && s.signed && size < 8 { x = w.cast(x, format("u{}", size * 8).asStr()) }
+    x = w.cast(x, "u64")
+    if size == 8 { return x }
+    local ones: u64 = size == 1 ? 0x0101010101010101 : size == 2 ? 0x0001000100010001 : 0x0000000100000001
+    return w.binary("u64", x, "*", w.constant("u64", ones))
+}
+
+/// Puts the wide form before the loop `sh` describes.
+fn rewrite(sh: *Shape, end: *Ending) {
+    local b = sh.b
+    local loop_ = sh.blk
+    local size = sh.size
+    local up = sh.storeStep > 0
+    local count = b.blocks.length()
+    local statements = Vec<Statement>()
+    for si in 0..b.blocks.get(loop_ as usize).statements.length() {
+        statements.push(b.blocks.get(loop_ as usize).statements.get(si).clone())
+    }
+    local w = Writer(b, statements.get(sh.store as usize).clone())
+    local entry = w.block()
+
+    // The first turn, without its store: a copy of each value the loop computes, in locals of its own.
+    local map = Vec<u32>()
+    for i in 0..sh.defined.length() { map.push(i as u32) }
+    for i in 0..sh.defined.length() {
+        if *sh.defined.get(i) { map.set(i, w.temp(w.typeOf(i as u32).asStr())) }
+    }
+    for i in 0..sh.ivs.length() {
+        local id = *sh.ivs.get(i)
+        w.set(*map.get(id as usize), use_(w.typeOf(id).asStr(), copyOf(id)))
+    }
+    local dst: u32 = 0
+    local src: i64 = -1
+    local fill: i64 = -1
+    local x: u32 = 0
+    local y: u32 = 0
+    local ends = statements.get(sh.compare as usize)
+    local cty = sym(sh.operandType(ends.value.operands.get(0)))
+    local fixed = Vec<u32>()    // the addresses of what every turn reads again
+    for k in 0..sh.loads.length() { fixed.push(0) }
+    for si in 0..statements.length() {
+        local s = statements.get(si)
+        for k in 0..sh.loads.length() {
+            local l = sh.loads.get(k)
+            if l.at == si {
+                local p = l.place.clone()
+                mapPlace(&p, &map)
+                fixed.set(k, w.address(p, endType(b, &l.place).asStr()))
+            }
+        }
+        if sh.source.length() > 0 && sh.source.get(0).at == si {
+            local p = sh.source.get(0).place.clone()
+            mapPlace(&p, &map)
+            local ty = endType(b, &p)
+            src = w.address(p, ty.asStr()) as i64
+        }
+        local v = s.value.clone()
+        mapRvalue(&v, &map)
+        if si == sh.store as usize {
+            local p = s.place.clone()
+            mapPlace(&p, &map)
+            local ty = endType(b, &p)
+            dst = w.address(p, ty.asStr())
+            if src < 0 { fill = w.hold(ty.asStr(), v.operands.get(0).clone()) as i64 }
+        } else if si == sh.compare as usize {
+            x = w.hold(cty.asStr(), v.operands.get(end.side).clone())
+            y = w.hold(cty.asStr(), v.operands.get(1 - end.side).clone())
+        } else if *sh.state.get(s.place.localId as usize) == V_STEP {
+            w.set(*map.get(s.place.localId as usize), v)
+        }
+    }
+
+    // The turns after the first one.
+    if !end.equal { w.check(x, end.by > 0 ? "<" : ">", copyOf(y), loop_) }
+    local more = end.by > 0 ? w.binary(cty.asStr(), y, "-", copyOf(x)) : w.binary(cty.asStr(), x, "-", copyOf(y))
+    local cs: Scalar = sh.cx.lay.scalar(cty.asStr())
+    if cs.bits == 32 { more = w.cast(more, "u32") }
+    more = w.cast(more, "usize")
+    local perWide = log2(WIDE_BYTES / size)
+    local turns = w.word(more, ">>", perWide)
+    w.check(turns, "!=", w.constant("usize", 0), loop_)
+    if src >= 0 {
+        local gap = up ? w.binary("usize", dst, "-", copyOf(src as u32)) : w.binary("usize", src as u32, "-", copyOf(dst))
+        w.check(gap, ">=", w.constant("usize", WIDE_BYTES), loop_)
+    }
+    if fixed.length() > 0 {
+        // The bytes the loop writes: `span` of them from `low`.
+        local before = w.word(more, "*", size)
+        local low = up ? dst : w.binary("usize", dst, "-", copyOf(before))
+        local span = w.word(before, "+", size)
+        for i in 0..fixed.length() {
+            local bytes = sh.sizeOf(endType(b, &sh.loads.get(i).place).asStr())
+            local far = w.word(w.binary("usize", *fixed.get(i), "-", copyOf(low)), "+", bytes - 1)
+            w.check(far, ">=", copyOf(w.word(span, "+", bytes - 1)), loop_)
+        }
+    }
+
+    // The wide turns, then those of 8 bytes.
+    local wide: i64 = -1
+    local word: i64 = -1
+    if fill >= 0 {
+        word = pattern(&w, sh.cx, fill as u32, w.typeOf(fill as u32).asStr(), size) as i64
+        wide = w.temp(WIDE) as i64
+        for i in 0..4 as u32 {
+            local p = placeOf(wide as u32)
+            local pr = Projection()
+            pr.kind = PK_FIELD
+            pr.field = i
+            pr.typeName = sym("u64")
+            p.projections.push(pr)
+            w.push(p, use_("u64", copyOf(word as u32)))
+        }
+    }
+    local done = w.word(turns, "<<", perWide)
+    unitLoop(&w, up, size, WIDE_BYTES, WIDE, turns, dst, src, wide)
+    if size < 8 {
+        local perWord = log2(8 / size)
+        local rest = w.word(w.binary("usize", more, "-", copyOf(done)), ">>", perWord)
+        local c = w.compare(rest, "!=", w.constant("usize", 0))
+        local before = w.at
+        local small = w.block()
+        w.binaryInto(done, "usize", done, "+", copyOf(w.word(rest, "<<", perWord)))
+        unitLoop(&w, up, size, 8, "u64", rest, dst, src, word)
+        local last = w.at
+        local after = w.block()
+        w.goto_(last, after)
+        w.branch(before, c, small, after)
+    }
+
+    // The counters stand where that many turns leave them.
+    for i in 0..sh.ivs.length() {
+        local id = *sh.ivs.get(i)
+        local ty = w.typeOf(id)
+        local by = *sh.step.get(id as usize)
+        local n = ty.asStr() == "usize" ? done : w.cast(done, ty.asStr())
+        if by != 1 && by != -1 {
+            n = w.binary(ty.asStr(), n, "*", w.constant(ty.asStr(), canonical(by as u64, sh.cx.lay.scalar(ty.asStr()))))
+        }
+        w.binaryInto(id, ty.asStr(), id, by == -1 ? "-" : "+", copyOf(n))
+    }
+    w.goto_(w.at, loop_)
+
+    // Everything that entered the loop enters the new blocks.
+    for bi in 0..count {
+        if bi as u32 == loop_ { continue }
+        local t = &b.blocks.get(bi).terminator
+        for k in 0..t.targets.length() {
+            if *t.targets.get(k) == loop_ { t.targets.set(k, entry) }
+        }
+    }
+}
+
+/// Whether block `i` jumps back to itself, or on, and has a store through a pointer.
+fn candidate(b: *Body, i: u32) -> bool {
+    local blk = b.blocks.get(i as usize)
+    local t = &blk.terminator
+    if t.kind != TK_BRANCH || t.targets.length() != 2 || (*t.targets.get(0) == i) == (*t.targets.get(1) == i) {
+        return false
+    }
+    local stores: usize = 0
+    for si in 0..blk.statements.length() {
+        if blk.statements.get(si).place.projections.length() > 0 { stores += 1 }
+    }
+    return stores == 1
+}
+
+/// `widen`.
+export fn widen(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 { return false }
+    local n = b.blocks.length()
+    local changed = false
+    local reached = Vec<bool>()
+    for i in 1..n {
+        if !candidate(b, i as u32) || landsAt(b, i as u32) { continue }
+        if reached.length() == 0 { reached = reachableBlocks(b) }
+        if !*reached.get(i) { continue }
+        local u = countUses(b)
+        local sh = Shape(cx, b, &u, i as u32)
+        local end = Ending { side: 0, by: 0, equal: false }
+        if sh.read() && endingOf(&sh, &end) {
+            rewrite(&sh, &end)
+            changed = true
+        }
+    }
+    return changed
+}

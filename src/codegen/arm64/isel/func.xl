@@ -24,14 +24,14 @@ from "std" import Vec, String
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
     TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, OK_CONSTANT, OK_COPY, CK_INT, CK_BOOL, placeOf,
-    placeOperand
-from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b,
+    placeOperand, RK_USE
+from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, stpOff64, ldpOff64, stpOffD, ldpOffD, ret, brk, b,
     csel64, cset64, cmp64Imm, cmp64ImmHi, cmn64Imm, cmp64Reg, add64Reg, adr, br, bCond, cbz64, ldstReg, LDST_LDRSW, EQ,
     HI, LT, CC
 from "call" import callUnwind, genCall, genDrop
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
 from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg, movConst
-from "expr" import genCond, flagsOf, srcI, isZero, invert, localType
+from "expr" import genCond, flagsOf, srcI, isZero, invert, localType, genRvalueI
 from "gen" import Gen, Cold, PadRec
 from "../../common/layout" import K_INT, K_FLOAT
 from "../../common/mirinfo" import analyzeBody
@@ -74,6 +74,40 @@ fn patchFrame(g: *Gen, at: u32, total: u32, fromFp: bool) {
     sub64Imm(&tmp, SP, SP, total >> 12, true)
     g.code.set(at as usize, *tmp.get(0))
     g.code.set(at as usize + 1, *tmp.get(1))
+}
+
+/// Stores the callee-saved registers of the function at the bottom of its frame, or loads them back; two
+/// per instruction with `pairs`. The Windows unwind codes describe one register per instruction.
+fn moveSaved(g: *Gen, store: bool, pairs: bool) {
+    local saved = &g.fr.saved
+    local n = saved.length()
+    local i: usize = 0
+    while i < n {
+        local r = *saved.get(i)
+        local at = (i * 8) as i32
+        if pairs && i + 1 < n {
+            local r2 = *saved.get(i + 1)
+            if store { stpOff64(&g.code, r, r2, SP, at) } else { ldpOff64(&g.code, r, r2, SP, at) }
+            i += 2
+            continue
+        }
+        if store { storeTyped(&g.code, r, SP, at as i64, word()) } else { loadTyped(&g.code, r, SP, at as i64, word()) }
+        i += 1
+    }
+    local floats = &g.fr.savedFloat
+    i = 0
+    while i < floats.length() {
+        local r = *floats.get(i)
+        local at = ((n + i) * 8) as i32
+        if pairs && i + 1 < floats.length() {
+            local r2 = *floats.get(i + 1)
+            if store { stpOffD(&g.code, r, r2, SP, at) } else { ldpOffD(&g.code, r, r2, SP, at) }
+            i += 2
+            continue
+        }
+        if store { storeFloat(&g.code, r, SP, at as i64, true) } else { loadFloat(&g.code, r, SP, at as i64, true) }
+        i += 1
+    }
 }
 
 /// Moves the incoming parameters to their homes.
@@ -203,7 +237,7 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32, last: bool) {
 //
 // A branch that only picks the value of one integer-class local (common/select.xl) becomes `csel`
 // (or `cset` for 1 and 0) and a jump to the join. The flags come first; the values are read after
-// them by `mov`, `ldr` and constant moves, none of which sets the flags.
+// them by `mov`, `ldr`, constant moves and sums, none of which sets the flags.
 
 /// The locals a select may read and write: integer-class, not in memory, not held by address.
 fn selectEligible(g: *Gen) -> Vec<bool> {
@@ -225,6 +259,10 @@ fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
         g.loadLocalI(d, dest)
         return d
     }
+    if s.value.kind != RK_USE {
+        genRvalueI(g, &s.value, localType(g, dest), d)
+        return d
+    }
     local o: *Operand = s.value.operands.get(0)
     if isZero(g, o) {
         return XZR
@@ -235,7 +273,7 @@ fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
 /// The 0/1 value of an arm when it is that constant; -1 otherwise.
 fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm) -> i32 {
     local s: *Statement = plan.copyOf(g.body, a)
-    if s == nil {
+    if s == nil || s.value.kind != RK_USE {
         return -1
     }
     local o: *Operand = s.value.operands.get(0)
@@ -359,7 +397,7 @@ fn genSwitch(g: *Gen, sw: *SwitchPlan, next: i32) {
 fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
     local eligible: Vec<bool> = selectEligible(g)
     local sw: SwitchFind = findSwitches(g.body, &g.info, &g.lay, seen, mark, g.target.optLevel, 64)
-    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible, &sw.at)
+    local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible, &sw.at, true)
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
         if *seen.get(i) == mark && !*plan.skip.get(i) && !sw.gone(i) {
@@ -468,12 +506,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     if windows {
         sub64Imm(&g.code, SP, SP, 0, true)
     }
-    for i in 0..g.fr.saved.length() {
-        storeTyped(&g.code, *g.fr.saved.get(i), SP, (i * 8) as i64, word())
-    }
-    for j in 0..g.fr.savedFloat.length() {
-        storeFloat(&g.code, *g.fr.savedFloat.get(j), SP, ((g.fr.saved.length() + j) * 8) as i64, true)
-    }
+    moveSaved(g, true, !windows)
     g.pos.marks().saved = g.inFunction()
     local rk: str = view(f.ret)
     if g.lay.isMem(rk) && resultClass(g, rk, g.cabi) == 2 {
@@ -487,12 +520,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.bind(g.epilog)
     g.pos.stepNone(g.inFunction())
     g.enter(g.body.span, SCOPE_NONE)
-    for i in 0..g.fr.saved.length() {
-        loadTyped(&g.code, *g.fr.saved.get(i), SP, (i * 8) as i64, word())
-    }
-    for j in 0..g.fr.savedFloat.length() {
-        loadFloat(&g.code, *g.fr.savedFloat.get(j), SP, ((g.fr.saved.length() + j) * 8) as i64, true)
-    }
+    moveSaved(g, false, !windows)
     add64Imm(&g.code, SP, X29, 0, false)
     ldp64Post(&g.code, X29, X30, SP, 16)
     g.pos.marks().popped = g.inFunction()

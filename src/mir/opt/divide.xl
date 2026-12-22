@@ -1,0 +1,185 @@
+// divide: a division or remainder of a value of at most 32 bits by a constant becomes a multiply and a
+// shift of 64 bits, a few cycles in place of a divide instruction:
+//
+//   q = x / 10  ->  w = x as u64; p = w * 3435973837; h = p >> 35; q = h as u32
+//   r = x % 10  ->  the same `h`; t = h * 10; d = w - t; r = d as u32
+//
+// `m = 2^s / c`, rounded up, is right for every x below 2^32 when `m * c - 2^s <= 2^(s - 32)`; where no
+// such `m` has 32 bits, `m` rounded down with `(x + 1) * m` is, when `2^s - m * c <= 2^(s - 32)`. One of
+// the two exists for every `c`. A signed x takes `m` rounded up, within `2^(s - 31)`, and a quotient below
+// zero is rounded towards zero by adding 1.
+//
+// Only for 64-bit targets. A division of a 64-bit value needs the high half of a product, which the MIR
+// has no operator for.
+// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
+from "std" import Vec
+from "../../util/sym" import sym
+from "../../codegen/common/types" import Scalar, KIND_INT, canonical
+from "../model" import Body, Statement, Operand, Rvalue, Local, Constant, OK_COPY, OK_CONSTANT, CK_INT,
+    RK_BINARY, RK_CAST, LK_TEMP, placeOf, placeOperand, constantOperand
+from "context" import OptContext
+
+/// The multiplier `m`, the shift `s`, and whether `x + 1` is multiplied in place of `x`.
+export struct Magic {
+    m: u64
+    s: u64
+    next: bool
+}
+
+/// The multiplier for `x / c` of a value of 32 bits, `c` from 2 on; false when there is none.
+export fn magicOf(c: u64, signed: bool, out: *Magic) -> bool {
+    local low: u64 = signed ? 31 : 32
+    local found = false
+    for s in low..64 as u64 {
+        local whole: u64 = (1 as u64) << s
+        local slack: u64 = (1 as u64) << (s - low)
+        local down: u64 = whole / c
+        if down >= 0xffffffff {
+            return found
+        }
+        if (down + 1) * c - whole <= slack {
+            *out = Magic { m: down + 1, s: s, next: false }
+            return true
+        }
+        // One more instruction: only when no `m` rounded up fits.
+        if !signed && !found && whole - down * c <= slack {
+            *out = Magic { m: down, s: s, next: true }
+            found = true
+        }
+    }
+    return found
+}
+
+fn copyOf(id: u32) -> Operand {
+    return placeOperand(OK_COPY, placeOf(id))
+}
+
+fn constant(ty: str, v: u64) -> Operand {
+    local c = Constant()
+    c.kind = CK_INT
+    c.typeName = sym(ty)
+    c.intBits = v
+    return constantOperand(c)
+}
+
+fn binary(ty: str, x: Operand, op: str, y: Operand) -> Rvalue {
+    local r = Rvalue()
+    r.kind = RK_BINARY
+    r.op = sym(op)
+    r.typeName = sym(ty)
+    r.operands.push(x)
+    r.operands.push(y)
+    return r
+}
+
+fn cast(ty: str, x: Operand) -> Rvalue {
+    local r = Rvalue()
+    r.kind = RK_CAST
+    r.typeName = sym(ty)
+    r.operands.push(x)
+    return r
+}
+
+/// The statements that take the place of one division.
+class Steps {
+    b: *Body
+    like: *Statement
+    list: Vec<Statement>
+
+    fn init(self, b: *Body, like: *Statement) {
+        self.b = b
+        self.like = like
+        self.list = Vec<Statement>()
+    }
+
+    /// `v` in a new local.
+    fn hold(self, v: Rvalue) -> u32 {
+        local l = Local()
+        l.kind = LK_TEMP
+        l.typeName = v.typeName.clone()
+        self.b.locals.push(l)
+        local id = self.b.locals.length() as u32 - 1
+        local s = Statement()
+        s.place = placeOf(id)
+        s.value = v
+        s.span = self.like.span
+        s.scope = self.like.scope
+        self.list.push(s)
+        return id
+    }
+}
+
+/// The steps that compute the value of `s`, whose division is by the constant `c`, but for the last,
+/// which takes its place in `s`.
+fn expand(b: *Body, s: *Statement, c: u64, signed: bool, g: *Magic) -> Vec<Statement> {
+    local st = Steps(b, s)
+    local wide: str = signed ? "i64" : "u64"
+    local ty = s.value.typeName.clone()
+    local w = st.hold(cast(wide, s.value.operands.get(0).clone()))
+    local x = g.next ? st.hold(binary(wide, copyOf(w), "+", constant(wide, 1))) : w
+    local p = st.hold(binary(wide, copyOf(x), "*", constant(wide, g.m)))
+    local q = st.hold(binary(wide, copyOf(p), ">>", constant(wide, g.s)))
+    if signed {
+        // -1 for a value below zero.
+        local below = st.hold(binary(wide, copyOf(w), ">>", constant(wide, 63)))
+        q = st.hold(binary(wide, copyOf(q), "-", copyOf(below)))
+    }
+    if s.value.op.asStr() == "%" {
+        local t = st.hold(binary(wide, copyOf(q), "*", constant(wide, c)))
+        q = st.hold(binary(wide, copyOf(w), "-", copyOf(t)))
+    }
+    s.value = cast(ty.asStr(), copyOf(q))
+    local out = Vec<Statement>()
+    for i in 0..st.list.length() {
+        out.push(st.list.get(i).clone())
+    }
+    return out
+}
+
+/// Whether `v` is a division `divide` replaces: `c` is its divisor.
+fn divides(cx: *OptContext, v: *Rvalue, signed: *bool, c: *u64, g: *Magic) -> bool {
+    if v.kind != RK_BINARY || v.operands.length() != 2 || v.operands.get(1).kind != OK_CONSTANT ||
+        v.operands.get(0).kind == OK_CONSTANT {
+        return false
+    }
+    local op = v.op.asStr()
+    local k = &v.operands.get(1).constant
+    if (op != "/" && op != "%") || k.kind != CK_INT {
+        return false
+    }
+    local t: Scalar = cx.lay.scalar(v.typeName.asStr())
+    if t.kind != KIND_INT || t.bits > 32 {
+        return false
+    }
+    *signed = t.signed
+    *c = canonical(k.intBits, t)
+    return *c >= 2 && (*c as i64) > 0 && magicOf(*c, t.signed, g)
+}
+
+/// `divide`.
+export fn divide(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 {
+        return false
+    }
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local si: usize = 0
+        while si < b.blocks.get(bi).statements.length() {
+            local signed = false
+            local c: u64 = 0
+            local g = Magic { m: 0, s: 0, next: false }
+            local s = b.blocks.get(bi).statements.get(si)
+            if !divides(cx, &s.value, &signed, &c, &g) {
+                si++
+                continue
+            }
+            local steps = expand(b, s, c, signed, &g)
+            for k in 0..steps.length() {
+                b.blocks.get(bi).statements.insert(si + k, steps.get(k).clone())
+            }
+            si += steps.length() + 1
+            changed = true
+        }
+    }
+    return changed
+}
