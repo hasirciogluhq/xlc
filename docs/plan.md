@@ -8,8 +8,8 @@ compiler follow it, and no step here waits for them.
 
 ## Targets
 
-- Generated code after step 5: no `bench compare` case slower than 3x Rust at `-O3`, except the loops
-  step 6 vectorizes (matmul, sum-rows, index-sum). After step 6: none slower than 2x.
+- Generated code after step 6: no `bench compare` case slower than 3x Rust at `-O3`, except the loops
+  step 7 vectorizes (matmul, sum-rows, index-sum). After step 7: none slower than 2x.
 - Against Rust on 2026-12-22 (macOS arm64, 3 runs), the cases over 3x: vec/clone 11.6x,
   hashmap/lookup-miss 9.3x, std-sort 8.2x, hashmap/lookup-hit 6.0x, matmul-f64 6.0x, hashmap/remove
   5.3x, vec/push-grow 4.9x, sum-rows 4.6x, vec/string-build 4.5x, hashmap/string-keys 4.1x,
@@ -21,23 +21,33 @@ compiler follow it, and no step here waits for them.
 
 ## Steps
 
-Each step of 1 to 6 adds MIR or unit tests, e2e programs whose results it must not change, and a
+Each step of 1 to 7 adds MIR or unit tests, e2e programs whose results it must not change, and a
 `bench compare` run.
 
 ### 1. Register allocation
 
-- x86-64 keeps values in registers instead of the accumulator model, so short ranges also take rsi,
-  rdi and r8-r11.
+- x86-64: float locals live in xmm registers instead of as bits in general ones.
 - arm64 passes call arguments straight in x0-x7.
 - arm32 and i686 get the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
 
-### 2. Instruction selection
+### 2. Build speed
+
+- Measure again per phase (`--time-passes`) at `-O0` and `-O3`, then take the largest costs first until
+  the build speed targets hold.
+- HIR: primitive types are made once per module, not for each use (docs/parallel-hir.md, "Open");
+  lowering and analysis do less work per body.
+- MIR: the passes of src/mir/opt share their analyses (use counts, dominators, facts) instead of
+  computing them again. Skipping a pass on an unchanged body gave no gain: almost every round changes
+  every body.
+- The output does not change: the same bytes before and after, for every target.
+
+### 3. Instruction selection
 
 - arm64: `ccmp` for `&&` and `||`; `tbz` (it reaches only 32 KiB, so it needs a fallback).
 - A frame with no slots and no saves keeps no `sub sp`.
 - A peephole pass over the machine code.
 
-### 3. Loops and memory
+### 4. Loops and memory
 
 - Bounds checks bce cannot remove are hoisted out of loops when the loop bound proves them;
   differences `x - c` get facts.
@@ -45,27 +55,23 @@ Each step of 1 to 6 adds MIR or unit tests, e2e programs whose results it must n
   known. No type-based aliasing: a program may read memory at another type.
 - Dead code elimination after each round.
 
-### 4. Calls
+### 5. Calls
 
 - Shrink wrapping: register saves move to the path that needs them. `Vec.reserve` saves the registers
   of its copy loop on every call, also when it returns at once.
 - Tail calls as jumps.
 
-### 5. Small selections
+### 6. Small selections
 
 - arm32 copies several words at once.
 - x86-64 selects a sum with `lea` and `cmov` (`add` changes the flags).
 - Divisions of 64-bit values by a constant: they need the high half of a product in the MIR.
 
-### 6. `-O3` passes
+### 7. `-O3` passes
 
 - Unrolling of small loops with a known or bounded trip count; induction variable simplification.
 - Vectorization of simple loops (element-wise arithmetic, reductions) with NEON on arm64 and SSE2
   (AVX2 with `--cpu`) on x86-64; then straight-line (SLP) vectorization.
-
-### 7. Build speed
-
-- Measure again, then reach the build speed targets.
 
 ### 8. Metaprogramming
 
