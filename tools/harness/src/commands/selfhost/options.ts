@@ -2,7 +2,7 @@
 import { InvalidArgumentError } from "commander";
 import { HarnessError } from "../../lib/errors";
 
-export const PARTS = ["chain", "stage1", "stage3", "diff", "digests", "xl"] as const;
+export const PARTS = ["chain", "stage1", "stage3", "diff", "digests"] as const;
 export type Part = (typeof PARTS)[number];
 
 /** Shard `index` of `count`, from 1. */
@@ -13,7 +13,6 @@ export interface Shard {
 
 export interface SelfhostOptions {
   out?: string;
-  xl?: string;
   stage1?: boolean;
   digests?: string;
   jobs: number;
@@ -36,14 +35,14 @@ const refuse = (message: string): never => {
 };
 
 /**
- * The parts to run. Without --only: chain, stage3 and xl; with --stage1 also stage1 and diff;
+ * The parts to run. Without --only: chain and stage3; with --stage1 also stage1 and diff;
  * with --digests also digests. `diff` with --digests runs digests too, as the diff of the shell
  * script did.
  */
 export function partsOf(opts: SelfhostOptions): Set<Part> {
   let list: string[];
   if (opts.only === undefined) {
-    list = ["chain", "stage3", "xl"];
+    list = ["chain", "stage3"];
     if (opts.stage1) list.push("stage1", "diff");
     if (opts.digests) list.push("digests");
   } else {
@@ -57,7 +56,7 @@ export function partsOf(opts: SelfhostOptions): Set<Part> {
   if (opts.digests && !want("digests")) refuse("--digests needs the digests part");
   if ((want("stage1") || want("diff")) && !opts.stage1) refuse("--only stage1 and diff need --stage1");
   if (want("chain") && opts.stage3) refuse("--stage3 is for a run without chain");
-  if (!want("chain") && !opts.stage3 && (want("stage3") || want("diff") || want("digests") || want("xl"))) {
+  if (!want("chain") && !opts.stage3 && (want("stage3") || want("diff") || want("digests"))) {
     refuse("without chain, --stage3 names the stage 3 to check");
   }
   if (opts.out && !want("chain")) refuse("-o needs chain");

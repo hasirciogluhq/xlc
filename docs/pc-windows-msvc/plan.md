@@ -54,7 +54,6 @@ working days and only a guide.
 - `--crt=none|static|dynamic` (`ucrt` comes in phase 5). `dynamic` links msvcrt.lib,
   vcruntime.lib and ucrt.lib.
 - The e2e harness passes `--sysroot` instead of building LIB from XLC_WIN_CRT.
-- `xl` (xlang repository, not here): fetches a sysroot and passes it.
 - Exit: the same program built with `--crt=static` and `--crt=dynamic` on the macOS, Linux and
   Windows legs gives the same bytes on all three, and runs on Windows.
 
@@ -63,7 +62,6 @@ working days and only a guide.
 - UNWIND_INFO and RUNTIME_FUNCTION for every generated function, the import thunks and the boot
   stubs (push rbp, the frame allocation, set_fp; the saves of callee-saved registers).
 - Probes follow the `__chkstk` contract (rax = size); `xl$chkstk` gets its own unwind data.
-- Lands before docs/plan.md step 6, which can then walk the stack with `RtlVirtualUnwind`.
 - Exit: `llvm-readobj --unwind` and `dumpbin /unwindinfo` decode every record; a C peer
   raises an exception from a callback that an xlang function called, and a `__try` in C above
   the xlang frame catches it (Windows legs).
@@ -134,5 +132,5 @@ working days and only a guide.
 
 ## Order with docs/plan.md
 
-Phase 2 lands before step 6 of docs/plan.md; phase 8 is its step 9. The other phases are
+Phase 8 is step 9 of docs/plan.md. The other phases are
 independent of docs/plan.md and MAY run beside it.

@@ -23,11 +23,9 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    h e2e build/xlc                         # programs built, linked and run on the host
    h native                                # the encoders against the system assembler
    h selfhost build/xlc                    # xlc builds itself to the same bytes, then unit and e2e
-   h selfhost --stage1 --xl ../xlang build/xlc   # what CI runs on each host
+   h selfhost --stage1 build/xlc           # what CI runs on each host
    ```
-   With `--xl <xlang checkout>` (or `XL_SOURCE`) the self-built xlc must build the `xl` tool
-   from its source, and that program must start. `--stage1`
-   says the compiler under test was built from this tree: it passes the unit and e2e tests too,
+   `--stage1` says the compiler under test was built from this tree: it passes the unit and e2e tests too,
    and the diff part runs it and stage 3 on every test input, which must give the same exit,
    messages and bytes. `-o <file>` keeps stage 3; the release ships it. CI also compares the
    objects every host's stage 3 makes of the tree for every target (`--digests`).

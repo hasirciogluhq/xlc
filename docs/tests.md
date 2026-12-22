@@ -1,8 +1,8 @@
 # Inline tests
 
 How a program's unit tests sit next to its code, and how `xlc --test` builds them. Decided with
-the user on 2026-12-21. The compiler collects the tests; the runner is library code
-(std/testing); the `xl` tool builds, runs and reports (`xl test`).
+the user on 2026-12-21. The compiler collects the tests; the runner is library code, outside this
+repository.
 
 ## The form
 
@@ -34,20 +34,6 @@ src/session/tests.xl, after the attributes are expanded (src/session/compilation
 - E0791 when `testMain` is not registered, or a test exists and `test` is not.
 - The source added is printed by `--dump-expanded`.
 - The roles are called by name only; the compiler knows no type of the runner.
-
-## The runner and `xl test`
-
-Outside this repository; recorded so the pieces fit.
-
-- std/testing registers both roles. The test program runs every test, catches a panic of one test
-  and goes on, and exits non-zero when one failed. Arguments filter the tests by name.
-- With `--format=json` it writes one JSON object per line on stdout and flushes each line, so the
-  caller sees each result as it comes: `start` (count), `pass` / `fail` (name, file, line,
-  duration, message), `done` (passed, failed).
-- `xl test` builds the package with `xlc --test`, runs the program with `--format=json`, prints
-  the results as they arrive and sums them up. When the program dies inside a test, the last
-  line names it: `xl test` reports it failed and runs the rest again.
-- `*.test.xl` programs stay valid; e2e tests stay separate programs.
 
 ## Tests
 

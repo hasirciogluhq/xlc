@@ -131,7 +131,7 @@ async function xlPasses(p: CmpProgram, s: CmpSetup): Promise<Pass[]> {
     cwd: s.dir,
     label: `${p.name} (xl --time-passes)`,
   });
-  if (r.code !== 0) throw new CmpFailure(p.name, "xl build --time-passes", r);
+  if (r.code !== 0) throw new CmpFailure(p.name, "xlc --time-passes", r);
   return r.output.split("\n").flatMap((line) => {
     const m = PASS.exec(line);
     if (!m) return [];

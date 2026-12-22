@@ -1,13 +1,9 @@
-// The checks of `selfhost` after the chain: the tests of a stage, the i686 check of the tree, and
-// the xl tool built by stage 3.
-import { join } from "pathe";
+// The checks of `selfhost` after the chain: the tests of a stage and the i686 check of the tree.
 import type { Xlc } from "../../lib/cmd";
-import { mkdirs } from "../../lib/fs";
-import { host } from "../../lib/host";
 import { STAMPED } from "../../lib/output";
 import { repo } from "../../lib/paths";
 import { capture, streamLines } from "../../lib/process";
-import { type Check, head, phase } from "../../lib/progress";
+import { type Check, head } from "../../lib/progress";
 import type { Toolchain } from "../../toolchain";
 import { runE2e } from "../e2e/action";
 import { makeSuites, SUITE_NAMES } from "../unit/suites";
@@ -81,34 +77,6 @@ export function i686Check(stage3: Xlc, std: readonly string[]): Check {
       return r.code === 0
         ? { ok: true, note: "the tree compiles for i686" }
         : { ok: false, note: "the tree does not compile for i686", detail: head(r.output) };
-    },
-  };
-}
-
-/** Stage 3 builds the xl tool from its source, and the program starts and prints its version. */
-export function xlCheck(stage3: Xlc, std: readonly string[], xlsrc: string, work: string): Check {
-  return {
-    id: "selfhost/xl",
-    title: "xl chain",
-    parallel: false,
-    async run(ctx) {
-      const opts = { print: ctx.print };
-      const xl = join(work, "xl", `xl${host.exe}`);
-      const built = await phase(`xl: stage 3 builds xl from ${xlsrc}`, "selfhost/xl/build", async () => {
-        await mkdirs(join(work, "xl"));
-        const r = await capture([stage3.path, "src/main.xl", ...std, "-o", xl], { cwd: xlsrc, label: "stage 3 builds xl" });
-        return r.code === 0 ? { ok: true, note: "built" } : { ok: false, note: "stage 3 does not build xl", detail: head(r.output) };
-      }, opts);
-      if (!built.ok) return { ok: false, note: "stage 3 does not build xl" };
-      let version = "";
-      const started = await phase("xl: the program starts", "selfhost/xl/start", async () => {
-        const r = await capture([xl, "version"], { label: "xl version" });
-        version = r.output.trim();
-        return r.code === 0
-          ? { ok: true, note: version }
-          : { ok: false, note: "the xl stage 3 built does not start", detail: head(r.output) };
-      }, opts);
-      return started.ok ? { ok: true, note: `stage 3 builds xl (${version})` } : { ok: false, note: "the xl stage 3 built does not start" };
     },
   };
 }

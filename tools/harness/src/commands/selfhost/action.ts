@@ -17,12 +17,11 @@ import {
   commandCost,
   endLine,
   head,
-  noteLine,
   phase,
   resultLine,
   startLine,
 } from "../../lib/progress";
-import { e2eCheck, i686Check, unitCheck, xlCheck } from "./checks";
+import { e2eCheck, i686Check, unitCheck } from "./checks";
 import { diffCheck } from "./diff";
 import { digestsCheck } from "./digests";
 import { type Part, partsOf, type SelfhostOptions } from "./options";
@@ -31,18 +30,13 @@ export async function selfhost({ opts, args, toolchain }: Context<SelfhostOption
   const parts = partsOf(opts);
   const want = (p: Part) => parts.has(p);
   const named = [...parts].join(",");
-  // The compiler under test is needed by chain, stage1 and diff only: digests and xl read stage 3.
+  // The compiler under test is needed by chain, stage1 and diff only: digests reads stage 3.
   const needs = want("chain") || want("stage1") || want("diff");
   const xlc = needs ? await toolchain.compilerUnderTest(args[0] as string | undefined) : undefined;
   const given3 = opts.stage3 ? new Xlc(hostPath(opts.stage3)) : undefined;
   if (given3 && !(await exists(given3.path))) throw new HarnessError(`no stage 3 at ${given3.path}`);
   const keep = opts.out ? hostPath(opts.out) : undefined;
   const digests = opts.digests ? hostPath(opts.digests) : undefined;
-  let xlsrc = opts.xl ?? Bun.env.XL_SOURCE;
-  if (xlsrc) {
-    xlsrc = hostPath(xlsrc);
-    if (!(await exists(join(xlsrc, "src", "main.xl")))) throw new HarnessError(`no src/main.xl in '${xlsrc}' (--xl)`, 1);
-  }
   const std = await toolchain.stdFlags();
 
   const of = xlc ? repo.short(xlc.path) : `stage 3 ${repo.short(given3!.path)}`;
@@ -67,10 +61,6 @@ export async function selfhost({ opts, args, toolchain }: Context<SelfhostOption
     if (want("stage3")) list.push(unitCheck(3, stage3!, toolchain), e2eCheck(3, stage3!, toolchain));
     if (want("diff")) list.push(diffCheck({ a: xlc!, b: stage3!, std, toolchain, shard: opts.shard }));
     if (want("digests")) list.push(digestsCheck(stage3!, std, digests!));
-    if (want("xl")) {
-      if (xlsrc) list.push(xlCheck(stage3!, std, xlsrc, work));
-      else await log.print(noteLine("skip [selfhost/xl] no xl source (--xl <dir> or XL_SOURCE)"));
-    }
     await checks.start("checks", list);
     if (!(await checks.finish())) return false;
     if (keep) {

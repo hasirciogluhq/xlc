@@ -20,7 +20,6 @@ the repository when it is not xlc.
 - [ ] `--crt=none|static|dynamic`; the old `--crt` removed from code, tests and docs
 - [ ] Harness: `--sysroot` from XLC_WIN_CRT
 - [ ] Test: the same bytes from the macOS, Linux and Windows legs
-- [ ] xlang: `xl` fetches a sysroot and passes `--sysroot`
 
 ## Phase 2. x86-64 unwind data
 

@@ -20,8 +20,7 @@ export const selfhost = defineCommand<SelfhostOptions>({
     "  stage3   the unit and e2e tests of stage 3",
     "  diff     stage 1 against stage 3 on every test input (needs --stage1; --shard splits it)",
     "  digests  stage 3 compiles the tree for every target; the SHA-256 of each object to --digests",
-    "  xl       stage 3 builds the xl tool from --xl <dir> (else $XL_SOURCE; none: skipped)",
-    "Default: chain, stage3 and xl; --stage1 adds stage1 and diff; --digests adds digests, and so",
+    "Default: chain and stage3; --stage1 adds stage1 and diff; --digests adds digests, and so",
     "does diff when --digests is given. Without chain, --stage3 names the stage 3 to check.",
   ],
   examples: [
@@ -32,7 +31,6 @@ export const selfhost = defineCommand<SelfhostOptions>({
   options: (c) =>
     c
       .option("-o, --out <file>", "copy stage 3 to <file> when every check passed (needs chain)")
-      .option("--xl <dir>", "the xlang checkout whose xl tool stage 3 builds (default: $XL_SOURCE)")
       .option("--stage1", "the compiler under test is stage 1 of this tree: test it and diff it")
       .option("--digests <file>", "write the digests of stage 3's objects of the tree here")
       .option("-j, --jobs <n>", "the CPUs the checks share", positiveInt, host.cpus)
