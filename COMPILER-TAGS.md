@@ -277,10 +277,10 @@ src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:519:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
-src/mir/model.xl:414:    /// @invariant `declareCount` is never below the number of statements of the body whose
-src/mir/model.xl:415:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
-src/mir/model.xl:416:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
-src/mir/model.xl:417:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
+src/mir/model.xl:416:    /// @invariant `declareCount` is never below the number of statements of the body whose
+src/mir/model.xl:417:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
+src/mir/model.xl:418:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
+src/mir/model.xl:419:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
 src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
 src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
 src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
@@ -321,7 +321,7 @@ src/link/elf.xl:583:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0
 src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:37:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
-src/link/macho.xl:1400:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
+src/link/macho.xl:1401:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
 src/link/pdb.xl:3:// @spec https://llvm.org/docs/PDB/index.html (the MSF container and each stream)
 src/link/pdb.xl:4:// @spec https://github.com/microsoft/microsoft-pdb
 src/link/pe.xl:39:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format

@@ -12,18 +12,18 @@ deleted from this file. No other document holds steps, tasks or progress.
 
 ## Measurements
 
-macOS arm64, 2026-12-22.
+macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 | Build | Now | Target |
 |---|---|---|
-| hello world `-O0` | 0.12 s | 0.08 s |
-| self-build `-O0` | 1.3 s | 1.0 s |
-| self-build `-O3` | 2.0 s | 1.5 s |
+| hello world `-O0` | 0.08 s | 0.08 s |
+| self-build `-O0` | 0.76 s | 1.0 s |
+| self-build `-O3` | 1.27 s | 1.5 s |
 
-- The self-build at `-O0` by phase: hir 319 ms, load 219, codegen 203, analysis 164, mir 86, link 82,
-  opt 46, sema 35. At `-O3` opt takes 709 ms and codegen 272.
-- The largest passes at `-O3`, summed over all threads: copy-prop 684 ms, licm 590, bce 524,
-  simplify-cfg 461, sroa 401, gvn 344.
+- The self-build at `-O0` by phase: hir 171 ms, load 169, analysis 130, codegen 121, mir 55, opt 28,
+  link 27, sema 25. At `-O3` opt takes 481 ms and codegen 157.
+- The largest passes at `-O3`, summed over all threads: copy-prop 431 ms, licm 357, bce 327,
+  simplify-cfg 289, gvn 258, sroa 251.
 - Generated code at `-O3` against Rust, the cases over 3x: vec/clone 11.6x, hashmap/lookup-miss 9.3x,
   std-sort 8.2x, hashmap/lookup-hit 6.0x, matmul-f64 6.0x, hashmap/remove 5.3x, vec/push-grow 4.9x,
   sum-rows 4.6x, vec/string-build 4.5x, hashmap/string-keys 4.1x, matmul-u64 3.8x, hashmap/iterate
@@ -31,16 +31,6 @@ macOS arm64, 2026-12-22.
   6 but the loops step 7 vectorizes, none over 2x after step 7.
 
 ## Steps
-
-### 2. Build speed
-
-The output stays the same, byte for byte, for every target.
-
-- HIR, the largest phase at `-O0`: `exprType` computes the type of a node again for each caller;
-  primitive types are made once per module, not for each use.
-- MIR: the passes share use counts, dominators and facts instead of computing them again; copy-prop,
-  licm and bce first. Skipping a pass on an unchanged body was tried and gave no gain.
-- Load, analysis and codegen: profile each, then take the largest cost.
 
 ### 3. Instruction selection
 

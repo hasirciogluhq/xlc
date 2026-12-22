@@ -22,15 +22,23 @@ which job asked.
    arena once.
 3. Shared state that threads may touch:
    - The type arena (sema/types.xl) and the tables of a `Sema` that bodies append to (items,
-     declarations, parameters, fields, variants, enum members, symbols, constants, layouts, the
-     synthesized AST) are `StableVec`s (util/collections/stable.xl): a record keeps its address
+     declarations, parameters, fields, variants, enum members, symbols, instances, method and pack
+     instances, constants, layouts, the synthesized AST) are `StableVec`s (util/collections/stable.xl): a record keeps its address
      while another thread appends, and a push takes a spin lock. The inline children of a type
      record are claimed as one block, so a range stays contiguous.
    - The caches the bodies fill (resolved types, class owners, adopted types, AST type copies) are
      per thread: their results are types of the thread's own making, so no thread waits on
      another.
-   - The other tables (instances, method instances, pack instances, closures, impl copies, the
-     impl index, enum and `define` values, layouts by name, derived aliases, the array-length
+   - An instance, a method instance and a pack instance are made between `createEnter` and
+     `createLeave` of util/phaselock.xl: the threads that make one take turns, the other jobs run
+     on. The name of the instance goes into the name index as the last step, after the parts of a
+     payload enum, so a thread that finds it finds all of it. The index and the interned texts
+     (util/sym.xl) are `TextTable`s (util/collections/texttable.xl), which are read without a
+     lock. No diagnostic is reported and no constant evaluated in between: both need the
+     exclusive part.
+   - What a phase would build on first use is built before it: the module keys, the impl index
+     and the marks of the array lengths.
+   - The other tables (closures, impl copies, the impl index once a copy is added, enum and `define` values, layouts by name, derived aliases, the array-length
      scopes), the compile-time interpreter and every diagnostic are written inside the exclusive
      part of util/phaselock.xl. A thread lowers a body holding a shared lock on the program. A
      cache is read first without the exclusive lock and looked up again inside it. Outside a
@@ -70,6 +78,7 @@ expression `lhs`, `rhs` (expressions), `argFirst` (`refs`), `fieldFirst` (field 
 and an operand's `value` (expressions); a function's body and unwind ranges (statements); the
 call log and the lent events (expressions).
 
-## Open
+## Primitive types
 
-- Primitive types are made again for each use, not once per module.
+- A primitive type is a new record at each use: a record holds the span of its use, so uses cannot
+  share one. Its spelling is a constant text (sema/types.xl `basicText`) and allocates nothing.

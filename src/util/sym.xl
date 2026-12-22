@@ -8,14 +8,15 @@
 // optimizations, and a `String` there allocated on every copy.
 //
 // @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
-// process. The table is one per process, in shards; `sym` takes the spin lock of one shard, so
+// process. The table is one per process, in shards. Most calls find a text that is there: they
+// read the shard's table without a lock. A new text is added under the spin lock of the shard, so
 // the threads of src/util/parallel.xl may intern at once. Which thread interns a text first changes its
 // pointer, never its hash, so the output stays the same.
-from "std" import Vec
-from "std/mem" import allocate, memcpy
+from "std/mem" import allocate
 from "std/str" import fromParts, startsWith, endsWith, find
 from "std/cpu" import cpuRelax
 from "rapidhash" import hashText
+from "collections/texttable" import TextTable, textHash
 
 /// Text in the intern arena: `n` bytes at `p`, then a NUL. The empty `Sym` has `p` nil.
 export struct Sym {
@@ -23,105 +24,14 @@ export struct Sym {
     n: u32
 }
 
-const CHUNK: usize = 65536
-
-class Interner {
-    chunk: *u8        ///< the free end of the current arena chunk
-    left: usize       ///< bytes free in it
-    syms: Vec<Sym>    ///< per entry: the text
-    hashes: Vec<u64>  ///< per entry: its hash
-    slots: Vec<i32>   ///< the table: an entry index, -1 when empty; the length is a power of two
-
-    fn init(self) {
-        self.chunk = nil
-        self.left = 0
-        self.syms = Vec<Sym>()
-        self.hashes = Vec<u64>()
-        self.slots = Vec<i32>()
-    }
-
-    /// The hash `h`, then a copy of `s` and a NUL, in the arena; returns where the text starts.
-    fn store(self, s: str, h: u64) -> *u8 {
-        // 8 bytes of hash, the text, the NUL, rounded up so the next hash is aligned.
-        local need = (8 + s.len as usize + 1 + 7) & ~(7 as usize)
-        local at: *u8 = nil
-        if need > CHUNK {
-            // A long text gets a block of its own; the current chunk stays in use.
-            at = allocate(need, 8) as *u8
-            if at == nil {
-                panic("sym: out of memory")
-            }
-        } else {
-            if need > self.left {
-                self.chunk = allocate(CHUNK, 8) as *u8
-                if self.chunk == nil {
-                    panic("sym: out of memory")
-                }
-                self.left = CHUNK
-            }
-            at = self.chunk
-            self.chunk = (at as usize + need) as *u8
-            self.left = self.left - need
-        }
-        *(at as *u64) = h
-        local text = (at as usize + 8) as *u8
-        memcpy(text as *void, s.ptr as *void, s.len as usize)
-        text[s.len as usize] = 0
-        return text
-    }
-
-    /// The `Sym` of `s`, whose hash is `h`.
-    fn intern(self, s: str, h: u64) -> Sym {
-        if (self.syms.length() + 1) * 2 > self.slots.length() {
-            self.grow()
-        }
-        local mask = self.slots.length() - 1
-        local at = (h as usize) & mask
-        while true {
-            local e = *self.slots.get(at)
-            if e < 0 {
-                break
-            }
-            if *self.hashes.get(e as usize) == h {
-                local y = *self.syms.get(e as usize)
-                if y.n as usize == s.len as usize && fromParts(y.p, y.n as usize) == s {
-                    return y
-                }
-            }
-            at = (at + 1) & mask
-        }
-        local y = Sym { p: self.store(s, h), n: s.len as u32 }
-        self.syms.push(y)
-        self.hashes.push(h)
-        self.slots.set(at, (self.syms.length() - 1) as i32)
-        return y
-    }
-
-    fn grow(self) {
-        local n = self.slots.length() == 0 ? 1024 : self.slots.length() * 2
-        self.slots.truncate(0)
-        for i in 0..n {
-            self.slots.push(-1)
-        }
-        local mask = n - 1
-        for e in 0..self.syms.length() {
-            local at = (*self.hashes.get(e) as usize) & mask
-            while *self.slots.get(at) >= 0 {
-                at = (at + 1) & mask
-            }
-            self.slots.set(at, e as i32)
-        }
-    }
-}
-
-/// The table is split into SHARDS interners by the top bits of the hash, each behind a spin
+/// The table is split into SHARDS tables by the top bits of the hash, each behind a spin
 /// lock of its own, so threads that intern at once rarely wait for each other (the MIR builder
 /// interns every type spelling). A text always goes to the same shard.
 const SHARDS: usize = 64
 
-/// One shard: its interner and its lock.
+/// One shard: its table and the lock of the threads that add to it.
 struct Shard {
-    table: *Interner
+    table: *TextTable
     lock: u32
 }
 
@@ -140,7 +50,7 @@ fn shardsOf() -> *Shard {
     if shards == nil {
         local made = allocate(SHARDS * sizeOf(Shard), alignOf(Shard)) as *Shard
         for i in 0..SHARDS {
-            made[i] = Shard { table: new Interner(), lock: 0 }
+            made[i] = Shard { table: new TextTable(), lock: 0 }
         }
         __builtin_atomicStore(&shards, made, MemoryOrder.release)
     }
@@ -155,12 +65,17 @@ export fn sym(s: str) -> Sym {
     }
     local h = hashText(s)
     local sh = &shardsOf()[(h >> 58) as usize]
-    while __builtin_atomicCas(&sh.lock, 0, 1, MemoryOrder.acquire) != 0 {
-        cpuRelax()
+    local p = sh.table.find(s, h)
+    if p == nil {
+        while __builtin_atomicCas(&sh.lock, 0, 1, MemoryOrder.acquire) != 0 {
+            cpuRelax()
+        }
+        // Another thread may have added it since.
+        p = sh.table.find(s, h)
+        if p == nil { p = sh.table.add(s, h, 0) }
+        __builtin_atomicStore(&sh.lock, 0, MemoryOrder.release)
     }
-    local y = sh.table.intern(s, h)
-    __builtin_atomicStore(&sh.lock, 0, MemoryOrder.release)
-    return y
+    return Sym { p: p, n: s.len as u32 }
 }
 
 /// The empty `Sym`.
@@ -195,7 +110,7 @@ impl Sym {
         if self.n == 0 {
             return 0
         }
-        return *((self.p as usize - 8) as *u64)
+        return textHash(self.p)
     }
 
     fn isEmpty(self) -> bool {
