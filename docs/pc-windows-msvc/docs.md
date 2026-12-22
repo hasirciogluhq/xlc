@@ -45,7 +45,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
 - Missing:
   - The language forms for the i686 conventions (xlang repository first).
   - 16-byte saves of xmm6-15 and their unwind codes, needed as soon as the register allocator
-    uses them (docs/plan.md step 4).
+    uses them (docs/plan.md step 1).
   - `vectorcall`, if a library needs it.
 
 ## 3. Objects (COFF)

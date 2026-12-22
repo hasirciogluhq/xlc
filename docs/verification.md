@@ -27,13 +27,10 @@ after phase 2.
 - Contracts of a `declare fn`, `syscall` and `asm` are assumed, not proved: they are the trusted
   base.
 
-## Phases
+## Contracts checked at run time (phase 0)
 
-### 0. Contracts checked at run time
-
-Status: done (src/lower/contracts.xl; tests test/unit/contracts.test.xl and
-test/unit/diag/contracts*.xl). A failing clause is checked by diag tests through compile-time
-evaluation (E0783) instead of e2e programs.
+The clauses as they are (src/lower/contracts.xl; tests test/unit/contracts.test.xl and
+test/unit/diag/contracts*.xl). The phases below build on them.
 
 - Function clauses between the signature and the body:
 
@@ -60,8 +57,8 @@ evaluation (E0783) instead of e2e programs.
   them; phases 2 and 3 read them in clauses as quantifiers.
 - `--contracts=check|off`: `check` (the default) lowers each clause to a test that calls the
   `panic` role with the clause and its position; `off` lowers nothing and keeps no ghost code.
-- Tests: unit programs whose clauses hold; diag tests whose clauses fail at compile time
-  (E0783), and for the misuse of `result`, `old` and ghost code.
+
+## Phases
 
 ### 1. Property-based testing
 

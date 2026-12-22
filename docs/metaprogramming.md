@@ -81,18 +81,16 @@ compiler reads here; what `eq` or `clone` generate is up to the library that def
 
 ## Plan
 
-Phase 1 (`attr` lines, `[]str` arguments, `@derive`, `--dump-expanded`) is done.
-
-- Phase 0 (xlang-docs): document attribute functions, compile-time calls and macros.
-- Phase 2 (xl-std): `std/meta` (the description parsed into records, a source builder) and
-  `std/derive` (`eq`, `clone`, `debug`, `hash`, `default`).
-- Phase 3: `macro` in place of `define` for macros, so `define` means a constant only; a
-  variadic last macro parameter (`items: expr...`) and a splice loop over it.
-- Phase 4: rounds of attribute expansion (limit 8); attribute calls cached in units and the
-  incremental build, keyed by the function's deep hash, the description and the arguments.
-- Phase 5: function-like compile-time macros (`@macro fn sql(input: str) -> str`, called
-  `sql!(...)`); attribute expansion of several modules on several threads, joined in module
-  order so the output does not depend on `-j`.
+1. xlang-docs: document attribute functions, compile-time calls and macros.
+2. xl-std: `std/meta` (the description parsed into records, a source builder) and `std/derive`
+   (`eq`, `clone`, `debug`, `hash`, `default`).
+3. `macro` in place of `define` for macros, so `define` means a constant only; a variadic last
+   macro parameter (`items: expr...`) and a splice loop over it.
+4. Rounds of attribute expansion (limit 8); attribute calls cached in units and the incremental
+   build, keyed by the function's deep hash, the description and the arguments.
+5. Function-like compile-time macros (`@macro fn sql(input: str) -> str`, called `sql!(...)`);
+   attribute expansion of several modules on several threads, joined in module order so the
+   output does not depend on `-j`.
 
 Not planned: Zig-style `comptime` parameters and type-returning functions (a second generics
 system beside the monomorphized one); `macro_rules!`-style pattern arms.

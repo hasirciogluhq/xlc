@@ -1,5 +1,7 @@
 # pc-windows-msvc plan
 
+Backlog since 2026-12-22: no phase is scheduled. Work starts only when the user says so.
+
 The road map to the contract of docs.md. Decided with the user on 2026-12-21. The phases are
 in the order they are built; each lands with the tests that fail without it, keeps the
 self-host fixpoint, and updates docs.md, docs/codegen.md and docs/linker.md. Estimates are
@@ -33,7 +35,7 @@ working days and only a guide.
   xlang program and a C++ program built by MSVC MUST see each other's exceptions as MSVC code
   does.
 - D7 (taken): a PDB is part of the target. `-g1` and `-g2` MUST write a PDB that Visual Studio,
-  WinDbg and cdb read as they read MSVC's (phase 8, docs/plan.md step 9). The target is not
+  WinDbg and cdb read as they read MSVC's (phase 8). The target is not
   done without it.
 - D8 (taken): the target is done when every phase's exit test passes on the CI legs. Until
   then docs.md lists every difference from MSVC.
@@ -78,8 +80,8 @@ working days and only a guide.
 ## Phase 4. Image and object parity (6 days)
 
 - `/OPT:REF` section GC and `/OPT:ICF`; the CheckSum; subsystems console, windows (with
-  `WinMain`) and native; `.res` input and `.rsrc`; the debug directory (REPRO now, CODEVIEW
-  with docs/plan.md step 9); the link.exe stack defaults; `@feat.00`; bigobj read and write;
+  `WinMain`) and native; `.res` input and `.rsrc`; the REPRO entry of the debug
+  directory; the link.exe stack defaults; `@feat.00`; bigobj read and write;
   the other `/EXPORT` forms.
 - Exit: the comparison run of docs.md section 11 shows no difference that section 4 does not
   list, for the e2e programs and the xlc image.
@@ -108,14 +110,11 @@ working days and only a guide.
   DbgPrint) is test-signed and loads and unloads in a Windows VM with memory integrity on
   (outside the per-commit CI).
 
-## Phase 8. CodeView and PDB
+## Phase 8. PDB comparison with cl.exe
 
-- Required (D7). The work is docs/plan.md step 9: `.debug$S` and `.debug$T` in the objects,
-  the PDB (MSF; PDB, TPI, IPI and DBI streams; module, global and public symbol streams) and
-  the CODEVIEW debug directory entry.
-- Exit: as step 9, plus the comparison run of docs.md section 11: the same program built by
-  cl.exe and by xlc gives the same breakpoints, stack, locals and types in WinDbg and Visual
-  Studio, and `llvm-pdbutil` reads both PDBs.
+- Required (D7): the comparison run of docs.md section 11.
+- Exit: the same program built by cl.exe and by xlc gives the same breakpoints, stack, locals
+  and types in WinDbg and Visual Studio, and `llvm-pdbutil` reads both PDBs.
 
 ## Phase 9. i686 (8 days)
 
@@ -129,8 +128,3 @@ working days and only a guide.
   exceptions by type (`__CxxFrameHandler4` tables).
 - Exit: an xlang `catch` gets a `std::exception` thrown in C++, and C++ catches an xlang panic
   by its type.
-
-## Order with docs/plan.md
-
-Phase 8 is step 9 of docs/plan.md. The other phases are
-independent of docs/plan.md and MAY run beside it.

@@ -28,4 +28,4 @@ The Windows MSVC targets of xlc: `x86_64-pc-windows-msvc`, `aarch64-pc-windows-m
 
 - docs/codegen.md: "Windows arm64", "x86-64 and i686" (the code generators as they are).
 - docs/linker.md: "PE executables and DLLs" (the PE linker as it is).
-- docs/plan.md: step 9 (CodeView and PDB) is shared with this plan.
+- docs/plan.md: the scheduled work. This target is in its backlog.

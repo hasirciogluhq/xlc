@@ -1,7 +1,7 @@
 # pc-windows-msvc tasks
 
-The work items of plan.md. A task is checked when it has landed with its test. A task names
-the repository when it is not xlc.
+The open work items of plan.md, all in the backlog. A task is deleted when it has landed with
+its test. A task names the repository when it is not xlc.
 
 ## Phase 0. Docs first
 
@@ -47,7 +47,7 @@ the repository when it is not xlc.
 - [ ] PE CheckSum
 - [ ] `--subsystem=console|windows|native`; `WinMain` entry for windows
 - [ ] `.res` input and the `.rsrc` section
-- [ ] Debug directory: REPRO (CODEVIEW with phase 8)
+- [ ] Debug directory: REPRO
 - [ ] link.exe stack defaults once every frame is probed
 - [ ] `@feat.00` read and write
 - [ ] bigobj read and write
@@ -81,9 +81,8 @@ the repository when it is not xlc.
 - [ ] xl-std: kernel profile (allocation, panic, no threads)
 - [ ] xlang-docs: driver guide
 
-## Phase 8. CodeView and PDB
+## Phase 8. PDB comparison with cl.exe
 
-- [x] docs/plan.md step 9
 - [ ] The comparison with cl.exe (docs.md section 11)
 
 ## Phase 9. i686
