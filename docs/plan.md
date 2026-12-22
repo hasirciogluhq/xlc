@@ -32,10 +32,6 @@ macOS arm64, 2026-12-22.
 
 ## Steps
 
-### 1. Register allocation
-
-- arm64: call arguments go straight to x0-x7.
-
 ### 2. Build speed
 
 The output stays the same, byte for byte, for every target.

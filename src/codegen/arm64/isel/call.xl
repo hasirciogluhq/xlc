@@ -2,11 +2,13 @@
 // indirect calls, `syscall`, the builtins (`alloc`, atomics, fences, `asm`, the unwind table) and
 // the drop glue.
 //
-// A call is staged: every argument operand is evaluated, left to right, into a frame slot (an
-// aggregate is copied into a fresh slot there, which is what "the callee owns its argument" means).
-// Only then are the live temporaries saved (they sit in registers the call clobbers), the argument
-// registers loaded from the slots, the stack arguments stored below `sp`, and the call made. The
-// result is stored at the call's destination. Conventions: conv.xl.
+// The arguments are evaluated left to right, each straight into its register, which then leaves the
+// temporary pool until the call; no local lives in x0-x7 or d0-d7. An evaluation that may need more
+// temporaries than the pool surely has then (expr.xl `operandNeed`) puts the scalar arguments up to
+// it in frame slots, loaded before the call, but for constants and register locals, which are read
+// last. An aggregate is copied into a fresh slot, which is what "the callee owns its argument"
+// means; its address or its words, and the stack arguments below `sp`, come last. The result is
+// stored at the call's destination. Conventions: conv.xl.
 //
 // `syscall` per OS (docs/codegen.md, "System calls"):
 // - macOS: the number in x16, the arguments in x0..x5, `svc #0x80`; the kernel reports an error
@@ -25,7 +27,7 @@ from "std" import Vec, String
 from "../../../hir/abi" import view
 from "../../../mir/model" import Terminator, Operand, Place as MPlace, CL_DIRECT, CL_INDIRECT,
     CL_VIRTUAL, CL_INTERFACE, CL_SYSCALL, CL_BUILTIN, BI_ALLOC, BI_ATOMIC_LOAD, BI_ATOMIC_STORE,
-    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, isImageWord
+    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, OK_CONSTANT, isImageWord
 from "../../common/backtrace" import builtinWord
 from "../encode" import X0, X8, X16, SP, XZR, CC, movReg64, add64Imm, sub64Imm, sub64Reg, bCond, blr,
     svc, ldr64Imm
@@ -36,7 +38,7 @@ from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, AC_HFA, ArgLoc, Conv, classif
     bytesScalar
 from "emit" import movConst, addOff, loadTyped, storeTyped, loadFloat, storeFloat, normalizeReg
 from "expr" import genOperandI, genOperandF, genPlace, storeOperand, operandPlace, operandConst, sizeOfType,
-    srcI, srcF
+    srcI, srcF, operandHome, operandNeed, placeNeed, operandIsAtHand
 from "gen" import Gen, Place
 from "../../common/layout" import K_INT, K_FLOAT
 from "../../common/mirinfo" import operandType, placeType
@@ -47,14 +49,31 @@ from "../../common/types" import Scalar, KIND_BOOL, scalarOf
 /// How a call reaches its callee.
 const VIA_SYMBOL: u32 = 0    ///< `callee` = the function index
 const VIA_VTABLE: u32 = 1    ///< `vindex` = the vtable slot; the first argument is `self`
-const VIA_ITABLE: u32 = 2    ///< `extra` = the slot of the itable address; the first argument is the data word
-const VIA_POINTER: u32 = 3   ///< `extra` = the slot of the function address
+const VIA_ITABLE: u32 = 2    ///< `value` = the interface `{ data, itable }`; the first argument is the data word
+const VIA_POINTER: u32 = 3   ///< `value` = the function address
 
-/// One argument of a call: an operand, or (`o` nil) a word already staged at frame slot `slot`.
+// What an argument is.
+const SRC_OPERAND: u32 = 0   ///< the operand `o`
+const SRC_CONST: u32 = 1     ///< the integer `word`
+const SRC_LOCAL: u32 = 2     ///< the address of local `word`
+const SRC_PLACE: u32 = 3     ///< the address of `place`
+const SRC_DATA: u32 = 4      ///< the data word of the interface called: in x0, or in slot `word`
+
+/// One argument of a call.
 struct ArgSrc {
+    kind: u32
     o: *Operand
-    slot: u32
+    word: u64
+    place: *MPlace
 }
+
+fn wordSrc(kind: u32, word: u64) -> ArgSrc {
+    return ArgSrc { kind: kind, o: nil, word: word, place: nil }
+}
+
+// Where an argument waits, when it is not the offset of a frame slot.
+const IN_REGISTER: u32 = 0xffffffff   ///< in its argument register already
+const AT_HAND: u32 = 0xfffffffe       ///< nowhere: a constant or a register local, read last
 
 /// Where a call's result goes: nowhere, a MIR place, or an integer register.
 struct ResultDest {
@@ -77,7 +96,43 @@ fn stageWord(g: *Gen, r: u32) -> u32 {
 /// The arguments of `t` as call sources.
 fn argsOf(t: *Terminator, srcs: *Vec<ArgSrc>) {
     for i in 0..t.args.length() {
-        srcs.push(ArgSrc { o: t.args.get(i), slot: 0 })
+        srcs.push(ArgSrc { kind: SRC_OPERAND, o: t.args.get(i), word: 0, place: nil })
+    }
+}
+
+fn srcType(g: *Gen, s: *ArgSrc) -> str {
+    return s.kind == SRC_OPERAND ? operandType(g.body, s.o) : "*u8"
+}
+
+/// An upper bound of the pool registers the evaluation of `s` takes beside its own register.
+fn srcNeed(g: *Gen, s: *ArgSrc) -> u32 {
+    if s.kind == SRC_PLACE {
+        return placeNeed(g, s.place)
+    }
+    if s.kind != SRC_OPERAND {
+        return 0
+    }
+    local ty: str = operandType(g.body, s.o)
+    if !g.lay.isMem(ty) {
+        return operandNeed(g, s.o)
+    }
+    // A copy (mem.xl `copyMem`): the base of the source, then its own temporaries.
+    local copy: u32 = sizeOfType(g, ty) > 128 ? 3 : 2
+    local place: u32 = s.o.kind == OK_CONSTANT ? 0 : placeNeed(g, &s.o.place)
+    return 1 + (place > copy ? place : copy)
+}
+
+/// `d` = the word argument `s`; `d` is held by the caller.
+fn wordInto(g: *Gen, s: *ArgSrc, d: u32) {
+    if s.kind == SRC_OPERAND {
+        genOperandI(g, s.o, d)
+    } else if s.kind == SRC_CONST {
+        movConst(&g.code, d, s.word)
+    } else if s.kind == SRC_LOCAL {
+        g.localAddr(d, s.word as u32)
+    } else if s.kind == SRC_PLACE {
+        local p: Place = genPlace(g, s.place, d)
+        addOff(&g.code, d, p.reg, p.off)
     }
 }
 
@@ -95,7 +150,7 @@ fn storeResultI(g: *Gen, dest: *MPlace, ty: str, r: u32) {
     g.freeI(r)
 }
 
-/// The same for vector pool register `f`.
+/// The same for vector register `f`, which is no pool register.
 fn storeResultF(g: *Gen, dest: *MPlace, ty: str, f: u32) {
     if dest.isLocal() && *g.fr.kind.get(dest.localId as usize) != LK_MEM {
         g.storeLocalF(f, dest.localId)
@@ -105,25 +160,98 @@ fn storeResultF(g: *Gen, dest: *MPlace, ty: str, f: u32) {
         storeFloat(&g.code, f, p.reg, p.off, scalarOf(g.m, ty).bits == 64)
         g.freeI(a)
     }
-    g.freeF(f)
 }
 
-/// The whole call sequence; see `VIA_` for `via`. The result of type `retTy` goes to `rd`.
+/// The whole call sequence; see `VIA_` for `via` and `value`. The result of type `retTy` goes to `rd`.
 fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, srcs: *Vec<ArgSrc>,
-          extra: u32, rd: ResultDest) {
+          value: *Operand, rd: ResultDest) {
     local savedTop: u32 = g.tempTop
     local slots = Vec<u32>()
     local locs = Vec<ArgLoc>()
     local conv = Conv { nx: 0, nd: 0, ns: 0 }
+    local rk: u32 = g.lay.kind(retTy)
+    local rmem: bool = g.lay.isMem(retTy)
+    local rc: u32 = rmem ? resultClass(g, retTy, cabi) : 0
+    if rmem && rc == 2 && !rd.hasPlace {
+        g.fail("an aggregate result with no destination")
+        return
+    }
+    // The last argument whose evaluation may need more registers than the pool has beside the
+    // argument registers: the ones up to it cannot wait there.
+    local spare: u32 = g.poolSize()
+    local destNeed: u32 = rmem && rc == 2 ? placeNeed(g, rd.place) : 0
+    local most: u32 = destNeed
+    local last: i32 = destNeed > spare ? srcs.length() as i32 : -1
     for i in 0..srcs.length() {
         local s: *ArgSrc = srcs.get(i)
-        local ty: str = s.o == nil ? "*u8" : operandType(g.body, s.o)
-        locs.push(classify(g, ty, cabi, &conv))
-        if s.o == nil {
-            slots.push(s.slot)
+        locs.push(classify(g, srcType(g, s), cabi, &conv))
+        // A stack argument is evaluated in a register of the pool.
+        local need: u32 = srcNeed(g, s) + (locs.get(i).cls == AC_STACK ? 1 : 0)
+        if need > most { most = need }
+        if need > spare && last < i as i32 { last = i as i32 }
+    }
+    // The address the call goes through: read first, then kept in a register or a slot.
+    local calleeReg: i32 = -1
+    local calleeSlot: u32 = 0
+    local held: bool = most < spare
+    if via == VIA_ITABLE {
+        if held { g.holdI(X0) }
+        local a: u32 = held ? X0 : g.allocI()
+        local pl: Place = operandPlace(g, value, a)
+        local t: u32 = g.allocI()
+        loadTyped(&g.code, t, pl.reg, pl.off + 8, word())
+        if held {
+            loadTyped(&g.code, X0, pl.reg, pl.off, word())
+            calleeReg = t as i32
+        } else {
+            calleeSlot = stageWord(g, t)
+            loadTyped(&g.code, t, pl.reg, pl.off, word())
+            srcs.get(0).word = stageWord(g, t) as u64
+            g.freeI(t)
+            g.freeI(a)
+        }
+    } else if via == VIA_POINTER {
+        calleeReg = operandHome(g, value)
+        if calleeReg >= 0 {
+            held = false
+        } else {
+            local t: u32 = g.allocI()
+            genOperandI(g, value, t)
+            if held {
+                calleeReg = t as i32
+            } else {
+                calleeSlot = stageWord(g, t)
+                g.freeI(t)
+            }
+        }
+    } else {
+        held = false
+    }
+    for i in 0..srcs.length() {
+        local s: *ArgSrc = srcs.get(i)
+        local ty: str = srcType(g, s)
+        local l: *ArgLoc = locs.get(i)
+        if s.kind == SRC_DATA {
+            slots.push(held ? IN_REGISTER : s.word as u32)
             continue
         }
         local k: u32 = g.lay.kind(ty)
+        if !g.lay.isMem(ty) && (l.cls == AC_X || l.cls == AC_D) {
+            if i as i32 > last {
+                if k == K_FLOAT {
+                    genOperandF(g, s.o, l.reg)
+                } else {
+                    g.holdI(l.reg)
+                    wordInto(g, s, l.reg)
+                }
+                slots.push(IN_REGISTER)
+                continue
+            }
+            if s.kind == SRC_CONST || (s.kind == SRC_OPERAND && operandIsAtHand(g, s.o)) {
+                slots.push(AT_HAND)
+                continue
+            }
+        }
         local slot: u32 = 0
         if g.lay.isMem(ty) {
             local size: u64 = 0
@@ -136,28 +264,23 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, s
             local r: u32 = g.allocF()
             storeFloat(&g.code, srcF(g, s.o, r), SP, slot as i64, scalarOf(g.m, ty).bits == 64)
             g.freeF(r)
-        } else {
+        } else if s.kind == SRC_OPERAND {
             slot = g.tempSlot(8, 8)
             local r: u32 = g.allocI()
             storeTyped(&g.code, srcI(g, s.o, r), SP, slot as i64, word())
             g.freeI(r)
+        } else {
+            local r: u32 = g.allocI()
+            wordInto(g, s, r)
+            slot = stageWord(g, r)
+            g.freeI(r)
         }
         slots.push(slot)
     }
-    local rk: u32 = g.lay.kind(retTy)
-    local rmem: bool = g.lay.isMem(retTy)
-    local rc: u32 = rmem ? resultClass(g, retTy, cabi) : 0
     if rmem && rc == 2 {
-        if !rd.hasPlace {
-            g.fail("an aggregate result with no destination")
-            return
-        }
-        local a: u32 = g.allocI()
-        local p: Place = genPlace(g, rd.place, a)
+        local p: Place = genPlace(g, rd.place, X8)
         addOff(&g.code, X8, p.reg, p.off)
-        g.freeI(a)
     }
-    g.spillLive()
     // Stack arguments sit below the body's `sp` for the duration of the call; every slot offset
     // below is shifted by the bump. A landing pad restores its own `sp` from `x29` (func.xl).
     local bump: u32 = (conv.ns + 15) & ~15
@@ -170,6 +293,15 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, s
     }
     for i in 0..locs.length() {
         local l: *ArgLoc = locs.get(i)
+        if *slots.get(i) == IN_REGISTER {
+            // The register is free for the result once the call is made.
+            if l.cls == AC_X { g.freeI(l.reg) }
+            continue
+        }
+        if *slots.get(i) == AT_HAND {
+            if l.cls == AC_D { genOperandF(g, srcs.get(i).o, l.reg) } else { wordInto(g, srcs.get(i), l.reg) }
+            continue
+        }
         local at: i64 = (*slots.get(i) + bump) as i64
         if l.cls == AC_X {
             if l.ptr {
@@ -217,18 +349,21 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, s
         loadTyped(&g.code, X16, X0, 0, word())
         loadTyped(&g.code, X16, X16, (vindex * 8) as i64, word())
         blr(&g.code, X16)
-    } else if via == VIA_ITABLE {
-        loadTyped(&g.code, X16, SP, (extra + bump) as i64, word())
-        loadTyped(&g.code, X16, X16, (vindex * 8) as i64, word())
-        blr(&g.code, X16)
     } else {
-        loadTyped(&g.code, X16, SP, (extra + bump) as i64, word())
-        blr(&g.code, X16)
+        local at: u32 = calleeReg >= 0 ? calleeReg as u32 : X16
+        if calleeReg < 0 {
+            loadTyped(&g.code, X16, SP, (calleeSlot + bump) as i64, word())
+        }
+        if via == VIA_ITABLE {
+            loadTyped(&g.code, X16, at, (vindex * 8) as i64, word())
+            at = X16
+        }
+        blr(&g.code, at)
+        if held { g.freeI(calleeReg as u32) }
     }
     if bump > 0 {
         add64Imm(&g.code, SP, SP, bump, false)
     }
-    // The result, out of the registers a reload may overwrite.
     local small: u32 = 0
     local size: u64 = 0
     if rmem && rc != 2 {
@@ -247,43 +382,28 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, cabi: bool, s
             }
         }
     }
-    local skipI: u32 = 255
-    local skipF: u32 = 255
-    local ri: u32 = 255
-    local rf: u32 = 255
-    // A register local takes the result straight from x0/d0: no reload touches its home.
+    // A register local takes the result straight from x0/d0.
     if rd.hasPlace && (rk == K_INT || rk == K_FLOAT) && rd.place.isLocal() && *g.fr.kind.get(rd.place.localId as usize) == LK_REG {
         local h: u32 = *g.fr.home.get(rd.place.localId as usize) as u32
         if rk == K_FLOAT {
             fmovReg(&g.code, scalarOf(g.m, retTy).bits == 64, h, 0)
         } else if cabi {
             normalizeReg(&g.code, h, X0, scalarOf(g.m, retTy))
-        } else if h != X0 {
+        } else {
             movReg64(&g.code, h, X0)
         }
-        g.reloadLive(255, 255)
         g.tempTop = savedTop
         return
     }
-    if rk == K_INT && rd.hasPlace {
-        ri = g.allocI()
-        skipI = ri
-        if cabi {
-            normalizeReg(&g.code, ri, X0, scalarOf(g.m, retTy))
-        } else if ri != X0 {
-            movReg64(&g.code, ri, X0)
-        }
-    } else if rk == K_FLOAT && rd.hasPlace {
-        rf = g.allocF()
-        skipF = rf
-        fmovReg(&g.code, scalarOf(g.m, retTy).bits == 64, rf, 0)
-    }
-    g.reloadLive(skipI, skipF)
     if rd.hasPlace {
-        if ri != 255 {
-            storeResultI(g, rd.place, retTy, ri)
-        } else if rf != 255 {
-            storeResultF(g, rd.place, retTy, rf)
+        if rk == K_INT {
+            g.holdI(X0)
+            if cabi {
+                normalizeReg(&g.code, X0, X0, scalarOf(g.m, retTy))
+            }
+            storeResultI(g, rd.place, retTy, X0)
+        } else if rk == K_FLOAT {
+            storeResultF(g, rd.place, retTy, 0)
         } else if small != 0 {
             local a: u32 = g.allocI()
             local p: Place = genPlace(g, rd.place, a)
@@ -345,7 +465,6 @@ fn genSyscall(g: *Gen, t: *Terminator) {
         slots.push(stageWord(g, r))
         g.freeI(r)
     }
-    g.spillLive()
     for i in 1..n {
         loadTyped(&g.code, (i - 1) as u32, SP, *slots.get(i) as i64, word())
     }
@@ -364,13 +483,9 @@ fn genSyscall(g: *Gen, t: *Terminator) {
         loadTyped(&g.code, X8, SP, *slots.get(0) as i64, word())
         svc(&g.code, 0)
     }
-    local r: u32 = g.allocI()
-    movReg64(&g.code, r, X0)
-    g.reloadLive(r, 255)
     if t.hasDestination {
-        storeResultI(g, &t.destination, resultType(g, t), r)
-    } else {
-        g.freeI(r)
+        g.holdI(X0)
+        storeResultI(g, &t.destination, resultType(g, t), X0)
     }
     g.tempTop = top
 }
@@ -432,16 +547,10 @@ fn genAlloc(g: *Gen, t: *Terminator) {
     local size: u64 = 0
     local align: u64 = 1
     g.lay.sizeAlign(ty, &size, &align)
-    local top: u32 = g.tempTop
     local srcs = Vec<ArgSrc>()
-    local r: u32 = g.allocI()
-    movConst(&g.code, r, size)
-    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
-    movConst(&g.code, r, align)
-    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
-    g.freeI(r)
-    doCall(g, VIA_SYMBOL, idx, 0, "*u8", isCabi(g, idx), &srcs, 0, destOf(t))
-    g.tempTop = top
+    srcs.push(wordSrc(SRC_CONST, size))
+    srcs.push(wordSrc(SRC_CONST, align))
+    doCall(g, VIA_SYMBOL, idx, 0, "*u8", isCabi(g, idx), &srcs, nil, destOf(t))
 }
 
 /// The `Call` terminator `t`.
@@ -456,33 +565,17 @@ export fn genCall(g: *Gen, t: *Terminator) {
             return
         }
         argsOf(t, &srcs)
-        doCall(g, VIA_SYMBOL, idx, 0, retTy, isCabi(g, idx), &srcs, 0, destOf(t))
+        doCall(g, VIA_SYMBOL, idx, 0, retTy, isCabi(g, idx), &srcs, nil, destOf(t))
     } else if ck == CL_VIRTUAL {
         argsOf(t, &srcs)
-        doCall(g, VIA_VTABLE, -1, t.callee.index, retTy, false, &srcs, 0, destOf(t))
+        doCall(g, VIA_VTABLE, -1, t.callee.index, retTy, false, &srcs, nil, destOf(t))
     } else if ck == CL_INTERFACE {
-        // The interface value `{ data, itable }` is read once, before the arguments.
-        local table: u32 = g.tempSlot(8, 8)
-        local data: u32 = g.tempSlot(8, 8)
-        local a: u32 = g.allocI()
-        local pl: Place = operandPlace(g, &t.callee.value, a)
-        local r: u32 = g.allocI()
-        loadTyped(&g.code, r, pl.reg, pl.off, word())
-        storeTyped(&g.code, r, SP, data as i64, word())
-        loadTyped(&g.code, r, pl.reg, pl.off + 8, word())
-        storeTyped(&g.code, r, SP, table as i64, word())
-        g.freeI(r)
-        g.freeI(a)
-        srcs.push(ArgSrc { o: nil, slot: data })
+        srcs.push(wordSrc(SRC_DATA, 0))
         argsOf(t, &srcs)
-        doCall(g, VIA_ITABLE, -1, t.callee.index, retTy, false, &srcs, table, destOf(t))
+        doCall(g, VIA_ITABLE, -1, t.callee.index, retTy, false, &srcs, &t.callee.value, destOf(t))
     } else if ck == CL_INDIRECT {
-        local r: u32 = g.allocI()
-        genOperandI(g, &t.callee.value, r)
-        local fnSlot: u32 = stageWord(g, r)
-        g.freeI(r)
         argsOf(t, &srcs)
-        doCall(g, VIA_POINTER, -1, 0, retTy, false, &srcs, fnSlot, destOf(t))
+        doCall(g, VIA_POINTER, -1, 0, retTy, false, &srcs, &t.callee.value, destOf(t))
     } else if ck == CL_SYSCALL {
         genSyscall(g, t)
     } else {
@@ -516,15 +609,9 @@ export fn genDrop(g: *Gen, t: *Terminator) {
     if idx < 0 {
         return
     }
-    local top: u32 = g.tempTop
-    local r: u32 = g.allocI()
-    local p: Place = genPlace(g, &t.place, r)
-    addOff(&g.code, r, p.reg, p.off)
     local srcs = Vec<ArgSrc>()
-    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
-    g.freeI(r)
-    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, 0, noResult())
-    g.tempTop = top
+    srcs.push(ArgSrc { kind: SRC_PLACE, o: nil, word: 0, place: &t.place })
+    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, nil, noResult())
 }
 
 /// Calls the `unwind` role: `unwind(op, &snap, &msg)` with the addresses of two locals (-1 = null).
@@ -533,21 +620,11 @@ export fn callUnwind(g: *Gen, op: u32, snap: i32, msg: i32) {
     if idx < 0 {
         return
     }
-    local top: u32 = g.tempTop
     local srcs = Vec<ArgSrc>()
-    local r: u32 = g.allocI()
-    movConst(&g.code, r, op as u64)
-    srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
+    srcs.push(wordSrc(SRC_CONST, op as u64))
     for k in 0..2 {
         local id: i32 = k == 0 ? snap : msg
-        if id >= 0 {
-            g.localAddr(r, id as u32)
-        } else {
-            movConst(&g.code, r, 0)
-        }
-        srcs.push(ArgSrc { o: nil, slot: stageWord(g, r) })
+        srcs.push(id >= 0 ? wordSrc(SRC_LOCAL, id as u64) : wordSrc(SRC_CONST, 0))
     }
-    g.freeI(r)
-    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, 0, noResult())
-    g.tempTop = top
+    doCall(g, VIA_SYMBOL, idx, 0, "void", isCabi(g, idx), &srcs, nil, noResult())
 }

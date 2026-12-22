@@ -144,7 +144,11 @@ relies on, each with its source. Keep it current with every codegen change.
   assignment. test/e2e/reg_alloc.xl, reg_locals.xl, zero_reg_local.xl.
 - Instruction selection (arm64/isel/expr.xl, func.xl, emit.xl): an operand that is a register
   local is read in its home (`srcI`, `srcF`), so no operation, store, argument or return copies
-  it first; a call result goes straight from x0 or d0 to a register local. An element access at a
+  it first; a call result goes straight from x0 or d0 to a register local. A call argument is
+  computed straight in x0-x7 or d0-d7, which hold no local; the integer ones leave the temporary
+  pool until the call. Only when an argument may need more temporaries than x9-x15 have left (`operandNeed`,
+  an upper bound) do the ones up to it wait in frame slots (call.xl). A call is a terminator, so no
+  temporary is live across one and the frame has no spill area. An element access at a
   register index whose element size is the access size is one `ldr`/`str` with
   `[base, index, lsl #log2(size)]`; a base that is a register local or an array at offset 0 is
   used in place. A folded `x * y` under `+` or `-` becomes `madd`/`msub` (no constant factor;

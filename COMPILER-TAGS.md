@@ -297,14 +297,14 @@ src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentat
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
 src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
 src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
-src/codegen/arm64/isel/call.xl:23:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
+src/codegen/arm64/isel/call.xl:25:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset, and register offset)
 src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
 src/codegen/arm64/isel/index.xl:18:// @spec https://developer.arm.com/documentation/ddi0487/latest
-src/codegen/arm64/isel/regs.xl:27:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
-src/codegen/arm64/isel/regs.xl:28:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/regs.xl:26:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/winunwind.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
