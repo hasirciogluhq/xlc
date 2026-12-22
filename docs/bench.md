@@ -86,7 +86,13 @@ bench/history keeps runs of `bench compare`, one folder per run:
 bench/history/NAME/meta.json      what made the results
 bench/history/NAME/results.md     the tables
 bench/history/NAME/results.json   the numbers
+bench/history/NAME/vs-OLD.md      NAME against the older record OLD, by `bench_full`
 ```
+
+`bun tools/quick/main.ts bench_full rc.N [--old rc.M]` (docs/quick.md) records a release from its
+released binary and compares it with an older one. It uses a record again when the machine, the
+tools, the stdlib and the settings are the same, and never changes one. `bench_full current`
+measures the tree and records nothing.
 
 `bench compare --record NAME` writes the folder at the end of a run in which every checksum
 agrees; it refuses a NAME that is already there. meta.json gives the date; the note of `--note`;

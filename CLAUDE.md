@@ -39,8 +39,8 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 - The `xl` tool MUST NOT be used in this repository. Build, test and fetch the toolchain only
   through the harness: `bun tools/harness/main.ts <command>` (docs/harness.md). Build with
   `bun tools/harness/main.ts build -o <dir>/xlc`.
-- The harness is the only code not written in xlang: a test driver in TypeScript on Bun. It MUST
-  NOT hold compiler logic.
+- The harness and the quick checks (tools/quick, tools/mcp; docs/quick.md) are the only code not
+  written in xlang: test drivers in TypeScript on Bun. They MUST NOT hold compiler logic.
 
 ## Tests
 
@@ -60,6 +60,7 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   locally with `cxrun` (CrossOver) when the work is about Windows. Linux in Docker and the full e2e
   suite MUST NOT be run locally; when a script runs such legs because `docker` is on PATH, run it
   with `docker` off PATH. This holds in this repository and in xl-std.
+- Checks while working SHOULD use the MCP server `xlc-quick`, or `bun tools/quick/main.ts`.
 - CI is the last check of finished work. Work MUST NOT wait for a CI run.
 
 ## Grammar and tags

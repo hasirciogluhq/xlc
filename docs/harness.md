@@ -1,8 +1,8 @@
 # Harness
 
 The harness builds xlc, drives its tests and measures it. It serves CI, agents and people. It is
-the only code of this repository not written in xlang: TypeScript on Bun, in tools/harness. It
-holds no compiler logic. The `xl` tool is not used.
+TypeScript on Bun, in tools/harness, as the quick checks on top of it are (docs/quick.md); all
+other code of this repository is xlang. It holds no compiler logic. The `xl` tool is not used.
 
 Run it from anywhere in the tree; `help` lists the commands, `help COMMAND` gives the options and
 examples of one:
