@@ -124,7 +124,8 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
 - Contract: `-g1` and `-g2` write CodeView into the objects and a PDB next to the image that
   Visual Studio, WinDbg and cdb read.
 - Required (D7 in plan.md): the target is not done without the PDB.
-- Today: none. docs/plan.md step 9 owns the work; this target depends on it.
+- Today: xlc writes both (docs/linker.md); cdb reads them in the e2e tests on Windows x86-64. The
+  comparison with cl.exe (section 11) is left.
 
 ## 8. C runtime
 

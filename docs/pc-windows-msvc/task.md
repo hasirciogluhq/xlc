@@ -84,7 +84,8 @@ the repository when it is not xlc.
 
 ## Phase 8. CodeView and PDB
 
-- [ ] docs/plan.md step 9
+- [x] docs/plan.md step 9
+- [ ] The comparison with cl.exe (docs.md section 11)
 
 ## Phase 9. i686
 

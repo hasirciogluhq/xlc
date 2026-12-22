@@ -2,10 +2,20 @@
 
 What is left to build: the speed of the code xlc generates and panic backtraces.
 Decided with the user on 2026-12-11. The steps are in the order they are built; each step lands
-with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). A finished
-step is deleted from this file; the numbers of the others stay, as other documents name them.
-Steps 1 to 3 (optimization levels, build speed), 5 (source positions), 7 to 9 (DWARF, CodeView and
-PDB) and 11 (variables in optimized code) are done.
+with the tests that fail without it and keeps the self-host fixpoint (docs/harness.md). The text of a
+finished step is deleted from this file; the numbers of the others stay, as other documents name them.
+
+State on 2026-12-22:
+
+| Step | State |
+|---|---|
+| 1 to 3. Optimization levels, build speed | done |
+| 4. Speed of the generated code | in part, see below |
+| 5. Source positions in the machine code | done |
+| 6. Panic backtraces | the compiler side is done; xl-std waits for a release |
+| 7 to 9. DWARF, CodeView and PDB | done |
+| 10. `-O3` passes | not started |
+| 11. Variables in optimized code | done |
 
 The compiler comes first. Until the stable v1 release xlc keeps no backward compatibility, and
 the `xl` tool (xlang repository) is changed to fit once the compiler is good enough.
@@ -55,26 +65,40 @@ lands before step 6, its phase 8 is step 9).
 
 ### 4. Speed of the generated code
 
-In order of the gain the benchmarks show:
+Done:
+
+- Switches become jump tables and compare trees (src/codegen/common/switch.xl); `&&` and `||`
+  branch straight to their sides; a loop tests at its bottom; the blocks of one path lie together.
+- bce (src/mir/opt/bce.xl) proves masks, remainders, shifts, sums and repeated accesses, and
+  decides the branches its facts prove.
+- gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl); licm moves loads out of loops
+  that write no memory (src/mir/opt/loops.xl).
+- Copies and zero blocks of structs and arrays move 32 bytes per turn on arm64 and x86-64.
+- x86-64, i686 and arm32 use operands in place: memory, immediates and register locals.
+- Only the locals a landing pad names stay in memory, not every local of the function.
+
+Left, in order of the gain the benchmarks show:
 
 - Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the
   fixed limits of src/mir/opt/inline.xl, and the `@inline` and `@noinline` attributes (a language
-  change in the xlang repository first).
+  change in the xlang repository first). On hold: starts only when the user says so.
 - Register allocation: x86-64 keeps values in registers instead of the accumulator model, so
   short ranges also take rsi, rdi and r8-r11; arm64 passes call arguments straight in x0-x7;
   arm32 and i686 get the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
-- Instruction selection: arm64 `ccmp` for `&&` and `||`, `tbz`; a frame with no slots and no saves
-  keeps no `sub sp`; then a peephole pass over the machine code.
-- Memory operations: copies of structs and arrays move 32 bytes per turn on arm64 and x86-64.
-  Left: loops that copy or move elements (`Vec` clone, insert and remove) become memcpy and
-  memmove; arm32 copies several words at once.
-- Bounds checks: checks bce (src/mir/opt/bce.xl) cannot remove are hoisted out of loops when the
-  loop bound proves them; differences `x - c` get facts.
-- Redundancy: gvn forwards loads and stores across blocks (src/mir/opt/gvn.xl), and licm moves
-  loads out of loops that write no memory (src/mir/opt/loops.xl). Left: loads out of loops whose
-  stores surely go elsewhere; calls that write no memory keep what is known; dead code
-  elimination after each round. No type-based aliasing: a program may read memory at another type.
+- Instruction selection: arm64 `ccmp` for `&&` and `||`, `tbz` (it reaches only 32 KiB, so it needs
+  a fallback); a frame with no slots and no saves keeps no `sub sp`; then a peephole pass over the
+  machine code.
+- Memory operations: loops that copy or move elements (`Vec` clone, insert and remove) become
+  memcpy and memmove; arm32 copies several words at once.
+- Bounds checks: checks bce cannot remove are hoisted out of loops when the loop bound proves them;
+  differences `x - c` get facts.
+- Redundancy: loads out of loops whose stores surely go elsewhere; calls that write no memory keep
+  what is known; dead code elimination after each round. No type-based aliasing: a program may read
+  memory at another type.
 - Control flow: tail calls as jumps.
+- Two cases got slower and wait for a look: vec/pop-all (67 to 86 ms when locals left memory) and
+  hashmap/iterate (about 5% since licm moves loads).
+- A `bench compare` run of today's compiler: the numbers under "Targets" are of rc13.
 - The stdlib (xl-std repository, not here): a SwissTable `HashMap`, pdqsort for `sort`, `Vec`
   growth and `String` building without extra copies. Listed because the benchmarks above
   measure them too.
@@ -88,6 +112,12 @@ The compiler side is done: the table, its two builtins and `--backtrace=off` (do
 
 - `panic` with no `try` around it walks the frame-pointer chain its unwinder already walks and
   prints one line per frame: function, file:line. Frames outside xlang code print their address.
+
+### 7 to 11. Debug information, what is left
+
+- A variable whose value became a constant shows as optimized out; it can have a constant location.
+- No test runs a debugger on Windows arm64: it needs a released xlc for that host.
+- The PDB is not compared with the one of cl.exe (docs/pc-windows-msvc/plan.md phase 8).
 
 ### 10. `-O3` passes
 
