@@ -295,17 +295,17 @@ src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sy
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
 src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
-src/codegen/arm64/encode/index.xl:445:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
+src/codegen/arm64/encode/index.xl:460:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
 src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 src/codegen/arm64/isel/call.xl:25:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset, and register offset)
 src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
-src/codegen/arm64/isel/index.xl:18:// @spec https://developer.arm.com/documentation/ddi0487/latest
+src/codegen/arm64/isel/index.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest
 src/codegen/arm64/isel/regs.xl:26:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
-src/codegen/arm64/isel/winunwind.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
+src/codegen/arm64/isel/winunwind.xl:18:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
@@ -340,7 +340,7 @@ src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 ### @todo (4)
 
 ```
-src/codegen/arm64/isel/winunwind.xl:19:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
+src/codegen/arm64/isel/winunwind.xl:20:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
 src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
 src/codegen/common/layout.xl:16:// @todo the rules above.
 src/codegen/native/debug.xl:49:/// @todo Unwind codes for the callee-saved registers, once SEH must restore them.

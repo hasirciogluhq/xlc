@@ -28,6 +28,8 @@ from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, 
 from "../encode" import X8, X16, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, stpOff64, ldpOff64, stpOffD, ldpOffD, ret, brk, b,
     csel64, cset64, cmp64Imm, cmp64ImmHi, cmn64Imm, cmp64Reg, add64Reg, adr, br, bCond, cbz64, ldstReg, LDST_LDRSW, EQ,
     HI, LT, CC
+from "chain" import Chains, findChains, chainFlags
+from "peephole" import FnStart, fnStart, peephole
 from "call" import callUnwind, genCall, genDrop
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
 from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg, movConst
@@ -67,13 +69,13 @@ fn growStack(g: *Gen, total: u32) {
 }
 
 /// Writes the frame size into the two words at `at`: `sub sp, sp, #n` pairs in the Windows
-/// prolog, `sub sp, x29, #n` in the pad.
-fn patchFrame(g: *Gen, at: u32, total: u32, fromFp: bool) {
+/// prolog, `sub sp, x29, #n` in the pad. Without `both` the second word is not there.
+fn patchFrame(g: *Gen, at: u32, total: u32, fromFp: bool, both: bool) {
     local tmp = Vec<u32>()
     sub64Imm(&tmp, SP, fromFp ? X29 : SP, total & 0xfff, false)
     sub64Imm(&tmp, SP, SP, total >> 12, true)
     g.code.set(at as usize, *tmp.get(0))
-    g.code.set(at as usize + 1, *tmp.get(1))
+    if both { g.code.set(at as usize + 1, *tmp.get(1)) }
 }
 
 /// Stores the callee-saved registers of the function at the bottom of its frame, or loads them back; two
@@ -286,8 +288,19 @@ fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm) -> i32 {
     return -1
 }
 
+/// The branch that ends block `bi`, the head of a chain; `next` is the block laid out after it.
+fn genChain(g: *Gen, chains: *Chains, bi: u32, next: i32) {
+    local yes = *chains.yes.get(bi as usize)
+    local no = *chains.no.get(bi as usize)
+    local cond: u32 = chainFlags(g, chains, bi)
+    local onYes = next >= 0 && no == next as u32
+    bCond(&g.code, onYes ? cond : invert(cond), 0)
+    g.fixup(*g.blockLabel.get((onYes ? yes : no) as usize))
+    if !onYes { jumpTo(g, yes, next) }
+}
+
 /// The select that ends block `bi`: the flags, both values, `csel` into the local, the jump.
-fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
+fn genSelect(g: *Gen, plan: *SelectPlan, chains: *Chains, bi: u32, next: i32) {
     local t: *Terminator = &g.body.blocks.get(bi as usize).terminator
     local yes: *Arm = plan.arms.get(2 * bi as usize)
     local no: *Arm = plan.arms.get(2 * bi as usize + 1)
@@ -295,7 +308,7 @@ fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
     local reg: bool = *g.fr.kind.get(dest as usize) == LK_REG
     local ta: u32 = g.allocI()
     local d: u32 = reg ? *g.fr.home.get(dest as usize) as u32 : ta
-    local cond: u32 = flagsOf(g, &t.operand)
+    local cond: u32 = chains.has(bi) ? chainFlags(g, chains, bi) : flagsOf(g, &t.operand)
     local by: i32 = armBit(g, plan, yes)
     local bn: i32 = armBit(g, plan, no)
     if by >= 0 && bn >= 0 && by != bn {
@@ -398,6 +411,7 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
     local eligible: Vec<bool> = selectEligible(g)
     local sw: SwitchFind = findSwitches(g.body, &g.info, &g.lay, seen, mark, g.target.optLevel, 64)
     local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible, &sw.at, true)
+    local chains = g.target.optLevel > 0 ? findChains(g, seen, mark, &eligible, &sw.at, &plan) : Chains()
     local order = Vec<u32>()
     for i in 0..g.body.blocks.length() {
         if *seen.get(i) == mark && !*plan.skip.get(i) && !sw.gone(i) {
@@ -422,7 +436,13 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         }
         if *plan.isSel.get(bi as usize) {
             local top: u32 = g.tempTop
-            genSelect(g, &plan, bi, next)
+            genSelect(g, &plan, &chains, bi, next)
+            g.tempTop = top
+            continue
+        }
+        if chains.has(bi) {
+            local top: u32 = g.tempTop
+            genChain(g, &chains, bi, next)
             g.tempTop = top
             continue
         }
@@ -493,6 +513,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         reach(g.body, g.body.padBlock, &seen, 2)
     }
 
+    local from0: FnStart = fnStart(g)
     g.bind(fi)
     g.pos.beginBody(fi, g.body)
     stp64Pre(&g.code, X29, X30, SP, -16)
@@ -521,6 +542,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.pos.stepNone(g.inFunction())
     g.enter(g.body.span, SCOPE_NONE)
     moveSaved(g, false, !windows)
+    local spBack = g.code.length() as u32
     add64Imm(&g.code, SP, X29, 0, false)
     ldp64Post(&g.code, X29, X30, SP, 16)
     g.pos.marks().popped = g.inFunction()
@@ -547,17 +569,47 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.fail("a frame of 16 MiB or more")
         return
     }
-    if windows {
-        patchFrame(g, g.prologAt, total, false)
+    if g.target.optLevel > 0 {
+        trim(g, &from0, total, spBack, padAt, windows)
+        if g.padLabel != 0 { patchFrame(g, *g.labelPos.get(g.padLabel as usize), total, true, total >= 4096) }
+        if windows {
+            // `trim` left only the words of the pair that do something.
+            local tmp = Vec<u32>()
+            if total % 4096 != 0 { sub64Imm(&tmp, SP, SP, total % 4096, false) }
+            if total >= 4096 { sub64Imm(&tmp, SP, SP, total >> 12, true) }
+            for i in 0..tmp.length() { g.code.set(g.prologAt as usize + i, *tmp.get(i)) }
+        } else if total > 0 {
+            growStack(g, total)
+        }
     } else {
-        growStack(g, total)
-    }
-    if g.padLabel != 0 {
-        patchFrame(g, padAt, total, true)
+        if windows {
+            patchFrame(g, g.prologAt, total, false, true)
+        } else {
+            growStack(g, total)
+        }
+        if g.padLabel != 0 { patchFrame(g, padAt, total, true, true) }
     }
     recordFrame(g, total)
     g.pos.end(g.inFunction())
     if windows {
-        recordUnwind(g, fi, *g.labelPos.get(fi as usize), *g.labelPos.get(g.epilog as usize), total)
+        recordUnwind(g, fi, *g.labelPos.get(fi as usize), *g.labelPos.get(g.epilog as usize), total, g.target.optLevel > 0)
     }
+}
+
+/// The peephole pass on the finished function, and with it the words of the frame that do nothing
+/// in one of `total` bytes: the parts of `sub sp, sp, #total` that are 0, the `mov sp, x29` at
+/// `spBack` of an empty frame, the second word of the landing pad at `padAt` below 4096 bytes.
+/// `mov sp, x29` stays on Windows: an unwind code describes it.
+fn trim(g: *Gen, from0: *FnStart, total: u32, spBack: u32, padAt: u32, windows: bool) {
+    local drop = Vec<u32>()
+    if windows {
+        if total % 4096 == 0 { drop.push(g.prologAt) }
+        if total < 4096 { drop.push(g.prologAt + 1) }
+    } else if total == 0 {
+        drop.push(g.prologAt)
+        drop.push(spBack)
+    }
+    if g.padLabel != 0 && total < 4096 { drop.push(padAt + 1) }
+    local start = *g.labelPos.get(g.fi as usize)
+    peephole(g, from0, &drop, start + g.pos.marks().saved / 4, windows ? *g.labelPos.get(g.epilog as usize) : 0)
 }

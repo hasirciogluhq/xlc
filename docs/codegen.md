@@ -159,7 +159,24 @@ relies on, each with its source. Keep it current with every codegen change.
   integer-class local) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
   its arm blocks are not laid out. The `b` of a `return` to an epilog that follows is left out.
   When a form does not apply, the general sequence is emitted. test/e2e/isel_forms.xl,
-  test/native/encode.xl (the register-offset, `cmn` and shifted `cmp` encodings).
+  test/native/encode.xl (the register-offset, `cmn`, shifted `cmp`, `ccmp` and `ccmn` encodings).
+- Chains of conditions (arm64/isel/chain.xl, from `-O1`): a branch whose target only branches again,
+  with one target shared, takes both conditions in one: `cmp; ccmp; b.cond`, up to four conditions,
+  and a select after them too. Every condition but the first is a compare of integers or a bool whose
+  operands are constants and locals: a load through a pointer may be what the first one guards.
+- The peephole pass (arm64/isel/peephole.xl, from `-O1`) runs on the words of one function before its
+  branches are resolved: copies and zeros move into the words that read them, address sums and the low
+  bits of a global's address into the load or store, shifts into the operation, neighbour loads and
+  stores become `ldp` and `stp`, a compare with 0 or an `and` of one bit and its branch become `tbz` or
+  `tbnz`. Two loads stay apart when the function stores one of the two alone: a pair that waits for
+  such a store was 13% slower in the loop of a map iterator.
+  - Words only go or change in place, so branches only get shorter: `tbz`, which reaches 32 KiB, is
+    chosen by the distance before the pass, and past it the compare and the branch stay.
+  - A form `decode` does not know reads every register. The register of a local is never dropped or
+    renamed: the debug information names it. The words of `__builtin_asm`, jump tables and the parts the
+    Windows unwind codes describe are not touched.
+  - test/e2e/machine_code.xl reads the code of its own functions; test/unit/condition_chains.test.xl.
+- A frame of 0 bytes has no `sub sp`, and a local no statement names has no slot (from `-O1`).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack
   arguments one 8-byte slot each.

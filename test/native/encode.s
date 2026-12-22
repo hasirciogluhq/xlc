@@ -103,3 +103,6 @@ ldr s18, [x1, x2, lsl #2]
 str s19, [sp, x2]
 cmn x3, #5
 cmp x4, #1, lsl #12
+ccmp x1, x2, #4, ne
+ccmp x30, #31, #0, lt
+ccmn x5, #17, #9, hi

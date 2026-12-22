@@ -1,0 +1,847 @@
+// The peephole pass of the arm64 backend: at -O1 and up it rewrites the machine code of one function
+// after all of it is emitted and before its branches are resolved (func.xl `genFunction`).
+//
+// The selector computes every operand into a temporary register and copies locals into the
+// registers a form wants. The pass removes what that leaves behind, inside one block:
+//   mov t, r ... op t            -> op r                 (also a zero, where the form takes xzr)
+//   op t; mov r, t               -> op r
+//   mov a, b; mov b, a           -> mov a, b
+//   add t, b, #i ... ldr [t, #j] -> ldr [b, #(i + j)]
+//                                   (the low bits of the address of a global too)
+//   lsl t, a, #k; add d, b, t   -> add d, b, a, lsl #k
+//   str a, [m]; ldr b, [m]       -> str a, [m]; mov b, a
+//   cmp a, #0; b.lt              -> tbnz a, #63          (b.ge: tbz)
+//   and t, a, #(1 << k); cbz t   -> tbz a, #k
+//   two loads or two stores of neighbours -> ldp, stp
+// and a value no one reads. `t` is a temporary: never the home of a local, as the debug information
+// says the local is there.
+//
+// Words are only removed or changed in place, never added, so a branch never gets longer: a
+// `tbz`, which reaches 32 KiB, is chosen by the distance before the pass, and past that the compare
+// and its branch stay.
+//
+// What is known of each word is which general registers and flags it reads and writes (`decode`).
+// A form not listed there reads everything, so nothing is moved over it or found dead before it. A
+// call is taken to keep every register. The words of `__builtin_asm`, those between a branch with
+// a fixed distance and its target, and jump tables are never touched (`fixed`).
+from "std" import Vec
+from "gen" import Gen
+from "../../../util/collections/vecs" import refill
+from "regs" import LK_REG
+from "../../obj" import R_PAGEOFF12
+
+/// The bits of `Ins.uses` and `defs` above x0..x30.
+const SP_BIT: u64 = 0x80000000
+const FLAGS: u64 = 0x100000000
+const ALL: u64 = 0x1ffffffff
+/// Live at every place: the frame, for the unwinder; and at a return, what the caller reads.
+const ALWAYS_LIVE: u64 = 0xe0000000
+const RET_LIVE: u64 = 0xfff801ff
+
+/// The register fields a word reads: bits 5..9, 16..20, 0..4, 10..14.
+const IN_N: u32 = 1
+const IN_M: u32 = 2
+const IN_D: u32 = 4
+const IN_A: u32 = 8
+/// The fields of those where 31 is xzr.
+const Z_N: u32 = 16
+const Z_M: u32 = 32
+const Z_D: u32 = 64
+const Z_A: u32 = 128
+/// Bits 0..4 are written and not read, and may name any other register.
+const OUT_D: u32 = 256
+/// The word does nothing but write its registers.
+const PURE: u32 = 512
+/// A field is read and written: it cannot name another register.
+const TIED: u32 = 1024
+
+/// What a word is to the control flow.
+const F_NEXT: u32 = 0   ///< goes on
+const F_STOP: u32 = 1   ///< a call or a form not known; goes on
+const F_COND: u32 = 2   ///< a conditional branch
+const F_JUMP: u32 = 3   ///< `b`
+const F_EXIT: u32 = 4   ///< `ret`
+const F_ANY: u32 = 5    ///< `br`: to places not followed
+
+struct Ins {
+    uses: u64
+    defs: u64
+    form: u32
+    flow: u32
+}
+
+/// How far `forward` looks for the uses of a copy.
+const WINDOW: usize = 16
+/// The size of `Peephole.stored`.
+const SLOTS: u32 = 1021
+
+/// The state of the pass on one function; the vectors are kept from function to function. A word
+/// is named by its index from the start of the function.
+export class Peephole {
+    start: usize       ///< the function's first word in `Gen.code`
+    n: usize
+    temps: u64         ///< the registers that are the home of no local
+    ins: Vec<Ins>
+    live: Vec<u64>     ///< what is read after the word before it is written again
+    entry: Vec<u64>    ///< the same before the word, for a block start
+    leads: Vec<bool>   ///< a label is bound here
+    fixed: Vec<bool>   ///< the word is not touched
+    rel: Vec<i32>      ///< the relocation of the word in `Gen.rels`, -1 for none
+    gone: Vec<bool>
+    to: Vec<i32>       ///< the word a branch goes to, -1 for none
+    at: Vec<u32>       ///< where each word went
+    used: Vec<u32>     ///< `forward`: the words that read the copy
+    stored: Vec<bool>  ///< `pair`: the slots a single store writes (`slotBit`)
+
+    fn init(self) {
+        self.start = 0
+        self.n = 0
+        self.temps = 0
+        self.ins = Vec<Ins>()
+        self.live = Vec<u64>()
+        self.entry = Vec<u64>()
+        self.leads = Vec<bool>()
+        self.fixed = Vec<bool>()
+        self.rel = Vec<i32>()
+        self.gone = Vec<bool>()
+        self.to = Vec<i32>()
+        self.at = Vec<u32>()
+        self.used = Vec<u32>()
+        self.stored = Vec<bool>()
+    }
+}
+
+/// Where the lists of `Gen` stood when the function began, and the ranges of its words that
+/// must stay as they are.
+export struct FnStart {
+    fixups: usize
+    tabs: usize
+    rels: usize
+    binds: usize
+    asms: usize
+}
+
+export fn fnStart(g: *Gen) -> FnStart {
+    return FnStart { fixups: g.fixups.length(), tabs: g.tabFixups.length(), rels: g.rels.length(), binds: g.binds.length(),
+        asms: g.asmWords.length() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Words
+
+fn bit(r: u32) -> u64 {
+    return (1 as u64) << (r as u64)
+}
+
+/// Register field `r` where 31 is xzr.
+fn z(r: u32) -> u64 {
+    return r == 31 ? 0 : bit(r)
+}
+
+fn fieldD(w: u32) -> u32 { return w & 31 }
+fn fieldN(w: u32) -> u32 { return (w >> 5) & 31 }
+fn fieldA(w: u32) -> u32 { return (w >> 10) & 31 }
+fn fieldM(w: u32) -> u32 { return (w >> 16) & 31 }
+
+fn plain(uses: u64, defs: u64, form: u32) -> Ins {
+    return Ins { uses: uses, defs: defs, form: form, flow: F_NEXT }
+}
+
+fn unknown() -> Ins {
+    return Ins { uses: ALL, defs: 0, form: 0, flow: F_STOP }
+}
+
+/// What the word `w` reads and writes.
+fn decode(w: u32) -> Ins {
+    local d = fieldD(w)
+    local n = fieldN(w)
+    local m = fieldM(w)
+    local top = (w >> 25) & 15
+    if (top & 14) == 8 { return decodeImm(w, d, n, m) }
+    if (top & 7) == 5 { return decodeReg(w, d, n, m) }
+    if (top & 5) == 4 { return decodeMem(w, d, n, m) }
+    if (top & 14) == 10 { return decodeBranch(w, d, n) }
+    if (top & 7) == 7 { return decodeFloat(w, d, n) }
+    return unknown()
+}
+
+/// The data processing forms with an immediate.
+fn decodeImm(w: u32, d: u32, n: u32, m: u32) -> Ins {
+    local k = (w >> 23) & 7
+    if k < 2 {
+        // adr, adrp
+        return plain(0, z(d), OUT_D | PURE)
+    }
+    if k == 2 {
+        // add, sub: sp is 31 but for the result of a form that sets the flags.
+        if ((w >> 29) & 1) != 0 { return plain(bit(n), z(d) | FLAGS, IN_N | PURE) }
+        return plain(bit(n), bit(d), IN_N | OUT_D | PURE)
+    }
+    if k == 4 {
+        // and, orr, eor, ands
+        if (w >> 29 & 3) == 3 { return plain(z(n), z(d) | FLAGS, IN_N | Z_N | PURE) }
+        return plain(z(n), bit(d), IN_N | Z_N | OUT_D | PURE)
+    }
+    if k == 5 {
+        // movn, movz, movk
+        if (w >> 29 & 3) == 3 { return plain(z(d), z(d), IN_D | TIED | PURE) }
+        return plain(0, z(d), OUT_D | PURE)
+    }
+    if k == 6 {
+        // sbfm, bfm, ubfm
+        if (w >> 29 & 3) == 1 { return plain(z(n) | z(d), z(d), IN_N | Z_N | IN_D | TIED | PURE) }
+        return plain(z(n), z(d), IN_N | Z_N | OUT_D | PURE)
+    }
+    if k == 7 { return plain(z(n) | z(m), z(d), IN_N | Z_N | IN_M | Z_M | OUT_D | PURE) } // extr
+    return unknown()
+}
+
+/// The data processing forms on registers.
+fn decodeReg(w: u32, d: u32, n: u32, m: u32) -> Ins {
+    local both = IN_N | Z_N | IN_M | Z_M | PURE
+    if (w & 0x1f000000) == 0x0a000000 {
+        // and, bic, orr, orn, eor, eon, ands, bics
+        if (w >> 29 & 3) == 3 { return plain(z(n) | z(m), z(d) | FLAGS, both) }
+        return plain(z(n) | z(m), z(d), both | OUT_D)
+    }
+    if (w & 0x1f200000) == 0x0b000000 {
+        // add, sub (shifted register)
+        if (w >> 29 & 1) != 0 { return plain(z(n) | z(m), z(d) | FLAGS, both) }
+        return plain(z(n) | z(m), z(d), both | OUT_D)
+    }
+    if (w & 0x1fe00000) == 0x0b200000 {
+        // add, sub (extended register): sp is 31 as for the immediate form.
+        if (w >> 29 & 1) != 0 { return plain(bit(n) | z(m), z(d) | FLAGS, IN_N | IN_M | Z_M | PURE) }
+        return plain(bit(n) | z(m), bit(d), IN_N | IN_M | Z_M | OUT_D | PURE)
+    }
+    if (w & 0x3fe00c10) == 0x3a400000 {
+        // ccmn, ccmp (register): the flags are read and written.
+        return plain(z(n) | z(m) | FLAGS, FLAGS, both)
+    }
+    if (w & 0x3fe00c10) == 0x3a400800 {
+        // ccmn, ccmp (immediate)
+        return plain(z(n) | FLAGS, FLAGS, IN_N | Z_N | PURE)
+    }
+    if (w & 0x3fe00800) == 0x1a800000 {
+        // csel, csinc, csinv, csneg
+        return plain(z(n) | z(m) | FLAGS, z(d), both | OUT_D)
+    }
+    if (w & 0x7fe00000) == 0x1ac00000 {
+        // udiv, sdiv, lslv, lsrv, asrv, rorv
+        return plain(z(n) | z(m), z(d), both | OUT_D)
+    }
+    if (w & 0x7fffe000) == 0x5ac00000 {
+        // rbit, rev, clz, cls
+        return plain(z(n), z(d), IN_N | Z_N | OUT_D | PURE)
+    }
+    if (w & 0x7f000000) == 0x1b000000 {
+        // madd, msub, smaddl, smulh, umaddl, umulh
+        return plain(z(n) | z(m) | z(fieldA(w)), z(d), both | IN_A | Z_A | OUT_D)
+    }
+    return unknown()
+}
+
+/// The loads and stores. `v` is a vector register: it is in no set.
+fn decodeMem(w: u32, d: u32, n: u32, m: u32) -> Ins {
+    local v = (w >> 26 & 1) != 0
+    if (w & 0x3a000000) == 0x28000000 {
+        // ldp, stp
+        local a = fieldA(w)
+        local mode = w >> 23 & 3
+        if mode == 0 { return unknown() }
+        local back = mode == 2 ? 0 : TIED
+        local both = v ? 0 : z(d) | z(a)
+        local base = bit(n)
+        if (w >> 22 & 1) != 0 { return plain(base, both | (back != 0 ? base : 0), IN_N | back) }
+        return plain(base | both, back != 0 ? base : 0, v ? IN_N | back : IN_N | IN_D | Z_D | IN_A | Z_A | back)
+    }
+    if (w & 0x38000000) != 0x38000000 { return unknown() }
+    local load = (w >> 22 & 3) != 0
+    // The 128-bit store of a vector register.
+    if v && (w >> 30) == 0 && (w >> 22 & 3) == 2 { load = false }
+    // prfm
+    if !v && (w >> 30) == 3 && (w >> 22 & 3) == 2 { return unknown() }
+    local uses = bit(n)
+    local defs: u64 = 0
+    local form = IN_N
+    if (w >> 24 & 1) == 0 {
+        local mode = w >> 10 & 3
+        if (w >> 21 & 1) != 0 {
+            // The register offset; the rest are the atomics.
+            if mode != 2 { return unknown() }
+            uses = uses | z(m)
+            form = form | IN_M | Z_M
+        } else if mode == 2 {
+            return unknown()
+        } else if mode != 0 {
+            defs = bit(n)
+            form = form | TIED
+        }
+    }
+    if v { return plain(uses, defs, form) }
+    if load { return plain(uses, defs | z(d), form | OUT_D) }
+    return plain(uses | z(d), defs, form | IN_D | Z_D)
+}
+
+fn decodeBranch(w: u32, d: u32, n: u32) -> Ins {
+    if (w & 0xff000010) == 0x54000000 { return Ins { uses: FLAGS, defs: 0, form: 0, flow: F_COND } }
+    if (w & 0x7c000000) == 0x34000000 {
+        // cbz, cbnz, tbz, tbnz
+        return Ins { uses: z(d), defs: 0, form: IN_D | Z_D, flow: F_COND }
+    }
+    if (w & 0xfc000000) == 0x14000000 { return Ins { uses: 0, defs: 0, form: 0, flow: F_JUMP } }
+    // bl, blr: the arguments, x8 for a result in memory.
+    if (w & 0xfc000000) == 0x94000000 { return Ins { uses: 0x1ff, defs: 0, form: 0, flow: F_STOP } }
+    if (w & 0xfffffc1f) == 0xd63f0000 { return Ins { uses: 0x1ff | z(n), defs: 0, form: 0, flow: F_STOP } }
+    if (w & 0xfffffc1f) == 0xd61f0000 { return Ins { uses: ALL, defs: 0, form: 0, flow: F_ANY } }
+    if w == 0xd65f03c0 { return Ins { uses: RET_LIVE, defs: 0, form: 0, flow: F_EXIT } }
+    return unknown()
+}
+
+/// The float forms: only those that touch a general register or the flags matter here.
+fn decodeFloat(w: u32, d: u32, n: u32) -> Ins {
+    if (w & 0x5f000000) == 0x1f000000 { return plain(0, 0, 0) } // fmadd and its kin
+    if (w & 0x5f200000) != 0x1e200000 { return unknown() }
+    local low = w >> 10 & 63
+    if low == 0 {
+        // Between float and integer.
+        local op = w >> 16 & 7
+        if op == 2 || op == 3 || op == 7 { return plain(z(n), 0, IN_N | Z_N) }
+        return plain(0, z(d), OUT_D)
+    }
+    if (low & 15) == 8 { return plain(0, FLAGS, 0) } // fcmp
+    if (low & 3) == 1 { return plain(FLAGS, FLAGS, 0) } // fccmp
+    if (low & 3) == 3 { return plain(FLAGS, 0, 0) } // fcsel
+    if (low & 3) == 2 || (low & 31) == 16 || (low & 7) == 4 { return plain(0, 0, 0) }
+    return unknown()
+}
+
+/// The loads and stores the pass gives another offset. `scale` is the log2 of the unit of the
+/// offset; `kind` 0: none of them, 1: one register, 2: a pair.
+struct Mem {
+    kind: u32
+    scale: u32
+    off: i64
+}
+
+fn memOf(w: u32) -> Mem {
+    local none = Mem { kind: 0, scale: 0, off: 0 }
+    local v = (w >> 26 & 1) != 0
+    if (w & 0x3b800000) == 0x29000000 {
+        // The signed offset of ldp and stp, bits 15..21.
+        local size = w >> 30
+        local scale = v ? size + 2 : size == 2 ? 3 : 2
+        local imm = (w >> 15 & 0x7f) as i64
+        if imm >= 64 { imm = imm - 128 }
+        return Mem { kind: 2, scale: scale, off: imm << (scale as i64) }
+    }
+    if (w & 0x3a000000) != 0x38000000 { return none }
+    local scale = w >> 30
+    if v && scale == 0 && (w >> 23 & 1) != 0 { scale = 4 }
+    if !v && scale == 3 && (w >> 22 & 3) == 2 { return none }
+    if (w >> 24 & 1) != 0 { return Mem { kind: 1, scale: scale, off: ((w >> 10 & 0xfff) as i64) << (scale as i64) } }
+    // The unscaled offset, bits 12..20.
+    if (w & 0x00200c00) != 0 { return none }
+    local imm = (w >> 12 & 0x1ff) as i64
+    if imm >= 256 { imm = imm - 512 }
+    return Mem { kind: 1, scale: scale, off: imm }
+}
+
+/// Word `w` with form `m` at `[base, #off]`; 0 when the offset does not fit.
+fn memAt(w: u32, m: Mem, base: u32, off: i64) -> u32 {
+    local unit = (1 as i64) << (m.scale as i64)
+    local whole = (off & (unit - 1)) == 0
+    local slot = off >> (m.scale as i64)
+    if m.kind == 2 {
+        if !whole || slot < -64 || slot > 63 { return 0 }
+        return (w & ~(0x003f83e0 as u32)) | (((slot & 0x7f) as u32) << 15) | (base << 5)
+    }
+    if whole && slot >= 0 && slot < 4096 {
+        return (w & 0xfec0001f) | 0x01000000 | ((slot as u32) << 10) | (base << 5)
+    }
+    if off < -256 || off > 255 { return 0 }
+    return (w & 0xfec0001f) | (((off & 0x1ff) as u32) << 12) | (base << 5)
+}
+
+/// Whether `w` is `mov Xd, Xm`.
+fn isMov(w: u32) -> bool {
+    return (w & 0xffe0ffe0) == 0xaa0003e0
+}
+
+// ---------------------------------------------------------------------------------------------
+// The function
+
+/// Decodes the words of the function and finds its blocks and what may not be touched.
+fn load(g: *Gen, p: *Peephole, from0: *FnStart) {
+    local n = p.n
+    refill<bool>(&p.leads, n + 1, false)
+    refill<bool>(&p.fixed, n + 1, false)
+    refill<i32>(&p.rel, n + 1, -1)
+    refill<bool>(&p.gone, n + 1, false)
+    refill<i32>(&p.to, n + 1, -1)
+    refill<u64>(&p.live, n + 1, 0)
+    refill<u64>(&p.entry, n + 1, 0)
+    p.ins.truncate(0)
+    local base = p.start as i64
+    // A block starts where something jumps to; a label only fallen into starts none.
+    p.leads.set(0, true)
+    if g.padLabel != 0 { p.leads.set(*g.labelPos.get(g.padLabel as usize) as usize - p.start, true) }
+    // `rel` marks the words with a fixup until the branches are read.
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        local to = *g.labelPos.get(f.label as usize) as i64 - base
+        p.rel.set(f.at as usize - p.start, 0)
+        if to >= 0 && to <= n as i64 {
+            p.to.set(f.at as usize - p.start, to as i32)
+            p.leads.set(to as usize, true)
+        }
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        local f = g.tabFixups.get(i)
+        p.fixed.set(f.at as usize - p.start, true)
+        p.leads.set(*g.labelPos.get(f.label as usize) as usize - p.start, true)
+    }
+    for i in from0.asms..g.asmWords.length() {
+        local r = g.asmWords.get(i)
+        for k in r.lo as usize..r.hi as usize { p.fixed.set(k - p.start, true) }
+    }
+    for i in 0..n {
+        local w = *g.code.get(p.start + i)
+        if *p.fixed.get(i) {
+            p.ins.push(unknown())
+            continue
+        }
+        local d = decode(w)
+        local bound = *p.rel.get(i) >= 0
+        p.rel.set(i, -1)
+        local far = 0
+        if d.flow == F_JUMP {
+            far = ((w << 6) as i32) >> 6
+        } else if d.flow == F_COND {
+            far = (w & 0x7e000000) == 0x36000000 ? ((w << 13) as i32) >> 18 : ((w << 8) as i32) >> 13
+        } else if !bound && (w & 0x9f000000) == 0x10000000 {
+            // adr to a place a fixed distance away.
+            far = ((w << 8) as i32) >> 13
+        }
+        if !bound && far != 0 {
+            local to = i as i64 + far as i64
+            local lo = far < 0 ? to : i as i64
+            local hi = far < 0 ? i as i64 + 1 : to
+            for k in lo as usize..hi as usize { p.fixed.set(k, true) }
+            if d.flow != F_NEXT { p.to.set(i, to as i32) }
+            p.leads.set(to as usize, true)
+        }
+        p.ins.push(d)
+    }
+    for i in from0.rels..g.rels.length() { p.rel.set(g.rels.get(i).addr as usize / 4 - p.start, i as i32) }
+}
+
+/// Fills `live`: backwards over the words until the block starts no longer change.
+fn liveness(p: *Peephole) {
+    local again = true
+    while again {
+        again = false
+        local now: u64 = ALL
+        local i = p.n
+        while i > 0 {
+            i--
+            local d = p.ins.get(i)
+            if d.flow == F_JUMP {
+                now = *p.to.get(i) >= 0 ? *p.entry.get(*p.to.get(i) as usize) : ALL
+            } else if d.flow == F_COND {
+                now = *p.to.get(i) >= 0 ? now | *p.entry.get(*p.to.get(i) as usize) : ALL
+            } else if d.flow == F_EXIT || d.flow == F_ANY {
+                now = 0
+            }
+            now = now | ALWAYS_LIVE
+            p.live.set(i, now)
+            now = (now & ~d.defs) | d.uses
+            if *p.leads.get(i) && *p.entry.get(i) != now {
+                p.entry.set(i, now)
+                again = true
+            }
+        }
+    }
+}
+
+/// The word after `i` in its block, -1 when the block ends or the word is fixed.
+fn next(p: *Peephole, i: usize) -> i64 {
+    local k = i + 1
+    while k < p.n {
+        if *p.leads.get(k) { return -1 }
+        if !*p.gone.get(k) { return *p.fixed.get(k) ? -1 : k as i64 }
+        k++
+    }
+    return -1
+}
+
+fn wordAt(g: *Gen, p: *Peephole, i: usize) -> u32 {
+    return *g.code.get(p.start + i)
+}
+
+fn setWord(g: *Gen, p: *Peephole, i: usize, w: u32) {
+    g.code.set(p.start + i, w)
+    p.ins.set(i, decode(w))
+}
+
+/// `w` with `r` (31: xzr) in place of register `t` in the fields it reads; 0 when a field cannot
+/// name `r`.
+fn renamed(w: u32, form: u32, t: u32, r: u32) -> u32 {
+    if (form & TIED) != 0 { return 0 }
+    local out = w
+    if (form & IN_N) != 0 && fieldN(w) == t {
+        if r == 31 && (form & Z_N) == 0 { return 0 }
+        out = (out & ~(0x3e0 as u32)) | (r << 5)
+    }
+    if (form & IN_M) != 0 && fieldM(w) == t {
+        if r == 31 && (form & Z_M) == 0 { return 0 }
+        out = (out & ~(0x1f0000 as u32)) | (r << 16)
+    }
+    if (form & IN_D) != 0 && fieldD(w) == t {
+        if r == 31 && (form & Z_D) == 0 { return 0 }
+        out = (out & ~(0x1f as u32)) | r
+    }
+    if (form & IN_A) != 0 && fieldA(w) == t {
+        if r == 31 && (form & Z_A) == 0 { return 0 }
+        out = (out & ~(0x7c00 as u32)) | (r << 10)
+    }
+    return out
+}
+
+/// Word `i` copies register `r` (31: zero) to the temporary `t`: every word that reads `t` reads
+/// `r`, and the copy goes. All of them must be in the block, near, and before `r` changes.
+fn forward(g: *Gen, p: *Peephole, i: usize, t: u32, r: u32) -> bool {
+    p.used.truncate(0)
+    local k = i
+    for step in 0..WINDOW {
+        local j = next(p, k)
+        if j < 0 { return false }
+        k = j as usize
+        local d: Ins = *p.ins.get(k)
+        local reads = (d.uses & bit(t)) != 0
+        if reads {
+            // A call and a form not known read `t` in no field.
+            local w = renamed(wordAt(g, p, k), d.form, t, r)
+            if w == 0 || (decode(w).uses & bit(t)) != 0 { return false }
+            p.used.push(k as u32)
+        }
+        if (d.defs & bit(t)) != 0 || (*p.live.get(k) & bit(t)) == 0 { return moveUses(g, p, i, k, t, r) }
+        if d.flow != F_NEXT || (d.defs & z(r)) != 0 { return false }
+    }
+    return false
+}
+
+fn moveUses(g: *Gen, p: *Peephole, i: usize, last: usize, t: u32, r: u32) -> bool {
+    for u in 0..p.used.length() {
+        local k = *p.used.get(u) as usize
+        setWord(g, p, k, renamed(wordAt(g, p, k), p.ins.get(k).form, t, r))
+    }
+    for k in i..last { p.live.set(k, *p.live.get(k) | z(r)) }
+    p.gone.set(i, true)
+    return true
+}
+
+/// Word `i` is `add t, b, #by` with a temporary `t` one load or store near by has as its base, and
+/// nothing else reads: the offset moves there. With `rel` (-1: none) `by` is the low bits of the
+/// address of a global, which fit a load of its alignment at offset 0.
+fn foldAddress(g: *Gen, p: *Peephole, i: usize, t: u32, b: u32, by: i64, rel: i32) -> bool {
+    local k = i
+    for step in 0..WINDOW {
+        local j = next(p, k)
+        if j < 0 { return false }
+        k = j as usize
+        local d: Ins = *p.ins.get(k)
+        if (d.uses & bit(t)) != 0 {
+            local w = wordAt(g, p, k)
+            local m = memOf(w)
+            if m.kind == 0 || *p.rel.get(k) >= 0 || fieldN(w) != t { return false }
+            if (d.form & IN_D) != 0 && fieldD(w) == t || (d.form & IN_A) != 0 && fieldA(w) == t { return false }
+            if (d.defs & bit(t)) == 0 && (*p.live.get(k) & bit(t)) != 0 { return false }
+            local made = memAt(w, m, b, m.off + by)
+            if made == 0 { return false }
+            if rel >= 0 {
+                local r = g.rels.get(rel as usize)
+                if m.kind != 1 || m.off != 0 || r.rtype != R_PAGEOFF12 || r.sym as usize >= g.symAlign.length() ||
+                   *g.symAlign.get(r.sym as usize) < ((1 as u32) << m.scale) {
+                    return false
+                }
+                r.addr = ((p.start + k) * 4) as u32
+                p.rel.set(k, rel)
+            }
+            setWord(g, p, k, made)
+            for u in i..k { p.live.set(u, *p.live.get(u) | bit(b)) }
+            p.gone.set(i, true)
+            return true
+        }
+        if d.flow != F_NEXT || (d.defs & (bit(t) | bit(b))) != 0 { return false }
+    }
+    return false
+}
+
+/// The immediate of `add x, x, #i` and `sub x, x, #i` (64 bits, no flags); `ok` is false for
+/// another word.
+fn addImm(w: u32, ok: *bool) -> i64 {
+    *ok = (w & 0xbf800000) == 0x91000000
+    local v = (w >> 10 & 0xfff) as i64
+    if (w >> 22 & 1) != 0 { v = v << 12 }
+    return (w >> 30 & 1) != 0 ? -v : v
+}
+
+/// The one bit `t` is a test of: `and t, a, #(1 << k)` and `ubfx t, a, #k, #1`; -1 for another
+/// word.
+fn oneBit(w: u32) -> i32 {
+    local wide = (w >> 31) != 0
+    local r = w >> 16 & 63
+    local s = w >> 10 & 63
+    if (w & 0x7f800000) == 0x12000000 && s == 0 {
+        if wide { return (w >> 22 & 1) != 0 ? ((64 - r) & 63) as i32 : -1 }
+        return (w >> 22 & 1) != 0 ? -1 : ((32 - r) & 31) as i32
+    }
+    if (w & 0x7f800000) == 0x53000000 && r == s { return r as i32 }
+    return -1
+}
+
+/// Whether the branch at word `j` surely reaches its target with the 14 bits of a `tbz`.
+fn near(p: *Peephole, j: usize) -> bool {
+    local far = *p.to.get(j) as i64 - j as i64
+    return *p.to.get(j) >= 0 && far > -8192 && far < 8191
+}
+
+/// A `tbz` (`set`: `tbnz`) of bit `k` of register `a` in place of the branch at word `j`; the test
+/// at word `i` goes.
+fn testBit(g: *Gen, p: *Peephole, i: usize, j: usize, a: u32, k: u32, set: bool) -> bool {
+    if !near(p, j) { return false }
+    setWord(g, p, j, (set ? 0x37000000 : 0x36000000 as u32) | ((k >> 5) << 31) | ((k & 31) << 19) | a)
+    p.gone.set(i, true)
+    return true
+}
+
+/// Rewrites word `i` with what follows it; true when something changed.
+fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
+    local w = wordAt(g, p, i)
+    local d: Ins = *p.ins.get(i)
+    if d.flow != F_NEXT { return false }
+    local live = *p.live.get(i)
+    local out = fieldD(w)
+    local moved = *p.rel.get(i) >= 0
+    local mov = isMov(w)
+    if mov && fieldM(w) == out {
+        p.gone.set(i, true)
+        return true
+    }
+    if !moved && (d.form & PURE) != 0 && d.defs != 0 && (d.defs & (live | ~(p.temps | FLAGS))) == 0 {
+        p.gone.set(i, true)
+        return true
+    }
+    local temp = (d.form & OUT_D) != 0 && d.defs == bit(out) && (p.temps & bit(out)) != 0
+    if temp && !moved {
+        if mov {
+            if forward(g, p, i, out, fieldM(w)) { return true }
+        } else if (w & 0xffffffe0) == 0xd2800000 {
+            if forward(g, p, i, out, 31) { return true }
+        } else {
+            local ok = false
+            local by = addImm(w, &ok)
+            if ok && foldAddress(g, p, i, out, fieldN(w), by, -1) { return true }
+        }
+    }
+    if temp && moved && (w & 0xffc00000) == 0x91000000 && foldAddress(g, p, i, out, fieldN(w), 0, *p.rel.get(i)) { return true }
+    local j0 = next(p, i)
+    if j0 < 0 { return false }
+    local j = j0 as usize
+    local v = wordAt(g, p, j)
+    if isMov(v) {
+        // The value is computed where it is copied to.
+        if temp && fieldM(v) == out && (*p.live.get(j) & bit(out)) == 0 && fieldD(v) != 31 {
+            setWord(g, p, i, (w & ~(31 as u32)) | fieldD(v))
+            p.live.set(i, *p.live.get(j))
+            p.gone.set(j, true)
+            return true
+        }
+        if mov && fieldM(v) == out && fieldD(v) == fieldM(w) {
+            p.live.set(i, *p.live.get(j) | bit(out) | bit(fieldD(v)))
+            p.gone.set(j, true)
+            return true
+        }
+    }
+    // `str x, [m]`, then `ldr x, [m]`: the two words differ in the load bit and the register.
+    if (w & 0xffc00000) == 0xf9000000 && !moved && *p.rel.get(j) < 0 && ((v ^ w) & 0xffffffe0) == 0x00400000 {
+        p.live.set(i, *p.live.get(i) | z(out))
+        setWord(g, p, j, 0xaa0003e0 | (out << 16) | fieldD(v))
+        return true
+    }
+    local after = p.ins.get(j)
+    local dies = temp && ((*p.live.get(j) & bit(out)) == 0 || (after.defs & bit(out)) != 0)
+    if dies && (w & 0xffc00000) == 0xd3400000 && (w >> 10 & 63) + 1 == (w >> 16 & 63) {
+        // `lsl t, a, #k`, then a sum or a logical operation with `t` unshifted.
+        local k = 63 - (w >> 10 & 63)
+        local sum = (v & 0x9f20fc00) == 0x8b000000 && (v >> 22 & 3) == 0
+        local logic = (v & 0x9fe0fc00) == 0x8a000000
+        local a = fieldN(w)
+        if (sum || logic) && fieldM(v) != fieldN(v) {
+            local other = fieldN(v)
+            local ok = fieldM(v) == out
+            if !ok && fieldN(v) == out && (logic || (v >> 30 & 1) == 0) {
+                other = fieldM(v)
+                ok = true
+            }
+            if ok {
+                setWord(g, p, j, (v & 0xffe0001f) & ~(0x1f0000 as u32) | (a << 16) | (k << 10) | (other << 5))
+                p.gone.set(i, true)
+                return true
+            }
+        }
+    }
+    if after.flow == F_COND {
+        local zero = (v & 0x7e000000) == 0x34000000
+        if zero && dies && fieldD(v) == out {
+            local k = oneBit(w)
+            if k >= 0 && fieldN(w) != 31 { return testBit(g, p, i, j, fieldN(w), k as u32, (v >> 24 & 1) != 0) }
+        }
+        // `cmp a, #0` and the sign.
+        if (w & 0x7ffffc1f) == 0x7100001f && fieldN(w) != 31 && (v & 0xff000010) == 0x54000000 &&
+           (*p.live.get(j) & FLAGS) == 0 {
+            local c = v & 15
+            if c == 11 || c == 4 || c == 10 || c == 5 {
+                return testBit(g, p, i, j, fieldN(w), (w >> 31) != 0 ? 63 : 31, c == 11 || c == 4)
+            }
+        }
+    }
+    return false
+}
+
+/// The bit of `Peephole.stored` for the access `w` with offset field `at`: by its base, its size and
+/// its offset. Two accesses may share one.
+fn slotBit(w: u32, at: u32) -> u32 {
+    return (fieldN(w) * 67 + (w >> 30) * 29 + at) % SLOTS
+}
+
+/// Joins the loads (`loads`) or stores at `i` and after it when they are neighbours of one size. Two
+/// loads stay apart when the function stores one of the two alone: a pair that waits for a store of
+/// its half is slower than both loads (the position of an iterator, read and written in a loop).
+fn pair(g: *Gen, p: *Peephole, i: usize, loads: bool) -> bool {
+    local w = wordAt(g, p, i)
+    if (w & 0x3b800000) != 0x39000000 || *p.rel.get(i) >= 0 { return false }
+    local load = (w >> 22 & 1) != 0
+    if load != loads { return false }
+    // 32- and 64-bit registers, and 64- and 128-bit vector ones.
+    local v = (w >> 26 & 1) != 0
+    local size = w >> 30
+    if v ? size != 3 : size < 2 { return false }
+    local j0 = next(p, i)
+    if j0 < 0 || *p.rel.get(j0 as usize) >= 0 { return false }
+    local j = j0 as usize
+    local u = wordAt(g, p, j)
+    if ((u ^ w) & 0xffc003e0) != 0 { return false }
+    local a = w >> 10 & 0xfff
+    local b = u >> 10 & 0xfff
+    local first = a < b ? w : u
+    local second = a < b ? u : w
+    local lo = a < b ? a : b
+    if (a > b ? a - b : b - a) != 1 || lo > 63 { return false }
+    if load && (*p.stored.get(slotBit(w, a) as usize) || *p.stored.get(slotBit(w, b) as usize)) { return false }
+    // Two loads of one register, or a base the first one writes.
+    if load && (fieldD(w) == fieldD(u) || (!v && fieldD(w) == fieldN(w))) { return false }
+    local op: u32 = v ? 0x6d000000 : size == 3 ? 0xa9000000 : 0x29000000
+    if load { op = op | 0x00400000 }
+    setWord(g, p, i, op | (lo << 15) | (fieldD(second) << 10) | (fieldN(w) << 5) | fieldD(first))
+    p.live.set(i, *p.live.get(j))
+    p.gone.set(j, true)
+    return true
+}
+
+/// Two words back in the block of `i`: a change there may make another one possible.
+fn back(p: *Peephole, i: usize) -> usize {
+    local k = i
+    for step in 0..2 {
+        local b = k
+        while b > 0 && !*p.leads.get(b) {
+            b--
+            if !*p.gone.get(b) { break }
+        }
+        if *p.gone.get(b) || *p.fixed.get(b) { return k }
+        k = b
+    }
+    return k
+}
+
+/// Runs the pass on the function that began at `from0`. The words of `g.code` in `drop` go too: the
+/// caller knows they do nothing. The words before `fixedTo` stay as they are, and so do those
+/// from `fixedFrom` (0: none) to the return.
+export fn peephole(g: *Gen, from0: *FnStart, drop: *Vec<u32>, fixedTo: u32, fixedFrom: u32) {
+    local p = &g.peep
+    p.start = *g.labelPos.get(g.fi as usize) as usize
+    p.n = g.code.length() - p.start
+    p.temps = 0x3ffff
+    for i in 0..g.fr.home.length() {
+        if *g.fr.kind.get(i) == LK_REG && (*g.fr.via.get(i) || !g.localIsFloat(i as u32)) {
+            p.temps = p.temps & ~bit(*g.fr.home.get(i) as u32)
+        }
+    }
+    load(g, p, from0)
+    // The prolog and the epilog the Windows unwind codes describe word by word.
+    for i in p.start..fixedTo as usize { p.fixed.set(i - p.start, true) }
+    if fixedFrom != 0 {
+        local i = fixedFrom as usize - p.start
+        while i < p.n {
+            p.fixed.set(i, true)
+            if p.ins.get(i).flow == F_EXIT { break }
+            i++
+        }
+    }
+    liveness(p)
+    local i: usize = 0
+    while i < p.n {
+        if *p.gone.get(i) || *p.fixed.get(i) || !rewrite(g, p, i) {
+            i++
+            continue
+        }
+        i = back(p, i)
+    }
+    refill<bool>(&p.stored, SLOTS as usize, false)
+    for k in 0..p.n {
+        if *p.gone.get(k) || *p.fixed.get(k) || pair(g, p, k, false) { continue }
+        local w = wordAt(g, p, k)
+        // A store the pass left alone.
+        if (w & 0x3bc00000) == 0x39000000 { p.stored.set(slotBit(w, w >> 10 & 0xfff) as usize, true) }
+    }
+    for k in 0..p.n {
+        if !*p.gone.get(k) && !*p.fixed.get(k) { pair(g, p, k, true) }
+    }
+    for k in 0..drop.length() { p.gone.set(*drop.get(k) as usize - p.start, true) }
+    compact(g, p, from0)
+}
+
+/// Moves the words together and everything that names one of them.
+fn compact(g: *Gen, p: *Peephole, from0: *FnStart) {
+    p.at.truncate(0)
+    local w = p.start
+    for i in 0..p.n {
+        p.at.push((w - p.start) as u32)
+        if *p.gone.get(i) { continue }
+        g.code.set(w, *g.code.get(p.start + i))
+        w++
+    }
+    p.at.push((w - p.start) as u32)
+    if w == p.start + p.n { return }
+    g.code.truncate(w)
+    local base = p.start as u32
+    for i in from0.binds..g.binds.length() {
+        local l = *g.binds.get(i) as usize
+        g.labelPos.set(l, base + *p.at.get((*g.labelPos.get(l) - base) as usize))
+    }
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        f.at = base + *p.at.get((f.at - base) as usize)
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        local f = g.tabFixups.get(i)
+        f.at = base + *p.at.get((f.at - base) as usize)
+    }
+    for i in from0.rels..g.rels.length() {
+        local r = g.rels.get(i)
+        r.addr = (base + *p.at.get((r.addr / 4 - base) as usize)) * 4
+    }
+    g.prologAt = base + *p.at.get((g.prologAt - base) as usize)
+    g.pos.moved(&p.at)
+}

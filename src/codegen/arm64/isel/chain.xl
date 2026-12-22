@@ -1,0 +1,193 @@
+// Chains of conditions: `a && b` and `a || b` with one branch (arm64 `ccmp`).
+//
+// `if a && b { x } else { y }` reaches the selector as a branch on `a` to the block that only
+// branches on `b`, and both have the block of `y` as a target. When `b` can be computed without
+// harm whatever `a` is, the second block goes: `cmp a; ccmp b, #flags, cond; b.cond`. The `ccmp`
+// compares when `a` leaves `b` to decide, and else sets the flags that lead to the target `a`
+// alone chose.
+//
+// `b` is a comparison of integers, or a bool, of constants and locals the selector reads with no
+// side effect and no change of the flags (common/select.xl `cheap`): no load through a pointer,
+// which `a` may guard.
+from "std" import Vec
+from "../../../mir/model" import Body, Operand, Rvalue, TK_BRANCH, OK_CONSTANT, RK_USE, RK_UNARY, RK_BINARY
+from "../encode" import ccmp64Imm, ccmp64Reg, ccmn64Imm, EQ, CS, MI, VS, HI, LT, LE, NE
+from "../../common/layout" import K_INT
+from "../../common/mirinfo" import operandType
+from "../../common/select" import SelectPlan, predCounts, cheap
+from "../../common/types" import scalarOf
+from "expr" import flagsOf, foldedDef, intCond, invert, isCompare, isZero, opCode, operandConst, srcI
+from "gen" import Gen
+
+/// The most conditions one branch takes.
+const MOST: usize = 4
+
+/// One more condition: that of the branch of `block`. It counts when what is before it is `when`;
+/// else the result is `other`.
+export struct Link {
+    block: u32
+    when: bool
+    other: bool
+}
+
+/// The chains of the blocks of one layout pass. Block `b` heads the links `first[b]` to `first[b] +
+/// count[b]`, and goes to `yes[b]` or `no[b]`.
+export class Chains {
+    links: Vec<Link>
+    first: Vec<u32>
+    count: Vec<u32>
+    yes: Vec<u32>
+    no: Vec<u32>
+
+    fn init(self) {
+        self.links = Vec<Link>()
+        self.first = Vec<u32>()
+        self.count = Vec<u32>()
+        self.yes = Vec<u32>()
+        self.no = Vec<u32>()
+    }
+
+    fn has(self, b: u32) -> bool {
+        return self.count.length() > 0 && *self.count.get(b as usize) > 0
+    }
+}
+
+/// The definition of `o` when it is a folded temporary, else nil.
+fn defOf(g: *Gen, o: *Operand) -> *Rvalue {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || !g.info.isFolded(o.place.localId) { return nil }
+    return &foldedDef(g, o.place.localId).value
+}
+
+/// Whether `ccmp` can compute condition `o`.
+fn fits(g: *Gen, eligible: *Vec<bool>, o: *Operand) -> bool {
+    local r = defOf(g, o)
+    if r == nil { return o.kind != OK_CONSTANT && cheap(g.body, &g.info, eligible, o) }
+    if r.kind == RK_USE || (r.kind == RK_UNARY && r.op.at(0) == b'!') { return fits(g, eligible, r.operands.get(0)) }
+    return r.kind == RK_BINARY && isCompare(opCode(r.op.asStr())) &&
+        g.lay.kind(operandType(g.body, r.operands.get(0))) == K_INT &&
+        cheap(g.body, &g.info, eligible, r.operands.get(0)) && cheap(g.body, &g.info, eligible, r.operands.get(1))
+}
+
+/// Whether block `m` holds nothing but the condition of its branch, and that fits.
+fn onlyBranches(g: *Gen, eligible: *Vec<bool>, m: u32) -> bool {
+    local blk = g.body.blocks.get(m as usize)
+    if blk.terminator.kind != TK_BRANCH || *blk.terminator.targets.get(0) == *blk.terminator.targets.get(1) { return false }
+    for i in 0..blk.statements.length() {
+        local s = blk.statements.get(i)
+        if !s.place.isLocal() || !g.info.isFolded(s.place.localId) { return false }
+    }
+    return fits(g, eligible, &blk.terminator.operand)
+}
+
+/// The chains among the blocks marked `mark` in `seen`. A block that joins one is marked in
+/// `plan.skip`; when it ends in a select, the head of the chain does. `dispatch` is
+/// `SwitchFind.at`: the compares of a dispatch join no chain.
+export fn findChains(g: *Gen, seen: *Vec<u8>, mark: u8, eligible: *Vec<bool>, dispatch: *Vec<i32>, plan: *SelectPlan) -> Chains {
+    local c = Chains()
+    local n = g.body.blocks.length()
+    local preds: Vec<u32> = predCounts(g.body, seen)
+    for b in 0..n {
+        c.first.push(c.links.length() as u32)
+        c.count.push(0)
+        c.yes.push(0)
+        c.no.push(0)
+    }
+    for b in 0..n {
+        local t = &g.body.blocks.get(b).terminator
+        if *seen.get(b) != mark || *plan.skip.get(b) || *plan.isSel.get(b) || t.kind != TK_BRANCH || inDispatch(dispatch, b) {
+            continue
+        }
+        local yes = *t.targets.get(0)
+        local no = *t.targets.get(1)
+        if yes == no { continue }
+        c.first.set(b, c.links.length() as u32)
+        while *c.count.get(b) as usize + 1 < MOST && !*plan.isSel.get(b) {
+            // A block that heads a chain of its own, as one laid out before `b` may, stays that head.
+            local when = *c.count.get(yes as usize) == 0 && joins(g, eligible, dispatch, plan, &preds, b as u32, yes, no)
+            if !when && (*c.count.get(no as usize) > 0 || !joins(g, eligible, dispatch, plan, &preds, b as u32, no, yes)) { break }
+            local m = when ? yes : no
+            local other = when ? no : yes
+            local mt = &g.body.blocks.get(m as usize).terminator
+            yes = *mt.targets.get(0)
+            no = *mt.targets.get(1)
+            c.links.push(Link { block: m, when: when, other: other == yes })
+            c.count.set(b, *c.count.get(b) + 1)
+            plan.skip.set(m as usize, true)
+            if *plan.isSel.get(m as usize) {
+                plan.isSel.set(b, true)
+                plan.arms.set(2 * b, *plan.arms.get(2 * m as usize))
+                plan.arms.set(2 * b + 1, *plan.arms.get(2 * m as usize + 1))
+            }
+        }
+        c.yes.set(b, yes)
+        c.no.set(b, no)
+    }
+    return c
+}
+
+fn inDispatch(dispatch: *Vec<i32>, b: usize) -> bool {
+    return dispatch.length() > 0 && *dispatch.get(b) != -1
+}
+
+/// Whether block `m`, a target of head `b`, can join its chain: `other`, the head's other target, is
+/// one of its own, and nothing else goes to `m`.
+fn joins(g: *Gen, eligible: *Vec<bool>, dispatch: *Vec<i32>, plan: *SelectPlan, preds: *Vec<u32>, b: u32, m: u32, other: u32) -> bool {
+    if m == b || *preds.get(m as usize) != 1 || *plan.skip.get(m as usize) || inDispatch(dispatch, m as usize) { return false }
+    if !onlyBranches(g, eligible, m) { return false }
+    local mt = &g.body.blocks.get(m as usize).terminator
+    return *mt.targets.get(0) == other || *mt.targets.get(1) == other
+}
+
+/// The flags of the chain that block `b` heads, and the condition that holds when it goes to
+/// `yes[b]`.
+export fn chainFlags(g: *Gen, c: *Chains, b: u32) -> u32 {
+    local cond = flagsOf(g, &g.body.blocks.get(b as usize).terminator.operand)
+    for k in 0..*c.count.get(b as usize) {
+        local l: Link = *c.links.get((*c.first.get(b as usize) + k) as usize)
+        local t = &g.body.blocks.get(l.block as usize).terminator
+        g.enter(t.span, t.scope)
+        cond = compareIf(g, &t.operand, l.when ? cond : invert(cond), l.other)
+    }
+    return cond
+}
+
+/// The flags (N 8, Z 4, C 2, V 1) under which `cond` holds.
+fn flagsFor(cond: u32) -> u32 {
+    if cond == EQ || cond == LE { return 4 }
+    if cond == CS || cond == HI { return 2 }
+    if cond == MI || cond == LT { return 8 }
+    return cond == VS ? 1 : 0
+}
+
+/// Sets the flags from condition `o` when `runs` holds, else so that the result is `other`; returns the
+/// condition that holds when the result is true.
+fn compareIf(g: *Gen, o: *Operand, runs: u32, other: bool) -> u32 {
+    local r = defOf(g, o)
+    if r != nil && r.kind == RK_USE { return compareIf(g, r.operands.get(0), runs, other) }
+    if r != nil && r.kind == RK_UNARY { return invert(compareIf(g, r.operands.get(0), runs, !other)) }
+    local at: u32 = g.allocI()
+    local cond = NE
+    if r == nil {
+        ccmp64Imm(&g.code, srcI(g, o, at), 0, flagsFor(other ? cond : invert(cond)), runs)
+        g.freeI(at)
+        return cond
+    }
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    cond = intCond(opCode(r.op.asStr()), scalarOf(g.m, operandType(g.body, lhs)).signed)
+    local flags = flagsFor(other ? cond : invert(cond))
+    local a: u32 = srcI(g, lhs, at)
+    local v: u64 = 0
+    local known = isZero(g, rhs) || operandConst(g, rhs, &v)
+    if known && v < 32 {
+        ccmp64Imm(&g.code, a, v as u32, flags, runs)
+    } else if known && scalarOf(g.m, operandType(g.body, lhs)).signed && 0 - v < 32 {
+        ccmn64Imm(&g.code, a, (0 - v) as u32, flags, runs)
+    } else {
+        local bt: u32 = g.allocI()
+        ccmp64Reg(&g.code, a, srcI(g, rhs, bt), flags, runs)
+        g.freeI(bt)
+    }
+    g.freeI(at)
+    return cond
+}

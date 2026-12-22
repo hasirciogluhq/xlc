@@ -34,9 +34,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 3. Instruction selection
 
-- arm64: `ccmp` for `&&` and `||`; `tbz`, which reaches only 32 KiB and so needs a fallback.
-- A frame with no slots and no saves keeps no `sub sp`.
-- A peephole pass over the machine code.
+- x86-64: a frame with no slots and no saves keeps no `sub rsp`; a peephole pass over the machine code.
 
 ### 4. Loops and memory
 
