@@ -7,6 +7,7 @@
 //                    changes, cannot trap and is the only definition of a local whose address is
 //                    never taken, moves to the preheader. Its uses are all after its old place,
 //                    so they see the same value. Division and remainder never move (they trap).
+//                    An integer constant moves only with a statement that needs it (`LoopFacts.free`).
 //                    A load moves too when the loop writes no memory and cannot leave the function
 //                    (`loopMemory`), and the load cannot fault in the preheader (`loadSteps`). A
 //                    pointer in the path of a load that stays is loaded there into a new local.
@@ -120,25 +121,90 @@ export fn preheader(b: *Body, g: *Cfg, h: u32, inLoop: *Vec<bool>) -> i64 {
 /// What the loop being worked on changes.
 class LoopFacts {
     inLoop: Vec<bool>
-    defined: Vec<bool>   ///< per local: some statement or call of the loop writes it
+    defined: Vec<bool>   ///< per local: some statement or call of the loop writes it; not for `free`
+    free: Vec<bool>      ///< per local: its one definition is an integer constant, in the loop
 
     fn init(self) {
         self.inLoop = Vec<bool>()
         self.defined = Vec<bool>()
+        self.free = Vec<bool>()
     }
 }
 
-fn loopFacts(b: *Body, inLoop: Vec<bool>) -> LoopFacts {
+/// Whether `s` gives its local, written nowhere else, an integer constant. An index is always a local,
+/// so `p[1]` has such a statement before it. The selectors read the constant in its place there; before
+/// the loop it would take a register, or a load in every turn.
+fn setsConstant(s: *Statement, u: *Uses) -> bool {
+    return s.place.isLocal() && s.value.kind == RK_USE && s.value.operands.get(0).kind == OK_CONSTANT &&
+        s.value.operands.get(0).constant.kind == CK_INT && u.singleDef(s.place.localId)
+}
+
+/// Adds the `free` locals that place `p` reads to `out`.
+fn freeIn(p: *Place, lf: *LoopFacts, out: *Vec<u32>) {
+    if *lf.free.get(p.localId as usize) { out.push(p.localId) }
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_INDEX && *lf.free.get(pr.index as usize) { out.push(pr.index) }
+    }
+}
+
+/// The block and the statement of the loop that define the `free` local `id`; false when there is none.
+fn constantAt(b: *Body, lf: *LoopFacts, id: u32, bi: *usize, si: *usize) -> bool {
+    for x in 0..lf.inLoop.length() {
+        if !*lf.inLoop.get(x) { continue }
+        local blk = b.blocks.get(x)
+        for k in 0..blk.statements.length() {
+            local p = &blk.statements.get(k).place
+            if p.isLocal() && p.localId == id {
+                *bi = x
+                *si = k
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Moves the constants that statement `at` of block `home`, about to leave the loop, reads through locals
+/// to the end of block `ph`. The index of the statement after that.
+fn bringConstants(b: *Body, home: u32, at: usize, lf: *LoopFacts, rs: *ReadSites, ph: u32) -> usize {
+    local ids = Vec<u32>()
+    local v = &b.blocks.get(home as usize).statements.get(at).value
+    for k in 0..v.operands.length() {
+        if v.operands.get(k).kind != OK_CONSTANT { freeIn(&v.operands.get(k).place, lf, &ids) }
+    }
+    local now = at
+    for k in 0..ids.length() {
+        local id = *ids.get(k)
+        local bi: usize = 0
+        local si: usize = 0
+        if !*lf.free.get(id as usize) || !constantAt(b, lf, id, &bi, &si) { continue }
+        lf.free.set(id as usize, false)
+        local c = b.blocks.get(bi).statements.remove(si)
+        local to = b.blocks.get(ph as usize)
+        rs.moved(bi as u32, si as u32, ph, to.statements.length() as u32)
+        to.statements.push(c)
+        if bi == home as usize && si < now { now-- }
+    }
+    return now
+}
+
+/// The facts of the loop of the blocks `inLoop`; without the counts `u` (nil) no local is `free`.
+fn loopFacts(b: *Body, inLoop: Vec<bool>, u: *Uses) -> LoopFacts {
     local f = LoopFacts()
     f.inLoop = inLoop
     f.defined = filled(b.locals.length(), false)
+    f.free = filled(b.locals.length(), false)
     for bi in 0..b.blocks.length() {
         if bi >= f.inLoop.length() || !*f.inLoop.get(bi) {
             continue
         }
         local blk = b.blocks.get(bi)
         for si in 0..blk.statements.length() {
-            f.defined.set(blk.statements.get(si).place.localId as usize, true)
+            local s = blk.statements.get(si)
+            local constant = u != nil && setsConstant(s, u)
+            f.free.set(s.place.localId as usize, constant)
+            f.defined.set(s.place.localId as usize, !constant)
         }
         local t = &blk.terminator
         if t.kind == TK_CALL && t.hasDestination {
@@ -610,7 +676,7 @@ fn hoistable(cx: *OptContext, b: *Body, s: *Statement, bi: u32, si: usize, lf: *
     }
     local id = s.place.localId
     local l = b.locals.get(id as usize)
-    if l.kind == LK_DROP_FLAG || !u.singleDef(id) || !scalarType(cx, l.typeName.asStr()) {
+    if l.kind == LK_DROP_FLAG || *lf.free.get(id as usize) || !u.singleDef(id) || !scalarType(cx, l.typeName.asStr()) {
         return false
     }
     local v = &s.value
@@ -682,7 +748,7 @@ class LicmState {
 fn hoistLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState) -> bool {
     local inLoop = blocksOfLoop(b, g, h)
     local u = &st.u
-    local lf = loopFacts(b, inLoop)
+    local lf = loopFacts(b, inLoop, u)
     local m: LoopMemory = loopMemory(cx, b, g, h, &lf, u)
     local ph: i64 = -1
     local moved = hoistStatements(cx, b, g, h, st, &lf, &m, &ph)
@@ -745,6 +811,25 @@ fn loadBefore(b: *Body, p: *Place, n: usize, span: Span, scope: u32, lf: *LoopFa
         s.scope = scope
         b.locals.push(l)
         lf.defined.push(false)
+        lf.free.push(false)
+        // The loop keeps its constants: the load gets its own.
+        for i in 0..head.projections.length() {
+            local pr = head.projections.get(i)
+            local bi: usize = 0
+            local si: usize = 0
+            if pr.kind != PK_INDEX || !*lf.free.get(pr.index as usize) || !constantAt(b, lf, pr.index, &bi, &si) { continue }
+            local c = b.blocks.get(bi).statements.get(si).clone()
+            local own = b.locals.length() as u32
+            local cl = Local()
+            cl.kind = LK_TEMP
+            cl.typeName = b.locals.get(pr.index as usize).typeName.clone()
+            b.locals.push(cl)
+            lf.defined.push(false)
+            lf.free.push(false)
+            c.place = placeOf(own)
+            b.blocks.get(ph as usize).statements.push(c)
+            s.value.operands.get(0).place.projections.get(i).index = own
+        }
         b.blocks.get(ph as usize).statements.push(s)
         done.places.push(head)
         done.ids.push(id as u32)
@@ -847,6 +932,7 @@ fn hoistStatements(cx: *OptContext, b: *Body, g: *Cfg, h: u32, st: *LicmState, l
             while si < b.blocks.get(bi as usize).statements.length() {
                 local s = b.blocks.get(bi as usize).statements.get(si)
                 if hoistable(cx, b, s, bi, si, lf, u, m) && usesAfter(rs, g, s.place.localId, bi, si) {
+                    si = bringConstants(b, bi, si, lf, rs, ph)
                     local st = b.blocks.get(bi as usize).statements.remove(si)
                     asCopy(&st)
                     lf.defined.set(st.place.localId as usize, false)
@@ -963,7 +1049,7 @@ fn copyOf(blk: *BasicBlock, si: usize, o: *Operand, iv: u32) -> bool {
 /// changed.
 fn reduceLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, u: *Uses, counted: *bool) -> bool {
     local inLoop = blocksOfLoop(b, g, h)
-    local lf = loopFacts(b, inLoop)
+    local lf = loopFacts(b, inLoop, nil)
     local changed = false
     local ph: i64 = -1
     for bi in 0..b.blocks.length() {
