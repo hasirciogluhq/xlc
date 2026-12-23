@@ -10,6 +10,7 @@ iteration order and the same output on every run, OS and CPU.
 src/util/bits/bits.xl              bit operations on words, byte search in a word (SWAR)
 src/util/bits/divmagic.xl          division by a constant: magic numbers, modular inverse
 src/util/hash/mix.xl               hashes of integers and bytes
+src/util/hash/sha256.xl            SHA-256 of one buffer, for the page hashes of a code signature
 src/util/collections/swiss.xl      the Swiss table core: control bytes and probing
 src/util/collections/idmap.xl      IdIndex, IdMap<V>: tables keyed by u64
 src/util/collections/textmap.xl    TextIndex, TextMap<V>: tables keyed by text
