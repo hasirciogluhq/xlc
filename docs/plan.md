@@ -8,7 +8,7 @@ deleted from this file. No other document holds steps, tasks or progress.
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
 - The steps are taken in the order of their dependencies, not of their numbers: the MIR passes first (steps
-  5, 4 and 7), then what is built on them (steps 8 and 9).
+  4 and 7), then what is built on them (steps 8 and 9).
 - The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
@@ -33,7 +33,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   std-sort 8.2x, hashmap/lookup-hit 6.0x, matmul-f64 6.0x, hashmap/remove 5.3x, vec/push-grow 4.9x,
   sum-rows 4.6x, vec/string-build 4.5x, hashmap/string-keys 4.1x, matmul-u64 3.8x, hashmap/iterate
   3.6x, vec/push-reserved 3.4x, hashmap/insert 3.2x, vec/pop-all 3.1x. Target: none over 3x after step
-  5 but the loops step 7 vectorizes, none over 2x after step 7.
+  4 but the loops step 7 vectorizes, none over 2x after step 7.
 
 ## Steps
 
@@ -44,11 +44,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 - Loads leave loops whose stores surely go elsewhere; calls that write no memory keep what is known. No
   type-based aliasing: a program may read memory at another type.
 - Dead code elimination after each round.
-
-### 5. Calls
-
-- Tail calls of other functions as jumps: the selectors take the frame down before the jump.
-- `@inline` and `@noinline` (a language change in the xlang repository first).
 
 ### 7. `-O3` passes
 
@@ -84,7 +79,8 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 10. The other systems and CPUs
 
-- arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl).
+- arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
+  calls as jumps (src/codegen/common/tail.xl).
 - arm32 copies several words at once.
 - Windows on arm64 and i686: what steps 1 to 9 changed still has to be run; what fails is fixed.
 - Linux on x86-64, arm64, i686 and arm32: what steps 1 to 9 changed is checked and fixed.

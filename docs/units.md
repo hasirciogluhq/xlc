@@ -56,7 +56,7 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
 - `inline:KEY`: the optimized MIR of the functions of each module with code that the
   importer's inliner may copy (src/mir/opt/inline.xl `inlineCandidate`): a body with no landing
   pad, `try`, `resume`, `asm` or unwind-pad builtin that costs at most 30 statements and
-  terminators; never a hook, an entry, an init or fini function or a `declare`d one. Unlike
+  terminators or is `@inline`; never a `@noinline` function, a hook, an entry, an init or fini function or a `declare`d one. Unlike
   `mir:KEY`, a body that names a generic instance is kept. The importer copies a body only into
   a function of its root object, and only when it fits the program: every type spelling it names
   has a layout there, every function and global it names is in the program's HIR (the unit's

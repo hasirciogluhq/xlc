@@ -12,6 +12,8 @@
 //   mov sp, x29
 //   ldp x29, x30, [sp], #16
 //   ret
+//                                 a call that ends the function (common/tail.xl) has an epilog of its own in
+//                                 its block, with `b` or `br` for the `ret`
 //   cold blocks: `panic(message)` out of line, so the good path of a check falls through
 //   landing pad: entered by the unwinder with the frame's x29 (std/runtime/unwind.xl `jumpPad`)
 //     sub sp, x29, #total         two patched words, rebuilding the body's sp
@@ -30,7 +32,8 @@ from "../encode" import X0, movReg64, X8, X9,X16, X29, X30, SP, XZR, add64Imm, s
     HI, LT, CC
 from "chain" import Chains, findChains, chainFlags
 from "peephole" import FnStart, fnStart, peephole
-from "call" import callUnwind, genCall, genDrop
+from "call" import callUnwind, genCall, genDrop, genTail, tailFits
+from "../../common/tail" import findTails
 from "conv" import AC_X, AC_D, AC_STACK, AC_XPAIR, Conv, classify, word, resultClass, bytesScalar
 from "emit" import loadTyped, storeTyped, loadFloat, storeFloat, addOff, normalizeReg, movConst
 from "expr" import genCond, flagsOf, srcI, isZero, invert, localType, genRvalueI
@@ -113,6 +116,18 @@ fn moveSaved(g: *Gen, store: bool, pairs: bool) {
     }
 }
 
+/// Takes the frame down: the saved registers, sp, the frame record. A return or the jump of a call that ends
+/// the function (call.xl) comes next.
+export fn leaveFrame(g: *Gen) {
+    g.leaves.push(g.newLabel())
+    g.bind(*g.leaves.get(g.leaves.length() - 1))
+    g.pos.stepNone(g.inFunction())
+    moveSaved(g, false, g.target.os.asStr() != "windows")
+    g.spBacks.push(g.code.length() as u32)
+    add64Imm(&g.code, SP, X29, 0, false)
+    ldp64Post(&g.code, X29, X30, SP, 16)
+}
+
 /// Moves the incoming parameters to their homes.
 fn genParams(g: *Gen, f: *XlcHirFunction) {
     local conv = Conv { nx: 0, nd: 0, ns: 0 }
@@ -164,8 +179,16 @@ fn genParams(g: *Gen, f: *XlcHirFunction) {
     }
 }
 
-/// Marks every block reached from `root` in `seen` with `mark`.
-fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
+/// Whether a block marked in `seen` returns through the epilog.
+fn returns(body: *Body, seen: *Vec<u8>) -> bool {
+    for i in 0..body.blocks.length() {
+        if *seen.get(i) != 0 && body.blocks.get(i).terminator.kind == TK_RETURN { return true }
+    }
+    return false
+}
+
+/// Marks every block reached from `root` in `seen` with `mark`; nothing is reached from one of `tails`.
+fn reach(body: *Body, root: u32, tails: *Vec<bool>, seen: *Vec<u8>, mark: u8) {
     local work = Vec<u32>()
     if *seen.get(root as usize) != 0 {
         return
@@ -175,6 +198,7 @@ fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
     while work.length() > 0 {
         local v = *work.get(work.length() - 1)
         work.pop()
+        if *tails.get(v as usize) { continue }
         local succ = body.blocks.get(v as usize).terminator.successors()
         for k in 0..succ.length() {
             local w = *succ.get(k)
@@ -490,6 +514,12 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8, early: *Early) {
             g.tempTop = top
             continue
         }
+        if *g.info.tails.get(bi as usize) {
+            local top: u32 = g.tempTop
+            genTail(g, &blk.terminator)
+            g.tempTop = top
+            continue
+        }
         // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
         genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
@@ -616,6 +646,11 @@ export fn genFunction(g: *Gen, fi: u32) {
     }
     g.body = g.mir.bodies.get(found as usize)
     g.info = analyzeBody(g.body, &g.lay)
+    g.cabi = f.exportC != 0 || f.declared != 0
+    g.info.tails = findTails(g.body, &g.info, &g.lay, g.target.optLevel)
+    for i in 0..g.info.tails.length() {
+        if *g.info.tails.get(i) && !tailFits(g, &g.body.blocks.get(i).terminator) { g.info.tails.set(i, false) }
+    }
     g.fr = assignFrame(&g.lay, g.body, &g.info, g.target.optLevel > 0)
     g.liveI = 0
     g.liveF = 0
@@ -623,10 +658,11 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.tempBase = 0
     g.tempMax = 0
     g.cold = Vec<Cold>()
-    g.cabi = f.exportC != 0 || f.declared != 0
     g.sretOff = -1
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
     g.epilog = g.newLabel()
+    g.leaves.truncate(0)
+    g.spBacks.truncate(0)
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
         g.blockLabel.push(g.newLabel())
@@ -636,11 +672,11 @@ export fn genFunction(g: *Gen, fi: u32) {
         seen.push(0)
     }
     local early: Early = earlyRegion(g, f)
-    reach(g.body, early.on, &seen, 1)
+    reach(g.body, early.on, &g.info.tails, &seen, 1)
     // Of these blocks only the definitions are left (`genBlocks`), but their edges still count.
     for k in 0..early.path.length() { seen.set(*early.path.get(k) as usize, 3) }
     if g.body.hasPad {
-        reach(g.body, g.body.padBlock, &seen, 2)
+        reach(g.body, g.body.padBlock, &g.info.tails, &seen, 2)
     }
 
     local from0: FnStart = fnStart(g)
@@ -669,16 +705,16 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.tempBase = g.tempTop
     genBlocks(g, &seen, 1, &early)
 
-    g.bind(g.epilog)
-    g.pos.stepNone(g.inFunction())
-    g.enter(g.body.span, SCOPE_NONE)
-    moveSaved(g, false, !windows)
-    local spBack = g.code.length() as u32
-    add64Imm(&g.code, SP, X29, 0, false)
-    ldp64Post(&g.code, X29, X30, SP, 16)
-    g.pos.marks().popped = g.inFunction()
-    ret(&g.code)
-    g.pos.marks().returned = g.inFunction()
+    // Every way out of the body may be a jump to another function. After a call that never returns the epilog
+    // stays: the return address must lie in the function.
+    if returns(g.body, &seen) || !g.pos.afterExit(g.inFunction()) {
+        g.bind(g.epilog)
+        g.enter(g.body.span, SCOPE_NONE)
+        leaveFrame(g)
+        g.pos.marks().popped = g.inFunction()
+        ret(&g.code)
+        g.pos.marks().returned = g.inFunction()
+    }
 
     g.emitCold(0)
     local padAt: u32 = 0
@@ -701,7 +737,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         return
     }
     if g.target.optLevel > 0 {
-        trim(g, &from0, total, spBack, padAt, windows)
+        trim(g, &from0, total, padAt, windows)
         if g.padLabel != 0 { patchFrame(g, *g.labelPos.get(g.padLabel as usize), total, true, total >= 4096) }
         if windows {
             // `trim` left only the words of the pair that do something.
@@ -723,24 +759,28 @@ export fn genFunction(g: *Gen, fi: u32) {
     recordFrame(g, total)
     g.pos.end(g.inFunction())
     if windows {
-        recordUnwind(g, fi, g.pos.marks().pushed / 4 - 1, *g.labelPos.get(g.epilog as usize), total, g.target.optLevel > 0)
+        recordUnwind(g, fi, g.pos.marks().pushed / 4 - 1, total, g.target.optLevel > 0)
     }
 }
 
 /// The peephole pass on the finished function, and with it the words of the frame that do nothing
-/// in one of `total` bytes: the parts of `sub sp, sp, #total` that are 0, the `mov sp, x29` at
-/// `spBack` of an empty frame, the second word of the landing pad at `padAt` below 4096 bytes.
+/// in one of `total` bytes: the parts of `sub sp, sp, #total` that are 0, every `mov sp, x29`
+/// (`Gen.spBacks`) of an empty frame, the second word of the landing pad at `padAt` below 4096 bytes.
 /// `mov sp, x29` stays on Windows: an unwind code describes it.
-fn trim(g: *Gen, from0: *FnStart, total: u32, spBack: u32, padAt: u32, windows: bool) {
+fn trim(g: *Gen, from0: *FnStart, total: u32, padAt: u32, windows: bool) {
     local drop = Vec<u32>()
     if windows {
         if total % 4096 == 0 { drop.push(g.prologAt) }
         if total < 4096 { drop.push(g.prologAt + 1) }
     } else if total == 0 {
         drop.push(g.prologAt)
-        drop.push(spBack)
+        for i in 0..g.spBacks.length() { drop.push(*g.spBacks.get(i)) }
     }
     if g.padLabel != 0 && total < 4096 { drop.push(padAt + 1) }
     local start = *g.labelPos.get(g.fi as usize)
-    peephole(g, from0, &drop, start + g.pos.marks().pushed / 4 - 1, start + g.pos.marks().saved / 4, windows ? *g.labelPos.get(g.epilog as usize) : 0)
+    local epilogs = Vec<u32>()
+    if windows {
+        for i in 0..g.leaves.length() { epilogs.push(*g.labelPos.get(*g.leaves.get(i) as usize)) }
+    }
+    peephole(g, from0, &drop, start + g.pos.marks().pushed / 4 - 1, start + g.pos.marks().saved / 4, &epilogs)
 }

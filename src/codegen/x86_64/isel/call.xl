@@ -19,11 +19,12 @@ from "std" import String, Vec
 from "../../../hir/abi" import view
 from "../../../mir/model" import Terminator, Operand, Place as MPlace, CL_DIRECT, CL_INDIRECT,
     CL_VIRTUAL, CL_INTERFACE, CL_SYSCALL, CL_BUILTIN, BI_ALLOC, BI_ATOMIC_LOAD, BI_ATOMIC_STORE,
-    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, isImageWord
+    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, TK_DROP, isImageWord
 from "../../common/backtrace" import builtinWord
+from "../../common/tail" import handedOn
 from "../../x86/encode" import RAX, RCX, RDX, RSP, RBP, RDI, RSI, R10, R11, R8, R9, Mem, mem, CC_AE, CC_E, ALU_ADD,
     ALU_SUB, ALU_XOR, ALU_OR, movRR, movRM, movMR, movRI, movqXM, movqMX, movqFromXmm, movaps, lea, aluRI, aluRR,
-    negR, callR, syscall, mfence, lock, xchgMR, xaddMR, cmpxchgMR
+    negR, callR, jmpR, syscall, mfence, lock, xchgMR, xaddMR, cmpxchgMR
 from "../../common/types" import Scalar, KIND_OTHER, KIND_BOOL, KIND_FLOAT
 from "../../common/mirinfo" import operandType, placeType
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, RC_REGS, RC_MEM, RC_PAIR, newConv, classify, resultClass,
@@ -32,6 +33,7 @@ from "expr" import genOperand, genAddr, norm, operandConst, storeToPlace, isDire
     placeIsDirect
 from "float" import floatInto
 from "gen" import Gen
+from "func" import leaveFrame
 from "decode" import bit
 from "asm" import genAsm
 
@@ -47,8 +49,16 @@ struct ArgSrc {
     slot: i32
 }
 
-fn argsOf(t: *Terminator, srcs: *Vec<ArgSrc>) {
-    for i in 0..t.args.length() { srcs.push(ArgSrc { o: t.args.get(i), slot: 0 }) }
+/// The arguments of `t`. A tail call hands on the address of the copy a parameter is.
+fn argsOf(g: *Gen, t: *Terminator, tail: bool, srcs: *Vec<ArgSrc>) {
+    for i in 0..t.args.length() {
+        if tail && !g.cabi && handedOn(g.body, &g.lay, t, i) {
+            g.localAddr(RAX, t.args.get(i).place.localId)
+            srcs.push(ArgSrc { o: nil, slot: stageWord(g) })
+            continue
+        }
+        srcs.push(ArgSrc { o: t.args.get(i), slot: 0 })
+    }
 }
 
 /// Stores rax in a fresh 8-byte frame slot and returns its rbp offset. The call reads the slot once: the
@@ -119,9 +129,11 @@ fn lateArgs(g: *Gen, srcs: *Vec<ArgSrc>, locs: *Vec<ArgLoc>, late: *Vec<bool>) {
 }
 
 /// The whole call sequence; see `VIA_` for `via`. The result of type `retTy` goes to `dest` (nil:
-/// dropped).
+/// dropped). With `tail` the call ends the function (`tailFits`): the arguments on the stack go where the
+/// function's own came, a result in memory where the function's own goes, and the frame is gone before the
+/// jump.
 fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<ArgSrc>, extra: i32, cabi: bool,
-          dest: *MPlace) {
+          dest: *MPlace, tail: bool) {
     local top: u32 = g.tempTop
     local rc: u32 = resultClass(g, retTy, cabi)
     local rmem: bool = rc == RC_MEM
@@ -158,8 +170,10 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<Ar
     // A memory result goes straight to the destination (a temporary when there is none); a C
     // aggregate that comes back in registers waits in a temporary.
     local result: i32 = 0
-    local lateDest: bool = rmem && dest != nil && placeIsDirect(g, dest)
-    if rmem && !lateDest {
+    local lateDest: bool = rmem && !tail && dest != nil && placeIsDirect(g, dest)
+    if rmem && tail {
+        result = g.sretSlot
+    } else if rmem && !lateDest {
         if dest != nil {
             genAddr(g, dest)
         } else {
@@ -171,8 +185,11 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<Ar
     }
     // Win64: the caller always reserves the 32 bytes of shadow space above the return address.
     if winC(g, cabi) && conv.nsaa < 32 { conv.nsaa = 32 }
-    // The outgoing area: rsp is 16-aligned at the call.
-    local bump: u32 = ((g.pushed + conv.nsaa + 15) & ~(15 as u32)) - g.pushed
+    // The outgoing area: rsp is 16-aligned at the call. That of a tail call is the function's own, above
+    // the return address, whose words were moved to their homes.
+    local bump: u32 = tail ? 0 : ((g.pushed + conv.nsaa + 15) & ~(15 as u32)) - g.pushed
+    local outReg: u32 = tail ? RBP : RSP
+    local outAt: i32 = tail ? 16 : 0
     if bump > 0 { aluRI(&g.code, 8, ALU_SUB, RSP, bump as i32) }
     // Stack words first (they go through r10).
     for i in 0..locs.length() {
@@ -181,14 +198,14 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<Ar
         local at: i32 = *slots.get(i)
         if *late.get(i) {
             directInto(g, srcs.get(i).o, R10)
-            movMR(&g.code, 8, mem(RSP, l.stack as i32), R10)
+            movMR(&g.code, 8, mem(outReg, outAt + l.stack as i32), R10)
         } else if l.viaAddr {
             lea(&g.code, 8, R10, mem(RBP, at))
-            movMR(&g.code, 8, mem(RSP, l.stack as i32), R10)
+            movMR(&g.code, 8, mem(outReg, outAt + l.stack as i32), R10)
         } else {
             for w in 0..(l.size / 8) {
                 movRM(&g.code, 8, R10, mem(RBP, at + (w * 8) as i32))
-                movMR(&g.code, 8, mem(RSP, (l.stack + w * 8) as i32), R10)
+                movMR(&g.code, 8, mem(outReg, outAt + (l.stack + w * 8) as i32), R10)
             }
         }
     }
@@ -231,6 +248,14 @@ fn doCall(g: *Gen, via: u32, callee: i32, vindex: u32, retTy: str, srcs: *Vec<Ar
     // The C convention on SysV: al = the xmm registers used (variadic callees).
     if cabi && g.target.os.asStr() != "windows" {
         movRI(&g.code, 4, RAX, conv.nsse as i64)
+    }
+    if tail {
+        leaveFrame(g)
+        local popped = g.here()
+        if via == VIA_SYMBOL { g.jumpSym(g.syms.id(g.fnSymbol(callee as u32))) } else { jmpR(&g.code, R11) }
+        g.pos.tailExit(popped, g.here())
+        g.tempTop = top
+        return
     }
     if via == VIA_SYMBOL {
         g.callSym(g.syms.id(g.fnSymbol(callee as u32)))
@@ -451,11 +476,50 @@ fn genAlloc(g: *Gen, t: *Terminator) {
     srcs.push(ArgSrc { o: nil, slot: stageWord(g) })
     movRI(&g.code, 8, RAX, g.alignOf(ty) as i64)
     srcs.push(ArgSrc { o: nil, slot: stageWord(g) })
-    doCall(g, VIA_SYMBOL, idx, 0, "*u8", &srcs, 0, isCabi(g, idx), destOf(t))
+    doCall(g, VIA_SYMBOL, idx, 0, "*u8", &srcs, 0, isCabi(g, idx), destOf(t), false)
+}
+
+/// Whether the convention lets call `t`, which ends the body (common/tail.xl), be a jump. The C convention
+/// of Windows does not: rdi and rsi are saved there and not here, and a callee has 32 bytes of its caller.
+export fn tailFits(g: *Gen, t: *Terminator) -> bool {
+    local cabi = false
+    if t.kind == TK_DROP || t.callee.kind == CL_DIRECT {
+        local idx: i32 = g.findFunction(t.kind == TK_DROP ? t.glue.asStr() : t.callee.name.asStr())
+        if idx < 0 { return false }
+        cabi = isCabi(g, idx)
+    }
+    if winC(g, g.cabi) || winC(g, cabi) { return false }
+    if t.kind == TK_DROP { return true }
+    local ret_ = g.body.ret.asStr()
+    if t.hasDestination && ret_ != "void" {
+        // The result is returned as it comes: a C callee leaves the upper bits of a narrow one open, and a
+        // float has another register there.
+        if g.isMem(ret_) { if cabi || g.cabi { return false } }
+        else if cabi != g.cabi && (g.scalar(ret_).kind == KIND_FLOAT || g.scalar(ret_).bits != 64) { return false }
+    }
+    local out: Conv = newConv(cabi, g.isMem(ret_))
+    if t.callee.kind == CL_INTERFACE { classify(g, "*u8", &out) }
+    for i in 0..t.args.length() {
+        local l: ArgLoc = classify(g, operandType(g.body, t.args.get(i)), &out)
+        if l.viaAddr && (g.cabi || !handedOn(g.body, &g.lay, t, i)) { return false }
+    }
+    if out.nsaa == 0 { return true }
+    local own: Conv = newConv(g.cabi, resultClass(g, ret_, g.cabi) == RC_MEM)
+    for i in 0..g.body.paramCount { classify(g, g.body.locals.get(i as usize).typeName.asStr(), &own) }
+    return out.nsaa <= own.nsaa
+}
+
+/// The call or the drop `t` that ends the body, as a jump.
+export fn genTail(g: *Gen, t: *Terminator) {
+    if t.kind == TK_DROP { dropCall(g, t, true) } else { anyCall(g, t, true) }
 }
 
 /// The `Call` terminator `t`.
 export fn genCall(g: *Gen, t: *Terminator) {
+    anyCall(g, t, false)
+}
+
+fn anyCall(g: *Gen, t: *Terminator, tail: bool) {
     local top: u32 = g.tempTop
     local retTy: str = resultType(g, t)
     local srcs = Vec<ArgSrc>()
@@ -465,11 +529,11 @@ export fn genCall(g: *Gen, t: *Terminator) {
         if idx < 0 {
             return
         }
-        argsOf(t, &srcs)
-        doCall(g, VIA_SYMBOL, idx, 0, retTy, &srcs, 0, isCabi(g, idx), destOf(t))
+        argsOf(g, t, tail, &srcs)
+        doCall(g, VIA_SYMBOL, idx, 0, retTy, &srcs, 0, isCabi(g, idx), destOf(t), tail)
     } else if ck == CL_VIRTUAL {
-        argsOf(t, &srcs)
-        doCall(g, VIA_VTABLE, -1, t.callee.index, retTy, &srcs, 0, false, destOf(t))
+        argsOf(g, t, tail, &srcs)
+        doCall(g, VIA_VTABLE, -1, t.callee.index, retTy, &srcs, 0, false, destOf(t), tail)
     } else if ck == CL_INTERFACE {
         // The interface value `{ data, itable }` is read once, before the arguments.
         genOperand(g, &t.callee.value)
@@ -479,13 +543,13 @@ export fn genCall(g: *Gen, t: *Terminator) {
         movRR(&g.code, 8, RAX, RCX)
         local table: i32 = stageWord(g)
         srcs.push(ArgSrc { o: nil, slot: data })
-        argsOf(t, &srcs)
-        doCall(g, VIA_ITABLE, -1, t.callee.index, retTy, &srcs, table, false, destOf(t))
+        argsOf(g, t, tail, &srcs)
+        doCall(g, VIA_ITABLE, -1, t.callee.index, retTy, &srcs, table, false, destOf(t), tail)
     } else if ck == CL_INDIRECT {
         genOperand(g, &t.callee.value)
         local fnSlot: i32 = stageWord(g)
-        argsOf(t, &srcs)
-        doCall(g, VIA_POINTER, -1, 0, retTy, &srcs, fnSlot, false, destOf(t))
+        argsOf(g, t, tail, &srcs)
+        doCall(g, VIA_POINTER, -1, 0, retTy, &srcs, fnSlot, false, destOf(t), tail)
     } else if ck == CL_SYSCALL {
         genSyscall(g, t)
     } else {
@@ -509,6 +573,10 @@ export fn genCall(g: *Gen, t: *Terminator) {
 
 /// The `Drop` terminator: the glue function called with the address of the place.
 export fn genDrop(g: *Gen, t: *Terminator) {
+    dropCall(g, t, false)
+}
+
+fn dropCall(g: *Gen, t: *Terminator, tail: bool) {
     local idx: i32 = functionIndex(g, t.glue.asStr(), "a drop of an unknown glue function")
     if idx < 0 {
         return
@@ -517,7 +585,7 @@ export fn genDrop(g: *Gen, t: *Terminator) {
     genAddr(g, &t.place)
     local srcs = Vec<ArgSrc>()
     srcs.push(ArgSrc { o: nil, slot: stageWord(g) })
-    doCall(g, VIA_SYMBOL, idx, 0, "void", &srcs, 0, isCabi(g, idx), nil)
+    doCall(g, VIA_SYMBOL, idx, 0, "void", &srcs, 0, isCabi(g, idx), nil, tail)
     g.tempTop = top
 }
 
@@ -542,6 +610,6 @@ export fn callUnwind(g: *Gen, op: u32, snap: i32, msg: i32) {
         }
         srcs.push(ArgSrc { o: nil, slot: stageWord(g) })
     }
-    doCall(g, VIA_SYMBOL, idx, 0, "void", &srcs, 0, isCabi(g, idx), nil)
+    doCall(g, VIA_SYMBOL, idx, 0, "void", &srcs, 0, isCabi(g, idx), nil, false)
     g.tempTop = top
 }

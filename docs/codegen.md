@@ -69,6 +69,15 @@ relies on, each with its source. Keep it current with every codegen change.
   `place = rvalue` (scalar: value, then place; aggregate: the place's address first, then the
   value, built in place when no operand reads the destination). Calls are only terminators, so no
   call happens inside an expression; call.xl writes a memory result straight to the destination.
+- **Tail calls, arm64 and x86-64, from `-O2`** (common/tail.xl `findTails`, `tailFits` and `genTail` of
+  each call.xl). A call whose result the function only returns takes the frame down first and is a jump.
+  - Not in a function with a `try`, a landing pad, an address-taken local or an `asm` template, not for a
+    call that never returns, and not with the Win64 C convention on either side.
+  - Stack arguments must fit where the function's own came. An aggregate argument must be a parameter
+    handed on whole, once.
+  - Such a call clobbers nothing for regalloc.xl. Each has its own epilog, which the call frame data
+    describes (`Positions.exits`). The function is missing from a backtrace taken in the callee.
+  - test/unit/tail_calls.test.xl.
 - **arm64/encode/** The A64 instruction encoders (index.xl integer and memory, float.xl, atomic.xl).
 - **arm64/isel/** The A64 instruction selector over MIR (frames, operands, rvalues, statements,
   terminators, calls, conventions, data, boot). The OS shows in `syscall` (call.xl), the boot
@@ -572,7 +581,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, from its prolog on,
   all with one `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
 - Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
-  epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
+  scope per epilog, a tail call's included, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
   registers of a frame suspended in a call with stack arguments are read from shifted slots (sp

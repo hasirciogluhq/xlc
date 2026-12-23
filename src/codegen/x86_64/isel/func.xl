@@ -12,6 +12,8 @@
 //   mov rbx, [rbp - k] ...
 //   leave
 //   ret
+//                                 a call that ends the function (common/tail.xl) has an epilog of its own in
+//                                 its block, with `jmp` for the `ret`
 //   cold blocks: `panic(message)` out of line
 //   landing pad (when the body has one): entered by the unwinder with rbp = the frame
 //     lea rsp, [rbp - imm32]      the frame size again, patched; the pad's blocks, unwind(2) at `resume`
@@ -46,7 +48,8 @@ from "../../common/early" import Early, findEarly, noEarly
 from "decode" import Ins, decode, bit, F_STOP, F_ANY, F_EXIT
 from "peephole" import FnStart, fnStart, peephole
 from "stmt" import genStatement, genReturn, genTry
-from "call" import callUnwind, genCall, genDrop
+from "call" import callUnwind, genCall, genDrop, genTail, tailFits
+from "../../common/tail" import findTails
 from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleReg, simpleLocalInto, sumInto, storeToPlace,
     inRegister
 
@@ -392,8 +395,33 @@ fn assignRegs(g: *Gen) {
     }
 }
 
-/// Marks every block reached from `root` in `seen` with `mark`.
-fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
+/// Takes the frame down: the saved registers, then `leave`. A return or the jump of a call that ends the
+/// function (call.xl) comes next.
+export fn leaveFrame(g: *Gen) {
+    g.pos.stepNone(g.here())
+    for k in 0..g.saved.length() {
+        movRM(&g.code, 8, *g.saved.get(k), mem(RBP, g.savedAt + (k * 8) as i32))
+    }
+    for k in 0..g.xmmSaved.length() {
+        movupsXM(&g.code, *g.xmmSaved.get(k), mem(RBP, g.xmmAt + (k * 16) as i32))
+    }
+    if g.winSaves != 0 {
+        movRM(&g.code, 8, RDI, mem(RBP, g.winSaves))
+        movRM(&g.code, 8, RSI, mem(RBP, g.winSaves + 8))
+    }
+    leave(&g.code)
+}
+
+/// Whether a block marked in `seen` returns through the epilog.
+fn returns(body: *Body, seen: *Vec<u8>) -> bool {
+    for i in 0..body.blocks.length() {
+        if *seen.get(i) != 0 && body.blocks.get(i).terminator.kind == TK_RETURN { return true }
+    }
+    return false
+}
+
+/// Marks every block reached from `root` in `seen` with `mark`; nothing is reached from one of `tails`.
+fn reach(body: *Body, root: u32, tails: *Vec<bool>, seen: *Vec<u8>, mark: u8) {
     local work = Vec<u32>()
     if *seen.get(root as usize) != 0 {
         return
@@ -403,6 +431,7 @@ fn reach(body: *Body, root: u32, seen: *Vec<u8>, mark: u8) {
     while work.length() > 0 {
         local v = *work.get(work.length() - 1)
         work.pop()
+        if *tails.get(v as usize) { continue }
         local succ = body.blocks.get(v as usize).terminator.successors()
         for k in 0..succ.length() {
             local w = *succ.get(k)
@@ -714,6 +743,12 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8, early: *Early) {
             g.tempTop = top
             continue
         }
+        if *g.info.tails.get(bi as usize) {
+            local top: u32 = g.tempTop
+            genTail(g, &blk.terminator)
+            g.tempTop = top
+            continue
+        }
         // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
         genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
@@ -844,6 +879,10 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.byRef = Vec<bool>()
     g.epilog = g.newLabel()
     g.cabi = f.exportC != 0 || f.declared != 0
+    g.info.tails = findTails(g.body, &g.info, &g.lay, g.target.optLevel)
+    for i in 0..g.info.tails.length() {
+        if *g.info.tails.get(i) && !tailFits(g, &g.body.blocks.get(i).terminator) { g.info.tails.set(i, false) }
+    }
     for i in 0..g.body.locals.length() {
         local ty: str = localType(g, i as u32)
         // A memory parameter is the address of the caller's copy, except in the C convention,
@@ -866,7 +905,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.sretSlot = resultClass(g, g.body.ret.asStr(), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
     g.savedAt = g.saved.length() > 0 ? g.tempSlot((g.saved.length() * 8) as u64, 8) : 0
     // Whole registers: the C convention of Windows keeps all 16 bytes.
-    local xmmAt: i32 = g.xmmSaved.length() > 0 ? g.tempSlot((g.xmmSaved.length() * 16) as u64, 8) : 0
+    g.xmmAt = g.xmmSaved.length() > 0 ? g.tempSlot((g.xmmSaved.length() * 16) as u64, 8) : 0
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
@@ -882,11 +921,11 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.pos.beginBody(fi, g.body)
     local home = g.pos.current()
     local early: Early = genEarly(g, &from0)
-    reach(g.body, early.on, &seen, 1)
+    reach(g.body, early.on, &g.info.tails, &seen, 1)
     // Of these blocks only the definitions are left (`genBlocks`), but their edges still count.
     for k in 0..early.path.length() { seen.set(*early.path.get(k) as usize, 3) }
     if g.body.hasPad {
-        reach(g.body, g.body.padBlock, &seen, 2)
+        reach(g.body, g.body.padBlock, &g.info.tails, &seen, 2)
     }
     g.leave(home)
     push(&g.code, RBP)
@@ -913,19 +952,19 @@ export fn genFunction(g: *Gen, fi: u32) {
         for k in 0..4 { g.code.push(0) }
     }
     // Win64 C: rdi and rsi are callee-saved and the selector uses them, so they are saved.
-    local saves: i32 = 0
+    g.winSaves = 0
     if winC(g, g.cabi) {
-        saves = g.tempSlot(16, 8)
-        movMR(&g.code, 8, mem(RBP, saves), RDI)
-        movMR(&g.code, 8, mem(RBP, saves + 8), RSI)
+        g.winSaves = g.tempSlot(16, 8)
+        movMR(&g.code, 8, mem(RBP, g.winSaves), RDI)
+        movMR(&g.code, 8, mem(RBP, g.winSaves + 8), RSI)
     }
     for k in 0..g.saved.length() {
         movMR(&g.code, 8, mem(RBP, g.savedAt + (k * 8) as i32), *g.saved.get(k))
         g.pos.savedReg(dwarfReg(*g.saved.get(k)), g.savedAt + (k * 8) as i32)
     }
     for k in 0..g.xmmSaved.length() {
-        movupsMX(&g.code, mem(RBP, xmmAt + (k * 16) as i32), *g.xmmSaved.get(k))
-        g.pos.savedReg(DWARF_XMM + *g.xmmSaved.get(k), xmmAt + (k * 16) as i32)
+        movupsMX(&g.code, mem(RBP, g.xmmAt + (k * 16) as i32), *g.xmmSaved.get(k))
+        g.pos.savedReg(DWARF_XMM + *g.xmmSaved.get(k), g.xmmAt + (k * 16) as i32)
     }
     g.pos.marks().saved = g.here()
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
@@ -933,23 +972,16 @@ export fn genFunction(g: *Gen, fi: u32) {
     genParams(g)
     genBlocks(g, &seen, 1, &early)
 
-    g.bind(g.epilog)
-    g.pos.stepNone(g.here())
-    g.leave(home)
-    for k in 0..g.saved.length() {
-        movRM(&g.code, 8, *g.saved.get(k), mem(RBP, g.savedAt + (k * 8) as i32))
+    // Every way out of the body may be a jump to another function. After a call that never returns the epilog
+    // stays: the return address must lie in the function.
+    if returns(g.body, &seen) || !g.pos.afterExit(g.here()) {
+        g.bind(g.epilog)
+        g.leave(home)
+        leaveFrame(g)
+        g.pos.marks().popped = g.here()
+        ret(&g.code)
+        g.pos.marks().returned = g.here()
     }
-    for k in 0..g.xmmSaved.length() {
-        movupsXM(&g.code, *g.xmmSaved.get(k), mem(RBP, xmmAt + (k * 16) as i32))
-    }
-    if saves != 0 {
-        movRM(&g.code, 8, RDI, mem(RBP, saves))
-        movRM(&g.code, 8, RSI, mem(RBP, saves + 8))
-    }
-    leave(&g.code)
-    g.pos.marks().popped = g.here()
-    ret(&g.code)
-    g.pos.marks().returned = g.here()
     g.emitCold(0)
     local padAt: u32 = 0
     if g.padLabel != 0 {
