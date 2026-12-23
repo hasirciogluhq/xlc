@@ -12,10 +12,18 @@
 // interpreter serves a call of the `alloc`, `free` and `panic` hooks itself), takes as many
 // arguments as it has parameters, and either
 //   - costs at most SMALL (its statements plus its terminators), or
+//   - costs at most the limit of the call (`limitOf`): SMALL, more at `-O3`, more again in a loop of the
+//     caller, and more for each constant argument that decides a branch, an operation or a call of the
+//     callee (`gainsOf`), which goes away in the copy. A call on the way to a panic keeps SMALL. The
+//     callees above SMALL a caller takes add at most ROOM to it, or double it, or
 //   - has exactly one call site in the program, is not pinned (exported, an entry, init or fini
 //     hook, registered, a hook codegen calls by name, a vtable or impl entry, or its address is
 //     taken) and costs at most ONCE_LIMIT. The collector then drops the callee. A caller with a
 //     `try` keeps every local in memory, so it gets only the small callees.
+// Of a callee that stays a call, but starts with a test after which it may return at once (`if n <=
+// self.cap { return }`), the test is copied before the call (`guardOf`): the usual path makes no call. A
+// recursive function gets its own guard this way too.
+// Before a body takes callees its calls of itself that end it become jumps (tail.xl).
 // The language has no `@inline` attribute, so no callee is inlined because it asks to be.
 //
 // Inlining one call `dest = f(args) -> next [unwind u]`: the callee's body is copied, its locals
@@ -49,23 +57,35 @@
 // inlined call leaves do not count against its callers.
 from "std" import String, Vec
 from "../../util/collections/textmap" import TextIndex, TextMap
-from "../model" import Body, Origin, InlinedCall, SameValue, BasicBlock, Local, Statement, Terminator, Operand, Place, Rvalue, placeOf,
-    useRvalue, LK_PARAM, LK_USER, OK_CONSTANT, CK_NONE, CK_FUNCTION, CK_GLOBAL, RK_ADDRESS_OF,
-    RK_SLICE, RK_AGGREGATE, RK_ZERO, RK_TO_INTERFACE, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
+from "../model" import Body, Origin, InlinedCall, SameValue, BasicBlock, Local, Statement, Terminator, Operand, Place, Rvalue, Constant, placeOf,
+    placeOperand, constantOperand, useRvalue, OK_COPY, OK_MOVE, PK_INDEX, RK_USE, RK_CAST, LK_PARAM, LK_USER, OK_CONSTANT, CK_NONE, CK_FUNCTION, CK_GLOBAL, RK_ADDRESS_OF,
+    RK_SLICE, RK_AGGREGATE, RK_ZERO, RK_TO_INTERFACE, RK_BINARY, RK_UNARY, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_DIRECT, CL_VIRTUAL, CL_INDIRECT,
     CL_INTERFACE, CL_BUILTIN, BI_ASM, isImageWord
 from "../store" import decodeBody
 from "../../hir/abi" import view, E_FUNC_REF
 from "../../util/source" import NO_FILE
-from "../../codegen/common/layout" import K_UNKNOWN, K_ARRAY, K_TUPLE, K_STRUCT
+from "../../codegen/common/layout" import Layouts, K_UNKNOWN, K_INT, K_FLOAT, K_STR, K_ARRAY, K_TUPLE, K_STRUCT
+from "../../codegen/common/mirinfo" import loopDepths
 from "context" import OptContext
 from "rewrite" import mapPlace, mapOperand, mapTargets
 from "simplify" import removeDeadLocals
+from "tail" import tailCalls
 from "../../util/parallel" import parallelFor
 from "../../util/collections/vecs" import withCapacity, filled, appendMoved, takeAll
 
 /// The cost limit of any callee.
 const SMALL: u32 = 30
+/// The cost limit of any callee at `-O3`, and of one called in a loop.
+const LARGE: u32 = 30
+const LARGE_IN_LOOP: u32 = 60
+/// The most constant arguments add to a limit.
+const MOST_GAIN: u32 = 45
+/// What callees above SMALL may add to a caller, however small it is.
+const ROOM: u32 = 400
+/// The most statements of each of the two blocks of a guard (`guardOf`).
+const MOST_GUARD: usize = 5
+const NONE: u32 = 0xffffffff
 /// The cost limit of a callee with one call site.
 const ONCE_LIMIT: u32 = 1000
 /// A caller that costs more than this takes no more callees.
@@ -127,6 +147,162 @@ fn costOf(b: *Body) -> u32 {
     return c
 }
 
+/// The parameter of `b` that operand `o` reads whole, -1 for none.
+fn paramOf(b: *Body, o: *Operand) -> i64 {
+    return o.kind != OK_CONSTANT && o.place.isLocal() && o.place.localId < b.paramCount ? o.place.localId as i64 : -1
+}
+
+/// Per parameter of `b`: what a constant argument saves, in the units of a limit. An operation with
+/// another constant folds, and mostly a branch with it; a call through the parameter becomes direct.
+fn gainsOf(b: *Body) -> Vec<u32> {
+    local out = filled<u32>(b.paramCount as usize, 0)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local r = &blk.statements.get(si).value
+            if r.kind != RK_BINARY && r.kind != RK_UNARY { continue }
+            local other = r.operands.get(r.operands.length() - 1)
+            for k in 0..r.operands.length() {
+                local p = paramOf(b, r.operands.get(k))
+                if p < 0 { continue }
+                local folds = r.kind == RK_UNARY || (k == 0 && other.kind == OK_CONSTANT)
+                out.set(p as usize, *out.get(p as usize) + (folds ? 5 : 1))
+            }
+        }
+        local t = &blk.terminator
+        local p: i64 = -1
+        if t.kind == TK_BRANCH { p = paramOf(b, &t.operand) }
+        if t.kind == TK_CALL && t.callee.kind == CL_INDIRECT { p = paramOf(b, &t.callee.value) }
+        if p >= 0 { out.set(p as usize, *out.get(p as usize) + 10) }
+    }
+    return out
+}
+
+/// The locals of `b` a guard names, numbered anew after the parameters.
+class Picked {
+    b: *Body
+    map: Vec<u32>
+    list: Vec<u32>
+
+    fn init(self, b: *Body) {
+        self.b = b
+        self.map = filled<u32>(b.locals.length(), NONE)
+        self.list = Vec<u32>()
+        for i in 0..b.paramCount { self.add(i) }
+    }
+
+    fn add(self, id: u32) {
+        if *self.map.get(id as usize) != NONE { return }
+        self.map.set(id as usize, self.list.length() as u32)
+        self.list.push(id)
+    }
+
+    /// Takes the locals of `p`; false when reading it may panic.
+    fn place(self, p: *Place) -> bool {
+        self.add(p.localId)
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.checked || pr.origin != 0 { return false }
+            if pr.kind == PK_INDEX { self.add(pr.index) }
+        }
+        return true
+    }
+
+    fn operand(self, o: *Operand) -> bool {
+        return o.kind == OK_CONSTANT || self.place(&o.place)
+    }
+
+    /// Takes the statements of `blk`; false when one does more than compute a local of the guard.
+    fn statements(self, blk: *BasicBlock) -> bool {
+        if blk.statements.length() > MOST_GUARD { return false }
+        for i in 0..blk.statements.length() {
+            local s = blk.statements.get(i)
+            local r = &s.value
+            if !s.place.isLocal() || s.place.localId < self.b.paramCount || s.scope != 0 { return false }
+            if r.kind != RK_USE && r.kind != RK_BINARY && r.kind != RK_UNARY && r.kind != RK_CAST { return false }
+            // A division may panic.
+            if r.kind == RK_BINARY && (r.op.at(0) == b'/' || r.op.at(0) == b'%') { return false }
+            self.add(s.place.localId)
+            for k in 0..r.operands.length() {
+                if !self.operand(r.operands.get(k)) { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// The guard of `b`: a body that makes the test `b` starts with, returns as `b` does when that is all,
+/// and calls `b` otherwise (its last block but one). Its parameters are unchanged at the call and nothing
+/// was written, so `b` may start again. No blocks when `b` has no such start.
+fn guardOf(b: *Body, lay: *Layouts) -> Body {
+    local none = Body()
+    if b.blocks.length() < 3 { return none }
+    local first = b.blocks.get(0)
+    if first.terminator.kind != TK_BRANCH || first.terminator.scope != 0 { return none }
+    for i in 0..b.paramCount as usize {
+        local k = lay.kind(b.locals.get(i).typeName.asStr())
+        if k != K_INT && k != K_FLOAT && k != K_STR { return none }
+    }
+    for side in 0..2 as usize {
+        local quick = *first.terminator.targets.get(side)
+        local blk = b.blocks.get(quick as usize)
+        if quick == 0 || quick == *first.terminator.targets.get(1 - side) || blk.terminator.kind != TK_RETURN ||
+            blk.terminator.scope != 0 { continue }
+        local p = Picked(b)
+        if !p.statements(first) || !p.operand(&first.terminator.operand) { return none }
+        if !p.statements(blk) || !p.operand(&blk.terminator.operand) { continue }
+        return guardBody(b, &p, quick, side)
+    }
+    return none
+}
+
+/// The body `guardOf` describes, from the locals `p` and the block `quick`, target `side` of the first.
+fn guardBody(b: *Body, p: *Picked, quick: u32, side: usize) -> Body {
+    local g = Body()
+    g.name = b.name
+    g.ret = b.ret
+    g.span = b.span
+    g.paramCount = b.paramCount
+    for i in 0..p.list.length() {
+        local l = b.locals.get(*p.list.get(i) as usize).clone()
+        l.whole = 0
+        g.locals.push(l)
+    }
+    g.blocks.push(b.blocks.get(0).clone())
+    g.blocks.push(b.blocks.get(quick as usize).clone())
+    for bi in 0..2 as usize {
+        local blk = g.blocks.get(bi)
+        for si in 0..blk.statements.length() { mapStatement(blk.statements.get(si), &p.map) }
+        mapTerminatorUsed(&blk.terminator, &p.map)
+    }
+    g.blocks.get(0).terminator.targets.set(side, 1)
+    g.blocks.get(0).terminator.targets.set(1 - side, 2)
+    local call = BasicBlock()
+    local t = &call.terminator
+    t.kind = TK_CALL
+    t.callee.name = b.name
+    t.targets.push(3)
+    t.span = b.span
+    for i in 0..b.paramCount { t.args.push(placeOperand(OK_COPY, placeOf(i))) }
+    local end = BasicBlock()
+    end.terminator.kind = TK_RETURN
+    end.terminator.span = b.span
+    if b.ret.asStr() != "void" {
+        local l = Local()
+        l.typeName = b.ret
+        g.locals.push(l)
+        local r = g.locals.length() as u32 - 1
+        t.hasDestination = true
+        t.destination = placeOf(r)
+        end.terminator.operand = placeOperand(OK_MOVE, placeOf(r))
+    } else {
+        end.terminator.operand = constantOperand(Constant())
+    }
+    g.blocks.push(call)
+    g.blocks.push(end)
+    return g
+}
+
 /// Whether nothing in `b` keeps it from being copied into another body: no landing pad, no
 /// `try`, no `resume`, no `asm`, no unwind-pad builtin.
 fn copyable(b: *Body) -> bool {
@@ -180,6 +356,8 @@ class CallGraph {
     pinned: Vec<bool>     ///< per body: kept whatever calls it (see the header)
     module: Vec<String>   ///< per body: the module key of its function
     cost: Vec<i64>        ///< per body: its cost once final, -1 when it cannot be inlined
+    gains: Vec<Vec<u32>>  ///< per body above SMALL: `gainsOf`, once final
+    guards: Vec<Body>     ///< per body: `guardOf` it as it was before the inliner
     lent: TextMap<i32>    ///< function name -> its unit body in `lentBodies`, -1 none or refused
     lentBodies: Vec<Body>
     known: TextMap<bool>  ///< type spelling -> whether the program can lay it out
@@ -196,6 +374,8 @@ class CallGraph {
         self.pinned = Vec<bool>()
         self.module = Vec<String>()
         self.cost = Vec<i64>()
+        self.gains = Vec<Vec<u32>>()
+        self.guards = Vec<Body>()
         self.lent = TextMap<i32>()
         self.lentBodies = Vec<Body>()
         self.known = TextMap<bool>()
@@ -388,6 +568,7 @@ class CallGraph {
             self.pinned.push(false)
             self.module.push(String())
             self.cost.push(-1)
+            self.gains.push(Vec<u32>())
         }
         for i in 0..m.functionCount as usize {
             local f = &m.functions[i]
@@ -472,6 +653,10 @@ class CallGraph {
             }
         }
         self.components()
+        for i in 0..self.n {
+            local called = self.active(i) && *self.sites.get(i) > 0 && *self.cost.get(i) != -2
+            self.guards.push(called ? guardOf(self.cx.module.bodies.get(i), &self.cx.lay) : Body())
+        }
     }
 
     fn pinOperand(self, o: *Operand) {
@@ -554,7 +739,8 @@ class CallGraph {
 
     /// Inlines into body `i` what it wants, then records its cost; true when it took a callee.
     fn finish(self, i: u32) -> bool {
-        local changed = self.inlineInto(i)
+        local looped = tailCalls(self.cx.module.bodies.get(i as usize), self.cx)
+        local changed = self.inlineInto(i) || looped
         if changed {
             removeDeadLocals(self.cx.module.bodies.get(i as usize), self.cx)
         }
@@ -600,12 +786,57 @@ class CallGraph {
             return
         }
         local b = self.cx.module.bodies.get(j)
-        self.cost.set(j, copyable(b) ? costOf(b) as i64 : -1)
+        local c = copyable(b) ? costOf(b) as i64 : -1
+        self.cost.set(j, c)
+        if c > SMALL as i64 && c <= (LARGE_IN_LOOP + MOST_GAIN) as i64 {
+            self.gains.set(j, gainsOf(b))
+        }
     }
 
-    /// Whether the call of body `j` from body `i` (`memOnly`: it has a `try`) is inlined.
-    fn wants(self, i: u32, j: u32, args: usize, memOnly: bool) -> bool {
+    /// The cost limit of the call `t` of body `j`, `looped` in a loop.
+    fn limitOf(self, t: *Terminator, j: usize, looped: bool) -> u32 {
+        if t.targets.length() == 0 {
+            return SMALL
+        }
+        local gains = self.gains.get(j)
+        local gain: u32 = 0
+        for k in 0..gains.length() {
+            if t.args.get(k).kind == OK_CONSTANT { gain += *gains.get(k) }
+        }
+        local base = self.cx.opts.level < 3 ? SMALL : looped ? LARGE_IN_LOOP : LARGE
+        return base + (gain < MOST_GAIN ? gain : MOST_GAIN)
+    }
+
+    /// Whether the object of body `i` may hold code of body `j` (see the header).
+    fn mayTake(self, i: u32, j: u32) -> bool {
+        local own = self.module.get(i as usize)
+        return !self.cx.opts.splitObjects || own.length() == 0 || own.asStr() == self.module.get(j as usize).asStr()
+    }
+
+    /// Copies the guard of body `j` to its call at block `bi` of body `i`; false when it has none. The
+    /// call left behind it keeps the position of the call it was.
+    fn takeGuard(self, i: u32, bi: u32, j: u32) -> bool {
+        local g = self.guards.get(j as usize)
+        local b = self.cx.module.bodies.get(i as usize)
+        local t = &b.blocks.get(bi as usize).terminator
+        if g.blocks.length() == 0 || t.targets.length() == 0 || t.args.length() != g.paramCount as usize || !self.mayTake(i, j) {
+            return false
+        }
+        local span = t.span
+        local scope = t.scope
+        local at = b.blocks.length() + 2
+        inlineCall(b, bi, g, false)
+        local call = &b.blocks.get(at).terminator
+        call.span = span
+        call.scope = scope
+        return true
+    }
+
+    /// Whether the call `t` of body `j` from body `i` (`memOnly`: it has a `try`) is inlined. `room` is
+    /// what callees above SMALL may still add.
+    fn wants(self, i: u32, j: u32, t: *Terminator, looped: bool, room: u32, memOnly: bool) -> bool {
         local ji = j as usize
+        local args = t.args.length()
         if i == j || *self.comp.get(i as usize) == *self.comp.get(ji) {
             return false
         }
@@ -615,10 +846,13 @@ class CallGraph {
         }
         local split = self.cx.opts.splitObjects
         local callee = self.module.get(ji).asStr()
-        if split && self.module.get(i as usize).length() > 0 && self.module.get(i as usize).asStr() != callee {
+        if !self.mayTake(i, j) {
             return false
         }
         if c <= SMALL as i64 {
+            return true
+        }
+        if !memOnly && c <= room as i64 && self.gains.get(ji).length() == args && c <= self.limitOf(t, ji, looped) as i64 {
             return true
         }
         // One call site: the callee goes away with the copy, unless an object of its own module
@@ -632,9 +866,12 @@ class CallGraph {
         local b = self.cx.module.bodies.get(i as usize)
         local memOnly = hasTry(b)
         local size = costOf(b)
+        local room = size > ROOM ? size : ROOM
         local changed = false
         // Only the caller's own blocks: an inlined body's calls were judged in its own body.
         local count = b.blocks.length()
+        local depth = Vec<u32>()
+        if self.cx.opts.level >= 3 && self.succ.get(i as usize).length() > 0 { depth = loopDepths(b) }
         for bi in 0..count {
             if size > CALLER_LIMIT {
                 break
@@ -657,11 +894,19 @@ class CallGraph {
                 }
                 continue
             }
-            if !self.active(j as usize) || !self.wants(i, j as u32, t.args.length(), memOnly) {
+            local looped = depth.length() > 0 && *depth.get(bi) > 0
+            if !self.active(j as usize) { continue }
+            if !self.wants(i, j as u32, t, looped, room, memOnly) {
+                if !memOnly && self.takeGuard(i, bi as u32, j as u32) {
+                    size += 4
+                    changed = true
+                }
                 continue
             }
             local callee = self.cx.module.bodies.get(j as usize)
-            size += *self.cost.get(j as usize) as u32
+            local cost = *self.cost.get(j as usize) as u32
+            size += cost
+            if cost > SMALL { room -= cost < room ? cost : room }
             // A callee whose one call site is this one goes away with the copy: the collector
             // drops it. Its body then moves instead of being copied, and the second round does
             // not optimize what is left. Not with units or one object per module, whose bodies a

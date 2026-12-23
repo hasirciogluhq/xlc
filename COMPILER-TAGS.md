@@ -289,7 +289,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (46)
+### @spec (47)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -335,6 +335,7 @@ src/link/symbols.xl:6:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/c
 src/link/symbols.xl:7:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/nlist.h (nlist_64)
 src/link/symbols.xl:8:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-symbol-table
 src/mir/opt/divide.xl:21:// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
+src/mir/opt/tail.xl:16:// @spec https://doi.org/10.1145/800055.802039 (Burstall and Darlington, recursion to iteration)
 src/util/cvdefs.xl:3:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)
@@ -374,5 +375,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 206 tag lines.
+Total: 207 tag lines.
 <!-- END COLLECTED TAGS -->

@@ -47,10 +47,8 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 5. Calls
 
-- Tail calls as jumps, and a recursion whose result is added to (`f(n - 1) + f(n - 2)`) as a loop.
-- Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the fixed
-  limits of src/mir/opt/inline.xl, a larger budget at `-O3`, and `@inline` and `@noinline` (a language
-  change in the xlang repository first).
+- Tail calls of other functions as jumps: the selectors take the frame down before the jump.
+- `@inline` and `@noinline` (a language change in the xlang repository first).
 
 ### 7. `-O3` passes
 
