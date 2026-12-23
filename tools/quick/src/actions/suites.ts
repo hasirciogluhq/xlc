@@ -23,7 +23,7 @@ function pathWithout(tools: string[]): string {
 function suiteEnv(windows: boolean): Record<string, string> {
   const llvm = join(homedir(), ".cache", "xlc-win-llvm");
   return {
-    PATH: pathWithout(windows ? ["docker"] : ["docker", "cxrun"]),
+    PATH: pathWithout(windows ? ["docker"] : ["docker", "kr"]),
     ...(windows && !Bun.env.XLC_WIN_LLVM && existsSync(llvm) ? { XLC_WIN_LLVM: llvm } : {}),
   };
 }
@@ -83,7 +83,7 @@ export const unit = define({
 
 export const e2e = define({
   name: "e2e",
-  summary: "End-to-end tests by pattern (never the whole suite, never Docker). windows: also the rows that run with cxrun.",
+  summary: "End-to-end tests by pattern (never the whole suite, never Docker). windows: also the rows that run with kr.",
   schema: { patterns: patternsArg, windows: z.boolean().default(false), compiler: compilerSpec.default("current"), cpu, jobs, timeout_s: timeout(600) },
   positional: "patterns",
   run(ctx, a) {

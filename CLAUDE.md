@@ -57,9 +57,13 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 - Run the tests of what changed while working, and each full suite once at the end.
 - A release MUST be built only from a tree whose tests pass on the OS being built.
 - Work is tested locally: macOS arm64 natively, macOS x86-64 under Rosetta. Windows tests MAY run
-  locally with `cxrun` (CrossOver) when the work is about Windows. Linux in Docker and the full e2e
+  locally with `kr` when the work is about Windows. Linux in Docker and the full e2e
   suite MUST NOT be run locally; when a script runs such legs because `docker` is on PATH, run it
   with `docker` off PATH. This holds in this repository and in xl-std.
+- `kr EXE [ARGS]` runs a Windows x64 or x86 program under Wine and returns its exit code
+  (`kr --help`). An argument that names an existing file becomes its Windows path. An exe outside
+  the drives of the bottle is copied in without the files next to it; `kadeh bottle mount` shows a
+  folder to the bottle.
 - Checks while working SHOULD use the MCP server `xlc-quick`, or `bun tools/quick/main.ts`.
 - CI is the last check of finished work. Work MUST NOT wait for a CI run.
 

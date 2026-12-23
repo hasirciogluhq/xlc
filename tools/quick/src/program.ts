@@ -75,9 +75,9 @@ export function runner(t: Target, bin: string, args: readonly string[]): { argv:
   }
   if (t === "macos-arm64" || t === "macos-x64") return { argv: [bin, ...args] };
   if (t === "windows-x64" || t === "windows-x86") {
-    const cxrun = Bun.which("cxrun");
+    const kr = Bun.which("kr");
     // Wine's processes are not in our process group; the name of the exe finds them.
-    return cxrun ? { argv: [cxrun, bin, "--", ...args], marker: bin.split("/").pop()! } : { skip: "no cxrun" };
+    return kr ? { argv: [kr, bin, "--", ...args], marker: bin.split("/").pop()! } : { skip: "no kr" };
   }
   return { skip: "built only: runs in CI" };
 }

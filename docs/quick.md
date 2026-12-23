@@ -52,7 +52,7 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
 A compiler is named `current` (the tree now), `released` (the pin), `rc.N`, `ref:GITREF` or a path.
 `@2` after `current` or `ref:X` builds it once more by itself.
 
-macOS x64 runs under Rosetta, Windows x64 and x86 with `cxrun`. The other targets are only built.
+macOS x64 runs under Rosetta, Windows x64 and x86 with `kr`. The other targets are only built.
 Docker is never used.
 
 Every bench but `bench_compiler`, which takes `--levels`, builds the programs of every language in

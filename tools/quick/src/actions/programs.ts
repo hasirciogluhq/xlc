@@ -106,7 +106,7 @@ export const run = define({
   name: "run",
   summary:
     "The main quick test: build a small program and run it in every combination of compilers, targets and levels; all must exit and print the same (the times of `case` lines aside). " +
-    "macOS x64 runs under Rosetta and Windows x64/x86 with cxrun; the other targets are only built. " +
+    "macOS x64 runs under Rosetta and Windows x64/x86 with kr; the other targets are only built. " +
     "A hang is told apart (stuck: no CPU use; spinning: busy) with the stacks of its threads. repeat finds flaky results. " +
     "For a server or a long program use timeout_s, idle_s 0 and wait_s 0, then follow it with job_log and end it with job_stop.",
   schema: {
