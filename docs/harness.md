@@ -194,6 +194,7 @@ picks suites.
    N = 6    // expect: error[E0716]@5       ... at column 5 of this line
    // expect-file: warning[W0301]           one of this code on any line, or on none
    // expect-message: text                  the output holds this text
+   // flags: --verify                       more flags of the compiler
    ```
 
    Several codes may follow one `expect:`. The run must report every expected diagnostic and no

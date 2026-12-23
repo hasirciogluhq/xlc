@@ -37,6 +37,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Object | `xlc main.xl --emit=obj` |
 | Static / shared library, C header | `xlc lib.xl --emit=static\|shared\|header` |
 | Type-check only | `xlc main.xl --check` |
+| Prove the `@proof` functions | `xlc main.xl --verify` |
 | Optimization level | `-O0` (default: cleanups only, no register allocation), `-O1`, `-O2`, `-O3` |
 | Dumps | `--dump-ast`, `--dump-expanded`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
@@ -274,6 +275,26 @@ fn isqrt(n: u32) -> u32
 - A clause that fails calls the registered `panic` with `contract failed: requires n < 1000000
   (file:line:column)`. In a program with no `panic` registered, nothing is tested.
 - `--contracts off` lowers no test; `--contracts check` is the default.
+
+## Proofs
+
+`xlc main.xl --verify` proves for every input what a test checks for one, and builds nothing
+(docs/verification.md):
+
+```xlang
+@proof fn midIsBetween() {
+    local a = __builtin_any<u32>()
+    local b = __builtin_any<u32>()
+    assume(a <= b)
+    local m = a + (b - a) / 2
+    assert!(a <= m && m <= b)
+}
+```
+
+It proves that no `panic` is called, no integer overflows, and no memory is used wrongly, in each
+`@proof fn` and each function whose `ensures` can be proved on its own. A failure is an error with the
+values that cause it. `--unwind N` limits loops without an `invariant`, `--solver-conflicts N` the
+solver, and `--emit=smt2` writes what it cannot decide for an SMT solver.
 
 ## Inline tests
 

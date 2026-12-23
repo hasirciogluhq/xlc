@@ -47,8 +47,8 @@ export class Xlc {
   }
 
   /** `xlc FILE --check`: front end only, the diagnostics. */
-  check(file: string): Promise<CapturedResult> {
-    return capture([this.path, file, "--check"]);
+  check(file: string, flags: readonly string[] = []): Promise<CapturedResult> {
+    return capture([this.path, file, "--check", ...flags]);
   }
 
   /** `xlc FILE --dump-mir=PASS`: the MIR after a pass. */

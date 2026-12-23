@@ -1,0 +1,420 @@
+// The memory of the symbolic executor (exec.xl): objects, and the states of the paths over them.
+//
+// Every local of a frame, every allocation, string literal, global and function an address is taken
+// of is an object at an address of its own, as in the memory of the MIR interpreter
+// (src/interp/memory.xl), so a pointer is an ordinary number: it may be cast, added to and compared.
+// Objects lie `GAP` bytes apart, so a constant a little before or behind an object still names it.
+//
+// The content of an object is one cell per byte. A cell names a term and which byte of it stands
+// there (`term << 3 | byte`), so a word written and read back is the same term, and bytes read across
+// words are put together from their parts. The cell 0 is a byte nobody wrote.
+//
+// A state is a path condition and the content of each object it changed. Two states share a content
+// until one writes it. `merge` joins two states: the path condition is either one, and a byte that
+// differs becomes an `ite`, so code after an `if` runs once, not once per path.
+from "std" import String, Vec
+from "../util/sym" import Sym, noSym
+from "term" import Terms, OP_AND
+
+/// What an object is.
+export const OB_LOCAL: u8 = 0
+export const OB_HEAP: u8 = 1
+export const OB_CONSTANT: u8 = 2 ///< a string literal or a `const` global: never written
+export const OB_GLOBAL: u8 = 3
+export const OB_FUNCTION: u8 = 4 ///< stands for the function `name`
+
+const FIRST: u64 = 0x100000
+const GAP: u64 = 0x10000
+/// A constant this far before an object still belongs to it.
+const BEFORE: u64 = 0x4000
+
+export struct Object {
+    base: u64
+    size: u64
+    sized: u32   ///< for an allocation of unknown size: the term of its size, at most `size`; else 0
+    first: u32   ///< the content before any write (0: no byte is written)
+    kind: u8
+    dead: bool   ///< the frame of the local returned
+    name: Sym
+}
+
+struct Slot {
+    object: u32
+    content: u32
+    alive: u32 ///< a truth value: not freed
+}
+
+class Content {
+    cells: Vec<u32>
+    owner: u32 ///< the one state that may write it in place
+
+    fn init(self, owner: u32) {
+        self.cells = Vec<u32>()
+        self.owner = owner
+    }
+}
+
+export class State {
+    id: u32
+    pc: u32
+    slots: Vec<Slot> ///< by object, ascending
+
+    fn init(self, id: u32, pc: u32) {
+        self.id = id
+        self.pc = pc
+        self.slots = Vec<Slot>()
+    }
+
+    /// The place of `object` in `slots`, or where it would go.
+    fn placeOf(self, object: u32) -> usize {
+        local lo: usize = 0
+        local hi = self.slots.length()
+        while lo < hi {
+            local mid = (lo + hi) / 2
+            if self.slots.get(mid).object < object { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    fn has(self, at: usize, object: u32) -> bool {
+        return at < self.slots.length() && self.slots.get(at).object == object
+    }
+}
+
+/// The bytes a piece of code wrote in the objects that were there before it.
+export class WriteSet {
+    below: u32        ///< objects from here on are newer and not recorded
+    objects: Vec<u32>
+    marks: Vec<Vec<u8>>
+    freed: bool       ///< an object was freed
+
+    fn init(self, below: u32) {
+        self.below = below
+        self.objects = Vec<u32>()
+        self.marks = Vec<Vec<u8>>()
+        self.freed = false
+    }
+
+    fn indexOf(self, object: u32) -> i32 {
+        for i in 0..self.objects.length() {
+            if *self.objects.get(i) == object { return i as i32 }
+        }
+        return -1
+    }
+
+    fn add(self, object: u32, at: u64, n: u64) {
+        if object >= self.below { return }
+        local i = self.indexOf(object)
+        if i < 0 {
+            i = self.objects.length() as i32
+            self.objects.push(object)
+            self.marks.push(Vec<u8>())
+        }
+        local m = self.marks.get(i as usize)
+        while (m.length() as u64) < at + n { m.push(0) }
+        for k in at..at + n { m.set(k as usize, 1) }
+    }
+
+    /// Adds what `other` has; true when some of it was new.
+    fn join(self, other: *WriteSet) -> bool {
+        local grew = false
+        for i in 0..other.objects.length() {
+            local o = *other.objects.get(i)
+            local m = other.marks.get(i)
+            for k in 0..m.length() {
+                if *m.get(k) == 0 || self.holds(o, k) { continue }
+                local before = self.objects.length()
+                self.add(o, k as u64, 1)
+                if self.objects.length() > before || self.holds(o, k) { grew = true }
+            }
+        }
+        if other.freed { self.freed = true }
+        return grew
+    }
+
+    fn holds(self, object: u32, k: usize) -> bool {
+        local i = self.indexOf(object)
+        return i >= 0 && k < self.marks.get(i as usize).length() && *self.marks.get(i as usize).get(k) != 0
+    }
+}
+
+export class Store {
+    terms: *Terms
+    objects: Vec<Object>
+    contents: Vec<*Content>
+    next: u64
+    states: u32
+    logs: Vec<*WriteSet> ///< each records the writes made while it is here
+    deaf: bool           ///< writes are not recorded: those of a `decreases` test
+
+    fn init(self, terms: *Terms) {
+        self.terms = terms
+        self.objects = Vec<Object>()
+        self.contents = Vec<*Content>()
+        self.contents.push(new Content(0))
+        self.next = FIRST
+        self.states = 0
+        self.logs = Vec<*WriteSet>()
+        self.deaf = false
+    }
+
+    fn drop(self) {
+        for i in 0..self.contents.length() { delete *self.contents.get(i) }
+    }
+
+    // ---------------------------------------------------------------- objects
+
+    fn object(self, kind: u8, size: u64, name: Sym) -> u32 {
+        local id = self.objects.length() as u32
+        self.objects.push(Object { base: self.next, size: size, sized: 0, first: 0, kind: kind, dead: false, name: name })
+        self.next = (self.next + size + 2 * GAP - 1) / GAP * GAP
+        return id
+    }
+
+    fn at(self, object: u32) -> *Object {
+        return self.objects.get(object as usize)
+    }
+
+    /// The object the constant address `a` belongs to, -1 for none.
+    fn find(self, a: u64) -> i64 {
+        if a + BEFORE < FIRST || self.objects.length() == 0 { return -1 }
+        local lo: usize = 0
+        local hi = self.objects.length()
+        while hi - lo > 1 {
+            local mid = (lo + hi) / 2
+            if self.objects.get(mid).base <= a + BEFORE { lo = mid } else { hi = mid }
+        }
+        local o = self.objects.get(lo)
+        return o.base <= a + BEFORE && a < o.base + o.size + GAP - BEFORE ? lo as i64 : -1
+    }
+
+    // ---------------------------------------------------------------- cells
+
+    /// The cells of `t`, a term of whole bytes, appended to `out`.
+    fn split(self, t: u32, out: *Vec<u32>) {
+        for i in 0..self.terms.width(t) / 8 { out.push(t << 3 | i) }
+    }
+
+    /// The term the `n` cells from `at` spell, the first the lowest; `n` is 1 to 8.
+    fn join(self, cells: *Vec<u32>, at: usize, n: usize) -> u32 {
+        if self.isRun(cells, at, n) {
+            local c = *cells.get(at)
+            return self.terms.extract(c >> 3, (c & 7) * 8, n as u32 * 8)
+        }
+        local half: usize = 1
+        while half * 2 < n { half = half * 2 }
+        return self.terms.concat(self.join(cells, at + half, n - half), self.join(cells, at, half))
+    }
+
+    /// Whether the `n` cells from `at` are neighbours in one term.
+    fn isRun(self, cells: *Vec<u32>, at: usize, n: usize) -> bool {
+        local c = *cells.get(at)
+        for i in 1..n {
+            if *cells.get(at + i) != c + i as u32 || (*cells.get(at + i) >> 3) != c >> 3 { return false }
+        }
+        return true
+    }
+
+    /// Whether the `n` cells from `at` are one value: neighbours in a term, or all constant.
+    fn isWord(self, cells: *Vec<u32>, at: usize, n: usize) -> bool {
+        if self.isRun(cells, at, n) { return true }
+        for i in at..at + n {
+            local c = *cells.get(i)
+            if c == 0 || !self.terms.isConst(c >> 3) { return false }
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------- states
+
+    fn state(self, pc: u32) -> *State {
+        self.states = self.states + 1
+        return new State(self.states, pc)
+    }
+
+    /// A copy of `s`; from here on neither writes a content the other reads.
+    fn fork(self, s: *State) -> *State {
+        local c = self.state(s.pc)
+        for i in 0..s.slots.length() { c.slots.push(*s.slots.get(i)) }
+        self.states = self.states + 1
+        s.id = self.states
+        return c
+    }
+
+    /// Makes `s` the state `other`, which is freed.
+    fn become(self, s: *State, other: *State) {
+        s.id = other.id
+        s.pc = other.pc
+        s.slots = other.slots.clone()
+        delete other
+    }
+
+    /// The content of `object` in `s`; 0 when no byte was written.
+    fn contentOf(self, s: *State, object: u32) -> u32 {
+        local i = s.placeOf(object)
+        return s.has(i, object) ? s.slots.get(i).content : self.at(object).first
+    }
+
+    /// Whether `object` is still there in `s`: a truth value.
+    fn aliveOf(self, s: *State, object: u32) -> u32 {
+        if self.at(object).dead { return self.terms.no }
+        local i = s.placeOf(object)
+        return s.has(i, object) ? s.slots.get(i).alive : self.terms.yes
+    }
+
+    fn slotOf(self, s: *State, object: u32) -> *Slot {
+        local i = s.placeOf(object)
+        if !s.has(i, object) {
+            s.slots.insert(i, Slot { object: object, content: self.at(object).first, alive: self.terms.yes })
+        }
+        return s.slots.get(i)
+    }
+
+    fn setAlive(self, s: *State, object: u32, alive: u32) {
+        self.slotOf(s, object).alive = alive
+        for i in 0..self.logs.length() {
+            if object < (*self.logs.get(i)).below { (*self.logs.get(i)).freed = true }
+        }
+    }
+
+    /// The content of `object` that `s` alone may write.
+    fn owned(self, s: *State, object: u32) -> *Content {
+        local slot = self.slotOf(s, object)
+        local old = *self.contents.get(slot.content as usize)
+        if slot.content != 0 && old.owner == s.id { return old }
+        local c = new Content(s.id)
+        local size = self.at(object).size as usize
+        c.cells.reserve(size)
+        if slot.content == 0 {
+            for i in 0..size { c.cells.push(0) }
+        } else {
+            for i in 0..size { c.cells.push(*old.cells.get(i)) }
+        }
+        slot.content = self.contents.length() as u32
+        self.contents.push(c)
+        return c
+    }
+
+    /// The `n` cells of `object` from `at`, appended to `out`; a byte nobody wrote is a variable.
+    fn read(self, s: *State, object: u32, at: u64, n: u64, out: *Vec<u32>) {
+        self.readContent(self.contentOf(s, object), object, at, n, out)
+    }
+
+    fn readContent(self, content: u32, object: u32, at: u64, n: u64, out: *Vec<u32>) {
+        local c = *self.contents.get(content as usize)
+        for i in at..at + n {
+            local cell = content == 0 ? 0 as u32 : *c.cells.get(i as usize)
+            if cell == 0 { cell = self.terms.unwritten(object, i) << 3 }
+            out.push(cell)
+        }
+    }
+
+    fn write(self, s: *State, object: u32, at: u64, cells: *Vec<u32>, from_: usize, n: usize) {
+        local c = self.owned(s, object)
+        for i in 0..n { c.cells.set(at as usize + i, *cells.get(from_ + i)) }
+        self.wrote(object, at, n as u64)
+    }
+
+    fn wrote(self, object: u32, at: u64, n: u64) {
+        if self.deaf { return }
+        for i in 0..self.logs.length() { (*self.logs.get(i)).add(object, at, n) }
+    }
+
+    /// Makes `cells` the content every state finds in `object`.
+    fn setFirst(self, object: u32, cells: *Vec<u32>) {
+        local c = new Content(0)
+        c.cells = cells.clone()
+        self.at(object).first = self.contents.length() as u32
+        self.contents.push(c)
+    }
+
+    /// The locals `first..first + n` are gone from `s` and from every later state.
+    fn release(self, s: *State, first: u32, n: u32) {
+        for i in first..first + n { self.at(i).dead = true }
+        local left = Vec<Slot>()
+        for i in 0..s.slots.length() {
+            local x = *s.slots.get(i)
+            if x.object < first || x.object >= first + n { left.push(x) }
+        }
+        s.slots = left
+    }
+
+    // ---------------------------------------------------------------- merging
+
+    /// A truth value that is true on the paths of `a` and false on those of `b`.
+    fn chooser(self, a: u32, b: u32) -> u32 {
+        local x = self.terms.at(a)
+        local y = self.terms.at(b)
+        if x.op == OP_AND && y.op == OP_AND {
+            if x.a == y.a && self.terms.opposite(x.b, y.b) { return x.b }
+            if x.b == y.b && self.terms.opposite(x.a, y.a) { return x.a }
+        }
+        if x.op == OP_AND {
+            if x.a == b { return x.b }
+            if x.b == b { return x.a }
+        }
+        return a
+    }
+
+    /// Joins `b` into `a`; `b` is freed. No run is on the paths of both.
+    fn merge(self, a: *State, b: *State) {
+        local t = self.terms
+        if b.pc == t.no {
+            delete b
+            return
+        }
+        if a.pc == t.no {
+            self.become(a, b)
+            return
+        }
+        local c = self.chooser(a.pc, b.pc)
+        local out = Vec<Slot>()
+        self.states = self.states + 1
+        local id = self.states
+        local i: usize = 0
+        local k: usize = 0
+        while i < a.slots.length() || k < b.slots.length() {
+            local x = i < a.slots.length() ? *a.slots.get(i) : Slot { object: 0xFFFFFFFF, content: 0, alive: 0 }
+            local y = k < b.slots.length() ? *b.slots.get(k) : Slot { object: 0xFFFFFFFF, content: 0, alive: 0 }
+            local o = x.object < y.object ? x.object : y.object
+            if x.object == o { i = i + 1 } else { x = Slot { object: o, content: self.at(o).first, alive: t.yes } }
+            if y.object == o { k = k + 1 } else { y = Slot { object: o, content: self.at(o).first, alive: t.yes } }
+            local content = x.content
+            if x.content != y.content { content = self.mixed(c, o, x.content, y.content, id) }
+            out.push(Slot { object: o, content: content, alive: t.ite(c, x.alive, y.alive) })
+        }
+        a.pc = t.or(a.pc, b.pc)
+        a.slots = out
+        a.id = id
+        delete b
+    }
+
+    /// The content that is `x` where `c` holds and `y` elsewhere.
+    fn mixed(self, c: u32, object: u32, x: u32, y: u32, owner: u32) -> u32 {
+        // Bytes one side never wrote are free there: they take the value of the other side.
+        if x == 0 { return y }
+        if y == 0 { return x }
+        local p = &(*self.contents.get(x as usize)).cells
+        local q = &(*self.contents.get(y as usize)).cells
+        local out = new Content(owner)
+        local size = self.at(object).size as usize
+        out.cells.reserve(size)
+        local i: usize = 0
+        while i < size {
+            local u = *p.get(i)
+            local v = *q.get(i)
+            if u == v || u == 0 || v == 0 {
+                out.cells.push(u == 0 ? v : u)
+                i = i + 1
+                continue
+            }
+            // The widest word both sides hold in one piece.
+            local n: usize = 8
+            while n > 1 && (i % n != 0 || i + n > size || !self.isWord(p, i, n) || !self.isWord(q, i, n)) { n = n / 2 }
+            self.split(self.terms.ite(c, self.join(p, i, n), self.join(q, i, n)), &out.cells)
+            i = i + n
+        }
+        self.contents.push(out)
+        return self.contents.length() as u32 - 1
+    }
+}

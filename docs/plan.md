@@ -46,15 +46,9 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 ### 9. Verification (docs/verification.md)
 
 - Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
-- Bounded model checking, `xlc --verify` (src/verify): the MIR of each `@proof fn` and of what it
-  reaches becomes a bit-vector formula. Loops unroll up to `--unwind N` or `@unwind(N)`; a loop that may
-  run longer is reported. `__builtin_any<T>()` and `assume(e)` come first, in the xlang repository. It
-  proves that no `panic` role is called, no integer overflows and no nil is read; a failure is an error
-  with a counterexample. The memory model follows src/codegen/common/layout.xl, as src/interp does:
-  scalars and control flow first, then arrays, structs and slices, then the heap.
-- The solver: CDCL with watched literals, restarts and clause learning (src/verify/sat).
-- Deductive proofs: weakest preconditions over the MIR, a call replaced by its clauses; what the solver
-  cannot decide goes out with `--emit=smt2`. Proven `requires` facts feed bce.
+- The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
+  repository), with the first release that has them.
+- `--verify`: clauses of a `declare fn` read as assumptions, and a model of `f32` and `f64`.
 - Refinement types (`type Index = usize where it < N`), if at all.
 
 ### 10. The other systems and CPUs

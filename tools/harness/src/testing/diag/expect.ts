@@ -35,4 +35,5 @@ export function parseExpectations(text: string): Expectations {
   return e;
 }
 
-export const isEmpty = (e: Expectations): boolean => e.lines.size === 0 && e.file.size === 0;
+export const isEmpty = (e: Expectations): boolean =>
+  e.lines.size === 0 && e.file.size === 0 && e.messages.length === 0;

@@ -1,0 +1,514 @@
+// Bit-blasting: the terms of `xlc --verify` (term.xl) as clauses of the SAT solver (sat.xl).
+//
+// Each bit of a term is one literal, the lowest bit first, made when a query first needs the term
+// and kept for the next queries. A gate of the same inputs is made once, so the low half of a wide
+// product and the narrow product are the same circuit. Constant bits fold away in the gates: a
+// product by a small constant is a few additions.
+//
+//   +, -        ripple carry adders
+//   *           shift and add; `umulo` is its carry out plus the pairs of bits past the width
+//   / and %     one restoring divider, shared by the quotient and the remainder of two operands
+//   <<, >>      a barrel shifter
+from "std" import Vec
+from "../util/hash/mix" import hashU64
+from "sat" import Solver
+from "term" import Terms, Term, OP_CONST, OP_VAR, OP_NOT, OP_AND, OP_OR, OP_XOR, OP_ADD, OP_SUB,
+    OP_MUL, OP_UDIV, OP_UREM, OP_SHL, OP_LSHR, OP_ASHR, OP_EQ, OP_ULT, OP_SLT, OP_ITE, OP_CONCAT,
+    OP_EXTRACT, OP_ZEXT, OP_SEXT, OP_UMULO
+
+const G_AND: u32 = 0
+const G_XOR: u32 = 1
+const G_MUX: u32 = 2
+const G_MAJ: u32 = 3
+
+struct Gate {
+    kind: u32
+    a: u32
+    b: u32
+    c: u32
+    out: u32
+}
+
+/// The quotient and the remainder of one pair of terms.
+struct Division {
+    a: u32
+    b: u32
+    quotient: usize ///< index of the first bit in `Blaster.divBits`; the remainder follows
+}
+
+export class Blaster {
+    terms: *Terms
+    solver: Solver
+    bitsAt: Vec<u32>  ///< per term: 1 + the index of its first bit in `bits`, 0 when it has none yet
+    bits: Vec<u32>
+    gates: Vec<Gate>
+    slots: Vec<u32>
+    divisions: Vec<Division>
+    divBits: Vec<u32>
+    yes: u32          ///< the literal that is always true
+
+    fn init(self, terms: *Terms) {
+        self.terms = terms
+        self.solver = Solver()
+        self.bitsAt = Vec<u32>()
+        self.bits = Vec<u32>()
+        self.gates = Vec<Gate>()
+        self.slots = Vec<u32>()
+        for i in 0..4096 { self.slots.push(0) }
+        self.divisions = Vec<Division>()
+        self.divBits = Vec<u32>()
+        self.yes = self.solver.newVar() * 2
+        self.clause1(self.yes)
+    }
+
+    fn no(self) -> u32 {
+        return self.yes ^ 1
+    }
+
+    // ---------------------------------------------------------------- clauses and gates
+
+    fn clause1(self, a: u32) {
+        local c = Vec<u32>()
+        c.push(a)
+        self.solver.addClause(&c)
+    }
+
+    fn clause2(self, a: u32, b: u32) {
+        local c = Vec<u32>()
+        c.push(a)
+        c.push(b)
+        self.solver.addClause(&c)
+    }
+
+    fn clause3(self, a: u32, b: u32, d: u32) {
+        local c = Vec<u32>()
+        c.push(a)
+        c.push(b)
+        c.push(d)
+        self.solver.addClause(&c)
+    }
+
+    fn slotOf(self, kind: u32, a: u32, b: u32, c: u32) -> usize {
+        local mask = self.slots.length() - 1
+        local h = hashU64(hashU64((a as u64) << 32 | b as u64) + ((c as u64) << 2 | kind as u64))
+        local i = h as usize & mask
+        while *self.slots.get(i) != 0 {
+            local g = self.gates.get((*self.slots.get(i) - 1) as usize)
+            if g.kind == kind && g.a == a && g.b == b && g.c == c { return i }
+            i = (i + 1) & mask
+        }
+        return i
+    }
+
+    /// The output of the gate when it exists; else a new variable, with `fresh` set for its clauses.
+    fn gate(self, kind: u32, a: u32, b: u32, c: u32, fresh: *bool) -> u32 {
+        local at = self.slotOf(kind, a, b, c)
+        if *self.slots.get(at) != 0 {
+            *fresh = false
+            return self.gates.get((*self.slots.get(at) - 1) as usize).out
+        }
+        *fresh = true
+        local out = self.solver.newVar() * 2
+        self.gates.push(Gate { kind: kind, a: a, b: b, c: c, out: out })
+        self.slots.set(at, self.gates.length() as u32)
+        if self.gates.length() * 2 > self.slots.length() {
+            local n = self.slots.length() * 2
+            self.slots.truncate(0)
+            for i in 0..n { self.slots.push(0) }
+            for k in 0..self.gates.length() {
+                local g = *self.gates.get(k)
+                self.slots.set(self.slotOf(g.kind, g.a, g.b, g.c), k as u32 + 1)
+            }
+        }
+        return out
+    }
+
+    fn and(self, x: u32, y: u32) -> u32 {
+        local a = x < y ? x : y
+        local b = x < y ? y : x
+        local no = self.no()
+        if a == no || b == no || a == (b ^ 1) { return no }
+        if a == self.yes || a == b { return b }
+        if b == self.yes { return a }
+        local fresh = false
+        local o = self.gate(G_AND, a, b, 0, &fresh)
+        if fresh {
+            self.clause2(o ^ 1, a)
+            self.clause2(o ^ 1, b)
+            self.clause3(o, a ^ 1, b ^ 1)
+        }
+        return o
+    }
+
+    fn or(self, a: u32, b: u32) -> u32 {
+        return self.and(a ^ 1, b ^ 1) ^ 1
+    }
+
+    fn xor(self, x: u32, y: u32) -> u32 {
+        local flip = (x ^ y) & 1
+        local a = x & 0xFFFFFFFE
+        local b = y & 0xFFFFFFFE
+        if a > b {
+            local t = a
+            a = b
+            b = t
+        }
+        // The constant is variable 0, so it is `a` when it is one of the two.
+        if a == b { return self.no() ^ flip }
+        if a == self.yes { return b ^ flip ^ 1 }
+        local fresh = false
+        local o = self.gate(G_XOR, a, b, 0, &fresh)
+        if fresh {
+            self.clause3(o ^ 1, a, b)
+            self.clause3(o ^ 1, a ^ 1, b ^ 1)
+            self.clause3(o, a ^ 1, b)
+            self.clause3(o, a, b ^ 1)
+        }
+        return o ^ flip
+    }
+
+    /// `c ? a : b`.
+    fn mux(self, c: u32, a: u32, b: u32) -> u32 {
+        if c == self.yes || a == b { return a }
+        if c == self.no() { return b }
+        if c & 1 == 1 { return self.mux(c ^ 1, b, a) }
+        if a == self.yes || a == c { return self.or(c, b) }
+        if a == self.no() || a == (c ^ 1) { return self.and(c ^ 1, b) }
+        if b == self.yes || b == (c ^ 1) { return self.or(c ^ 1, a) }
+        if b == self.no() || b == c { return self.and(c, a) }
+        if a == (b ^ 1) { return self.xor(c, b) }
+        local fresh = false
+        local o = self.gate(G_MUX, c, a, b, &fresh)
+        if fresh {
+            self.clause3(c ^ 1, a ^ 1, o)
+            self.clause3(c ^ 1, a, o ^ 1)
+            self.clause3(c, b ^ 1, o)
+            self.clause3(c, b, o ^ 1)
+            self.clause3(a ^ 1, b ^ 1, o)
+            self.clause3(a, b, o ^ 1)
+        }
+        return o
+    }
+
+    /// Whether two of the three are true: the carry of an adder.
+    fn major(self, x: u32, y: u32, z: u32) -> u32 {
+        local a = x
+        local b = y
+        local c = z
+        if a > b {
+            local t = a
+            a = b
+            b = t
+        }
+        if b > c {
+            local t = b
+            b = c
+            c = t
+        }
+        if a > b {
+            local t = a
+            a = b
+            b = t
+        }
+        if a == b { return a }
+        if b == c { return b }
+        if a == (b ^ 1) { return c }
+        if b == (c ^ 1) { return a }
+        if a == self.yes { return self.or(b, c) }
+        if a == self.no() { return self.and(b, c) }
+        local fresh = false
+        local o = self.gate(G_MAJ, a, b, c, &fresh)
+        if fresh {
+            self.clause3(o, a ^ 1, b ^ 1)
+            self.clause3(o, a ^ 1, c ^ 1)
+            self.clause3(o, b ^ 1, c ^ 1)
+            self.clause3(o ^ 1, a, b)
+            self.clause3(o ^ 1, a, c)
+            self.clause3(o ^ 1, b, c)
+        }
+        return o
+    }
+
+    // ---------------------------------------------------------------- words
+
+    /// `a + b + carry` into `out`; returns the carry out.
+    fn adder(self, a: *Vec<u32>, b: *Vec<u32>, carry: u32, out: *Vec<u32>) -> u32 {
+        local c = carry
+        for i in 0..a.length() {
+            local x = *a.get(i)
+            local y = *b.get(i)
+            out.push(self.xor(self.xor(x, y), c))
+            c = self.major(x, y, c)
+        }
+        return c
+    }
+
+    fn inverted(self, a: *Vec<u32>) -> Vec<u32> {
+        local out = Vec<u32>()
+        for i in 0..a.length() { out.push(*a.get(i) ^ 1) }
+        return out
+    }
+
+    /// Whether `a` is below `b`, unsigned: `a - b` borrows.
+    fn below(self, a: *Vec<u32>, b: *Vec<u32>) -> u32 {
+        local c = self.yes
+        for i in 0..a.length() { c = self.major(*a.get(i), *b.get(i) ^ 1, c) }
+        return c ^ 1
+    }
+
+    /// The low `w` bits of the product.
+    fn product(self, x: *Vec<u32>, y: *Vec<u32>, w: usize) -> Vec<u32> {
+        // The factor with more constant bits picks the rows.
+        local a = x
+        local b = y
+        if self.constants(x) > self.constants(y) {
+            a = y
+            b = x
+        }
+        local sum = Vec<u32>()
+        for i in 0..w { sum.push(self.no()) }
+        for k in 0..b.length() {
+            if k >= w { break }
+            local d = *b.get(k)
+            if d == self.no() { continue }
+            local c = self.no()
+            for i in k..w {
+                local row = i - k < a.length() ? self.and(*a.get(i - k), d) : self.no()
+                local s = *sum.get(i)
+                sum.set(i, self.xor(self.xor(s, row), c))
+                c = self.major(s, row, c)
+            }
+        }
+        return sum
+    }
+
+    fn constants(self, a: *Vec<u32>) -> usize {
+        local n: usize = 0
+        for i in 0..a.length() {
+            if *a.get(i) >> 1 == 0 { n = n + 1 }
+        }
+        return n
+    }
+
+    /// Whether the product of two words of `n` bits needs more: bit `n` of the product, or a pair
+    /// of set bits whose places add up to `n` or more (without one the product is below 2^(n+1)).
+    fn tooWide(self, a: *Vec<u32>, b: *Vec<u32>) -> u32 {
+        local n = a.length()
+        local p = self.product(a, b, n + 1)
+        local out = *p.get(n)
+        // `high`: a bit of `a` at place n - i or above is set.
+        local high = self.no()
+        for i in 1..n {
+            high = self.or(high, *a.get(n - i))
+            out = self.or(out, self.and(high, *b.get(i)))
+        }
+        return out
+    }
+
+    /// The divider of terms `a` and `b`: the index of the quotient in `divBits`.
+    fn division(self, a: u32, b: u32) -> usize {
+        for i in 0..self.divisions.length() {
+            local d = *self.divisions.get(i)
+            if d.a == a && d.b == b { return d.quotient }
+        }
+        local x = self.word(a)
+        local y = self.word(b)
+        local w = x.length()
+        // One bit more than the operands: the remainder is doubled before the compare.
+        y.push(self.no())
+        local minus = self.inverted(&y)
+        local rest = Vec<u32>()
+        for i in 0..w + 1 { rest.push(self.no()) }
+        local quotient = Vec<u32>()
+        for i in 0..w { quotient.push(self.no()) }
+        local i = w
+        while i > 0 {
+            i = i - 1
+            local next = Vec<u32>()
+            next.push(*x.get(i))
+            for k in 0..w { next.push(*rest.get(k)) }
+            local less = Vec<u32>()
+            local fits = self.adder(&next, &minus, self.yes, &less)
+            quotient.set(i, fits)
+            for k in 0..w + 1 { rest.set(k, self.mux(fits, *less.get(k), *next.get(k))) }
+        }
+        // Two facts the solver would need long to find: without a zero divisor the remainder is below
+        // the divisor, and the quotient is not above the dividend.
+        local zero = self.yes
+        for k in 0..w { zero = self.and(zero, *y.get(k) ^ 1) }
+        self.clause2(zero, self.below(&rest, &y))
+        self.clause2(zero, self.below(&x, &quotient) ^ 1)
+        local at = self.divBits.length()
+        for k in 0..w { self.divBits.push(*quotient.get(k)) }
+        for k in 0..w { self.divBits.push(*rest.get(k)) }
+        self.divisions.push(Division { a: a, b: b, quotient: at })
+        return at
+    }
+
+    fn shifted(self, op: u8, a: *Vec<u32>, by: *Vec<u32>) -> Vec<u32> {
+        local w = a.length()
+        local fill = op == OP_ASHR ? *a.get(w - 1) : self.no()
+        local now = a.clone()
+        local far = self.no()
+        for k in 0..by.length() {
+            local bit = *by.get(k)
+            if k >= 7 || (1 as usize) << k >= w {
+                far = self.or(far, bit)
+                continue
+            }
+            local d = (1 as usize) << k
+            local next = Vec<u32>()
+            for i in 0..w {
+                local moved = fill
+                if op == OP_SHL {
+                    if i >= d { moved = *now.get(i - d) }
+                } else if i + d < w {
+                    moved = *now.get(i + d)
+                }
+                next.push(self.mux(bit, moved, *now.get(i)))
+            }
+            now = next
+        }
+        for i in 0..w { now.set(i, self.mux(far, fill, *now.get(i))) }
+        return now
+    }
+
+    // ---------------------------------------------------------------- terms
+
+    /// The bits of term `t`, which `need` made.
+    fn word(self, t: u32) -> Vec<u32> {
+        local at = *self.bitsAt.get(t as usize) as usize - 1
+        local out = Vec<u32>()
+        for i in 0..self.terms.width(t) as usize { out.push(*self.bits.get(at + i)) }
+        return out
+    }
+
+    /// Makes the bits of `t` and of every term under it.
+    fn need(self, t: u32) {
+        while self.bitsAt.length() < self.terms.count() { self.bitsAt.push(0) }
+        if *self.bitsAt.get(t as usize) != 0 { return }
+        local open = Vec<u32>()
+        open.push(t)
+        while open.length() > 0 {
+            local x = *open.last()
+            if *self.bitsAt.get(x as usize) != 0 {
+                open.pop()
+                continue
+            }
+            local e = self.terms.at(x)
+            local before = open.length()
+            if e.op > OP_VAR {
+                self.want(e.a, &open)
+                if e.op != OP_NOT && e.op != OP_EXTRACT && e.op != OP_ZEXT && e.op != OP_SEXT { self.want(e.b, &open) }
+                if e.op == OP_ITE { self.want(e.c, &open) }
+            }
+            if open.length() > before { continue }
+            open.pop()
+            local made = self.blast(x, &e)
+            self.bitsAt.set(x as usize, self.bits.length() as u32 + 1)
+            for i in 0..made.length() { self.bits.push(*made.get(i)) }
+        }
+    }
+
+    fn want(self, t: u32, open: *Vec<u32>) {
+        if *self.bitsAt.get(t as usize) == 0 { open.push(t) }
+    }
+
+    fn one(self, l: u32) -> Vec<u32> {
+        local out = Vec<u32>()
+        out.push(l)
+        return out
+    }
+
+    fn blast(self, id: u32, t: *Term) -> Vec<u32> {
+        local w = t.width as usize
+        local out = Vec<u32>()
+        if t.op == OP_CONST {
+            for i in 0..w { out.push((t.val >> i as u64) & 1 == 1 ? self.yes : self.no()) }
+            return out
+        }
+        if t.op == OP_VAR {
+            for i in 0..w { out.push(self.solver.newVar() * 2) }
+            return out
+        }
+        local a = self.word(t.a)
+        switch {
+            case t.op == OP_NOT { return self.inverted(&a) }
+            case t.op == OP_EXTRACT {
+                for i in 0..w { out.push(*a.get(t.val as usize + i)) }
+                return out
+            }
+            case t.op == OP_ZEXT || t.op == OP_SEXT {
+                local fill = t.op == OP_SEXT ? *a.get(a.length() - 1) : self.no()
+                for i in 0..w { out.push(i < a.length() ? *a.get(i) : fill) }
+                return out
+            }
+            default {}
+        }
+        local b = self.word(t.b)
+        switch {
+            case t.op == OP_AND { for i in 0..w { out.push(self.and(*a.get(i), *b.get(i))) } }
+            case t.op == OP_OR { for i in 0..w { out.push(self.or(*a.get(i), *b.get(i))) } }
+            case t.op == OP_XOR { for i in 0..w { out.push(self.xor(*a.get(i), *b.get(i))) } }
+            case t.op == OP_ADD { self.adder(&a, &b, self.no(), &out) }
+            case t.op == OP_SUB {
+                local minus = self.inverted(&b)
+                self.adder(&a, &minus, self.yes, &out)
+            }
+            case t.op == OP_MUL { return self.product(&a, &b, w) }
+            case t.op == OP_UMULO { return self.one(self.tooWide(&a, &b)) }
+            case t.op == OP_UDIV || t.op == OP_UREM {
+                local at = self.division(t.a, t.b) + (t.op == OP_UREM ? w : 0)
+                for i in 0..w { out.push(*self.divBits.get(at + i)) }
+            }
+            case t.op == OP_SHL || t.op == OP_LSHR || t.op == OP_ASHR { return self.shifted(t.op, &a, &b) }
+            case t.op == OP_EQ {
+                local same = self.yes
+                for i in 0..a.length() { same = self.and(same, self.xor(*a.get(i), *b.get(i)) ^ 1) }
+                out.push(same)
+            }
+            case t.op == OP_ULT { out.push(self.below(&a, &b)) }
+            case t.op == OP_SLT {
+                // The signs swapped, the order is the unsigned one.
+                local n = a.length() - 1
+                local x = *a.get(n)
+                a.set(n, *b.get(n))
+                b.set(n, x)
+                out.push(self.below(&a, &b))
+            }
+            case t.op == OP_ITE {
+                local c = self.word(t.c)
+                local on = *a.get(0)
+                for i in 0..w { out.push(self.mux(on, *b.get(i), *c.get(i))) }
+            }
+            case t.op == OP_CONCAT {
+                for i in 0..b.length() { out.push(*b.get(i)) }
+                for i in 0..a.length() { out.push(*a.get(i)) }
+            }
+            default {}
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    /// Whether the truth value `t` can be true (SAT_YES, SAT_NO, or SAT_UNKNOWN after `limit`
+    /// conflicts).
+    fn solve(self, t: u32, limit: u64) -> i32 {
+        self.need(t)
+        local assumed = self.word(t)
+        return self.solver.solve(&assumed, limit)
+    }
+
+    /// The value of `t` in the model of the last SAT_YES; 0 for a term no query needed.
+    fn valueOf(self, t: u32) -> u64 {
+        if t as usize >= self.bitsAt.length() || *self.bitsAt.get(t as usize) == 0 { return 0 }
+        local w = self.word(t)
+        local v: u64 = 0
+        for i in 0..w.length() {
+            local l = *w.get(i)
+            if self.solver.modelOf(l >> 1) != (l & 1 == 1) { v = v | (1 as u64) << i as u64 }
+        }
+        return v
+    }
+}

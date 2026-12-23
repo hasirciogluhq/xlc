@@ -1,0 +1,521 @@
+// The SAT solver of `xlc --verify`: conflict-driven clause learning.
+//
+//   - Two watched literals per clause, each watch with a blocking literal of the clause.
+//   - First-UIP learning, the learned clause shortened by the literals its own reasons imply.
+//   - Decisions by activity (VSIDS) with the phase a variable had last, restarts after the Luby
+//     sequence, and the worse half of the learned clauses dropped as their number grows, by the
+//     number of decision levels in a clause (LBD).
+//   - Incremental: `solve` takes assumptions, and clauses may be added between two calls.
+//
+// A literal is `2 * variable`, plus 1 when it is negated. The clauses lie one after another in
+// `arena`: the length, the LBD (0 for a clause of the problem, DROPPED for one no longer used),
+// then the literals; a clause is named by its index there. The first two literals are watched.
+//
+// The search uses no clock, no address and no random number: the same calls give the same answer
+// and the same model on every host.
+from "std" import Vec
+from "../util/algo/sort" import argsortU64
+
+export const SAT_UNKNOWN: i32 = 0 ///< the conflict limit was reached
+export const SAT_YES: i32 = 1     ///< `modelOf` gives the value of each variable
+export const SAT_NO: i32 = 2
+
+const NO_CLAUSE: u32 = 0xFFFFFFFF
+const DROPPED: u32 = 0xFFFFFFFF
+const HEAD: u32 = 2
+
+/// The restart unit of the Luby sequence, in conflicts.
+const RESTART: u64 = 128
+
+struct Watch {
+    clause: u32
+    blocker: u32
+}
+
+export class Solver {
+    vals: Vec<u8>          ///< per literal: 0 unassigned, 1 true, 2 false
+    phase: Vec<u8>         ///< per variable: the literal sign it had last
+    level: Vec<u32>
+    reason: Vec<u32>
+    seen: Vec<u8>
+    activity: Vec<f64>
+    heap: Vec<u32>         ///< the variables to decide, the most active first
+    heapAt: Vec<i32>       ///< per variable: its place in `heap`, -1 when it is out
+    watches: Vec<Vec<Watch>>
+    arena: Vec<u32>
+    learnts: Vec<u32>
+    trail: Vec<u32>
+    trailLim: Vec<usize>
+    head: usize            ///< the first literal of `trail` not propagated yet
+    step: f64
+    ok: bool               ///< false once the clauses alone have no solution
+    model: Vec<u8>
+    conflicts: u64         ///< of every call so far
+    maxLearnts: usize
+
+    fn init(self) {
+        self.vals = Vec<u8>()
+        self.phase = Vec<u8>()
+        self.level = Vec<u32>()
+        self.reason = Vec<u32>()
+        self.seen = Vec<u8>()
+        self.activity = Vec<f64>()
+        self.heap = Vec<u32>()
+        self.heapAt = Vec<i32>()
+        self.watches = Vec<Vec<Watch>>()
+        self.arena = Vec<u32>()
+        self.learnts = Vec<u32>()
+        self.trail = Vec<u32>()
+        self.trailLim = Vec<usize>()
+        self.head = 0
+        self.step = 1.0
+        self.ok = true
+        self.model = Vec<u8>()
+        self.conflicts = 0
+        self.maxLearnts = 4000
+    }
+
+    /// A new variable; its positive literal is twice the number returned.
+    fn newVar(self) -> u32 {
+        local v = self.level.length() as u32
+        self.vals.push(0)
+        self.vals.push(0)
+        self.phase.push(1)
+        self.level.push(0)
+        self.reason.push(NO_CLAUSE)
+        self.seen.push(0)
+        self.activity.push(0.0)
+        self.heapAt.push(-1)
+        self.watches.push(Vec<Watch>())
+        self.watches.push(Vec<Watch>())
+        self.heapInsert(v)
+        return v
+    }
+
+    fn varCount(self) -> usize {
+        return self.level.length()
+    }
+
+    /// The value of variable `v` in the model of the last SAT_YES.
+    fn modelOf(self, v: u32) -> bool {
+        return (v as usize) < self.model.length() && *self.model.get(v as usize) == 1
+    }
+
+    // ---------------------------------------------------------------- the heap
+
+    fn heapUp(self, at: usize) {
+        local h = self.heap.data
+        local act = self.activity.data
+        local v = h[at]
+        local i = at
+        while i > 0 {
+            local p = (i - 1) / 2
+            if act[h[p] as usize] >= act[v as usize] { break }
+            h[i] = h[p]
+            self.heapAt.data[h[i] as usize] = i as i32
+            i = p
+        }
+        h[i] = v
+        self.heapAt.data[v as usize] = i as i32
+    }
+
+    fn heapDown(self, at: usize) {
+        local h = self.heap.data
+        local act = self.activity.data
+        local n = self.heap.length()
+        local v = h[at]
+        local i = at
+        while 2 * i + 1 < n {
+            local c = 2 * i + 1
+            if c + 1 < n && act[h[c + 1] as usize] > act[h[c] as usize] { c = c + 1 }
+            if act[h[c] as usize] <= act[v as usize] { break }
+            h[i] = h[c]
+            self.heapAt.data[h[i] as usize] = i as i32
+            i = c
+        }
+        h[i] = v
+        self.heapAt.data[v as usize] = i as i32
+    }
+
+    fn heapInsert(self, v: u32) {
+        if *self.heapAt.get(v as usize) >= 0 { return }
+        self.heap.push(v)
+        self.heapUp(self.heap.length() - 1)
+    }
+
+    fn heapPop(self) -> u32 {
+        local top = *self.heap.get(0)
+        local last = self.heap.pop()
+        self.heapAt.set(top as usize, -1)
+        if self.heap.length() > 0 {
+            self.heap.set(0, last)
+            self.heapAt.set(last as usize, 0)
+            self.heapDown(0)
+        }
+        return top
+    }
+
+    fn bump(self, v: u32) {
+        local a = *self.activity.get(v as usize) + self.step
+        self.activity.set(v as usize, a)
+        if a > 1.0e100 {
+            for i in 0..self.activity.length() { self.activity.set(i, *self.activity.get(i) * 1.0e-100) }
+            self.step = self.step * 1.0e-100
+        }
+        local at = *self.heapAt.get(v as usize)
+        if at >= 0 { self.heapUp(at as usize) }
+    }
+
+    // ---------------------------------------------------------------- clauses
+
+    fn attach(self, c: u32) {
+        local a = *self.arena.get((c + HEAD) as usize)
+        local b = *self.arena.get((c + HEAD + 1) as usize)
+        self.watches.get((a ^ 1) as usize).push(Watch { clause: c, blocker: b })
+        self.watches.get((b ^ 1) as usize).push(Watch { clause: c, blocker: a })
+    }
+
+    fn store(self, lits: *Vec<u32>, lbd: u32) -> u32 {
+        local c = self.arena.length() as u32
+        self.arena.push(lits.length() as u32)
+        self.arena.push(lbd)
+        for i in 0..lits.length() { self.arena.push(*lits.get(i)) }
+        self.attach(c)
+        return c
+    }
+
+    /// Adds the clause `lits`, whose variables exist. A repeated or false literal is left out.
+    fn addClause(self, lits: *Vec<u32>) {
+        if !self.ok { return }
+        self.cancelUntil(0)
+        local out = Vec<u32>()
+        for i in 0..lits.length() {
+            local l = *lits.get(i)
+            local v = *self.vals.get(l as usize)
+            if v == 1 { return }
+            if v == 2 { continue }
+            local there = false
+            for k in 0..out.length() {
+                if *out.get(k) == l { there = true }
+                if *out.get(k) == (l ^ 1) { return }
+            }
+            if !there { out.push(l) }
+        }
+        if out.length() == 0 {
+            self.ok = false
+        } else if out.length() == 1 {
+            self.enqueue(*out.get(0), NO_CLAUSE)
+            if self.propagate() != NO_CLAUSE { self.ok = false }
+        } else {
+            self.store(&out, 0)
+        }
+    }
+
+    // ---------------------------------------------------------------- the search
+
+    fn enqueue(self, l: u32, why: u32) {
+        self.vals.data[l as usize] = 1
+        self.vals.data[(l ^ 1) as usize] = 2
+        local v = (l >> 1) as usize
+        self.level.data[v] = self.trailLim.length() as u32
+        self.reason.data[v] = why
+        self.trail.push(l)
+    }
+
+    /// Follows every implied literal; the clause that has no true literal left, or NO_CLAUSE.
+    fn propagate(self) -> u32 {
+        while self.head < self.trail.length() {
+            local p = *self.trail.get(self.head)
+            self.head = self.head + 1
+            local ws = self.watches.get(p as usize)
+            local w = ws.data
+            local n = ws.length()
+            local vals = self.vals.data
+            local mem = self.arena.data
+            local i: usize = 0
+            local j: usize = 0
+            local bad = NO_CLAUSE
+            while i < n {
+                local x = w[i]
+                i = i + 1
+                if vals[x.blocker as usize] == 1 {
+                    w[j] = x
+                    j = j + 1
+                    continue
+                }
+                local c = x.clause as usize
+                if mem[c + 1] == DROPPED { continue }
+                local lits = &mem[c + 2]
+                // The false literal goes second.
+                if lits[0] == (p ^ 1) {
+                    lits[0] = lits[1]
+                    lits[1] = p ^ 1
+                }
+                local first = lits[0]
+                if vals[first as usize] == 1 {
+                    w[j] = Watch { clause: x.clause, blocker: first }
+                    j = j + 1
+                    continue
+                }
+                local len = mem[c] as usize
+                local k: usize = 2
+                while k < len && vals[lits[k] as usize] == 2 { k = k + 1 }
+                if k < len {
+                    lits[1] = lits[k]
+                    lits[k] = p ^ 1
+                    self.watches.get((lits[1] ^ 1) as usize).push(Watch { clause: x.clause, blocker: first })
+                    continue
+                }
+                w[j] = Watch { clause: x.clause, blocker: first }
+                j = j + 1
+                if vals[first as usize] == 2 {
+                    bad = x.clause
+                    while i < n {
+                        w[j] = w[i]
+                        j = j + 1
+                        i = i + 1
+                    }
+                } else {
+                    self.enqueue(first, x.clause)
+                }
+            }
+            ws.truncate(j)
+            if bad != NO_CLAUSE {
+                self.head = self.trail.length()
+                return bad
+            }
+        }
+        return NO_CLAUSE
+    }
+
+    fn cancelUntil(self, level: usize) {
+        if self.trailLim.length() <= level { return }
+        local to = *self.trailLim.get(level)
+        local i = self.trail.length()
+        while i > to {
+            i = i - 1
+            local l = *self.trail.get(i)
+            self.vals.set(l as usize, 0)
+            self.vals.set((l ^ 1) as usize, 0)
+            self.phase.set((l >> 1) as usize, (l & 1) as u8)
+            self.heapInsert(l >> 1)
+        }
+        self.trail.truncate(to)
+        self.trailLim.truncate(level)
+        self.head = to
+    }
+
+    /// Whether the reason of `l` holds only literals already in the learned clause.
+    fn redundant(self, l: u32) -> bool {
+        local c = *self.reason.get((l >> 1) as usize)
+        if c == NO_CLAUSE { return false }
+        local n = *self.arena.get(c as usize)
+        for k in 0..n {
+            local q = *self.arena.get((c + HEAD + k) as usize)
+            if (q >> 1) == (l >> 1) { continue }
+            if *self.seen.get((q >> 1) as usize) == 0 && *self.level.get((q >> 1) as usize) > 0 { return false }
+        }
+        return true
+    }
+
+    /// The first-UIP clause of the conflict `at`, its asserting literal first and a literal of the
+    /// level to go back to second; returns that level.
+    fn analyze(self, at: u32, out: *Vec<u32>) -> usize {
+        out.truncate(0)
+        out.push(0)
+        local now = self.trailLim.length() as u32
+        local open: i32 = 0
+        local c = at
+        local i = self.trail.length()
+        local p: u32 = 0
+        local first = true
+        while true {
+            local n = *self.arena.get(c as usize)
+            for k in 0..n {
+                local q = *self.arena.get((c + HEAD + k) as usize)
+                if !first && q == p { continue }
+                local v = q >> 1
+                if *self.seen.get(v as usize) != 0 || *self.level.get(v as usize) == 0 { continue }
+                self.seen.set(v as usize, 1)
+                self.bump(v)
+                if *self.level.get(v as usize) >= now {
+                    open = open + 1
+                } else {
+                    out.push(q)
+                }
+            }
+            first = false
+            i = i - 1
+            while *self.seen.get((*self.trail.get(i) >> 1) as usize) == 0 { i = i - 1 }
+            p = *self.trail.get(i)
+            c = *self.reason.get((p >> 1) as usize)
+            self.seen.set((p >> 1) as usize, 0)
+            open = open - 1
+            if open <= 0 { break }
+        }
+        out.set(0, p ^ 1)
+        local all = Vec<u32>()
+        for k in 1..out.length() { all.push(*out.get(k)) }
+        local kept: usize = 1
+        for k in 0..all.length() {
+            local l = *all.get(k)
+            if self.redundant(l) { continue }
+            out.set(kept, l)
+            kept = kept + 1
+        }
+        out.truncate(kept)
+        for k in 0..all.length() { self.seen.set((*all.get(k) >> 1) as usize, 0) }
+        local back: u32 = 0
+        for k in 1..out.length() {
+            local lv = *self.level.get((*out.get(k) >> 1) as usize)
+            if lv <= back { continue }
+            back = lv
+            local t = *out.get(1)
+            out.set(1, *out.get(k))
+            out.set(k, t)
+        }
+        return back as usize
+    }
+
+    /// The number of decision levels among `lits`, at least 1.
+    fn lbdOf(self, lits: *Vec<u32>) -> u32 {
+        local levels = Vec<u32>()
+        for i in 0..lits.length() {
+            local lv = *self.level.get((*lits.get(i) >> 1) as usize)
+            local there = false
+            for k in 0..levels.length() {
+                if *levels.get(k) == lv {
+                    there = true
+                    break
+                }
+            }
+            if !there { levels.push(lv) }
+            if levels.length() >= 64 { break }
+        }
+        return levels.length() as u32
+    }
+
+    /// Drops the worse half of the learned clauses: the most levels first, then the oldest. One
+    /// that is the reason of a literal, or that has two levels, stays.
+    fn reduce(self) {
+        local n = self.learnts.length()
+        local bad = Vec<u64>()
+        for i in 0..n { bad.push(0xFFFFFFFF - *self.arena.get((*self.learnts.get(i) + 1) as usize) as u64) }
+        local order = argsortU64(&bad)
+        local dropped: usize = 0
+        for k in 0..n {
+            if dropped >= n / 2 { break }
+            local c = *self.learnts.get(*order.get(k) as usize)
+            if *self.arena.get((c + 1) as usize) <= 2 { break }
+            local l = *self.arena.get((c + HEAD) as usize)
+            if *self.vals.get(l as usize) == 1 && *self.reason.get((l >> 1) as usize) == c { continue }
+            self.arena.set((c + 1) as usize, DROPPED)
+            dropped = dropped + 1
+        }
+        local left = Vec<u32>()
+        for i in 0..n {
+            local c = *self.learnts.get(i)
+            if *self.arena.get((c + 1) as usize) != DROPPED { left.push(c) }
+        }
+        self.learnts = left
+    }
+
+    /// Looks for an assignment that satisfies every clause and every literal of `assumed`, with at
+    /// most `limit` conflicts.
+    fn solve(self, assumed: *Vec<u32>, limit: u64) -> i32 {
+        if !self.ok { return SAT_NO }
+        self.cancelUntil(0)
+        local learned = Vec<u32>()
+        local used: u64 = 0
+        local round: u64 = 1
+        local untilRestart = RESTART * luby(round)
+        local answer = SAT_UNKNOWN
+        while true {
+            local bad = self.propagate()
+            if bad != NO_CLAUSE {
+                if self.trailLim.length() == 0 {
+                    self.ok = false
+                    answer = SAT_NO
+                    break
+                }
+                self.conflicts = self.conflicts + 1
+                used = used + 1
+                local back = self.analyze(bad, &learned)
+                local lbd = self.lbdOf(&learned)
+                self.cancelUntil(back)
+                if learned.length() == 1 {
+                    self.enqueue(*learned.get(0), NO_CLAUSE)
+                } else {
+                    local c = self.store(&learned, lbd)
+                    self.learnts.push(c)
+                    self.enqueue(*learned.get(0), c)
+                }
+                self.step = self.step / 0.95
+                if used >= limit { break }
+                untilRestart = untilRestart - 1
+                continue
+            }
+            if untilRestart == 0 {
+                round = round + 1
+                untilRestart = RESTART * luby(round)
+                self.cancelUntil(0)
+                continue
+            }
+            if self.learnts.length() >= self.maxLearnts {
+                self.reduce()
+                self.maxLearnts = self.maxLearnts + 500
+            }
+            // The assumptions are the first decisions.
+            local next: u32 = 0
+            local have = false
+            local refused = false
+            while self.trailLim.length() < assumed.length() {
+                local l = *assumed.get(self.trailLim.length())
+                local v = *self.vals.get(l as usize)
+                if v == 2 {
+                    refused = true
+                    break
+                }
+                if v == 1 {
+                    self.trailLim.push(self.trail.length())
+                    continue
+                }
+                next = l
+                have = true
+                break
+            }
+            if refused {
+                answer = SAT_NO
+                break
+            }
+            while !have && self.heap.length() > 0 {
+                local v = self.heapPop()
+                if *self.vals.get((2 * v) as usize) == 0 {
+                    next = 2 * v + *self.phase.get(v as usize) as u32
+                    have = true
+                }
+            }
+            if !have {
+                self.model.truncate(0)
+                for v in 0..self.varCount() { self.model.push(*self.vals.get(2 * v)) }
+                answer = SAT_YES
+                break
+            }
+            self.trailLim.push(self.trail.length())
+            self.enqueue(next, NO_CLAUSE)
+        }
+        self.cancelUntil(0)
+        return answer
+    }
+}
+
+/// Element `i` (from 1) of the Luby sequence 1 1 2 1 1 2 4 1 1 2 ...
+fn luby(i: u64) -> u64 {
+    local x = i
+    while true {
+        local size: u64 = 1
+        while size < x { size = 2 * size + 1 }
+        if size == x { return (size + 1) / 2 }
+        x = x - (size - 1) / 2
+    }
+}

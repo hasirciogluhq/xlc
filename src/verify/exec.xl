@@ -1,0 +1,2054 @@
+// The symbolic executor of `xlc --verify`: runs the MIR of a proof and of everything it calls once,
+// for every input at the same time.
+//
+// A value is a term over bit vectors (term.xl), memory is that of store.xl, laid out by
+// src/codegen/common/layout.xl as the target lays it out. What must not happen on a path becomes a
+// `Check`: its condition is true for the inputs that make it happen, and the path goes on where it
+// did not. Checked are the calls of the registered `panic` (a failed `assert`, a failed contract
+// clause), integer overflow, division by zero, array, `str` and slice bounds, nil and memory that
+// is not the object's own, a double `free`, and code marked unreachable. A place the executor cannot
+// go past is a check too, of the kind that leaves the proof open (`open`): the loop and recursion
+// limit, and a form without a model. solve.xl decides the checks.
+//
+// Paths. Pending blocks run in the order of flow.xl, and paths that meet are merged first, so an
+// `if` costs its two arms and not two copies of the rest. A loop unrolls until its condition is
+// false on every path. The limit (`unwind`) counts iterations of a loop some path has already left:
+// a loop counted by constants runs to its end. A call runs the body of the callee in place.
+//
+// Deductive steps (`modular`). A loop with an `invariant` is not unrolled: its clauses are checked
+// where it is entered, everything it writes becomes arbitrary, the clauses are assumed, one iteration
+// runs, and the clauses are checked again (`cut`). A function in `clauses` is not run at a call: its
+// `requires` are checked, its result is arbitrary, and its `ensures` are assumed (`byClauses`). Both
+// prove more than unrolling can, and need clauses that say enough; index.xl tries them first and
+// then without.
+from "std" import String, Vec, format
+from "../util/source" import Span, spanNone
+from "../util/sym" import Sym, sym, noSym
+from "../util/strindex" import StrIndex
+from "../hir/abi" import XlcHirExpr, XlcHirGlobal, view, E_INT_CONST, E_FLOAT_CONST, E_BOOL_CONST,
+    E_STR_CONST, E_NIL, E_ARRAY_LIST, E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_CAST
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Constant,
+    Callee, PK_FIELD, PK_DEREF, PK_INDEX, OK_CONSTANT, CK_NONE, CK_INT, CK_FLOAT, CK_BOOL, CK_STR, CK_NIL,
+    CK_FUNCTION, CK_GLOBAL, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST, RK_AGGREGATE,
+    RK_REPEAT, RK_ZERO, RK_SLICE, RK_TO_INTERFACE, BI_ALLOC, BI_ATOMIC_LOAD, BI_ATOMIC_STORE,
+    BI_ATOMIC_XCHG, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, CL_DIRECT, CL_INDIRECT, CL_VIRTUAL,
+    CL_INTERFACE, CL_SYSCALL, CL_BUILTIN, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY, TK_RETURN,
+    TK_UNREACHABLE
+from "../codegen/common/layout" import Layouts, K_VOID, K_NEVER, K_INT, K_FLOAT, K_STR, K_SLICE,
+    K_ARRAY, K_TUPLE, K_STRUCT, K_INTERFACE, K_UNKNOWN
+from "../codegen/common/types" import KIND_INT, KIND_BOOL, KIND_PTR
+from "../interp/compile" import CtContext, FN_BODY, FN_DECLARED, FN_PANIC, FN_ALLOC, FN_FREE, FN_BROKEN
+from "term" import Terms, maskOf, signedOf, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_ITE, OP_ZEXT,
+    OP_CONCAT, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR
+from "store" import Store, State, WriteSet, OB_LOCAL, OB_HEAP, OB_CONSTANT, OB_GLOBAL, OB_FUNCTION
+from "flow" import Flow, NO_BLOCK, isMark, before
+from "blast" import Blaster
+from "sat" import SAT_NO
+
+/// The most bytes an allocation of unknown size gets.
+const UNKNOWN_SIZE: u64 = 1024
+/// The most places one access with an unknown offset may touch.
+const MOST_PLACES: u64 = 4096
+const MOST_STEPS: u64 = 4000000
+const MOST_TERMS: usize = 20000000
+const MOST_DEPTH: usize = 200
+/// The conflicts spent to see that a path into one more iteration does not exist.
+const PATH_LIMIT: u64 = 2000
+const NO_STRIDE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Something that must not happen: `cond` is true for the inputs that make it happen.
+export class Check {
+    cond: u32
+    open: bool      ///< the executor stopped here: the proof is not complete when `cond` can be true
+    message: String
+    at: Span
+
+    fn init(self, cond: u32, open: bool, message: String, at: Span) {
+        self.cond = cond
+        self.open = open
+        self.message = message
+        self.at = at
+    }
+}
+
+/// An arbitrary scalar the proof ranges over, for the counterexample.
+export class Input {
+    label: String
+    term: u32
+    signed: bool
+    isBool: bool
+
+    fn init(self, label: String, term: u32, signed: bool, isBool: bool) {
+        self.label = label
+        self.term = term
+        self.signed = signed
+        self.isBool = isBool
+    }
+}
+
+class TypeInfo {
+    size: u64
+    kind: u32       ///< K_ names of layout.xl
+    scalar: u32     ///< KIND_ names of types.xl
+    bits: u32
+    signed: bool
+    elem: Sym       ///< array, slice, str: the element
+    elemSize: u64
+    count: u64      ///< array: its length
+    known: bool
+
+    fn init(self) {
+        self.size = 0
+        self.elem = noSym()
+        self.elemSize = 0
+        self.count = 0
+        self.known = false
+    }
+}
+
+class Frame {
+    body: *Body
+    flow: *Flow
+    first: u32       ///< the object of local 0; the others follow
+    result: u32      ///< the object the returned value goes to
+    proves: bool     ///< the function whose own clauses are proved: its `requires` are assumed
+    parent: *Frame
+    at: Span         ///< the span of what it runs
+    left: Vec<u8>    ///< per loop: a path left it since it was last entered
+    cutting: Vec<u8> ///< per loop: `cut` is running it
+
+    fn init(self, body: *Body, flow: *Flow, parent: *Frame) {
+        self.body = body
+        self.flow = flow
+        self.parent = parent
+        self.proves = false
+        self.at = body.span
+        self.left = Vec<u8>()
+        self.cutting = Vec<u8>()
+        for i in 0..flow.headers.length() {
+            self.left.push(0)
+            self.cutting.push(0)
+        }
+    }
+}
+
+/// A state about to run `block`; `counts` holds the iteration of each loop around it.
+class Pending {
+    block: u32
+    state: *State
+    counts: Vec<u32>
+    key: Vec<u32>
+
+    fn init(self, f: *Frame, block: u32, state: *State, counts: Vec<u32>) {
+        self.block = block
+        self.state = state
+        self.key = f.flow.key(block, &counts)
+        self.counts = counts
+    }
+}
+
+/// A part of a body to run and where its paths ended. The run stops before the terminator of block
+/// `stop`, and hands out the paths that leave loop `within`.
+class Region {
+    stop: u32
+    within: i32
+    work: Vec<*Pending>
+    stopped: *State
+    exits: Vec<*Pending>
+    returned: *State
+
+    fn init(self, stop: u32, within: i32) {
+        self.stop = stop
+        self.within = within
+        self.work = Vec<*Pending>()
+        self.exits = Vec<*Pending>()
+        self.stopped = nil
+        self.returned = nil
+    }
+
+    fn drop(self) {
+        for i in 0..self.work.length() { discard(*self.work.get(i)) }
+        for i in 0..self.exits.length() { discard(*self.exits.get(i)) }
+        if self.stopped != nil { delete self.stopped }
+        if self.returned != nil { delete self.returned }
+    }
+}
+
+fn discard(p: *Pending) {
+    if p.state != nil { delete p.state }
+    delete p
+}
+
+/// One place an access may touch: `offset` bytes into `object`, where `guard` holds.
+struct Target {
+    object: u32
+    offset: u32
+    guard: u32
+}
+
+export class Exec {
+    ctx: *CtContext
+    terms: *Terms
+    store: Store
+    solver: *Blaster
+    ptr: u32                 ///< the bits of a pointer
+    unwind: u32
+    modular: bool
+    clauses: *Vec<String>    ///< the functions a call replaces by their clauses
+    own: *Vec<bool>          ///< per file: it is the program's, not a library's
+    checks: Vec<*Check>
+    inputs: Vec<*Input>
+    assuming: bool           ///< a clause is assumed: a path that breaks it does not exist
+    usedClauses: bool        ///< a loop was cut or a call replaced
+    steps: u64
+    typeNames: StrIndex
+    types: Vec<*TypeInfo>
+    bodyNames: StrIndex
+    flows: Vec<*Flow>
+    named: StrIndex          ///< the object of a string literal (`"text`), function (`f`) or global (`g`)
+    strides: Vec<u64>        ///< per term: `strideOf`, NO_STRIDE when not asked yet
+
+    fn init(self, ctx: *CtContext, terms: *Terms, solver: *Blaster) {
+        self.ctx = ctx
+        self.terms = terms
+        self.store = Store(terms)
+        self.solver = solver
+        self.ptr = ctx.ptrBytes as u32 * 8
+        self.unwind = 32
+        self.modular = false
+        self.clauses = nil
+        self.own = nil
+        self.checks = Vec<*Check>()
+        self.inputs = Vec<*Input>()
+        self.assuming = false
+        self.usedClauses = false
+        self.steps = 0
+        self.typeNames = StrIndex()
+        self.types = Vec<*TypeInfo>()
+        self.bodyNames = StrIndex()
+        self.flows = Vec<*Flow>()
+        self.named = StrIndex()
+        self.strides = Vec<u64>()
+    }
+
+    fn drop(self) {
+        for i in 0..self.checks.length() { delete *self.checks.get(i) }
+        for i in 0..self.inputs.length() { delete *self.inputs.get(i) }
+        for i in 0..self.types.length() { delete *self.types.get(i) }
+        for i in 0..self.flows.length() { delete *self.flows.get(i) }
+    }
+
+    // ---------------------------------------------------------------- checks
+
+    /// The span to report for something in `f`: the innermost place in the program's own code.
+    fn spanOf(self, f: *Frame) -> Span {
+        local x = f
+        while x != nil {
+            local at = x.at
+            if at.line > 0 && self.own != nil && (at.file as usize) < self.own.length() && *self.own.get(at.file as usize) {
+                return at
+            }
+            x = x.parent
+        }
+        return f.at
+    }
+
+    fn check(self, f: *Frame, st: *State, bad: u32, open: bool, message: str) {
+        local c = self.terms.and(st.pc, bad)
+        if c == self.terms.no { return }
+        if !self.assuming {
+            local at = self.spanOf(f)
+            // What library code does is reported at the call that led there.
+            local inside = f.at.line == 0 || at.file == f.at.file && at.line == f.at.line
+            self.checks.push(new Check(c, open,
+                inside ? String(message) : format("{}, in `{}` line {}", message, f.body.name.asStr(), f.at.line), at))
+        }
+        st.pc = self.terms.and(st.pc, self.terms.not(bad))
+    }
+
+    /// `bad` must not hold; the path goes on where it does not.
+    fn never(self, f: *Frame, st: *State, bad: u32, message: str) {
+        self.check(f, st, bad, false, message)
+    }
+
+    /// The executor cannot go past this place; the path ends.
+    fn giveUp(self, f: *Frame, st: *State, message: str) {
+        // Also while assuming: a clause that cannot be read is no fact.
+        local was = self.assuming
+        self.assuming = false
+        self.check(f, st, self.terms.yes, true, message)
+        self.assuming = was
+    }
+
+    // ---------------------------------------------------------------- types
+
+    fn typeOf(self, name: Sym) -> *TypeInfo {
+        local at = self.typeNames.find(name.asStr())
+        if at >= 0 { return *self.types.get(at as usize) }
+        local t = new TypeInfo()
+        local s = name.asStr()
+        t.known = self.ctx.ensureType(s)
+        local lay = self.ctx.layouts()
+        local align: u64 = 1
+        lay.sizeAlign(s, &t.size, &align)
+        t.kind = lay.kind(s)
+        local sc = lay.scalar(s)
+        t.scalar = sc.kind
+        t.bits = sc.bits
+        t.signed = sc.signed && sc.kind == KIND_INT
+        if t.kind == K_ARRAY || t.kind == K_SLICE || t.kind == K_STR {
+            local e = lay.elemOf(s)
+            t.elem = sym(e.asStr())
+            if t.kind == K_ARRAY { t.count = lay.arrayLen(s) }
+            t.elemSize = self.typeOf(t.elem).size
+        }
+        self.typeNames.put(s, self.types.length() as u32)
+        self.types.push(t)
+        return t
+    }
+
+    /// Whether a value of the type is plain data: no pointer, no union, nothing with a vtable.
+    fn isPlain(self, name: Sym) -> bool {
+        local t = self.typeOf(name)
+        if !t.known { return false }
+        switch {
+            case t.kind == K_INT { return t.scalar == KIND_INT || t.scalar == KIND_BOOL }
+            case t.kind == K_FLOAT { return true }
+            case t.kind == K_ARRAY { return self.isPlain(t.elem) }
+            case t.kind == K_TUPLE {
+                local parts = self.ctx.layouts().tupleElems(name.asStr())
+                for i in 0..parts.length() {
+                    if !self.isPlain(sym(parts.get(i).asStr())) { return false }
+                }
+                return true
+            }
+            case t.kind == K_STRUCT {
+                local a = self.ctx.layouts().aggregate(name.asStr())
+                if a == nil || a.isUnion != 0 || a.opaque != 0 || self.ctx.layouts().of(name.asStr()).hasVptr { return false }
+                local fields = Vec<Sym>()
+                local l = self.ctx.layouts().of(name.asStr())
+                for i in 0..l.fields.length() { fields.push(sym(l.fields.get(i).typeName.asStr())) }
+                for i in 0..fields.length() {
+                    if !self.isPlain(*fields.get(i)) { return false }
+                }
+                return true
+            }
+            default { return false }
+        }
+    }
+
+    /// The cells of an arbitrary value of a plain type, appended to `out`; `label` names it in a
+    /// counterexample. An enum is one of its members.
+    fn anyValue(self, st: *State, name: Sym, label: str, out: *Vec<u32>) {
+        local t = self.typeOf(name)
+        local start = out.length()
+        switch {
+            case t.kind == K_INT || t.kind == K_FLOAT {
+                local x = self.terms.fresh(t.bits)
+                self.inputs.push(new Input(String(label), x, t.signed, t.scalar == KIND_BOOL))
+                self.putScalar(x, t, out)
+                self.oneOfEnum(st, name, x, t.bits)
+            }
+            case t.kind == K_ARRAY {
+                for i in 0..t.count {
+                    self.anyValue(st, t.elem, format("{}[{}]", label, i).asStr(), out)
+                }
+            }
+            case t.kind == K_TUPLE || t.kind == K_STRUCT {
+                for i in 0..t.size { out.push(self.terms.constant(0, 8) << 3) }
+                local lay = self.ctx.layouts()
+                local types = Vec<Sym>()
+                local names = Vec<String>()
+                if t.kind == K_TUPLE {
+                    local parts = lay.tupleElems(name.asStr())
+                    for i in 0..parts.length() {
+                        types.push(sym(parts.get(i).asStr()))
+                        names.push(format("{}.{}", label, i))
+                    }
+                } else {
+                    local l = lay.of(name.asStr())
+                    local a = lay.aggregate(name.asStr())
+                    // The inherited fields come first and have no name here.
+                    local own = l.fields.length() - a.fieldCount as usize
+                    for i in 0..l.fields.length() {
+                        types.push(sym(l.fields.get(i).typeName.asStr()))
+                        names.push(i < own ? format("{}.{}", label, i)
+                            : format("{}.{}", label, view(a.fields[i - own].name)))
+                    }
+                }
+                for i in 0..types.length() {
+                    local part = Vec<u32>()
+                    self.anyValue(st, *types.get(i), names.get(i).asStr(), &part)
+                    local off = self.ctx.layouts().fieldOff(name.asStr(), i as u32) as usize
+                    for k in 0..part.length() { out.set(start + off + k, *part.get(k)) }
+                }
+            }
+            default {}
+        }
+    }
+
+    /// Where `name` is an enum, `x` is the value of one of its members.
+    fn oneOfEnum(self, st: *State, name: Sym, x: u32, bits: u32) {
+        self.ctx.layouts()
+        for i in 0..self.ctx.hir.enumCount as usize {
+            local e = &self.ctx.hir.enums[i]
+            if view(e.name) != name.asStr() { continue }
+            local some = self.terms.no
+            for k in 0..e.memberCount as usize {
+                some = self.terms.or(some, self.terms.eq(x, self.terms.constant(e.members[k].value as u64, bits)))
+            }
+            st.pc = self.terms.and(st.pc, some)
+            return
+        }
+    }
+
+    // ---------------------------------------------------------------- scalars and cells
+
+    fn word(self, v: u64) -> u32 {
+        return self.terms.constant(v, self.ptr)
+    }
+
+    /// The scalar of type `t` in the cells from `at`: a term of `t.bits` bits.
+    fn scalarAt(self, cells: *Vec<u32>, at: usize, t: *TypeInfo) -> u32 {
+        local x = self.store.join(cells, at, t.size as usize)
+        return t.scalar == KIND_BOOL ? self.terms.extract(x, 0, 1) : x
+    }
+
+    fn putScalar(self, x: u32, t: *TypeInfo, out: *Vec<u32>) {
+        self.store.split(t.scalar == KIND_BOOL ? self.terms.zext(x, 8) : x, out)
+    }
+
+    /// `x` of type `t` in `w` bits, by the sign of `t`.
+    fn resized(self, x: u32, signed: bool, w: u32) -> u32 {
+        local n = self.terms.width(x)
+        if n >= w { return self.terms.extract(x, 0, w) }
+        return signed ? self.terms.sext(x, w) : self.terms.zext(x, w)
+    }
+
+    // ---------------------------------------------------------------- memory
+
+    fn addressOf(self, object: u32) -> u32 {
+        return self.word(self.store.at(object).base)
+    }
+
+    /// The objects address `t` may point into, by the constants it is built from; `isNil` when nil
+    /// may be among them.
+    fn basesOf(self, t: u32, out: *Vec<u32>, isNil: *bool, left: *i32) {
+        *left = *left - 1
+        if *left < 0 { return }
+        local x = self.terms.at(t)
+        switch {
+            case x.op == OP_CONST {
+                local o = self.store.find(x.val)
+                if o < 0 {
+                    if x.val < 4096 { *isNil = true }
+                    return
+                }
+                for i in 0..out.length() {
+                    if *out.get(i) == o as u32 { return }
+                }
+                out.push(o as u32)
+            }
+            case x.op == OP_ADD {
+                local inner = false
+                self.basesOf(x.a, out, &inner, left)
+                self.basesOf(x.b, out, &inner, left)
+            }
+            case x.op == OP_SUB { self.basesOf(x.a, out, isNil, left) }
+            case x.op == OP_ITE {
+                self.basesOf(x.b, out, isNil, left)
+                self.basesOf(x.c, out, isNil, left)
+            }
+            case x.op == OP_ZEXT { self.basesOf(x.a, out, isNil, left) }
+            default {}
+        }
+    }
+
+    /// The places the `n` bytes at address `a` may be, after the checks that they are in one object
+    /// that is there. Empty when the path ends here.
+    fn locate(self, f: *Frame, st: *State, a: u32, n: u64, write: bool) -> Vec<Target> {
+        local t = self.terms
+        local out = Vec<Target>()
+        local verb = write ? "writes" : "reads"
+        local bases = Vec<u32>()
+        local isNil = false
+        local left: i32 = 4000
+        self.basesOf(a, &bases, &isNil, &left)
+        if isNil || t.isConst(a) {
+            self.never(f, st, t.eq(a, self.word(0)), format("it {} through a nil pointer", verb).asStr())
+            if st.pc == t.no { return out }
+        }
+        if bases.length() == 0 || left < 0 {
+            self.giveUp(f, st, format("it {} through a pointer --verify cannot follow", verb).asStr())
+            return out
+        }
+        local inside = t.no
+        local there = t.no
+        for i in 0..bases.length() {
+            local id = *bases.get(i)
+            local o = *self.store.at(id)
+            local off = t.sub(a, self.word(o.base))
+            local fits = t.no
+            if n <= o.size { fits = t.ule(off, self.word(o.size - n)) }
+            if o.sized != 0 { fits = t.and(fits, t.ule(t.add(off, self.word(n)), o.sized)) }
+            if fits == t.no { continue }
+            inside = t.or(inside, fits)
+            if write && o.kind == OB_CONSTANT { continue }
+            local guard = t.and(fits, self.store.aliveOf(st, id))
+            if guard == t.no { continue }
+            there = t.or(there, guard)
+            out.push(Target { object: id, offset: off, guard: fits })
+        }
+        self.never(f, st, t.not(inside), format("it {} outside the object the pointer belongs to", verb).asStr())
+        self.never(f, st, t.not(there),
+            write ? "it writes memory that is freed, gone with its function, or constant"
+                : "it reads memory that is freed or gone with its function")
+        if st.pc == t.no { out.truncate(0) }
+        return out
+    }
+
+    /// A number every value of `t` is a multiple of; 0 for the constant 0.
+    fn strideOf(self, t: u32) -> u64 {
+        while self.strides.length() <= t as usize { self.strides.push(NO_STRIDE) }
+        if *self.strides.get(t as usize) == NO_STRIDE {
+            local g = self.newStride(t)
+            self.strides.set(t as usize, g)
+        }
+        return *self.strides.get(t as usize)
+    }
+
+    fn newStride(self, t: u32) -> u64 {
+        local x = self.terms.at(t)
+        local top = maskOf(x.width as u32)
+        switch {
+            case x.op == OP_CONST { return x.val }
+            case x.op == OP_MUL && self.terms.isConst(x.b) {
+                local k = self.terms.valueOf(x.b)
+                // Past the width only the power of two in it still divides.
+                return self.terms.umax(x.a) <= top / k ? k : lowBit(k)
+            }
+            case x.op == OP_ADD {
+                local g = gcd(self.strideOf(x.a), self.strideOf(x.b))
+                return self.terms.umax(x.a) <= top - self.terms.umax(x.b) ? g : lowBit(g)
+            }
+            case x.op == OP_ITE { return gcd(self.strideOf(x.b), self.strideOf(x.c)) }
+            case x.op == OP_ZEXT { return self.strideOf(x.a) }
+            case x.op == OP_CONCAT && self.terms.isConst(x.b) {
+                local low = self.terms.valueOf(x.b)
+                return low == 0 ? (1 as u64) << self.terms.width(x.b) as u64 : lowBit(low)
+            }
+            default { return 1 }
+        }
+    }
+
+    /// The first offset, the step and the end of the places `off` may name for `n` bytes of an object
+    /// of `size` bytes; false when they are too many.
+    fn placesOf(self, off: u32, n: u64, size: u64, step: *u64, end: *u64) -> bool {
+        *step = self.strideOf(off)
+        if *step == 0 { *step = size + 1 }
+        local top = self.terms.umax(off)
+        *end = top < size - n ? top : size - n
+        return *end / *step <= MOST_PLACES
+    }
+
+    /// The `n` bytes at address `a`, appended to `out`. False when the path ends here.
+    fn load(self, f: *Frame, st: *State, a: u32, n: u64, out: *Vec<u32>) -> bool {
+        if n == 0 { return true }
+        local targets = self.locate(f, st, a, n, false)
+        if targets.length() == 0 { return false }
+        local cells = Vec<u32>()
+        for i in 0..targets.length() {
+            local g = *targets.get(i)
+            local one = Vec<u32>()
+            if !self.loadFrom(st, &g, n, &one) {
+                self.giveUp(f, st, "it reads at an unknown place in an object too large for --verify")
+                return false
+            }
+            if i == 0 { cells = one } else { cells = self.chosen(g.guard, &one, &cells) }
+        }
+        for i in 0..cells.length() { out.push(*cells.get(i)) }
+        return true
+    }
+
+    /// The cells that are `a` where `c` holds and `b` elsewhere.
+    fn chosen(self, c: u32, a: *Vec<u32>, b: *Vec<u32>) -> Vec<u32> {
+        local out = Vec<u32>()
+        local i: usize = 0
+        while i < a.length() {
+            local n = pieceAt(i, a.length())
+            self.store.split(self.terms.ite(c, self.store.join(a, i, n), self.store.join(b, i, n)), &out)
+            i = i + n
+        }
+        return out
+    }
+
+    fn loadFrom(self, st: *State, g: *Target, n: u64, out: *Vec<u32>) -> bool {
+        if self.terms.isConst(g.offset) {
+            self.store.read(st, g.object, self.terms.valueOf(g.offset), n, out)
+            return true
+        }
+        local step: u64 = 1
+        local end: u64 = 0
+        if !self.placesOf(g.offset, n, self.store.at(g.object).size, &step, &end) { return false }
+        local found = Vec<u32>()
+        self.store.read(st, g.object, 0, n, &found)
+        local at = step
+        while at <= end {
+            local here = Vec<u32>()
+            self.store.read(st, g.object, at, n, &here)
+            found = self.chosen(self.terms.eq(g.offset, self.word(at)), &here, &found)
+            at = at + step
+        }
+        for i in 0..found.length() { out.push(*found.get(i)) }
+        return true
+    }
+
+    /// Writes `cells` at address `a`.
+    fn save(self, f: *Frame, st: *State, a: u32, cells: *Vec<u32>) {
+        local n = cells.length() as u64
+        if n == 0 { return }
+        local targets = self.locate(f, st, a, n, true)
+        for i in 0..targets.length() {
+            local g = *targets.get(i)
+            local only = targets.length() == 1
+            if self.terms.isConst(g.offset) {
+                local at = self.terms.valueOf(g.offset)
+                if only {
+                    self.store.write(st, g.object, at, cells, 0, n as usize)
+                } else {
+                    self.saveWhere(st, g.object, at, cells, g.guard)
+                }
+                continue
+            }
+            local step: u64 = 1
+            local end: u64 = 0
+            if !self.placesOf(g.offset, n, self.store.at(g.object).size, &step, &end) {
+                self.giveUp(f, st, "it writes at an unknown place in an object too large for --verify")
+                return
+            }
+            local at: u64 = 0
+            while at <= end {
+                local here = self.terms.eq(g.offset, self.word(at))
+                if !only { here = self.terms.and(g.guard, here) }
+                self.saveWhere(st, g.object, at, cells, here)
+                at = at + step
+            }
+        }
+    }
+
+    fn saveWhere(self, st: *State, object: u32, at: u64, cells: *Vec<u32>, guard: u32) {
+        if guard == self.terms.no { return }
+        local old = Vec<u32>()
+        self.store.read(st, object, at, cells.length() as u64, &old)
+        local mixed = self.chosen(guard, cells, &old)
+        self.store.write(st, object, at, &mixed, 0, mixed.length())
+    }
+
+    /// The pointer-wide number at address `a`; false when the path ends here.
+    fn loadWord(self, f: *Frame, st: *State, a: u32, out: *u32) -> bool {
+        local cells = Vec<u32>()
+        if !self.load(f, st, a, self.ptr as u64 / 8, &cells) { return false }
+        *out = self.store.join(&cells, 0, cells.length())
+        return true
+    }
+
+    // ---------------------------------------------------------------- objects with a name
+
+    fn textObject(self, text: str) -> u32 {
+        local key = format("\"{}", text)
+        local at = self.named.find(key.asStr())
+        if at >= 0 { return at as u32 }
+        local id = self.store.object(OB_CONSTANT, text.len as u64 + 1, noSym())
+        local cells = Vec<u32>()
+        for c in text { cells.push(self.terms.constant(c as u64, 8) << 3) }
+        cells.push(self.terms.constant(0, 8) << 3)
+        self.store.setFirst(id, &cells)
+        self.named.put(key.asStr(), id)
+        return id
+    }
+
+    fn functionObject(self, name: str) -> u32 {
+        local key = format("f{}", name)
+        local at = self.named.find(key.asStr())
+        if at >= 0 { return at as u32 }
+        local id = self.store.object(OB_FUNCTION, 0, sym(name))
+        self.named.put(key.asStr(), id)
+        return id
+    }
+
+    /// The object of global `name` with the value the program starts with; -1 when the path ends here.
+    fn globalObject(self, f: *Frame, st: *State, name: str) -> i64 {
+        local key = format("g{}", name)
+        local at = self.named.find(key.asStr())
+        if at >= 0 { return at }
+        local g = self.ctx.global(name)
+        if g == nil || g.declared != 0 {
+            self.giveUp(f, st, format("it uses the global `{}`, whose value is not in this program", name).asStr())
+            return -1
+        }
+        local ty = sym(view(g.typeName))
+        local init = g.init
+        local fixed = g.constant != 0
+        local size = self.typeOf(ty).size
+        local cells = Vec<u32>()
+        if init >= 0 && !self.constantCells(init, ty, &cells) {
+            self.giveUp(f, st, format("it uses the global `{}`, whose first value --verify cannot read", name).asStr())
+            return -1
+        }
+        while (cells.length() as u64) < size { cells.push(self.terms.constant(0, 8) << 3) }
+        local id = self.store.object(fixed ? OB_CONSTANT : OB_GLOBAL, size, sym(name))
+        self.store.setFirst(id, &cells)
+        self.named.put(key.asStr(), id)
+        return id as i64
+    }
+
+    /// The cells of the constant HIR expression `idx` as type `ty`, appended to `out`.
+    fn constantCells(self, idx: i32, ty: Sym, out: *Vec<u32>) -> bool {
+        local t = self.typeOf(ty)
+        local e: XlcHirExpr = self.ctx.hir.exprs[idx as usize]
+        local start = out.length()
+        switch {
+            case e.kind == E_INT_CONST || e.kind == E_BOOL_CONST {
+                local v = e.kind == E_BOOL_CONST ? (e.boolValue != 0 ? 1 as u64 : 0) : e.intValue
+                if t.kind == K_FLOAT { v = floatBits(v as i64 as f64, t.bits) }
+                if t.size == 0 || t.size > 8 { return false }
+                self.store.split(self.terms.constant(v, t.size as u32 * 8), out)
+            }
+            case e.kind == E_FLOAT_CONST { self.store.split(self.terms.constant(floatBits(e.floatValue, t.bits), t.bits), out) }
+            case e.kind == E_STR_CONST {
+                self.store.split(self.addressOf(self.textObject(view(e.text))), out)
+                if t.kind == K_STR { self.store.split(self.word(view(e.text).len as u64), out) }
+            }
+            case e.kind == E_NIL { self.zeros(t.size, out) }
+            case e.kind == E_CAST { return self.constantCells(e.lhs, ty, out) }
+            case e.kind == E_ARRAY_LIST || e.kind == E_ARRAY_REPEAT || e.kind == E_TUPLE_LIT {
+                self.zeros(t.size, out)
+                local n = e.kind == E_ARRAY_REPEAT ? e.intValue : e.argCount as u64
+                for k in 0..n {
+                    local sub = e.kind == E_ARRAY_REPEAT ? e.lhs : self.ctx.hir.refs[(e.argFirst as u64 + k) as usize] as i32
+                    local et = t.elem
+                    local off = k * t.elemSize
+                    if e.kind == E_TUPLE_LIT {
+                        et = sym((*self.ctx.layouts().tupleElems(ty.asStr()).get(k as usize)).asStr())
+                        off = self.ctx.layouts().fieldOff(ty.asStr(), k as u32)
+                    }
+                    if !self.placeConstant(sub, et, start + off as usize, out) { return false }
+                }
+            }
+            case e.kind == E_STRUCT_LIT {
+                self.zeros(t.size, out)
+                for k in 0..e.fieldCount as usize {
+                    local fi = self.ctx.hir.fields[(e.fieldFirst as usize) + k]
+                    if fi.value < 0 { continue }
+                    local l = self.ctx.layouts().of(ty.asStr())
+                    if l == nil || fi.index as usize >= l.fields.length() { return false }
+                    local ft = sym(l.fields.get(fi.index as usize).typeName.asStr())
+                    local off = l.fields.get(fi.index as usize).offset
+                    if !self.placeConstant(fi.value, ft, start + off as usize, out) { return false }
+                }
+            }
+            default { return false }
+        }
+        return true
+    }
+
+    fn placeConstant(self, idx: i32, ty: Sym, at: usize, out: *Vec<u32>) -> bool {
+        local part = Vec<u32>()
+        if !self.constantCells(idx, ty, &part) || at + part.length() > out.length() { return false }
+        for j in 0..part.length() { out.set(at + j, *part.get(j)) }
+        return true
+    }
+
+    fn zeros(self, n: u64, out: *Vec<u32>) {
+        local z = self.terms.constant(0, 8) << 3
+        for i in 0..n { out.push(z) }
+    }
+
+    // ---------------------------------------------------------------- places and operands
+
+    /// The address of place `p`, its type in `ty`; false when the path ends here.
+    fn place(self, f: *Frame, st: *State, p: *Place, ty: *Sym, out: *u32) -> bool {
+        local t = self.terms
+        local a = self.addressOf(f.first + p.localId)
+        local cur = f.body.locals.get(p.localId as usize).typeName
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_FIELD {
+                self.typeOf(cur)
+                a = t.add(a, self.word(self.ctx.layouts().fieldOff(cur.asStr(), pr.field)))
+            } else if pr.kind == PK_DEREF {
+                if !self.loadWord(f, st, a, &a) { return false }
+            } else {
+                local info = self.typeOf(cur)
+                local it = self.typeOf(f.body.locals.get(pr.index as usize).typeName)
+                local cells = Vec<u32>()
+                if !self.load(f, st, self.addressOf(f.first + pr.index), it.size, &cells) { return false }
+                local at = self.resized(self.scalarAt(&cells, 0, it), it.signed, self.ptr)
+                local size = info.elemSize
+                if info.kind == K_ARRAY || info.kind == K_STR || info.kind == K_SLICE {
+                    local len = self.word(info.count)
+                    if info.kind != K_ARRAY {
+                        local base: u32 = 0
+                        if !self.loadWord(f, st, t.add(a, self.word(self.ptr as u64 / 8)), &len) { return false }
+                        if !self.loadWord(f, st, a, &base) { return false }
+                        a = base
+                    }
+                    self.never(f, st, t.not(t.ult(at, len)),
+                        info.kind == K_ARRAY ? "array index out of bounds" : info.kind == K_STR ? "str index out of bounds"
+                            : "slice index out of bounds")
+                    if st.pc == t.no { return false }
+                    // Below a constant length the index needs only the bits of that length.
+                    if t.isConst(len) && !t.isConst(at) { at = self.narrowed(at, t.valueOf(len)) }
+                } else {
+                    // `p[i]` of a pointer.
+                    size = self.typeOf(pr.typeName).size
+                    if !self.loadWord(f, st, a, &a) { return false }
+                }
+                a = t.add(a, t.mul(at, self.word(size)))
+            }
+            cur = pr.typeName
+        }
+        *ty = cur
+        *out = a
+        return true
+    }
+
+    /// `x`, known to be below `n`, as a term that shows it.
+    fn narrowed(self, x: u32, n: u64) -> u32 {
+        local bits: u32 = 0
+        while bits < self.ptr && maskOf(bits) < n - 1 { bits = bits + 1 }
+        if bits == 0 { return self.word(0) }
+        return self.terms.zext(self.terms.extract(x, 0, bits), self.ptr)
+    }
+
+    fn operandType(self, f: *Frame, o: *Operand) -> Sym {
+        if o.kind == OK_CONSTANT { return o.constant.typeName }
+        local n = o.place.projections.length()
+        if n > 0 { return o.place.projections.get(n - 1).typeName }
+        return f.body.locals.get(o.place.localId as usize).typeName
+    }
+
+    /// The cells of operand `o`, appended to `out`; false when the path ends here.
+    fn operand(self, f: *Frame, st: *State, o: *Operand, out: *Vec<u32>) -> bool {
+        if o.kind != OK_CONSTANT {
+            local ty = noSym()
+            local a: u32 = 0
+            if !self.place(f, st, &o.place, &ty, &a) { return false }
+            return self.load(f, st, a, self.typeOf(ty).size, out)
+        }
+        local c = &o.constant
+        local t = self.typeOf(c.typeName)
+        switch {
+            case c.kind == CK_NONE {}
+            case c.kind == CK_INT {
+                local v = t.kind == K_FLOAT ? floatBits(c.intBits as i64 as f64, t.bits) : c.intBits
+                if t.size > 0 { self.store.split(self.terms.constant(v, t.size as u32 * 8), out) }
+            }
+            case c.kind == CK_FLOAT { self.store.split(self.terms.constant(floatBits(c.floatValue, t.bits), t.bits), out) }
+            case c.kind == CK_BOOL { out.push(self.terms.constant(c.boolValue ? 1 : 0, 8) << 3) }
+            case c.kind == CK_STR {
+                self.store.split(self.addressOf(self.textObject(c.text.asStr())), out)
+                if t.kind == K_STR || c.typeName.isEmpty() { self.store.split(self.word(c.text.length() as u64), out) }
+            }
+            case c.kind == CK_NIL { self.zeros(t.size, out) }
+            case c.kind == CK_FUNCTION { self.store.split(self.addressOf(self.functionObject(c.text.asStr())), out) }
+            case c.kind == CK_GLOBAL {
+                local g = self.globalObject(f, st, c.text.asStr())
+                if g < 0 { return false }
+                self.store.split(self.addressOf(g as u32), out)
+            }
+            default {
+                self.giveUp(f, st, "it uses a constant --verify does not know")
+                return false
+            }
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------- values
+
+    /// `x op y` of integers of type `t`, with the checks that it stays in the type.
+    fn arithmetic(self, f: *Frame, st: *State, op: str, x: u32, y: u32, t: *TypeInfo, wraps: bool) -> u32 {
+        local m = self.terms
+        local w = m.width(x)
+        local plain = wraps || t.scalar != KIND_INT
+        switch {
+            case op == "+" {
+                local r = m.add(x, y)
+                if !plain {
+                    local bad = m.ult(r, x)
+                    if t.signed { bad = m.sign(m.and(m.xor(x, r), m.xor(y, r))) }
+                    self.never(f, st, bad, "integer overflow in `+`")
+                }
+                return r
+            }
+            case op == "-" {
+                local r = m.sub(x, y)
+                if !plain {
+                    local bad = m.ult(x, y)
+                    if t.signed { bad = m.sign(m.and(m.xor(x, y), m.xor(x, r))) }
+                    self.never(f, st, bad, "integer overflow in `-`")
+                }
+                return r
+            }
+            default {
+                local r = m.mul(x, y)
+                if plain { return r }
+                local bad = m.no
+                if !t.signed {
+                    bad = m.umulo(x, y)
+                } else if w <= 32 {
+                    local wide = m.mul(m.sext(x, 2 * w), m.sext(y, 2 * w))
+                    bad = m.not(m.eq(wide, m.sext(r, 2 * w)))
+                } else {
+                    // The product of the two without their signs: at most 2^63, and only below zero.
+                    local p = m.abs(x)
+                    local q = m.abs(y)
+                    local below = m.xor(m.sign(x), m.sign(y))
+                    local big = m.mul(p, q)
+                    local least = m.constant((1 as u64) << (w - 1) as u64, w)
+                    bad = m.or(m.umulo(p, q), m.ite(below, m.ult(least, big), m.sign(big)))
+                }
+                self.never(f, st, bad, "integer overflow in `*`")
+                return r
+            }
+        }
+    }
+
+    fn compare(self, op: str, x: u32, y: u32, signed: bool) -> u32 {
+        local m = self.terms
+        switch {
+            case op == "==" { return m.eq(x, y) }
+            case op == "!=" { return m.not(m.eq(x, y)) }
+            case op == "<" { return signed ? m.slt(x, y) : m.ult(x, y) }
+            case op == "<=" { return signed ? m.sle(x, y) : m.ule(x, y) }
+            case op == ">" { return signed ? m.slt(y, x) : m.ult(y, x) }
+            default { return signed ? m.sle(y, x) : m.ule(y, x) }
+        }
+    }
+
+    fn binary(self, f: *Frame, st: *State, r: *Rvalue, out: *Vec<u32>) {
+        local m = self.terms
+        local lt = self.typeOf(self.operandType(f, r.operands.get(0)))
+        local rt = self.typeOf(self.operandType(f, r.operands.get(1)))
+        local a = Vec<u32>()
+        local b = Vec<u32>()
+        if !self.operand(f, st, r.operands.get(0), &a) || !self.operand(f, st, r.operands.get(1), &b) { return }
+        local op = r.op.asStr()
+        local result = self.typeOf(r.typeName)
+        if lt.kind == K_STR {
+            local v: u32 = 0
+            if self.compareText(f, st, op, &a, &b, &v) { self.putScalar(v, result, out) }
+            return
+        }
+        if lt.kind == K_FLOAT {
+            self.floatBinary(f, st, op, self.scalarAt(&a, 0, lt), self.scalarAt(&b, 0, rt), lt, result, out)
+            return
+        }
+        if lt.kind != K_INT || a.length() == 0 || b.length() == 0 {
+            self.giveUp(f, st, format("it uses `{}` on values --verify has no model for", op).asStr())
+            return
+        }
+        local x = self.scalarAt(&a, 0, lt)
+        local y = self.scalarAt(&b, 0, rt)
+        local w = m.width(x)
+        local v: u32 = 0
+        switch {
+            case op == "<<" || op == ">>" {
+                self.never(f, st, m.not(m.ult(y, m.constant(w as u64, m.width(y)))),
+                    format("`{}` by the width of the type or more", op).asStr())
+                local n = self.resized(y, false, w)
+                v = m.shift(op == "<<" ? OP_SHL : lt.signed ? OP_ASHR : OP_LSHR, x, n)
+            }
+            case op == "+" || op == "-" || op == "*" {
+                v = self.arithmetic(f, st, op, x, self.resized(y, rt.signed, w), lt, false)
+            }
+            case op == "/" || op == "%" {
+                y = self.resized(y, rt.signed, w)
+                self.never(f, st, m.eq(y, m.constant(0, w)), op == "/" ? "division by zero" : "remainder by zero")
+                if lt.signed {
+                    local least = m.eq(x, m.constant((1 as u64) << (w - 1) as u64, w))
+                    self.never(f, st, m.and(least, m.eq(y, m.constant(maskOf(w), w))),
+                        format("integer overflow in `{}`", op).asStr())
+                    v = op == "/" ? m.sdiv(x, y) : m.srem(x, y)
+                } else {
+                    v = op == "/" ? m.udiv(x, y) : m.urem(x, y)
+                }
+            }
+            case op == "&" || op == "&&" { v = m.and(x, self.resized(y, rt.signed, w)) }
+            case op == "|" || op == "||" { v = m.or(x, self.resized(y, rt.signed, w)) }
+            case op == "^" { v = m.xor(x, self.resized(y, rt.signed, w)) }
+            default {
+                self.putScalar(self.compare(op, x, self.resized(y, rt.signed, w), lt.signed), result, out)
+                return
+            }
+        }
+        self.putScalar(self.resized(v, lt.signed, result.bits), result, out)
+    }
+
+    /// Floats have no model: only constants are computed.
+    fn floatBinary(self, f: *Frame, st: *State, op: str, a: u32, b: u32, t: *TypeInfo, result: *TypeInfo, out: *Vec<u32>) {
+        if !self.terms.isConst(a) || !self.terms.isConst(b) {
+            self.giveUp(f, st, format("it uses `{}` on floats that are not constant", op).asStr())
+            return
+        }
+        local x = floatOf(self.terms.valueOf(a), t.bits)
+        local y = floatOf(self.terms.valueOf(b), t.bits)
+        if result.kind == K_FLOAT {
+            local v = op == "+" ? x + y : op == "-" ? x - y : op == "*" ? x * y : x / y
+            self.store.split(self.terms.constant(floatBits(v, result.bits), result.bits), out)
+            return
+        }
+        local v = op == "==" ? x == y : op == "!=" ? x != y : op == "<" ? x < y : op == "<=" ? x <= y : op == ">" ? x > y : x >= y
+        self.putScalar(self.terms.truth(v), result, out)
+    }
+
+    /// The order or equality of two `str` values, byte by byte up to the longest they can be.
+    fn compareText(self, f: *Frame, st: *State, op: str, a: *Vec<u32>, b: *Vec<u32>, out: *u32) -> bool {
+        local m = self.terms
+        local n = self.ptr as usize / 8
+        local pa = self.store.join(a, 0, n)
+        local la = self.store.join(a, n, n)
+        local pb = self.store.join(b, 0, n)
+        local lb = self.store.join(b, n, n)
+        local most = m.umax(la) < m.umax(lb) ? m.umax(la) : m.umax(lb)
+        // No text is longer than what is left of its object.
+        local ra = self.roomAt(pa)
+        local rb = self.roomAt(pb)
+        if ra < most { most = ra }
+        if rb < most { most = rb }
+        if most > MOST_PLACES {
+            self.giveUp(f, st, "it compares texts whose length --verify cannot bound")
+            return false
+        }
+        // From the last byte to the first: `less` and `same` are the answers for the rest.
+        local same = m.eq(la, lb)
+        local less = m.ult(la, lb)
+        local i = most
+        while i > 0 {
+            i = i - 1
+            local at = self.word(i)
+            local in_ = m.and(m.ult(at, la), m.ult(at, lb))
+            if in_ == m.no { continue }
+            // A byte past the end of one text is read on no path.
+            local pc = st.pc
+            st.pc = m.and(pc, in_)
+            local x = Vec<u32>()
+            local y = Vec<u32>()
+            local ok = self.load(f, st, m.add(pa, at), 1, &x) && self.load(f, st, m.add(pb, at), 1, &y)
+            // The checks were made; the path is the one before them.
+            st.pc = pc
+            if !ok { continue }
+            local u = self.store.join(&x, 0, 1)
+            local v = self.store.join(&y, 0, 1)
+            local eq = m.eq(u, v)
+            less = m.ite(in_, m.ite(eq, less, m.ult(u, v)), less)
+            same = m.ite(in_, m.and(eq, same), same)
+        }
+        switch {
+            case op == "==" { *out = same }
+            case op == "!=" { *out = m.not(same) }
+            case op == "<" { *out = less }
+            case op == "<=" { *out = m.or(less, same) }
+            case op == ">" { *out = m.not(m.or(less, same)) }
+            default { *out = m.not(less) }
+        }
+        return true
+    }
+
+    /// The most bytes behind address `a` in any object it may point into.
+    fn roomAt(self, a: u32) -> u64 {
+        local bases = Vec<u32>()
+        local isNil = false
+        local left: i32 = 4000
+        self.basesOf(a, &bases, &isNil, &left)
+        if left < 0 { return 0xFFFFFFFF }
+        local most: u64 = 0
+        for i in 0..bases.length() {
+            local o = self.store.at(*bases.get(i))
+            local room = o.size
+            if self.terms.isConst(a) && self.terms.valueOf(a) >= o.base && self.terms.valueOf(a) <= o.base + o.size {
+                room = o.base + o.size - self.terms.valueOf(a)
+            }
+            if room > most { most = room }
+        }
+        return most
+    }
+
+    fn unary(self, f: *Frame, st: *State, r: *Rvalue, out: *Vec<u32>) {
+        local m = self.terms
+        local t = self.typeOf(self.operandType(f, r.operands.get(0)))
+        local result = self.typeOf(r.typeName)
+        local a = Vec<u32>()
+        if !self.operand(f, st, r.operands.get(0), &a) { return }
+        local op = r.op.asStr()
+        if (t.kind != K_INT && t.kind != K_FLOAT) || a.length() == 0 {
+            self.giveUp(f, st, format("it uses `{}` on a value --verify has no model for", op).asStr())
+            return
+        }
+        local x = self.scalarAt(&a, 0, t)
+        local w = m.width(x)
+        if t.kind == K_FLOAT {
+            // The negation of a float is its sign bit turned.
+            self.putScalar(m.xor(x, m.constant((1 as u64) << (w - 1) as u64, w)), result, out)
+            return
+        }
+        if op != "-" {
+            self.putScalar(self.resized(m.not(x), t.signed, result.bits), result, out)
+            return
+        }
+        local least = t.signed ? (1 as u64) << (w - 1) as u64 : 0
+        local bad = m.eq(x, m.constant(least, w))
+        // A literal such as `-128` is the negation of a constant that has no positive value.
+        if r.operands.get(0).kind != OK_CONSTANT {
+            self.never(f, st, t.signed ? bad : m.not(bad), "integer overflow in unary `-`")
+        }
+        self.putScalar(self.resized(m.neg(x), t.signed, result.bits), result, out)
+    }
+
+    fn cast(self, f: *Frame, st: *State, r: *Rvalue, out: *Vec<u32>) {
+        local m = self.terms
+        local from_ = self.typeOf(self.operandType(f, r.operands.get(0)))
+        local to = self.typeOf(r.typeName)
+        local a = Vec<u32>()
+        if !self.operand(f, st, r.operands.get(0), &a) { return }
+        if from_.kind == K_INT && to.kind == K_INT && a.length() > 0 {
+            local x = self.scalarAt(&a, 0, from_)
+            local v = m.no
+            if to.scalar == KIND_BOOL { v = m.not(m.eq(x, m.constant(0, m.width(x)))) } else { v = self.resized(x, from_.signed, to.bits) }
+            self.putScalar(v, to, out)
+            return
+        }
+        if (from_.kind == K_FLOAT || to.kind == K_FLOAT) && a.length() > 0 {
+            local x = self.scalarAt(&a, 0, from_)
+            if from_.kind == to.kind && from_.bits == to.bits {
+                self.putScalar(x, to, out)
+                return
+            }
+            if !m.isConst(x) {
+                self.giveUp(f, st, "it converts a float that is not constant")
+                return
+            }
+            local bits = m.valueOf(x)
+            if from_.kind == K_FLOAT {
+                local v = floatOf(bits, from_.bits)
+                if to.kind == K_FLOAT {
+                    self.putScalar(m.constant(floatBits(v, to.bits), to.bits), to, out)
+                } else if to.scalar == KIND_BOOL {
+                    self.putScalar(m.truth(v != 0.0), to, out)
+                } else {
+                    self.putScalar(m.constant(to.signed ? (v as i64) as u64 : v as u64, to.bits), to, out)
+                }
+                return
+            }
+            local v = from_.signed ? signedOf(bits, from_.bits) as f64 : bits as f64
+            self.putScalar(m.constant(floatBits(v, to.bits), to.bits), to, out)
+            return
+        }
+        if a.length() as u64 != to.size {
+            self.giveUp(f, st, "it makes a cast --verify has no model for")
+            return
+        }
+        for i in 0..a.length() { out.push(*a.get(i)) }
+    }
+
+    fn slice(self, f: *Frame, st: *State, r: *Rvalue, out: *Vec<u32>) {
+        local m = self.terms
+        local ty = noSym()
+        local base: u32 = 0
+        if !self.place(f, st, &r.place, &ty, &base) { return }
+        local t = self.typeOf(ty)
+        local len = self.word(t.count)
+        if t.kind == K_STR || t.kind == K_SLICE {
+            if !self.loadWord(f, st, m.add(base, self.word(self.ptr as u64 / 8)), &len) { return }
+            if !self.loadWord(f, st, base, &base) { return }
+        } else if t.kind != K_ARRAY {
+            self.giveUp(f, st, "it takes a slice of a value --verify has no model for")
+            return
+        }
+        local lo = self.word(0)
+        local hi = len
+        if !self.bound(f, st, r.operands.get(0), &lo) || !self.bound(f, st, r.operands.get(1), &hi) { return }
+        self.never(f, st, m.or(m.ult(hi, lo), m.ult(len, hi)), "slice range out of bounds")
+        self.store.split(m.add(base, m.mul(lo, self.word(t.elemSize))), out)
+        self.store.split(m.sub(hi, lo), out)
+    }
+
+    /// The bound `o` of a slice into `out`, which keeps its value when none is written.
+    fn bound(self, f: *Frame, st: *State, o: *Operand, out: *u32) -> bool {
+        if o.kind == OK_CONSTANT && o.constant.kind == CK_NONE { return true }
+        local cells = Vec<u32>()
+        if !self.operand(f, st, o, &cells) { return false }
+        local t = self.typeOf(self.operandType(f, o))
+        *out = self.resized(self.scalarAt(&cells, 0, t), t.signed, self.ptr)
+        return true
+    }
+
+    /// The cells of `r`. Where the path ends, `st.pc` is false and `out` holds nothing of use.
+    fn rvalue(self, f: *Frame, st: *State, r: *Rvalue, out: *Vec<u32>) {
+        switch {
+            case r.kind == RK_USE { self.operand(f, st, r.operands.get(0), out) }
+            case r.kind == RK_ADDRESS_OF {
+                local ty = noSym()
+                local a: u32 = 0
+                if self.place(f, st, &r.place, &ty, &a) { self.store.split(a, out) }
+            }
+            case r.kind == RK_UNARY { self.unary(f, st, r, out) }
+            case r.kind == RK_BINARY { self.binary(f, st, r, out) }
+            case r.kind == RK_CAST { self.cast(f, st, r, out) }
+            case r.kind == RK_AGGREGATE {
+                local t = self.typeOf(r.typeName)
+                self.zeros(t.size, out)
+                for i in 0..r.operands.length() {
+                    local part = Vec<u32>()
+                    if !self.operand(f, st, r.operands.get(i), &part) { return }
+                    local at = i as u64 * t.elemSize
+                    if t.kind != K_ARRAY {
+                        local field = r.fields.length() > 0 ? *r.fields.get(i) : i as u32
+                        at = self.ctx.layouts().fieldOff(r.typeName.asStr(), field)
+                    }
+                    if at as usize + part.length() > out.length() {
+                        self.giveUp(f, st, "it builds a value --verify cannot lay out")
+                        return
+                    }
+                    for j in 0..part.length() { out.set(at as usize + j, *part.get(j)) }
+                }
+            }
+            case r.kind == RK_REPEAT {
+                local part = Vec<u32>()
+                if !self.operand(f, st, r.operands.get(0), &part) { return }
+                for k in 0..r.count {
+                    for j in 0..part.length() { out.push(*part.get(j)) }
+                }
+            }
+            case r.kind == RK_ZERO {
+                local size = self.typeOf(r.typeName).size
+                local table = self.vtableOf(r.typeName.asStr())
+                if table != 0 { self.store.split(table, out) }
+                self.zeros(size - out.length() as u64, out)
+            }
+            case r.kind == RK_SLICE { self.slice(f, st, r, out) }
+            case r.kind == RK_TO_INTERFACE {
+                if !self.operand(f, st, r.operands.get(0), out) { return }
+                local table = self.itableOf(r.name.asStr(), r.typeName.asStr())
+                if table == 0 {
+                    self.giveUp(f, st, format("it converts `{}` to `{}`, whose implementation is not here", r.name.asStr(), r.typeName.asStr()).asStr())
+                    return
+                }
+                self.store.split(table, out)
+            }
+            default { self.giveUp(f, st, "it computes a value --verify does not know") }
+        }
+    }
+
+    // ---------------------------------------------------------------- running a body
+
+    fn flowOf(self, body: *Body) -> *Flow {
+        local name = body.name.asStr()
+        local at = self.bodyNames.find(name)
+        if at >= 0 { return *self.flows.get(at as usize) }
+        local fl = new Flow(body)
+        self.bodyNames.put(name, self.flows.length() as u32)
+        self.flows.push(fl)
+        return fl
+    }
+
+    /// A frame of `body` with `args` in its parameters.
+    fn enter(self, st: *State, body: *Body, args: *Vec<Vec<u32>>, parent: *Frame) -> *Frame {
+        local f = new Frame(body, self.flowOf(body), parent)
+        f.first = self.store.objects.length() as u32
+        for i in 0..body.locals.length() {
+            local l = body.locals.get(i)
+            local size = self.typeOf(l.typeName).size
+            local id = self.store.object(OB_LOCAL, size, l.name)
+            if i < body.paramCount as usize && i < args.length() && size > 0 {
+                local a = args.get(i)
+                self.store.write(st, id, 0, a, 0, a.length() < size as usize ? a.length() : size as usize)
+            }
+        }
+        f.result = self.store.object(OB_LOCAL, self.typeOf(body.ret).size, noSym())
+        return f
+    }
+
+    fn leave(self, st: *State, f: *Frame) {
+        self.store.release(st, f.first, f.result - f.first + 1)
+        delete f
+    }
+
+    /// Runs `body` with `args`; the returned value goes to `out`. False when no path returns.
+    fn callBody(self, st: *State, body: *Body, args: *Vec<Vec<u32>>, parent: *Frame, proves: bool, out: *Vec<u32>) -> bool {
+        if body.blocks.length() == 0 { return true }
+        local f = self.enter(st, body, args, parent)
+        f.proves = proves
+        local r = Region(NO_BLOCK, -1)
+        self.push(f, &r.work, 0, self.store.fork(st), Vec<u32>())
+        self.run(f, &r)
+        if r.returned == nil || r.returned.pc == self.terms.no {
+            st.pc = self.terms.no
+            self.leave(st, f)
+            return false
+        }
+        self.store.become(st, r.returned)
+        r.returned = nil
+        self.store.read(st, f.result, 0, self.store.at(f.result).size, out)
+        self.leave(st, f)
+        return true
+    }
+
+    /// Adds `st` at `block` to `list`, merged with the state that waits there in the same iteration.
+    fn push(self, f: *Frame, list: *Vec<*Pending>, block: u32, st: *State, counts: Vec<u32>) {
+        if st.pc == self.terms.no {
+            delete st
+            return
+        }
+        for i in 0..list.length() {
+            local p = *list.get(i)
+            if p.block != block || p.counts.length() != counts.length() { continue }
+            local same = true
+            for k in 0..counts.length() {
+                if *counts.get(k) != *p.counts.get(k) { same = false }
+            }
+            if same {
+                self.store.merge(p.state, st)
+                return
+            }
+        }
+        list.push(new Pending(f, block, st, counts))
+    }
+
+    /// Whether some input takes the path `pc`; true when that is not decided soon.
+    fn feasible(self, pc: u32) -> bool {
+        if pc == self.terms.yes { return true }
+        return self.solver.solve(pc, PATH_LIMIT) != SAT_NO
+    }
+
+    /// Sends `st` over the edge from `from_` to `to`.
+    fn follow(self, f: *Frame, r: *Region, from_: u32, to: u32, st: *State, counts: *Vec<u32>) {
+        if st.pc == self.terms.no {
+            delete st
+            return
+        }
+        local fl = f.flow
+        local was = fl.nests.get(from_ as usize)
+        local nest = fl.nests.get(to as usize)
+        local next = Vec<u32>()
+        for i in 0..nest.length() {
+            local l = *nest.get(i)
+            local head = *fl.headers.get(l as usize) == to
+            local n: u32 = 0
+            local stays = false
+            for k in 0..was.length() {
+                if *was.get(k) == l {
+                    stays = true
+                    n = *counts.get(k) + (head ? 1 : 0)
+                }
+            }
+            if head && !stays { f.left.set(l as usize, 0) }
+            if head && stays && *f.left.get(l as usize) != 0 && n > 1 {
+                if !self.feasible(st.pc) {
+                    delete st
+                    return
+                }
+                if n > self.unwind {
+                    self.giveUp(f, st, format("a loop may run more than {} times", self.unwind).asStr())
+                    delete st
+                    return
+                }
+            }
+            next.push(n)
+        }
+        for k in 0..was.length() {
+            if !fl.within(*was.get(k), to) { f.left.set(*was.get(k) as usize, 1) }
+        }
+        local outside = r.within >= 0 && !fl.within(r.within as u32, to)
+        self.push(f, outside ? &r.exits : &r.work, to, st, next)
+    }
+
+    /// Runs the pending paths of `r` until each has ended, returned, stopped or left.
+    fn run(self, f: *Frame, r: *Region) {
+        while r.work.length() > 0 {
+            local least: usize = 0
+            for i in 1..r.work.length() {
+                if before(&(*r.work.get(i)).key, &(*r.work.get(least)).key) { least = i }
+            }
+            local p = r.work.swapRemove(least)
+            local st = p.state
+            p.state = nil
+            self.block(f, r, p.block, st, &p.counts)
+            delete p
+        }
+    }
+
+    /// Runs `block` in `st`, which it hands on or frees.
+    fn block(self, f: *Frame, r: *Region, block: u32, st: *State, counts: *Vec<u32>) {
+        local b = f.body.blocks.get(block as usize)
+        for i in 0..b.statements.length() {
+            local s = b.statements.get(i)
+            f.at = s.span
+            local cells = Vec<u32>()
+            self.rvalue(f, st, &s.value, &cells)
+            if st.pc != self.terms.no { self.assign(f, st, &s.place, &cells) }
+            if st.pc == self.terms.no {
+                delete st
+                return
+            }
+        }
+        local t = &b.terminator
+        f.at = t.span
+        self.steps = self.steps + b.statements.length() as u64 + 1
+        if self.steps > MOST_STEPS || self.terms.count() > MOST_TERMS {
+            self.giveUp(f, st, "the proof is too large for --verify")
+            delete st
+            return
+        }
+        if block == r.stop {
+            if r.stopped == nil { r.stopped = st } else { self.store.merge(r.stopped, st) }
+            return
+        }
+        switch {
+            case t.kind == TK_GOTO { self.follow(f, r, block, *t.targets.get(0), st, counts) }
+            case t.kind == TK_BRANCH {
+                local cells = Vec<u32>()
+                if !self.operand(f, st, &t.operand, &cells) {
+                    delete st
+                    return
+                }
+                local c = self.terms.extract(self.store.join(&cells, 0, 1), 0, 1)
+                if self.terms.isConst(c) {
+                    self.follow(f, r, block, *t.targets.get(c == self.terms.yes ? 0 : 1), st, counts)
+                    return
+                }
+                local other = self.store.fork(st)
+                st.pc = self.terms.and(st.pc, c)
+                other.pc = self.terms.and(other.pc, self.terms.not(c))
+                self.follow(f, r, block, *t.targets.get(0), st, counts)
+                self.follow(f, r, block, *t.targets.get(1), other, counts)
+            }
+            case t.kind == TK_CALL {
+                if self.modular && isMark(t, "$cut") && self.canCut(f, block) {
+                    self.cut(f, r, block, st, counts)
+                    return
+                }
+                if f.proves && isMark(t, "$requires") {
+                    self.assumeRequires(f, r, block, st, counts)
+                    return
+                }
+                self.call(f, st, t)
+                self.next(f, r, block, t, st, counts)
+            }
+            case t.kind == TK_DROP {
+                local ty = noSym()
+                local a: u32 = 0
+                if self.place(f, st, &t.place, &ty, &a) {
+                    local args = Vec<Vec<u32>>()
+                    local one = Vec<u32>()
+                    self.store.split(a, &one)
+                    args.push(one)
+                    local out = Vec<u32>()
+                    self.callNamed(f, st, t.glue.asStr(), &args, &out)
+                }
+                self.next(f, r, block, t, st, counts)
+            }
+            case t.kind == TK_RETURN {
+                local cells = Vec<u32>()
+                if self.operand(f, st, &t.operand, &cells) && cells.length() > 0 {
+                    self.store.write(st, f.result, 0, &cells, 0, cells.length())
+                }
+                if r.returned == nil { r.returned = st } else { self.store.merge(r.returned, st) }
+            }
+            case t.kind == TK_UNREACHABLE {
+                self.never(f, st, self.terms.yes, "it reaches code that must not be reached (the end of a `-> never` function)")
+                delete st
+            }
+            default {
+                self.giveUp(f, st, t.kind == TK_TRY ? "it uses `try`" : "it unwinds")
+                delete st
+            }
+        }
+    }
+
+    /// Goes on behind the call or drop `t`.
+    fn next(self, f: *Frame, r: *Region, block: u32, t: *Terminator, st: *State, counts: *Vec<u32>) {
+        if t.targets.length() == 0 {
+            // A call that never returns came back.
+            self.never(f, st, self.terms.yes, "a call that never returns returned")
+        }
+        if st.pc == self.terms.no {
+            delete st
+            return
+        }
+        self.follow(f, r, block, *t.targets.get(0), st, counts)
+    }
+
+    fn assign(self, f: *Frame, st: *State, p: *Place, cells: *Vec<u32>) {
+        local ty = noSym()
+        local a: u32 = 0
+        if !self.place(f, st, p, &ty, &a) { return }
+        local size = self.typeOf(ty).size as usize
+        // A narrower value is filled with zeros.
+        while cells.length() < size { cells.push(self.terms.constant(0, 8) << 3) }
+        cells.truncate(size)
+        self.save(f, st, a, cells)
+    }
+
+    // ---------------------------------------------------------------- calls
+
+    fn call(self, f: *Frame, st: *State, t: *Terminator) {
+        local args = Vec<Vec<u32>>()
+        for i in 0..t.args.length() {
+            local one = Vec<u32>()
+            if !self.operand(f, st, t.args.get(i), &one) { return }
+            args.push(one)
+        }
+        local c = &t.callee
+        local out = Vec<u32>()
+        switch {
+            case c.kind == CL_DIRECT && c.name.length() > 0 && c.name.asStr()[0] == b'$' && !isThunk(c.name.asStr()) {
+                self.mark(f, st, t, &args, &out)
+            }
+            case c.kind == CL_DIRECT { self.callNamed(f, st, c.name.asStr(), &args, &out) }
+            case c.kind == CL_INDIRECT {
+                local cells = Vec<u32>()
+                if self.operand(f, st, &c.value, &cells) {
+                    self.callPointer(f, st, self.store.join(&cells, 0, cells.length()), &args, &out)
+                }
+            }
+            case c.kind == CL_VIRTUAL && args.length() > 0 {
+                local table: u32 = 0
+                if self.loadWord(f, st, self.store.join(args.get(0), 0, args.get(0).length()), &table) {
+                    self.callSlot(f, st, table, c.index as u32, &args, &out)
+                }
+            }
+            case c.kind == CL_INTERFACE {
+                // The value is `{ data, itable }`; the data pointer is the `self` of the method.
+                local cells = Vec<u32>()
+                local n = self.ptr as usize / 8
+                if self.operand(f, st, &c.value, &cells) && cells.length() == 2 * n {
+                    local data = Vec<u32>()
+                    self.store.split(self.store.join(&cells, 0, n), &data)
+                    args.insert(0, data)
+                    self.callSlot(f, st, self.store.join(&cells, n, n), c.index as u32, &args, &out)
+                }
+            }
+            case c.kind == CL_SYSCALL { self.giveUp(f, st, "it makes a system call") }
+            case c.kind == CL_BUILTIN { self.builtin(f, st, t, &args, &out) }
+            default { self.giveUp(f, st, "it makes a call --verify does not know") }
+        }
+        if st.pc != self.terms.no && t.hasDestination { self.assign(f, st, &t.destination, &out) }
+    }
+
+    /// The forms only the verifier reads: src/lower/builtins.xl and src/lower/contracts.xl make them.
+    fn mark(self, f: *Frame, st: *State, t: *Terminator, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local name = t.callee.name.asStr()
+        switch {
+            case name == "$any" {
+                local p = &t.destination
+                local ty = p.projections.length() > 0 ? p.projections.last().typeName
+                    : f.body.locals.get(p.localId as usize).typeName
+                if !t.hasDestination { return }
+                if !self.isPlain(ty) {
+                    self.giveUp(f, st, format("`__builtin_any` of `{}`: a type with a pointer or a union", ty.asStr()).asStr())
+                    return
+                }
+                self.anyValue(st, ty, self.labelOf(f, t).asStr(), out)
+            }
+            case name == "$assume" { st.pc = self.terms.and(st.pc, self.terms.extract(self.store.join(args.get(0), 0, 1), 0, 1)) }
+            case name == "$panic" { self.panics(f, st, args) }
+            case name == "$ensures" {
+                if args.length() > 0 { *out = args.get(0).clone() }
+            }
+            case name == "$wrap+" || name == "$wrap-" || name == "$wrap*" {
+                local ty = self.typeOf(self.operandType(f, t.args.get(0)))
+                local r = self.arithmetic(f, st, name[5..6], self.scalarAt(args.get(0), 0, ty), self.scalarAt(args.get(1), 0, ty), ty, true)
+                self.putScalar(r, ty, out)
+            }
+            default {}
+        }
+    }
+
+    /// The name of what the arbitrary value of call `t` goes to: the local it is stored in, at once
+    /// or by the next statement; else the place of the call.
+    fn labelOf(self, f: *Frame, t: *Terminator) -> String {
+        local id = t.destination.localId
+        local name = f.body.locals.get(id as usize).name
+        if (name.isEmpty() || name.asStr()[0] == b'$') && t.targets.length() > 0 {
+            local b = f.body.blocks.get(*t.targets.get(0) as usize)
+            if b.statements.length() > 0 {
+                local s = b.statements.get(0)
+                if s.value.kind == RK_USE && s.value.operands.get(0).kind != OK_CONSTANT &&
+                    s.value.operands.get(0).place.localId == id && s.place.isLocal() {
+                    name = f.body.locals.get(s.place.localId as usize).name
+                }
+            }
+        }
+        if name.isEmpty() || name.asStr()[0] == b'$' { return format("the value of line {}", t.span.line) }
+        return String(name.asStr())
+    }
+
+    fn panics(self, f: *Frame, st: *State, args: *Vec<Vec<u32>>) {
+        local text = String("it panics")
+        if args.length() > 0 && args.get(0).length() as u32 == self.ptr / 8 {
+            local a = self.store.join(args.get(0), 0, args.get(0).length())
+            if self.terms.isConst(a) {
+                local o = self.store.find(self.terms.valueOf(a))
+                if o >= 0 && self.store.at(o as u32).kind == OB_CONSTANT {
+                    local said = self.textAt(st, o as u32)
+                    if said.length() > 0 { text = startsWith(said.asStr(), "contract failed") ? said : format("it panics: {}", said.asStr()) }
+                }
+            }
+        }
+        self.never(f, st, self.terms.yes, text.asStr())
+    }
+
+    /// The constant text in `object`, up to its NUL.
+    fn textAt(self, st: *State, object: u32) -> String {
+        local out = String()
+        local cells = Vec<u32>()
+        self.store.read(st, object, 0, self.store.at(object).size, &cells)
+        for i in 0..cells.length() {
+            local c = self.store.join(&cells, i, 1)
+            if !self.terms.isConst(c) || self.terms.valueOf(c) == 0 { break }
+            out.push(self.terms.valueOf(c) as u8)
+        }
+        return out
+    }
+
+    fn callNamed(self, f: *Frame, st: *State, name: str, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local body: *Body = nil
+        local how = self.ctx.function(name, &body)
+        switch {
+            case how == FN_BODY {
+                if self.modular && self.hasClauses(name) {
+                    self.byClauses(f, st, body, args, out)
+                    return
+                }
+                local same: u32 = 0
+                local depth: usize = 0
+                local x = f
+                while x != nil {
+                    if x.body == body { same = same + 1 }
+                    depth = depth + 1
+                    x = x.parent
+                }
+                if same > 1 && !self.feasible(st.pc) {
+                    st.pc = self.terms.no
+                    return
+                }
+                if same > self.unwind || depth > MOST_DEPTH {
+                    self.giveUp(f, st, format("`{}` may call itself more than {} times", name, self.unwind).asStr())
+                    return
+                }
+                self.callBody(st, body, args, f, false, out)
+            }
+            case how == FN_PANIC { self.panics(f, st, args) }
+            case how == FN_ALLOC {
+                self.allocate(f, st, args.length() > 0 ? self.store.join(args.get(0), 0, args.get(0).length()) : self.word(0), out)
+            }
+            case how == FN_FREE { if args.length() > 0 { self.free(f, st, self.store.join(args.get(0), 0, args.get(0).length())) } }
+            case how == FN_DECLARED { self.giveUp(f, st, format("it calls `{}`, a `declare fn` whose code is not here", name).asStr()) }
+            case how == FN_BROKEN { self.giveUp(f, st, format("it calls `{}`, which has errors", name).asStr()) }
+            default { self.giveUp(f, st, format("it calls `{}`, which --verify cannot reach", name).asStr()) }
+        }
+    }
+
+    /// The object of a table of functions, a vtable or an itable: `first` words, then the functions.
+    fn tableObject(self, name: str, functions: *Vec<String>, first: usize) -> u32 {
+        local key = format("t{}", name)
+        local at = self.named.find(key.asStr())
+        if at >= 0 { return at as u32 }
+        local cells = Vec<u32>()
+        self.zeros(first as u64 * self.ptr as u64 / 8, &cells)
+        for i in 0..functions.length() {
+            self.store.split(self.addressOf(self.functionObject(functions.get(i).asStr())), &cells)
+        }
+        local id = self.store.object(OB_CONSTANT, cells.length() as u64, noSym())
+        self.store.setFirst(id, &cells)
+        self.named.put(key.asStr(), id)
+        return id
+    }
+
+    /// What the first word of an object of class `name` holds, 0 for a type without virtual methods.
+    fn vtableOf(self, name: str) -> u32 {
+        local l = self.ctx.layouts().of(name)
+        if l == nil || !l.hasVptr { return 0 }
+        local a = self.ctx.layouts().aggregate(name)
+        local functions = Vec<String>()
+        for i in 0..a.vtableCount as usize { functions.push(String(view(a.vtable[i].function))) }
+        // An `@repr(c)` class has two words before the functions, and points behind them.
+        local first: usize = a.reprC != 0 ? 2 : 0
+        local id = self.tableObject(format("{}|", name).asStr(), &functions, first)
+        return self.word(self.store.at(id).base + first as u64 * self.ptr as u64 / 8)
+    }
+
+    /// The address of the table of the implementation of interface `iface` for `name`; 0 when the
+    /// program has none.
+    fn itableOf(self, name: str, iface: str) -> u32 {
+        for round in 0..2 {
+            self.ctx.layouts()
+            for i in 0..self.ctx.hir.implCount as usize {
+                local im = &self.ctx.hir.impls[i]
+                if view(im.typeName) != name || view(im.interfaceName) != iface { continue }
+                local functions = Vec<String>()
+                for k in 0..im.methodCount as usize {
+                    functions.push(String(view(self.ctx.hir.strings[im.methodFirst as usize + k])))
+                }
+                return self.addressOf(self.tableObject(format("{}|{}", name, iface).asStr(), &functions, 0))
+            }
+            // Asking for a method of the type lowers its implementations.
+            local none: *Body = nil
+            self.ctx.function(format("{}.{}.$", name, iface).asStr(), &none)
+        }
+        return 0
+    }
+
+    /// A call through slot `slot` of the table at address `table`.
+    fn callSlot(self, f: *Frame, st: *State, table: u32, slot: u32, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local a: u32 = 0
+        if !self.loadWord(f, st, self.terms.add(table, self.word(slot as u64 * self.ptr as u64 / 8)), &a) { return }
+        self.callPointer(f, st, a, args, out)
+    }
+
+    /// A call through a function pointer: each function it may be, where it is that one.
+    fn callPointer(self, f: *Frame, st: *State, a: u32, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local m = self.terms
+        local bases = Vec<u32>()
+        local isNil = false
+        local left: i32 = 4000
+        self.basesOf(a, &bases, &isNil, &left)
+        if isNil { self.never(f, st, m.eq(a, self.word(0)), "it calls through a nil pointer") }
+        local done: *State = nil
+        local rest = st.pc
+        local value = Vec<u32>()
+        for i in 0..bases.length() {
+            local o = *self.store.at(*bases.get(i))
+            if o.kind != OB_FUNCTION { continue }
+            local here = m.eq(a, self.word(o.base))
+            local one = self.store.fork(st)
+            one.pc = m.and(rest, here)
+            rest = m.and(rest, m.not(here))
+            if one.pc == m.no {
+                delete one
+                continue
+            }
+            local got = Vec<u32>()
+            self.callNamed(f, one, o.name.asStr(), args, &got)
+            if one.pc == m.no {
+                delete one
+                continue
+            }
+            if done == nil {
+                done = one
+                value = got
+            } else {
+                value = self.chosen(self.store.chooser(one.pc, done.pc), &got, &value)
+                self.store.merge(done, one)
+            }
+        }
+        st.pc = rest
+        self.giveUp(f, st, "it calls through a pointer --verify cannot follow")
+        if done != nil { self.store.become(st, done) }
+        *out = value
+    }
+
+    fn allocate(self, f: *Frame, st: *State, size: u32, out: *Vec<u32>) {
+        local known = self.terms.isConst(size)
+        local n = known ? self.terms.valueOf(size) : UNKNOWN_SIZE
+        if n > 0x1000000 {
+            self.giveUp(f, st, "it allocates more than 16 MiB at once")
+            return
+        }
+        if !known {
+            self.check(f, st, self.terms.ult(self.word(UNKNOWN_SIZE), size), true,
+                format("it allocates an unknown number of bytes that may be above {}", UNKNOWN_SIZE).asStr())
+        }
+        local id = self.store.object(OB_HEAP, n, noSym())
+        if !known { self.store.at(id).sized = size }
+        self.store.split(self.addressOf(id), out)
+    }
+
+    fn free(self, f: *Frame, st: *State, a: u32) {
+        local m = self.terms
+        local bases = Vec<u32>()
+        local isNil = false
+        local left: i32 = 4000
+        self.basesOf(a, &bases, &isNil, &left)
+        // Freeing nil does nothing.
+        local good = isNil ? m.eq(a, self.word(0)) : m.no
+        for i in 0..bases.length() {
+            local id = *bases.get(i)
+            local o = *self.store.at(id)
+            if o.kind != OB_HEAP { continue }
+            good = m.or(good, m.and(m.eq(a, self.word(o.base)), self.store.aliveOf(st, id)))
+        }
+        self.never(f, st, m.not(good), "it frees memory that was not allocated, or frees it twice")
+        if st.pc == m.no { return }
+        for i in 0..bases.length() {
+            local id = *bases.get(i)
+            local o = *self.store.at(id)
+            if o.kind != OB_HEAP { continue }
+            self.store.setAlive(st, id, m.and(self.store.aliveOf(st, id), m.not(m.eq(a, self.word(o.base)))))
+        }
+    }
+
+    fn builtin(self, f: *Frame, st: *State, t: *Terminator, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local b = t.callee.builtin
+        if b == BI_FENCE { return }
+        if b == BI_ALLOC {
+            self.allocate(f, st, self.word(self.typeOf(t.callee.typeName).size), out)
+            return
+        }
+        if b != BI_ATOMIC_LOAD && b != BI_ATOMIC_STORE && b != BI_ATOMIC_XCHG && b != BI_ATOMIC_CAS && b != BI_ATOMIC_ADD {
+            self.giveUp(f, st, "it uses `asm` or an unwinding builtin")
+            return
+        }
+        // One thread: an atomic is a plain access of the pointee, and adding wraps.
+        local m = self.terms
+        local pt = self.operandType(f, t.args.get(0)).asStr()
+        local ty = self.typeOf(sym(pt.len > 1 && pt[0] == b'*' ? pt[1..pt.len] : "u64"))
+        local a = self.store.join(args.get(0), 0, args.get(0).length())
+        local old = Vec<u32>()
+        if b != BI_ATOMIC_STORE && !self.load(f, st, a, ty.size, &old) { return }
+        switch {
+            case b == BI_ATOMIC_STORE || b == BI_ATOMIC_XCHG { self.save(f, st, a, args.get(1)) }
+            case b == BI_ATOMIC_ADD {
+                local sum = Vec<u32>()
+                self.putScalar(m.add(self.scalarAt(&old, 0, ty), self.scalarAt(args.get(1), 0, ty)), ty, &sum)
+                self.save(f, st, a, &sum)
+            }
+            case b == BI_ATOMIC_CAS {
+                local same = m.eq(self.scalarAt(&old, 0, ty), self.scalarAt(args.get(1), 0, ty))
+                local kept = self.chosen(same, args.get(2), &old)
+                self.save(f, st, a, &kept)
+            }
+            default {}
+        }
+        *out = old
+    }
+
+    // ---------------------------------------------------------------- deductive steps
+
+    /// Runs the blocks from `start` to the terminator of `stop` in `st`, which is used up; the state
+    /// there, nil when no path gets to it.
+    fn section(self, f: *Frame, start: u32, stop: u32, st: *State, counts: *Vec<u32>, assume_: bool) -> *State {
+        local was = self.assuming
+        self.assuming = assume_
+        local r = Region(stop, -1)
+        self.push(f, &r.work, start, st, counts.clone())
+        self.run(f, &r)
+        self.assuming = was
+        local out = r.stopped
+        r.stopped = nil
+        if out != nil && out.pc == self.terms.no {
+            delete out
+            return nil
+        }
+        return out
+    }
+
+    /// The `requires` of the function that is proved hold: its callers prove them.
+    fn assumeRequires(self, f: *Frame, r: *Region, block: u32, st: *State, counts: *Vec<u32>) {
+        local first = *f.body.blocks.get(block as usize).terminator.targets.get(0)
+        local end = f.flow.markFrom(first, "$requiresEnd")
+        local s = self.section(f, first, end, st, counts, true)
+        if s == nil { return }
+        self.follow(f, r, end, *f.body.blocks.get(end as usize).terminator.targets.get(0), s, counts)
+    }
+
+    fn hasClauses(self, name: str) -> bool {
+        if self.clauses == nil { return false }
+        for i in 0..self.clauses.length() {
+            if self.clauses.get(i).asStr() == name { return true }
+        }
+        return false
+    }
+
+    /// A call of `body` by its clauses: `requires` is checked, the result is any value for which
+    /// `ensures` holds. The parameters keep their values in such a body (index.xl), so its `ensures`
+    /// read what the call gave.
+    fn byClauses(self, f: *Frame, st: *State, body: *Body, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        self.usedClauses = true
+        local g = self.enter(st, body, args, f)
+        local none = Vec<u32>()
+        local end = g.flow.markFrom(0, "$requiresEnd")
+        local s = self.section(g, 0, end, self.store.fork(st), &none, false)
+        local at = g.flow.markFrom(0, "$ensures")
+        if s != nil && at != NO_BLOCK {
+            local t = &body.blocks.get(at as usize).terminator
+            local any = Vec<u32>()
+            if t.hasDestination {
+                self.anyValue(s, body.ret, format("the result of `{}`", body.name.asStr()).asStr(), &any)
+                self.assign(g, s, &t.destination, &any)
+            }
+            local counts = Vec<u32>()
+            for i in 0..g.flow.nests.get(at as usize).length() { counts.push(0) }
+            local first = *t.targets.get(0)
+            s = self.section(g, first, g.flow.markFrom(first, "$ensuresEnd"), s, &counts, true)
+            for i in 0..any.length() { out.push(*any.get(i)) }
+        }
+        if s == nil { st.pc = self.terms.no } else { self.store.become(st, s) }
+        self.leave(st, g)
+    }
+
+    /// Whether the loop whose head `block` marks is not cut already and has its marks.
+    fn canCut(self, f: *Frame, block: u32) -> bool {
+        local l = f.flow.innermost(block)
+        return l >= 0 && *f.cutting.get(l as usize) == 0 && f.flow.markFrom(block, "$cutEnd") != NO_BLOCK &&
+            f.flow.markFrom(block, "$measureEnd") != NO_BLOCK
+    }
+
+    /// The loop whose head `block` marks, by its invariant; `st` is used up.
+    fn cut(self, f: *Frame, r: *Region, block: u32, st: *State, counts: *Vec<u32>) {
+        local l = f.flow.innermost(block)
+        local first = *f.body.blocks.get(block as usize).terminator.targets.get(0)
+        local end = f.flow.markFrom(first, "$cutEnd")
+        local measure = *f.body.blocks.get(end as usize).terminator.targets.get(0)
+        local measured = f.flow.markFrom(measure, "$measureEnd")
+        local inner = *f.body.blocks.get(measured as usize).terminator.targets.get(0)
+        self.usedClauses = true
+        f.cutting.set(l as usize, 1)
+        local entry = self.section(f, first, end, st, counts, false)
+        if entry != nil {
+            local loose = WriteSet(self.store.objects.length() as u32)
+            local tries = 0
+            while true {
+                local checks = self.checks.length()
+                local inputs = self.inputs.length()
+                local log = new WriteSet(loose.below)
+                self.store.logs.push(log)
+                local any = self.store.fork(entry)
+                self.loosen(any, &loose)
+                local part = Region(block, l)
+                local s = self.section(f, first, end, any, counts, true)
+                // The measure is taken where the iteration starts, and must be less where it ends. The
+                // locals that hold it are written by nothing else, so they keep the values from
+                // before the loop, which say that no measure was taken.
+                if s != nil { s = self.measure(f, measure, measured, s, counts) }
+                if s != nil {
+                    self.push(f, &part.work, inner, s, counts.clone())
+                    self.run(f, &part)
+                }
+                if part.stopped != nil {
+                    local again = self.section(f, first, end, part.stopped, counts, false)
+                    part.stopped = nil
+                    if again != nil { again = self.measure(f, measure, measured, again, counts) }
+                    if again != nil { delete again }
+                }
+                self.store.logs.pop()
+                tries = tries + 1
+                local grew = loose.join(log)
+                delete log
+                if grew && tries < 100 {
+                    // The loop writes more than was made arbitrary: once more, from the start.
+                    while self.checks.length() > checks { delete self.checks.pop() }
+                    while self.inputs.length() > inputs { delete self.inputs.pop() }
+                    continue
+                }
+                if loose.freed { self.giveUp(f, entry, "a loop with an `invariant` frees memory from before it") }
+                for i in 0..self.store.logs.length() { (*self.store.logs.get(i)).join(&loose) }
+                for i in 0..part.exits.length() {
+                    local p = *part.exits.get(i)
+                    local s2 = p.state
+                    p.state = nil
+                    local outside = r.within >= 0 && !f.flow.within(r.within as u32, p.block)
+                    self.push(f, outside ? &r.exits : &r.work, p.block, s2, p.counts.clone())
+                }
+                break
+            }
+            delete entry
+        }
+        f.cutting.set(l as usize, 0)
+    }
+
+    /// Runs the `decreases` test between blocks `start` and `stop`; its writes are not the loop's.
+    fn measure(self, f: *Frame, start: u32, stop: u32, st: *State, counts: *Vec<u32>) -> *State {
+        local was = self.store.deaf
+        self.store.deaf = true
+        local out = self.section(f, start, stop, st, counts, false)
+        self.store.deaf = was
+        return out
+    }
+
+    /// Makes every byte of `loose` arbitrary in `st`.
+    fn loosen(self, st: *State, loose: *WriteSet) {
+        for i in 0..loose.objects.length() {
+            local o = *loose.objects.get(i)
+            local marks = loose.marks.get(i)
+            local name = self.store.at(o).name
+            local k: usize = 0
+            while k < marks.length() {
+                if *marks.get(k) == 0 {
+                    k = k + 1
+                    continue
+                }
+                local n: usize = 8
+                while n > 1 && (k % n != 0 || k + n > marks.length() || !allSet(marks, k, n)) { n = n / 2 }
+                local x = self.terms.fresh(n as u32 * 8)
+                if !name.isEmpty() && name.asStr()[0] != b'$' {
+                    local label = k == 0 ? format("`{}` in some iteration", name.asStr())
+                        : format("byte {} of `{}` in some iteration", k, name.asStr())
+                    self.inputs.push(new Input(label, x, false, false))
+                }
+                local cells = Vec<u32>()
+                self.store.split(x, &cells)
+                self.store.write(st, o, k as u64, &cells, 0, n)
+                k = k + n
+            }
+        }
+    }
+}
+
+fn allSet(marks: *Vec<u8>, at: usize, n: usize) -> bool {
+    for i in at..at + n {
+        if *marks.get(i) == 0 { return false }
+    }
+    return true
+}
+
+/// Whether `name` is a compile-time thunk (`$ct3`), a function as any other.
+fn isThunk(name: str) -> bool {
+    return startsWith(name, "$ct")
+}
+
+fn startsWith(s: str, prefix: str) -> bool {
+    return s.len >= prefix.len && s[0..prefix.len] == prefix
+}
+
+/// The bytes of the widest word at `i` of `n` bytes.
+fn pieceAt(i: usize, n: usize) -> usize {
+    local w: usize = 8
+    while w > 1 && (i % w != 0 || i + w > n) { w = w / 2 }
+    return w
+}
+
+fn lowBit(v: u64) -> u64 {
+    return v & (0 - v)
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    local x = a
+    local y = b
+    while y != 0 {
+        local r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+fn floatBits(x: f64, bits: u32) -> u64 {
+    if bits == 32 {
+        local v = x as f32
+        return *((&v) as *u32) as u64
+    }
+    local v = x
+    return *((&v) as *u64)
+}
+
+fn floatOf(bits: u64, width: u32) -> f64 {
+    if width == 32 {
+        local b = bits as u32
+        return *((&b) as *f32) as f64
+    }
+    local b = bits
+    return *((&b) as *f64)
+}

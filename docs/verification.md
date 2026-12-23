@@ -14,16 +14,15 @@ passes) MAY come once the solver exists.
 - The clauses are contextual words: `requires`, `ensures`, `invariant` and `decreases` mean
   something only where a clause may stand, so a local of that name still compiles. No edition
   is needed.
-- xlc embeds no external solver: the compiler is written in xlang. Model checking brings a CDCL
-  SAT solver written in xlang, and bit-vector queries are bit-blasted to it. Deductive proofs write
-  the verification conditions it cannot decide as SMT-LIB2 (`--emit=smt2`); the `xl` tool runs Z3
-  or CVC5 on them. xlc runs no solver process.
+- xlc embeds no external solver: the compiler is written in xlang, and so is its CDCL SAT solver,
+  to which bit-vector conditions are bit-blasted. The conditions it cannot decide are written as
+  SMT-LIB2 (`--emit=smt2`) for Z3 or CVC5, which the `xl` tool MAY run. xlc runs no solver process.
 - The verifier knows no library type. A proof shows that the registered `panic` role is never
   called; a stdlib `assert`, a bounds check and a failed contract are all such calls.
 - Under `--verify` an integer overflow is a proof obligation, as in Kani and SPARK. Code that
   means to wrap says so with a wrapping operation.
-- Contracts of a `declare fn`, `syscall` and `asm` are assumed, not proved: they are the trusted
-  base.
+- A `declare fn`, a `syscall` and `asm` have no model: a proof that reaches one is not complete.
+- A proof that is not complete is never reported as one that holds.
 
 ## Contracts checked at run time (phase 0)
 
@@ -52,6 +51,73 @@ test/unit/diag/contracts*.xl).
 - `ghost fn`: a function only clauses and other ghost functions may call (E0789 elsewhere).
 - `forall i in a..b { e }` and `exists i in a..b { e }` (and `a..=b`): `bool` expressions over
   an integer range, lowered to a loop that stops at the first answer. Any expression may use
-  them; a proof reads them in clauses as quantifiers.
+  them. A proof runs the loop as well, so the range counts against its limit.
 - `--contracts=check|off`: `check` (the default) lowers each clause to a test that calls the
   `panic` role with the clause and its position; `off` lowers nothing and keeps no ghost code.
+- The optimizer reads the test as any other: after `requires i < 8` an access `v[i]` of eight
+  elements has no bounds check (src/mir/opt/bce.xl).
+
+## Proofs
+
+`xlc FILE --verify` proves and writes nothing else (src/verify; tests test/unit/verify_solver.test.xl
+and test/unit/diag/verify_*.xl).
+
+```xlang
+@proof fn midIsBetween() {
+    local a = __builtin_any<u32>()
+    local b = __builtin_any<u32>()
+    assume(a <= b)
+    local m = a + (b - a) / 2
+    assert!(a <= m && m <= b)
+}
+```
+
+- `@proof fn name()` has the form of a test: module level, no generics, parameters or return type
+  (E0795). No code calls it (E0727), and an ordinary build does not link it. Its body MAY call
+  a `ghost fn`.
+- `__builtin_any<T>()` is every value of `T` at once: numbers, `bool`, floats, enums (one of the
+  members), and arrays, tuples and structs of them. A type with a pointer or a union is not covered.
+- `assume(e)` leaves only the inputs for which `e` holds. A name `assume` in scope hides it. When
+  nothing is left, the line of the proof says that no input gets to its end.
+- `__builtin_wrappingAdd(a, b)`, `__builtin_wrappingSub` and `__builtin_wrappingMul` are the operators
+  that may wrap, in any code.
+- Proved are the `@proof` functions of the program's own modules, and each plain function of them
+  with an `ensures` that stands alone: plain parameters and result, no parameter changed, and no
+  global but `const` used in anything it calls. Its inputs are those `requires` allows. Any other
+  function with clauses, a method or a generic one too, is checked where a proof calls it.
+
+What is proved, for every input: no call of the `panic` role (`assert!`, a clause, an index that
+panics), no overflow of `+ - *` and unary `-`, no shift by the width or more, no division by zero,
+no access through nil, outside its object, or to memory that is freed or gone with its function, no
+second `free`, and no end of a `-> never` function reached.
+
+Results: one line per proof and a count on stdout, and for each condition that is not proved
+
+- E0796: it fails, with the values of a counterexample. Where an `invariant` or the clauses of a call
+  were used, the values may be ones only the clauses allow: the clauses say too little.
+- E0797: the executor stopped there: a loop or a recursion past the limit, or a form without a
+  model (a system call, `asm`, `declare fn`, `try`, arithmetic on floats that are not constant, a
+  pointer from nowhere).
+- E0798: the solver gave up. Products and divisions of wide unknown numbers are what is hard.
+- W0776: as E0798, with `--emit=smt2`: the condition is in the output file (`-o`, default
+  `NAME.smt2`), one `(check-sat)` each, and `unsat` proves it.
+
+Options: `--unwind N` (default 32) and `@unwind(N)` on one proof limit how often a loop or a recursion
+runs; a loop that only constants drive has no limit. `--solver-conflicts N` (default 50000) limits
+the solver per condition; 0 leaves every condition that needs a search.
+
+How it works:
+
+- exec.xl runs the MIR once for all inputs. Values are terms (term.xl) and memory is bytes laid out as
+  the target lays them out (store.xl). Paths that meet are merged (flow.xl has the order), so an `if`
+  does not double the work.
+- A loop with an `invariant` is not unrolled: the invariant is checked on entry, everything the loop
+  writes becomes arbitrary, the invariant is assumed, one iteration runs, and it is checked again;
+  `decreases` must fall in that iteration. A call of a function that stands alone is replaced by its
+  clauses. When a proof fails this way it is tried again with every loop and call run as it is, and
+  only then reported.
+- simplify.xl rewrites a condition word by word, blast.xl turns it into gates, sat.xl decides it.
+
+Limits: a proof says nothing about termination of a loop without `decreases` or of a recursive
+function; threads do not exist in it (an atomic is a plain access); an allocation never fails, and
+one of unknown size is at most 1024 bytes.

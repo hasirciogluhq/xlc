@@ -11,8 +11,8 @@ from "../hir/abi" import view, E_ATOMIC_LOAD, E_ATOMIC_STORE, E_ATOMIC_XCHG, E_A
     E_BACKTRACE_END, XlcHirAsmOperand
 from "../sema/types" import T_INT, T_BOOL, T_POINTER, T_FLOAT, T_FN_PTR, T_ENUM, T_VOID
 from "./state" import Lowerer
-from "./typing" import exprType, typeNameOf, resolveBase
-from "./function" import lowerExpr, lowerExprAs
+from "./typing" import exprType, typeNameOf, resolveBase, isLiteralExpr
+from "./function" import lowerExpr, lowerExprAs, hiddenLocal
 from "./own" import needsDrop, moveOut
 from "./vtable" import dropThrough
 from "../sema/resolve" import resolve
@@ -25,7 +25,15 @@ export fn isBuiltinName(name: str) -> bool {
         name == "__builtin_fence" || name == "__builtin_unwindPads" ||
         name == "__builtin_unwindPadCount" || name == "__builtin_asm" ||
         name == "__builtin_backtraceStart" || name == "__builtin_backtraceEnd" ||
-        name == "__builtin_needsDrop" || name == "__builtin_drop"
+        name == "__builtin_needsDrop" || name == "__builtin_drop" || name == "__builtin_any" ||
+        name == "__builtin_assume" || wrappingOp(name).len > 0
+}
+
+/// The operator of `__builtin_wrappingAdd`, `...Sub` and `...Mul`, "" for another name.
+fn wrappingOp(name: str) -> str {
+    if name == "__builtin_wrappingAdd" { return "+" }
+    if name == "__builtin_wrappingSub" { return "-" }
+    return name == "__builtin_wrappingMul" ? "*" : ""
 }
 
 /// The type of a builtin call (a Types index, -1 when unknown): the pointee for a read and the
@@ -33,7 +41,9 @@ export fn isBuiltinName(name: str) -> bool {
 export fn builtinType(l: *Lowerer, e: *XExpr, name: str) -> i32 {
     local t = l.s.types
     if name == "__builtin_fence" || name == "__builtin_asm" || name == "__builtin_write" ||
-        name == "__builtin_atomicStore" || name == "__builtin_drop" { return t.makeVoid() }
+        name == "__builtin_atomicStore" || name == "__builtin_drop" || name == "__builtin_assume" { return t.makeVoid() }
+    if name == "__builtin_any" { return anyType(l, e) }
+    if wrappingOp(name).len > 0 { return wrappingType(l, e) }
     if name == "__builtin_needsDrop" { return t.makeBool() }
     if name == "__builtin_unwindPads" { return t.makePointer(t.makeInt(0, false)) }
     if name == "__builtin_unwindPadCount" { return t.makeInt(0, false) }
@@ -54,6 +64,9 @@ export fn lowerBuiltin(l: *Lowerer, idx: i32, e: *XExpr, name: str) -> i32 {
     }
     if name == "__builtin_read" { return lowerRawRead(l, e) }
     if name == "__builtin_drop" { return lowerDrop(l, e) }
+    if name == "__builtin_any" { return lowerAny(l, e) }
+    if name == "__builtin_assume" { return lowerAssume(l, e) }
+    if wrappingOp(name).len > 0 { return lowerWrapping(l, e, name) }
     if name == "__builtin_needsDrop" {
         local answer = needsDropTest(l, e)
         if answer < 0 { return -1 }
@@ -93,6 +106,97 @@ export fn lowerBuiltin(l: *Lowerer, idx: i32, e: *XExpr, name: str) -> i32 {
         return f
     }
     return lowerAtomic(l, e, name)
+}
+
+// ---- the forms of proofs (docs/verification.md) ----------------------------------------------------
+//
+// The verifier lowers with `l.verify` and reads `$any`, `$assume` and `$wrap+`, `$wrap-`, `$wrap*` as
+// calls. In an ordinary build no code calls a `@proof fn`, so what its body becomes never runs: `any`
+// is a zeroed value and `assume` its condition.
+
+/// The type `T` of `__builtin_any<T>()`, -1 when the call has another form.
+fn anyType(l: *Lowerer, e: *XExpr) -> i32 {
+    local callee = l.s.exprAt((*e).lhs)
+    if (*callee).genericArgsCount != 1 || (*e).argsCount != 0 { return -1 }
+    local written = l.s.flat.ref(l.s.flat.r.typeRefs, (*callee).genericArgsFirst)
+    return resolve(l.s, l.s.types.astType(written))
+}
+
+/// E0795 when a proof form stands in code that no proof and no clause runs. True when reported.
+fn outsideProof(l: *Lowerer, e: *XExpr, what: str) -> bool {
+    if l.inClause > 0 { return false }
+    l.err("E0795", (*e).span, format("`{}` outside a proof", what).asStr(),
+        "use it in a `@proof fn`, or in a `ghost fn` a proof calls")
+    return true
+}
+
+/// `__builtin_any<T>()`: some value of `T`; a proof holds for every one.
+fn lowerAny(l: *Lowerer, e: *XExpr) -> i32 {
+    if outsideProof(l, e, "__builtin_any") { return -1 }
+    local t = anyType(l, e)
+    if t < 0 {
+        l.err("E0710", (*e).span, "`__builtin_any` takes one type: `__builtin_any<T>()`",
+            "wrong number of arguments")
+        return -1
+    }
+    if needsDrop(l, t) {
+        l.err("E0795", (*e).span, format("`__builtin_any` of `{}`, a type with a drop", typeNameOf(l, t)).asStr(),
+            "make the plain values it is built from arbitrary, and build it from them")
+        return -1
+    }
+    if l.verify {
+        local none = l.b.args(Vec<i32>())
+        return l.b.call("$any", none.0, none.1, typeNameOf(l, t))
+    }
+    local held = hiddenLocal(l, "any", typeNameOf(l, t))
+    l.emitted.push(l.b.localStmt(held, "", typeNameOf(l, t), -1))
+    return l.b.localRef(held, typeNameOf(l, t))
+}
+
+/// `assume(e)`: the proof goes on only where `e` holds.
+fn lowerAssume(l: *Lowerer, e: *XExpr) -> i32 {
+    if outsideProof(l, e, "assume") { return -1 }
+    if (*e).argsCount != 1 {
+        l.err("E0710", (*e).span, "`assume` takes one condition", "wrong number of arguments")
+        return -1
+    }
+    local cond = lowerExprAs(l, argAt(l, e, 0), l.s.types.makeBool())
+    if cond < 0 || !l.verify { return cond }
+    local one = Vec<i32>()
+    one.push(cond)
+    local range = l.b.args(one)
+    return l.b.call("$assume", range.0, range.1, "void")
+}
+
+/// The type of a wrapping operation: that of its first operand that is no literal.
+fn wrappingType(l: *Lowerer, e: *XExpr) -> i32 {
+    if (*e).argsCount != 2 { return -1 }
+    return exprType(l, argAt(l, e, isLiteralExpr(l, argAt(l, e, 0)) ? 1 : 0))
+}
+
+/// `__builtin_wrappingAdd(a, b)`, `...Sub`, `...Mul`: the operator `+`, `-` or `*`, whose wrapping is
+/// meant: `--verify` asks no proof that it does not overflow.
+fn lowerWrapping(l: *Lowerer, e: *XExpr, name: str) -> i32 {
+    if (*e).argsCount != 2 {
+        l.err("E0710", (*e).span, format("`{}` takes two integers", name).asStr(), "wrong number of arguments")
+        return -1
+    }
+    local t = wrappingType(l, e)
+    if t < 0 { return -1 }
+    if l.s.types.get(t).kind != T_INT {
+        l.err("E0708", (*e).span, format("`{}` takes integers, found `{}`", name, typeNameOf(l, t)).asStr(),
+            "not an integer")
+        return -1
+    }
+    local a = lowerExprAs(l, argAt(l, e, 0), t)
+    local b = lowerExprAs(l, argAt(l, e, 1), t)
+    if a < 0 || b < 0 { return -1 }
+    if !l.verify { return l.b.binary(wrappingOp(name), a, b, typeNameOf(l, t)) }
+    local both = Vec<i32>()
+    both.push(a)
+    both.push(b)
+    local range = l.b.args(both)
+    return l.b.call(l.keep(format("$wrap{}", wrappingOp(name)).asStr()), range.0, range.1, typeNameOf(l, t))
 }
 
 /// The expression index of argument `i` of the call `e`.

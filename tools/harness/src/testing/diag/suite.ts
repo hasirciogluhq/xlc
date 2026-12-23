@@ -4,6 +4,7 @@ import type { Xlc } from "../../lib/cmd";
 import { glob, readText } from "../../lib/fs";
 import { Stopwatch, step } from "../../lib/metrics";
 import { repo } from "../../lib/paths";
+import { parseFlags } from "../mir/directives";
 import { failed, passed } from "../outcome";
 import type { Outcome, Suite } from "../types";
 import { parseExpectations } from "./expect";
@@ -28,7 +29,8 @@ export class DiagSuite implements Suite {
   async run(file: string): Promise<Outcome> {
     const clock = new Stopwatch();
     const id = this.idOf(file);
-    const [r, text] = await Promise.all([step("check", () => this.xlc.check(file)), readText(file)]);
+    const text = await readText(file);
+    const r = await step("check", () => this.xlc.check(file, parseFlags(text)));
     const want = parseExpectations(text);
     const problems = await step("compare", async () => judge(want, parseReported(basename(file), r.output), r.output));
     if (problems.length > 0) return failed(id, clock.ms, `${problems.join("\n")}\n${r.output}`);

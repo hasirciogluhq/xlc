@@ -1,0 +1,904 @@
+// The formulas of `xlc --verify`: terms over bit vectors of 1 to 64 bits.
+//
+// A term is an index into one table; the same operator on the same operands is the same term, so
+// `==` on indices is equality of formulas, and a term comes after its operands. A truth value is a
+// vector of one bit. Each maker (`add`, `ite`, ...) folds constants and applies the rewrites that
+// keep the formulas of a run over concrete values concrete: a loop with a constant bound, a field at
+// a known offset and a pointer into a known object all end as constants, and never reach the solver.
+//
+// The operators mean what SMT-LIB2 means by them (`smtText` writes them out): arithmetic wraps, a
+// division by zero gives all ones and leaves the dividend as the remainder, a shift by the width
+// or more gives 0 (or the sign).
+from "std" import String, Vec, format
+from "../util/hash/mix" import hashU64
+from "../util/strindex" import StrIndex
+
+export const OP_CONST: u8 = 0   ///< `val`
+export const OP_VAR: u8 = 1     ///< `val` names it
+export const OP_NOT: u8 = 2
+export const OP_AND: u8 = 3
+export const OP_OR: u8 = 4
+export const OP_XOR: u8 = 5
+export const OP_ADD: u8 = 6
+export const OP_SUB: u8 = 7
+export const OP_MUL: u8 = 8
+export const OP_UDIV: u8 = 9
+export const OP_UREM: u8 = 10
+export const OP_SHL: u8 = 11
+export const OP_LSHR: u8 = 12
+export const OP_ASHR: u8 = 13
+export const OP_EQ: u8 = 14
+export const OP_ULT: u8 = 15
+export const OP_SLT: u8 = 16
+export const OP_ITE: u8 = 17     ///< a ? b : c
+export const OP_CONCAT: u8 = 18  ///< a above b
+export const OP_EXTRACT: u8 = 19 ///< `width` bits of a from bit `val`
+export const OP_ZEXT: u8 = 20
+export const OP_SEXT: u8 = 21
+export const OP_UMULO: u8 = 22   ///< the unsigned product of a and b does not fit their width
+
+/// A variable that stands for a byte nobody wrote: the bit of `Term.val` that marks it.
+export const UNWRITTEN: u64 = 0x8000000000000000
+
+export struct Term {
+    op: u8
+    width: u8
+    a: u32
+    b: u32
+    c: u32
+    val: u64
+}
+
+/// A product of up to four terms and a constant, a part of a polynomial (`polyEq`).
+struct Monomial {
+    factor: u64
+    count: u32
+    parts: [u32; 4] ///< ascending; 0 past `count`
+}
+
+/// The steps spent on one equation of polynomials.
+const MOST_PARTS: i32 = 160
+
+fn isRing(op: u8) -> bool {
+    return op == OP_ADD || op == OP_SUB || op == OP_MUL
+}
+
+fn partsBefore(a: *Monomial, b: *Monomial) -> bool {
+    for i in 0..4 {
+        if a.parts[i] != b.parts[i] { return a.parts[i] > b.parts[i] }
+    }
+    return false
+}
+
+/// Adds `m` to `out`, which is sorted by its products.
+fn addMonomial(out: *Vec<Monomial>, m: Monomial, left: *i32) {
+    *left = *left - 1
+    local i: usize = 0
+    while i < out.length() && partsBefore(out.get(i), &m) { i = i + 1 }
+    if i < out.length() && !partsBefore(&m, out.get(i)) {
+        out.get(i).factor = out.get(i).factor + m.factor
+        return
+    }
+    out.insert(i, m)
+}
+
+/// The low `w` bits.
+export fn maskOf(w: u32) -> u64 {
+    return w >= 64 ? 0xFFFFFFFFFFFFFFFF : ((1 as u64) << w as u64) - 1
+}
+
+/// `v` of `w` bits as a signed number.
+export fn signedOf(v: u64, w: u32) -> i64 {
+    if w >= 64 { return v as i64 }
+    local up = (64 - w) as u64
+    return ((v << up) as i64) >> up as i64
+}
+
+export class Terms {
+    all: Vec<Term>
+    slots: Vec<u32> ///< open addressing: 1 + the term, 0 for free
+    vars: u64
+    equations: StrIndex ///< the equations of polynomials by their difference (`polyEq`)
+    yes: u32
+    no: u32
+
+    fn init(self) {
+        self.all = Vec<Term>()
+        self.slots = Vec<u32>()
+        for i in 0..1024 { self.slots.push(0) }
+        self.vars = 0
+        self.equations = StrIndex()
+        self.no = self.constant(0, 1)
+        self.yes = self.constant(1, 1)
+    }
+
+    fn count(self) -> usize {
+        return self.all.length()
+    }
+
+    fn at(self, t: u32) -> Term {
+        return *self.all.get(t as usize)
+    }
+
+    fn width(self, t: u32) -> u32 {
+        return self.all.get(t as usize).width as u32
+    }
+
+    fn isConst(self, t: u32) -> bool {
+        return self.all.get(t as usize).op == OP_CONST
+    }
+
+    /// The value of the constant `t`.
+    fn valueOf(self, t: u32) -> u64 {
+        return self.all.get(t as usize).val
+    }
+
+    fn hashOf(self, t: *Term) -> u64 {
+        local k = (t.op as u64) | (t.width as u64) << 8 | (t.a as u64) << 16
+        return hashU64(hashU64(k ^ t.val) + ((t.b as u64) << 32 | t.c as u64))
+    }
+
+    fn make(self, op: u8, width: u32, a: u32, b: u32, c: u32, val: u64) -> u32 {
+        local t = Term { op: op, width: width as u8, a: a, b: b, c: c, val: val }
+        local mask = self.slots.length() - 1
+        local i = self.hashOf(&t) as usize & mask
+        while *self.slots.get(i) != 0 {
+            local o = self.all.get((*self.slots.get(i) - 1) as usize)
+            if o.op == op && o.width == t.width && o.a == a && o.b == b && o.c == c && o.val == val {
+                return *self.slots.get(i) - 1
+            }
+            i = (i + 1) & mask
+        }
+        local id = self.all.length() as u32
+        self.all.push(t)
+        self.slots.set(i, id + 1)
+        if self.all.length() * 2 > self.slots.length() { self.grow() }
+        return id
+    }
+
+    fn grow(self) {
+        local n = self.slots.length() * 2
+        self.slots.truncate(0)
+        self.slots.reserve(n)
+        for i in 0..n { self.slots.push(0) }
+        for k in 0..self.all.length() {
+            local i = self.hashOf(self.all.get(k)) as usize & (n - 1)
+            while *self.slots.get(i) != 0 { i = (i + 1) & (n - 1) }
+            self.slots.set(i, k as u32 + 1)
+        }
+    }
+
+    // ---------------------------------------------------------------- leaves
+
+    fn constant(self, v: u64, w: u32) -> u32 {
+        return self.make(OP_CONST, w, 0, 0, 0, v & maskOf(w))
+    }
+
+    fn truth(self, b: bool) -> u32 {
+        return b ? self.yes : self.no
+    }
+
+    /// A new variable of `w` bits.
+    fn fresh(self, w: u32) -> u32 {
+        self.vars = self.vars + 1
+        return self.make(OP_VAR, w, 0, 0, 0, self.vars)
+    }
+
+    /// The byte at `offset` of object `object` when nothing was written to it: some value, the same
+    /// at every read.
+    fn unwritten(self, object: u32, offset: u64) -> u32 {
+        return self.make(OP_VAR, 8, 0, 0, 0, UNWRITTEN | (object as u64) << 32 | offset)
+    }
+
+    // ---------------------------------------------------------------- bits
+
+    fn not(self, a: u32) -> u32 {
+        local t = self.at(a)
+        if t.op == OP_CONST { return self.constant(~t.val, t.width as u32) }
+        if t.op == OP_NOT { return t.a }
+        return self.make(OP_NOT, t.width as u32, a, 0, 0, 0)
+    }
+
+    /// Whether `a` is the negation of `b`.
+    fn opposite(self, a: u32, b: u32) -> bool {
+        local x = self.at(a)
+        if x.op == OP_NOT { return x.a == b }
+        local y = self.at(b)
+        return y.op == OP_NOT && y.a == a
+    }
+
+    fn and(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        if a == b { return a }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.constant(self.valueOf(a) & v, w) }
+            if v == 0 { return b }
+            if v == maskOf(w) { return a }
+            // A mask of low bits is a narrower value.
+            local low: u32 = 0
+            while low < w && (v >> low as u64) & 1 == 1 { low = low + 1 }
+            if v == maskOf(low) { return self.zext(self.extract(a, 0, low), w) }
+            return self.pushed(OP_AND, a, b)
+        }
+        if self.opposite(a, b) { return self.constant(0, w) }
+        local p = self.at(a)
+        if p.op == OP_AND && (p.a == b || p.b == b) { return a }
+        if p.op == OP_AND && (self.opposite(p.a, b) || self.opposite(p.b, b)) { return self.constant(0, w) }
+        local q = self.at(b)
+        if q.op == OP_AND && (q.a == a || q.b == a) { return b }
+        if q.op == OP_AND && (self.opposite(q.a, a) || self.opposite(q.b, a)) { return self.constant(0, w) }
+        return self.make(OP_AND, w, a, b, 0, 0)
+    }
+
+    fn or(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        if a == b { return a }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.constant(self.valueOf(a) | v, w) }
+            if v == 0 { return a }
+            if v == maskOf(w) { return b }
+            return self.pushed(OP_OR, a, b)
+        }
+        if self.opposite(a, b) { return self.constant(maskOf(w), w) }
+        local p = self.at(a)
+        local q = self.at(b)
+        // The two sides of a branch joined: (p & c) | (p & !c) is p.
+        if p.op == OP_AND && q.op == OP_AND {
+            if p.a == q.a && self.opposite(p.b, q.b) { return p.a }
+            if p.b == q.b && self.opposite(p.a, q.a) { return p.b }
+            if p.a == q.b && self.opposite(p.b, q.a) { return p.a }
+            if p.b == q.a && self.opposite(p.a, q.b) { return p.b }
+        }
+        if p.op == OP_AND && (p.a == b || p.b == b) { return b }
+        if q.op == OP_AND && (q.a == a || q.b == a) { return a }
+        if p.op == OP_OR && (p.a == b || p.b == b) { return a }
+        if q.op == OP_OR && (q.a == a || q.b == a) { return b }
+        return self.make(OP_OR, w, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    fn xor(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        local w = self.width(a)
+        if a == b { return self.constant(0, w) }
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.constant(self.valueOf(a) ^ v, w) }
+            if v == 0 { return a }
+            if v == maskOf(w) { return self.not(a) }
+            return self.pushed(OP_XOR, a, b)
+        }
+        return self.make(OP_XOR, w, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    // ---------------------------------------------------------------- arithmetic
+
+    /// `op` of two operands of which `b`, a constant, meets the constants of an `ite`: the
+    /// operator moves into the arms.
+    fn pushed(self, op: u8, a: u32, b: u32) -> u32 {
+        local t = self.at(a)
+        if t.op == OP_ITE && self.isConst(t.b) && self.isConst(t.c) && self.isConst(b) {
+            return self.ite(t.a, self.binary(op, t.b, b), self.binary(op, t.c, b))
+        }
+        return self.make(op, op == OP_EQ || op == OP_ULT || op == OP_SLT || op == OP_UMULO ? 1 : t.width as u32, a, b, 0, 0)
+    }
+
+    /// The number of operands of `op`.
+    fn operands(self, op: u8) -> i32 {
+        return arity(op)
+    }
+
+    /// The term `t` with other operands.
+    fn again(self, t: *Term, a: u32, b: u32, c: u32) -> u32 {
+        switch {
+            case t.op == OP_NOT { return self.not(a) }
+            case t.op == OP_ITE { return self.ite(a, b, c) }
+            case t.op == OP_CONCAT { return self.concat(a, b) }
+            case t.op == OP_EXTRACT { return self.extract(a, t.val as u32, t.width as u32) }
+            case t.op == OP_ZEXT { return self.zext(a, t.width as u32) }
+            case t.op == OP_SEXT { return self.sext(a, t.width as u32) }
+            default { return self.binary(t.op, a, b) }
+        }
+    }
+
+    /// The operator `op` of two operands.
+    fn binary(self, op: u8, a: u32, b: u32) -> u32 {
+        switch {
+            case op == OP_AND { return self.and(a, b) }
+            case op == OP_OR { return self.or(a, b) }
+            case op == OP_XOR { return self.xor(a, b) }
+            case op == OP_ADD { return self.add(a, b) }
+            case op == OP_SUB { return self.sub(a, b) }
+            case op == OP_MUL { return self.mul(a, b) }
+            case op == OP_UDIV { return self.udiv(a, b) }
+            case op == OP_UREM { return self.urem(a, b) }
+            case op == OP_SHL || op == OP_LSHR || op == OP_ASHR { return self.shift(op, a, b) }
+            case op == OP_EQ { return self.eq(a, b) }
+            case op == OP_ULT { return self.ult(a, b) }
+            case op == OP_SLT { return self.slt(a, b) }
+            default { return self.umulo(a, b) }
+        }
+    }
+
+    fn add(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.constant(self.valueOf(a) + v, w) }
+            if v == 0 { return a }
+            local t = self.at(a)
+            if t.op == OP_ADD && self.isConst(t.b) {
+                return self.add(t.a, self.constant(self.valueOf(t.b) + v, w))
+            }
+            return self.pushed(OP_ADD, a, b)
+        }
+        // Constants move out to the right, so two offsets from one base meet.
+        local p = self.at(a)
+        if p.op == OP_ADD && self.isConst(p.b) { return self.add(self.add(p.a, b), p.b) }
+        local q = self.at(b)
+        if q.op == OP_ADD && self.isConst(q.b) { return self.add(self.add(a, q.a), q.b) }
+        if p.op == OP_SUB && p.b == b { return p.a }
+        if q.op == OP_SUB && q.b == a { return q.a }
+        return self.make(OP_ADD, w, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    fn sub(self, a: u32, b: u32) -> u32 {
+        local w = self.width(a)
+        if a == b { return self.constant(0, w) }
+        if self.isConst(b) { return self.add(a, self.constant(0 - self.valueOf(b), w)) }
+        local p = self.at(a)
+        local q = self.at(b)
+        if p.op == OP_ADD && self.isConst(p.b) { return self.add(self.sub(p.a, b), p.b) }
+        if q.op == OP_ADD && self.isConst(q.b) {
+            return self.add(self.sub(a, q.a), self.constant(0 - self.valueOf(q.b), w))
+        }
+        if p.op == OP_ADD && p.a == b { return p.b }
+        if p.op == OP_ADD && p.b == b { return p.a }
+        return self.make(OP_SUB, w, a, b, 0, 0)
+    }
+
+    fn neg(self, a: u32) -> u32 {
+        return self.sub(self.constant(0, self.width(a)), a)
+    }
+
+    fn mul(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.constant(self.valueOf(a) * v, w) }
+            if v == 0 { return b }
+            if v == 1 { return a }
+            return self.pushed(OP_MUL, a, b)
+        }
+        return self.make(OP_MUL, w, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    /// Whether the unsigned product does not fit.
+    fn umulo(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if v <= 1 { return self.no }
+            // The largest factor that still fits.
+            return self.ult(self.constant(maskOf(w) / v, w), a)
+        }
+        local most = self.umax(b)
+        if most == 0 || self.umax(a) <= maskOf(w) / most { return self.no }
+        return self.make(OP_UMULO, 1, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    fn udiv(self, a: u32, b: u32) -> u32 {
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if v == 0 { return self.constant(maskOf(w), w) }
+            if self.isConst(a) { return self.constant(self.valueOf(a) / v, w) }
+            if v & (v - 1) == 0 { return self.shift(OP_LSHR, a, self.constant(log2(v), w)) }
+        }
+        return self.make(OP_UDIV, w, a, b, 0, 0)
+    }
+
+    fn urem(self, a: u32, b: u32) -> u32 {
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if v == 0 { return a }
+            if self.isConst(a) { return self.constant(self.valueOf(a) % v, w) }
+            if v & (v - 1) == 0 { return self.and(a, self.constant(v - 1, w)) }
+        }
+        return self.make(OP_UREM, w, a, b, 0, 0)
+    }
+
+    /// The bits of `a` as a signed number, without its sign: 0x80 stays 0x80.
+    fn abs(self, a: u32) -> u32 {
+        return self.ite(self.sign(a), self.neg(a), a)
+    }
+
+    /// The top bit.
+    fn sign(self, a: u32) -> u32 {
+        return self.extract(a, self.width(a) - 1, 1)
+    }
+
+    fn sdiv(self, a: u32, b: u32) -> u32 {
+        local q = self.udiv(self.abs(a), self.abs(b))
+        return self.ite(self.xor(self.sign(a), self.sign(b)), self.neg(q), q)
+    }
+
+    fn srem(self, a: u32, b: u32) -> u32 {
+        local r = self.urem(self.abs(a), self.abs(b))
+        return self.ite(self.sign(a), self.neg(r), r)
+    }
+
+    fn shift(self, op: u8, a: u32, b: u32) -> u32 {
+        local w = self.width(a)
+        if self.isConst(b) {
+            local n = self.valueOf(b)
+            if n == 0 { return a }
+            if n >= w as u64 {
+                if op != OP_ASHR { return self.constant(0, w) }
+                return self.sext(self.sign(a), w)
+            }
+            local s = n as u32
+            if op == OP_SHL { return self.concat(self.extract(a, 0, w - s), self.constant(0, s)) }
+            local rest = self.extract(a, s, w - s)
+            return op == OP_LSHR ? self.zext(rest, w) : self.sext(rest, w)
+        }
+        if self.isConst(a) && self.valueOf(a) == 0 { return a }
+        return self.make(op, w, a, b, 0, 0)
+    }
+
+    // ---------------------------------------------------------------- comparisons
+
+    fn eq(self, x: u32, y: u32) -> u32 {
+        local a = x
+        local b = y
+        if a == b { return self.yes }
+        if self.isConst(a) {
+            a = y
+            b = x
+        }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if self.isConst(a) { return self.no }
+            if w == 1 { return v == 1 ? a : self.not(a) }
+            local t = self.at(a)
+            if t.op == OP_ADD && self.isConst(t.b) {
+                return self.eq(t.a, self.constant(v - self.valueOf(t.b), w))
+            }
+            if t.op == OP_ZEXT {
+                local n = self.width(t.a)
+                return v > maskOf(n) ? self.no : self.eq(t.a, self.constant(v, n))
+            }
+            if v > self.umax(a) { return self.no }
+            return self.pushed(OP_EQ, a, b)
+        }
+        local p = self.at(a)
+        local q = self.at(b)
+        if p.op == OP_ADD && q.op == OP_ADD && p.b == q.b { return self.eq(p.a, q.a) }
+        if p.op == OP_ZEXT && q.op == OP_ZEXT && self.width(p.a) == self.width(q.a) { return self.eq(p.a, q.a) }
+        if isRing(p.op) || isRing(q.op) { return self.polyEq(a, b) }
+        return self.make(OP_EQ, 1, a < b ? a : b, a < b ? b : a, 0, 0)
+    }
+
+    // ---------------------------------------------------------------- polynomials
+
+    /// `a == b` where one is a sum or a product. Both are polynomials modulo 2^width, and so is the
+    /// difference: when it was met before, whatever its form, this is the equation from then.
+    fn polyEq(self, a: u32, b: u32) -> u32 {
+        local w = self.width(a)
+        local d = Vec<Monomial>()
+        local left: i32 = MOST_PARTS
+        self.addPoly(&d, a, 1, &left)
+        self.addPoly(&d, b, maskOf(w), &left)
+        if left < 0 { return self.make(OP_EQ, 1, a < b ? a : b, a < b ? b : a, 0, 0) }
+        local key = format("{}", w)
+        local flip: u64 = 0
+        local plain = true
+        for i in 0..d.length() {
+            local m = d.get(i)
+            local k = m.factor & maskOf(w)
+            if k == 0 { continue }
+            // Of the difference and its negation, the one with the smaller first factor.
+            if flip == 0 { flip = k > maskOf(w) >> 1 ? maskOf(w) : 1 }
+            key.append(format("+{}", k * flip & maskOf(w)).asStr())
+            for j in 0..m.count as usize { key.append(format("*{}", m.parts[j]).asStr()) }
+            if m.count > 0 { plain = false }
+        }
+        if plain { return flip == 0 ? self.yes : self.no }
+        local at = self.equations.find(key.asStr())
+        if at >= 0 { return at as u32 }
+        local out = self.make(OP_EQ, 1, a < b ? a : b, a < b ? b : a, 0, 0)
+        self.equations.put(key.asStr(), out)
+        return out
+    }
+
+    /// Adds `t` times `k` to `out`; `left` falls below 0 when that gets too large.
+    fn addPoly(self, out: *Vec<Monomial>, t: u32, k: u64, left: *i32) {
+        *left = *left - 1
+        if *left < 0 { return }
+        local x = self.at(t)
+        switch {
+            case x.op == OP_CONST { addMonomial(out, Monomial { factor: x.val * k, count: 0, parts: [0; 4] }, left) }
+            case x.op == OP_ADD {
+                self.addPoly(out, x.a, k, left)
+                self.addPoly(out, x.b, k, left)
+            }
+            case x.op == OP_SUB {
+                self.addPoly(out, x.a, k, left)
+                self.addPoly(out, x.b, 0 - k, left)
+            }
+            case x.op == OP_MUL {
+                local p = Vec<Monomial>()
+                local q = Vec<Monomial>()
+                self.addPoly(&p, x.a, 1, left)
+                self.addPoly(&q, x.b, 1, left)
+                for i in 0..p.length() {
+                    for j in 0..q.length() {
+                        if *left < 0 { return }
+                        local m = *p.get(i)
+                        local n = *q.get(j)
+                        if m.count + n.count > 4 {
+                            *left = -1
+                            return
+                        }
+                        for h in 0..n.count as usize {
+                            // The parts stay sorted.
+                            local at = m.count as usize
+                            while at > 0 && m.parts[at - 1] > n.parts[h] {
+                                m.parts[at] = m.parts[at - 1]
+                                at = at - 1
+                            }
+                            m.parts[at] = n.parts[h]
+                            m.count = m.count + 1
+                        }
+                        m.factor = m.factor * n.factor * k
+                        addMonomial(out, m, left)
+                    }
+                }
+            }
+            default { addMonomial(out, Monomial { factor: k, count: 1, parts: [t, 0, 0, 0] }, left) }
+        }
+    }
+
+    /// A bound no value of `t` is above.
+    fn umax(self, t: u32) -> u64 {
+        local x = self.at(t)
+        local top = maskOf(x.width as u32)
+        switch {
+            case x.op == OP_CONST { return x.val }
+            case x.op == OP_ZEXT { return self.umax(x.a) }
+            // One sum deep: a chain of them would be walked once per path.
+            case x.op == OP_ADD && self.at(x.a).op != OP_ADD && self.at(x.b).op != OP_ADD {
+                local p = self.umax(x.a)
+                local q = self.umax(x.b)
+                return p <= top - q ? p + q : top
+            }
+            case x.op == OP_ITE && self.at(x.b).op != OP_ITE {
+                local p = self.umax(x.b)
+                local q = self.at(x.c).op == OP_ITE ? maskOf(x.width as u32) : self.umax(x.c)
+                return p > q ? p : q
+            }
+            case x.op == OP_UREM && self.isConst(x.b) { return self.valueOf(x.b) - 1 }
+            case x.op == OP_UDIV && self.isConst(x.b) { return self.umax(x.a) / self.valueOf(x.b) }
+            case x.op == OP_MUL && self.isConst(x.b) {
+                local p = self.umax(x.a)
+                local v = self.valueOf(x.b)
+                return p > top / v ? top : p * v
+            }
+            case x.op == OP_ADD && self.isConst(x.b) {
+                local p = self.umax(x.a)
+                local v = self.valueOf(x.b)
+                return p > top - v ? top : p + v
+            }
+            case x.op == OP_CONCAT {
+                local low = x.width as u32 - self.width(x.a)
+                return self.umax(x.a) << low as u64 | maskOf(low)
+            }
+            default { return top }
+        }
+    }
+
+    fn ult(self, a: u32, b: u32) -> u32 {
+        if a == b { return self.no }
+        local w = self.width(a)
+        if self.isConst(b) {
+            local v = self.valueOf(b)
+            if v == 0 { return self.no }
+            if self.isConst(a) { return self.truth(self.valueOf(a) < v) }
+            if self.umax(a) < v { return self.yes }
+            if v == 1 { return self.eq(a, self.constant(0, w)) }
+            local t = self.at(a)
+            if t.op == OP_ZEXT { return self.ult(t.a, self.constant(v, self.width(t.a))) }
+            return self.pushed(OP_ULT, a, b)
+        }
+        if self.isConst(a) {
+            local v = self.valueOf(a)
+            if self.umax(b) <= v { return self.no }
+            if v == 0 { return self.not(self.eq(b, a)) }
+            local t = self.at(b)
+            if t.op == OP_ZEXT { return self.ult(self.constant(v, self.width(t.a)), t.a) }
+            if t.op == OP_ITE && self.isConst(t.b) && self.isConst(t.c) {
+                return self.ite(t.a, self.ult(a, t.b), self.ult(a, t.c))
+            }
+        }
+        local p = self.at(a)
+        local q = self.at(b)
+        if p.op == OP_ZEXT && q.op == OP_ZEXT && self.width(p.a) == self.width(q.a) { return self.ult(p.a, q.a) }
+        // A sum that cannot wrap is not below one of its parts.
+        if p.op == OP_ADD && (p.a == b || p.b == b) && self.umax(p.a) <= maskOf(w) - self.umax(p.b) { return self.no }
+        return self.make(OP_ULT, 1, a, b, 0, 0)
+    }
+
+    fn ule(self, a: u32, b: u32) -> u32 {
+        return self.not(self.ult(b, a))
+    }
+
+    fn slt(self, a: u32, b: u32) -> u32 {
+        if a == b { return self.no }
+        local w = self.width(a)
+        if self.isConst(a) && self.isConst(b) {
+            return self.truth(signedOf(self.valueOf(a), w) < signedOf(self.valueOf(b), w))
+        }
+        // Two numbers with a zero sign compare as unsigned ones.
+        local top = maskOf(w) >> 1
+        if self.umax(a) <= top && self.umax(b) <= top { return self.ult(a, b) }
+        if self.isConst(b) {
+            if self.valueOf(b) == 0 { return self.sign(a) }
+            return self.pushed(OP_SLT, a, b)
+        }
+        if self.isConst(a) {
+            local t = self.at(b)
+            if t.op == OP_ITE && self.isConst(t.b) && self.isConst(t.c) {
+                return self.ite(t.a, self.slt(a, t.b), self.slt(a, t.c))
+            }
+        }
+        return self.make(OP_SLT, 1, a, b, 0, 0)
+    }
+
+    fn sle(self, a: u32, b: u32) -> u32 {
+        return self.not(self.slt(b, a))
+    }
+
+    // ---------------------------------------------------------------- shapes
+
+    fn ite(self, c: u32, a: u32, b: u32) -> u32 {
+        if a == b || c == self.yes { return a }
+        if c == self.no { return b }
+        local t = self.at(c)
+        if t.op == OP_NOT { return self.ite(t.a, b, a) }
+        local w = self.width(a)
+        if w == 1 {
+            if a == self.yes { return self.or(c, b) }
+            if a == self.no { return self.and(self.not(c), b) }
+            if b == self.yes { return self.or(self.not(c), a) }
+            if b == self.no { return self.and(c, a) }
+        }
+        local x = a
+        local y = b
+        local p = self.at(a)
+        local q = self.at(b)
+        if p.op == OP_ITE && p.a == c { x = p.b }
+        if q.op == OP_ITE && q.a == c { y = q.c }
+        if x == y { return x }
+        return self.make(OP_ITE, w, c, x, y, 0)
+    }
+
+    fn extract(self, a: u32, low: u32, w: u32) -> u32 {
+        local t = self.at(a)
+        local from_ = t.width as u32
+        if low == 0 && w == from_ { return a }
+        switch {
+            case t.op == OP_CONST { return self.constant(t.val >> low as u64, w) }
+            case t.op == OP_EXTRACT { return self.extract(t.a, t.val as u32 + low, w) }
+            case t.op == OP_CONCAT {
+                local below = self.width(t.b)
+                if low >= below { return self.extract(t.a, low - below, w) }
+                if low + w <= below { return self.extract(t.b, low, w) }
+                return self.concat(self.extract(t.a, 0, low + w - below), self.extract(t.b, low, below - low))
+            }
+            case t.op == OP_ZEXT || t.op == OP_SEXT {
+                local n = self.width(t.a)
+                if low + w <= n { return self.extract(t.a, low, w) }
+                if t.op == OP_ZEXT {
+                    if low >= n { return self.constant(0, w) }
+                    return self.zext(self.extract(t.a, low, n - low), w)
+                }
+                if low < n { return self.sext(self.extract(t.a, low, n - low), w) }
+                return self.sext(self.sign(t.a), w)
+            }
+            case t.op == OP_ITE && (self.isConst(t.b) || self.isConst(t.c)) {
+                return self.ite(t.a, self.extract(t.b, low, w), self.extract(t.c, low, w))
+            }
+            case (t.op == OP_AND || t.op == OP_OR || t.op == OP_XOR) && self.isConst(t.b) {
+                return self.binary(t.op, self.extract(t.a, low, w), self.extract(t.b, low, w))
+            }
+            // The low bits of these depend on the low bits of the operands only.
+            case low == 0 && (t.op == OP_ADD || t.op == OP_SUB || t.op == OP_MUL) {
+                return self.binary(t.op, self.extract(t.a, 0, w), self.extract(t.b, 0, w))
+            }
+            default { return self.make(OP_EXTRACT, w, a, 0, 0, low as u64) }
+        }
+    }
+
+    /// `a` above `b`.
+    fn concat(self, a: u32, b: u32) -> u32 {
+        local x = self.at(a)
+        local y = self.at(b)
+        local w = x.width as u32 + y.width as u32
+        if x.op == OP_CONST && y.op == OP_CONST { return self.constant(x.val << y.width as u64 | y.val, w) }
+        if x.op == OP_CONST && x.val == 0 { return self.zext(b, w) }
+        if x.op == OP_EXTRACT && y.op == OP_EXTRACT && x.a == y.a && x.val == y.val + y.width as u64 {
+            return self.extract(x.a, y.val as u32, w)
+        }
+        // The bytes of `x`'s low part continue below it.
+        if y.op == OP_CONCAT {
+            local z = self.at(y.a)
+            if x.op == OP_EXTRACT && z.op == OP_EXTRACT && x.a == z.a && x.val == z.val + z.width as u64 {
+                return self.concat(self.extract(x.a, z.val as u32, x.width as u32 + z.width as u32), y.b)
+            }
+        }
+        // `low` is all of a term and `a` the next bits of the same term.
+        if x.op == OP_ITE && y.op == OP_ITE && x.a == y.a {
+            return self.ite(x.a, self.concat(x.b, y.b), self.concat(x.c, y.c))
+        }
+        return self.make(OP_CONCAT, w, a, b, 0, 0)
+    }
+
+    fn zext(self, a: u32, w: u32) -> u32 {
+        local t = self.at(a)
+        if t.width as u32 == w { return a }
+        if t.op == OP_CONST { return self.constant(t.val, w) }
+        if t.op == OP_ZEXT { return self.zext(t.a, w) }
+        if t.op == OP_ITE && self.isConst(t.b) && self.isConst(t.c) {
+            return self.ite(t.a, self.zext(t.b, w), self.zext(t.c, w))
+        }
+        return self.make(OP_ZEXT, w, a, 0, 0, 0)
+    }
+
+    fn sext(self, a: u32, w: u32) -> u32 {
+        local t = self.at(a)
+        if t.width as u32 == w { return a }
+        if t.op == OP_CONST { return self.constant(signedOf(t.val, t.width as u32) as u64, w) }
+        if t.op == OP_ZEXT { return self.zext(t.a, w) }
+        if t.op == OP_SEXT { return self.sext(t.a, w) }
+        if t.op == OP_ITE && self.isConst(t.b) && self.isConst(t.c) {
+            return self.ite(t.a, self.sext(t.b, w), self.sext(t.c, w))
+        }
+        return self.make(OP_SEXT, w, a, 0, 0, 0)
+    }
+
+    // ---------------------------------------------------------------- walks
+
+    /// The terms `roots` are made of, themselves included, operands before what uses them.
+    fn cone(self, roots: *Vec<u32>) -> Vec<u32> {
+        local seen = Vec<u8>()
+        for i in 0..self.all.length() { seen.push(0) }
+        local top: usize = 0
+        for i in 0..roots.length() {
+            local r = *roots.get(i) as usize
+            seen.set(r, 1)
+            if r + 1 > top { top = r + 1 }
+        }
+        // An operand has a smaller index than its user, so one walk down marks them all.
+        local i = top
+        while i > 0 {
+            i = i - 1
+            if *seen.get(i) == 0 { continue }
+            local t = *self.all.get(i)
+            local n = arity(t.op)
+            if n >= 1 { seen.set(t.a as usize, 1) }
+            if n >= 2 { seen.set(t.b as usize, 1) }
+            if n >= 3 { seen.set(t.c as usize, 1) }
+        }
+        local out = Vec<u32>()
+        for k in 0..top {
+            if *seen.get(k) != 0 { out.push(k as u32) }
+        }
+        return out
+    }
+
+    /// SMT-LIB2 definitions of every term `roots` need: `tN`, a `(_ BitVec width)` each.
+    fn smtText(self, roots: *Vec<u32>) -> String {
+        local out = String()
+        local need = self.cone(roots)
+        for i in 0..need.length() {
+            local id = *need.get(i)
+            local t = self.at(id)
+            local w = t.width as u32
+            if t.op == OP_VAR {
+                out.append(format("(declare-const t{} (_ BitVec {}))\n", id, w))
+                continue
+            }
+            local body = String()
+            switch {
+                case t.op == OP_CONST { body = format("(_ bv{} {})", t.val, w) }
+                case t.op == OP_NOT { body = format("(bvnot t{})", t.a) }
+                case t.op == OP_EQ { body = format("(ite (= t{} t{}) #b1 #b0)", t.a, t.b) }
+                case t.op == OP_ULT { body = format("(ite (bvult t{} t{}) #b1 #b0)", t.a, t.b) }
+                case t.op == OP_SLT { body = format("(ite (bvslt t{} t{}) #b1 #b0)", t.a, t.b) }
+                case t.op == OP_ITE { body = format("(ite (= t{} #b1) t{} t{})", t.a, t.b, t.c) }
+                case t.op == OP_CONCAT { body = format("(concat t{} t{})", t.a, t.b) }
+                case t.op == OP_EXTRACT {
+                    body = format("((_ extract {} {}) t{})", t.val + w as u64 - 1, t.val, t.a)
+                }
+                case t.op == OP_ZEXT { body = format("((_ zero_extend {}) t{})", w - self.width(t.a), t.a) }
+                case t.op == OP_SEXT { body = format("((_ sign_extend {}) t{})", w - self.width(t.a), t.a) }
+                case t.op == OP_UMULO {
+                    local n = self.width(t.a)
+                    body = format("(ite (= ((_ extract {} {}) (bvmul ((_ zero_extend {}) t{}) ((_ zero_extend {}) t{}))) (_ bv0 {})) #b0 #b1)",
+                        2 * n - 1, n, n, t.a, n, t.b, n)
+                }
+                default { body = format("({} t{} t{})", smtName(t.op), t.a, t.b) }
+            }
+            out.append(format("(define-fun t{} () (_ BitVec {}) {})\n", id, w, body))
+        }
+        return out
+    }
+}
+
+/// The number of operands of `op`.
+export fn arity(op: u8) -> i32 {
+    if op <= OP_VAR { return 0 }
+    if op == OP_NOT || op == OP_EXTRACT || op == OP_ZEXT || op == OP_SEXT { return 1 }
+    return op == OP_ITE ? 3 : 2
+}
+
+fn smtName(op: u8) -> str {
+    switch {
+        case op == OP_AND { return "bvand" }
+        case op == OP_OR { return "bvor" }
+        case op == OP_XOR { return "bvxor" }
+        case op == OP_ADD { return "bvadd" }
+        case op == OP_SUB { return "bvsub" }
+        case op == OP_MUL { return "bvmul" }
+        case op == OP_UDIV { return "bvudiv" }
+        case op == OP_UREM { return "bvurem" }
+        case op == OP_SHL { return "bvshl" }
+        case op == OP_LSHR { return "bvlshr" }
+        default { return "bvashr" }
+    }
+}
+
+/// The power of two `v` is.
+fn log2(v: u64) -> u64 {
+    local n: u64 = 0
+    while (v >> n) > 1 { n = n + 1 }
+    return n
+}

@@ -1,0 +1,496 @@
+// `xlc --verify` (docs/verification.md): proves the `@proof` functions of the program's own modules
+// and the functions of them whose `ensures` can be proved apart from their callers.
+//
+// A target is run by the symbolic executor (exec.xl), and each condition it met goes to the solver
+// (blast.xl, sat.xl): when no input makes it true, it is proved. A target gets up to two runs:
+//
+//   by clauses  loops with an `invariant` are cut, and calls of functions with clauses of their own
+//               are replaced by them; whatever holds is proved without a limit
+//   unrolled    when that does not succeed: every loop and call is run as it is, up to the limit
+//
+// Either run alone is a proof. A failure of the unrolled run has real inputs behind it and is the one
+// reported; else the first run says what the clauses lack.
+//
+// A function is replaced by its clauses only when a call can have no other effect (`standsAlone`):
+// its parameters and its result are plain values, it does not change a parameter, and nothing it
+// reaches uses a global that is not `const`. Any other function with clauses is run where a proof
+// calls it, which checks the clauses there.
+from "std" import String, Vec, format
+from "std/io" import print
+from "../util/source" import Span
+from "../util/sym" import noSym
+from "../lang/ast/ast" import XD_FN
+from "../hir/abi" import view
+from "../sema/sema" import Sema
+from "../session/session" import Session
+from "../session/compilation" import Module
+from "../lower/hooks" import isProof, unwindOf
+from "../interp/compile" import CtContext, FN_BODY, FN_PANIC, FN_ALLOC, FN_FREE
+from "../mir/model" import Body, Operand, Place, OK_CONSTANT, CK_GLOBAL, CK_FUNCTION, PK_DEREF, RK_ADDRESS_OF,
+    RK_SLICE, TK_CALL, TK_DROP, CL_DIRECT, CL_BUILTIN
+from "term" import Terms, OP_VAR
+from "simplify" import Simplifier
+from "blast" import Blaster
+from "exec" import Exec, Check
+from "flow" import Flow, NO_BLOCK
+from "store" import State
+from "sat" import SAT_YES, SAT_NO
+
+/// The options of `--verify`.
+export struct VerifyOptions {
+    unwind: u32      ///< `--unwind`: how often a loop may run
+    conflicts: u64   ///< `--solver-conflicts`: the effort per condition
+    smt: bool        ///< `--emit=smt2`: an undecided condition is written out, not an error
+}
+
+const PROVED: i32 = 0
+const FAILS: i32 = 1     ///< inputs that break a condition were found
+const UNDECIDED: i32 = 2
+const OPEN: i32 = 3      ///< the executor could not go past some place
+
+/// The most conditions of one proof that are reported.
+const MOST_REPORTS: usize = 8
+const MOST_VALUES: usize = 8
+/// The conflicts spent on all conditions of a run at once, before each is taken alone.
+const FIRST_LIMIT: u64 = 1000
+
+class Goal {
+    name: String   ///< its HIR name
+    said: String   ///< its name in messages
+    unwind: u32
+    isProof: bool
+
+    fn init(self, name: String, said: String, unwind: u32, isProof: bool) {
+        self.name = name
+        self.said = said
+        self.unwind = unwind
+        self.isProof = isProof
+    }
+}
+
+/// One condition: the checks with the same place and message, as one.
+class Finding {
+    status: i32
+    cond: u32
+    message: String
+    at: Span
+    values: String ///< the counterexample
+
+    fn init(self, c: *Check) {
+        self.status = c.open ? OPEN : FAILS
+        self.cond = c.cond
+        self.message = c.message.clone()
+        self.at = c.at
+        self.values = String()
+    }
+}
+
+/// The result of one run of a goal.
+class Outcome {
+    status: i32
+    findings: Vec<*Finding>  ///< those that are not proved
+    checked: u64
+    usedClauses: bool
+    empty: bool              ///< no input gets to the end
+    smt: String
+
+    fn init(self) {
+        self.status = PROVED
+        self.findings = Vec<*Finding>()
+        self.checked = 0
+        self.usedClauses = false
+        self.empty = false
+        self.smt = String()
+    }
+
+    fn drop(self) {
+        for i in 0..self.findings.length() { delete *self.findings.get(i) }
+    }
+}
+
+export class Verifier {
+    session: *Session
+    options: VerifyOptions
+    ctx: *CtContext
+    own: Vec<bool>
+    goals: Vec<*Goal>
+    clauses: Vec<String>
+    smt: String        ///< the conditions left to another solver, in SMT-LIB2
+
+    fn init(self, session: *Session, options: VerifyOptions) {
+        self.session = session
+        self.options = options
+        self.ctx = new CtContext(&session.comp.root.sema, nil)
+        self.ctx.forProofs()
+        self.own = Vec<bool>()
+        for i in 0..session.sources.fileCount() { self.own.push(false) }
+        self.goals = Vec<*Goal>()
+        self.clauses = Vec<String>()
+        self.smt = String()
+    }
+
+    fn drop(self) {
+        for i in 0..self.goals.length() { delete *self.goals.get(i) }
+        delete self.ctx
+    }
+
+    /// Proves every goal, reporting what does not hold as diagnostics and a line per goal on stdout.
+    fn run(self) {
+        for i in 0..self.session.comp.order.length() {
+            local m = *self.session.comp.order.get(i)
+            if m.isLibrary || m.unitRoot.length() > 0 { continue }
+            if (m.file as usize) < self.own.length() { self.own.set(m.file as usize, true) }
+            self.collect(m)
+        }
+        local proved: usize = 0
+        for i in 0..self.goals.length() {
+            if self.prove(*self.goals.get(i)) { proved = proved + 1 }
+        }
+        print("{} of {} proved\n", proved, self.goals.length())
+    }
+
+    // ---------------------------------------------------------------- goals
+
+    fn collect(self, m: *Module) {
+        local s = &m.sema
+        for i in 0..s.items.length() {
+            if s.declOfItem(i as i32) < 0 { continue }
+            local d = s.declOf(i as i32)
+            if (*d).kind != XD_FN || s.genericParamsOf(i as i32).1 > 0 || (*d).genericCount > 0 { continue }
+            local name = s.qualify(s.text((*d).name))
+            local said = String(s.text((*d).name))
+            if isProof(s, d) {
+                local n = unwindOf(s, d)
+                self.goals.push(new Goal(name, said, n > 0 ? n as u32 : self.options.unwind, true))
+                continue
+            }
+            if (*d).ensuresCount == 0 { continue }
+            // Its overloads are `NAME$TYPES` in the HIR.
+            local all = &self.session.program.module
+            for k in 0..all.functionCount as usize {
+                local f = view(all.functions[k].name)
+                if f != name.asStr() && !isOverload(f, name.asStr()) { continue }
+                if self.hasClauses(f) || !self.standsAlone(f) { continue }
+                self.clauses.push(String(f))
+                self.goals.push(new Goal(String(f), said.clone(), self.options.unwind, false))
+            }
+        }
+    }
+
+    fn hasClauses(self, name: str) -> bool {
+        for i in 0..self.clauses.length() {
+            if self.clauses.get(i).asStr() == name { return true }
+        }
+        return false
+    }
+
+    /// Whether a call of `name` may be replaced by its clauses (above).
+    fn standsAlone(self, name: str) -> bool {
+        local body: *Body = nil
+        if self.ctx.function(name, &body) != FN_BODY || body.blocks.length() == 0 { return false }
+        local flow = Flow(body)
+        if flow.markFrom(0, "$ensures") == NO_BLOCK { return false }
+        local terms = Terms()
+        local solver = Blaster(&terms)
+        local types = Exec(self.ctx, &terms, &solver)
+        for i in 0..body.paramCount as usize {
+            if !types.isPlain(body.locals.get(i).typeName) { return false }
+        }
+        if types.typeOf(body.ret).size > 0 && !types.isPlain(body.ret) { return false }
+        return !writesParams(body) && self.isPure(name)
+    }
+
+    /// Whether nothing `name` reaches uses a global that is not `const`, or calls code that is not
+    /// known here.
+    fn isPure(self, name: str) -> bool {
+        local seen = Vec<String>()
+        seen.push(String(name))
+        local at: usize = 0
+        while at < seen.length() {
+            local body: *Body = nil
+            local how = self.ctx.function(seen.get(at).asStr(), &body)
+            at = at + 1
+            if how == FN_PANIC || how == FN_ALLOC || how == FN_FREE { continue }
+            if how != FN_BODY { return false }
+            for i in 0..body.blocks.length() {
+                local b = body.blocks.get(i)
+                for k in 0..b.statements.length() {
+                    local v = &b.statements.get(k).value
+                    for j in 0..v.operands.length() {
+                        if !self.pureOperand(v.operands.get(j), &seen) { return false }
+                    }
+                }
+                local t = &b.terminator
+                if !self.pureOperand(&t.operand, &seen) { return false }
+                for j in 0..t.args.length() {
+                    if !self.pureOperand(t.args.get(j), &seen) { return false }
+                }
+                if t.kind == TK_DROP { reach(&seen, t.glue.asStr()) }
+                if t.kind != TK_CALL || t.callee.kind == CL_BUILTIN { continue }
+                if t.callee.kind != CL_DIRECT { return false }
+                local callee = t.callee.name.asStr()
+                if callee.len > 0 && callee[0] == b'$' && (callee.len < 3 || callee[0..3] != "$ct") { continue }
+                reach(&seen, callee)
+            }
+        }
+        return true
+    }
+
+    fn pureOperand(self, o: *Operand, seen: *Vec<String>) -> bool {
+        if o.kind != OK_CONSTANT { return true }
+        if o.constant.kind == CK_FUNCTION { reach(seen, o.constant.text.asStr()) }
+        if o.constant.kind != CK_GLOBAL { return true }
+        local g = self.ctx.global(o.constant.text.asStr())
+        return g != nil && g.constant != 0
+    }
+
+    // ---------------------------------------------------------------- proving
+
+    fn prove(self, g: *Goal) -> bool {
+        local best = self.attempt(g, true)
+        if best.status != PROVED && best.usedClauses {
+            local plain = self.attempt(g, false)
+            if plain.status == PROVED || plain.status == FAILS {
+                delete best
+                best = plain
+            } else {
+                delete plain
+            }
+        }
+        local word = g.isProof ? "proof" : "fn"
+        local ok = best.status == PROVED
+        if ok {
+            print("{} {}: ok ({} checks){}\n", word, g.said.asStr(), best.checked,
+                best.empty ? ", but no input gets to its end" : "")
+        } else {
+            print("{} {}: {}\n", word, g.said.asStr(),
+                best.status == FAILS ? "fails" : best.status == OPEN ? "not complete" : "not decided")
+            self.report(g, best)
+        }
+        delete best
+        return ok
+    }
+
+    fn report(self, g: *Goal, r: *Outcome) {
+        local word = g.isProof ? "proof `" : "`"
+        for i in 0..r.findings.length() {
+            if i == MOST_REPORTS { break }
+            local f = *r.findings.get(i)
+            switch {
+                case f.status == FAILS {
+                    self.session.diag.error("E0796", f.at,
+                        format("{}{}` fails: {}", word, g.said.asStr(), f.message.asStr()).asStr(),
+                        f.values.length() > 0 ? format("with {}", f.values.asStr()).asStr() : "on every input")
+                }
+                case f.status == OPEN {
+                    self.session.diag.error("E0797", f.at,
+                        format("{}{}` is not complete: {}", word, g.said.asStr(), f.message.asStr()).asStr(),
+                        "--verify proves nothing past this place")
+                }
+                case self.options.smt {
+                    self.session.diag.warning("W0776", f.at,
+                        format("{}{}` leaves a condition to an SMT solver: {}", word, g.said.asStr(), f.message.asStr()).asStr(),
+                        "written to the output file")
+                }
+                default {
+                    self.session.diag.error("E0798", f.at,
+                        format("{}{}` is not decided: {}", word, g.said.asStr(), f.message.asStr()).asStr(),
+                        format("the solver gave up after {} conflicts", self.options.conflicts).asStr())
+                }
+            }
+        }
+        self.smt.append(r.smt.asStr())
+    }
+
+    /// Runs `g` once, with or without clauses.
+    fn attempt(self, g: *Goal, modular: bool) -> *Outcome {
+        local out = new Outcome()
+        local terms = Terms()
+        local solver = Blaster(&terms)
+        local x = Exec(self.ctx, &terms, &solver)
+        x.unwind = g.unwind
+        x.modular = modular
+        x.clauses = &self.clauses
+        x.own = &self.own
+        local body: *Body = nil
+        if self.ctx.function(g.name.asStr(), &body) != FN_BODY {
+            out.status = OPEN
+            return out
+        }
+        local st = x.store.state(terms.yes)
+        local args = Vec<Vec<u32>>()
+        for i in 0..body.paramCount as usize {
+            local cells = Vec<u32>()
+            local l = body.locals.get(i)
+            x.anyValue(st, l.typeName, l.name.asStr(), &cells)
+            args.push(cells)
+        }
+        local value = Vec<u32>()
+        local ends = x.callBody(st, body, &args, nil, !g.isProof, &value)
+        out.empty = !ends || solver.solve(st.pc, FIRST_LIMIT) == SAT_NO
+        delete st
+        out.usedClauses = x.usedClauses
+        out.checked = x.checks.length() as u64
+        self.decide(g, &x, out)
+        return out
+    }
+
+    /// Solves the checks of `x`: all of them at once, then, when they do not all hold, one by one.
+    fn decide(self, g: *Goal, x: *Exec, out: *Outcome) {
+        if x.checks.length() == 0 { return }
+        local terms = x.terms
+        local any = terms.no
+        for i in 0..x.checks.length() { any = terms.or(any, (*x.checks.get(i)).cond) }
+        local first = self.options.conflicts < FIRST_LIMIT ? self.options.conflicts : FIRST_LIMIT
+        if x.solver.solve(any, first) == SAT_NO { return }
+        local all = Vec<*Finding>()
+        for i in 0..x.checks.length() {
+            local c = *x.checks.get(i)
+            local seen = false
+            for k in 0..all.length() {
+                local f = *all.get(k)
+                if f.at.file == c.at.file && f.at.line == c.at.line && f.at.column == c.at.column &&
+                    f.message.asStr() == c.message.asStr() {
+                    f.cond = terms.or(f.cond, c.cond)
+                    seen = true
+                    break
+                }
+            }
+            if !seen { all.push(new Finding(c)) }
+        }
+        local fails = false
+        local open = false
+        for i in 0..all.length() {
+            local f = *all.get(i)
+            local rest = Simplifier(terms)
+            local cond = rest.simplify(f.cond)
+            local answer = x.solver.solve(cond, self.options.conflicts)
+            if answer == SAT_NO {
+                delete f
+                continue
+            }
+            if answer == SAT_YES {
+                f.values = self.valuesOf(x, f.cond, cond, &rest)
+                if f.status == FAILS { fails = true } else { open = true }
+            } else {
+                f.status = UNDECIDED
+                if self.options.smt { self.writeSmt(g, terms, f, &out.smt) }
+            }
+            out.findings.push(f)
+        }
+        // Each condition may be proved alone where all of them together were not.
+        if out.findings.length() == 0 { return }
+        out.status = fails ? FAILS : open ? OPEN : UNDECIDED
+    }
+
+    /// The inputs `cond` depends on, with their values in the solver's model of `solved`, which `rest`
+    /// made of it.
+    fn valuesOf(self, x: *Exec, cond: u32, solved: u32, rest: *Simplifier) -> String {
+        // The variables of the model, then those `rest` put away, the last one first: what a variable
+        // is depends only on those put away after it.
+        local vars = Vec<u32>()
+        local values = Vec<u32>()
+        local left = Vec<u32>()
+        left.push(solved)
+        local kept = x.terms.cone(&left)
+        for i in 0..kept.length() {
+            local v = *kept.get(i)
+            if x.terms.at(v).op != OP_VAR { continue }
+            vars.push(v)
+            values.push(x.terms.constant(x.solver.valueOf(v), x.terms.width(v)))
+        }
+        local k = rest.gone.length()
+        while k > 0 {
+            k = k - 1
+            local v = rest.valueOf(*rest.values.get(k), &vars, &values)
+            vars.push(*rest.gone.get(k))
+            values.push(x.terms.constant(v, x.terms.width(*rest.gone.get(k))))
+        }
+        local roots = Vec<u32>()
+        roots.push(cond)
+        local need = x.terms.cone(&roots)
+        local used = Vec<bool>()
+        for i in 0..x.terms.count() { used.push(false) }
+        for i in 0..need.length() { used.set(*need.get(i) as usize, true) }
+        local out = String()
+        local n: usize = 0
+        for i in 0..x.inputs.length() {
+            local input = *x.inputs.get(i)
+            if !*used.get(input.term as usize) { continue }
+            if n == MOST_VALUES {
+                out.append(", ...")
+                break
+            }
+            if n > 0 { out.append(", ") }
+            n = n + 1
+            local v = rest.valueOf(input.term, &vars, &values)
+            out.append(input.label.asStr())
+            out.append(" = ")
+            if input.isBool {
+                out.append(v != 0 ? "true" : "false")
+            } else if input.signed {
+                out.append(format("{}", signedValue(v, x.terms.width(input.term))).asStr())
+            } else {
+                out.append(format("{}", v).asStr())
+            }
+        }
+        return out
+    }
+
+    /// One condition as an SMT-LIB2 query of its own; `unsat` proves it.
+    fn writeSmt(self, g: *Goal, terms: *Terms, f: *Finding, out: *String) {
+        local roots = Vec<u32>()
+        roots.push(f.cond)
+        out.append(format("; {}, line {}: {}\n(push 1)\n", g.said.asStr(), f.at.line, f.message.asStr()).asStr())
+        out.append(terms.smtText(&roots).asStr())
+        out.append(format("(assert (= t{} #b1))\n(check-sat)\n(pop 1)\n", f.cond).asStr())
+    }
+}
+
+/// The SMT-LIB2 file of the conditions `v` left open; `unsat` is the answer that proves each.
+export fn smtFile(v: *Verifier) -> String {
+    local out = String("(set-logic QF_BV)\n")
+    out.append(v.smt.asStr())
+    return out
+}
+
+fn signedValue(v: u64, w: u32) -> i64 {
+    if w >= 64 { return v as i64 }
+    local top = (1 as u64) << (w - 1) as u64
+    return v & top != 0 ? v as i64 - ((1 as i64) << w as i64) : v as i64
+}
+
+fn isOverload(f: str, name: str) -> bool {
+    return f.len > name.len && f[0..name.len] == name && f[name.len] == b'$'
+}
+
+fn reach(seen: *Vec<String>, name: str) {
+    for i in 0..seen.length() {
+        if seen.get(i).asStr() == name { return }
+    }
+    seen.push(String(name))
+}
+
+/// Whether `p` is in a parameter of `body` itself, not behind a pointer in it.
+fn inParam(body: *Body, p: *Place) -> bool {
+    if p.localId as u64 >= body.paramCount as u64 { return false }
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).kind == PK_DEREF { return false }
+    }
+    return true
+}
+
+/// Whether `body` writes a parameter or takes its address.
+fn writesParams(body: *Body) -> bool {
+    for i in 0..body.blocks.length() {
+        local b = body.blocks.get(i)
+        for k in 0..b.statements.length() {
+            local s = b.statements.get(k)
+            if inParam(body, &s.place) { return true }
+            if (s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE) && inParam(body, &s.value.place) { return true }
+        }
+        local t = &b.terminator
+        if t.kind == TK_CALL && t.hasDestination && inParam(body, &t.destination) { return true }
+    }
+    return false
+}
