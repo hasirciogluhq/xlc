@@ -1,9 +1,9 @@
 // --incremental: one object per module, reused while its module and the compiler are the same.
 // Each sequence builds one program again and again, so its checks run in order in one case.
-import { appendFile, chmod, copyFile, readdir, stat, utimes } from "node:fs/promises";
+import { appendFile, chmod, copyFile, readdir, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "pathe";
-import { readText, write } from "../../../lib/fs";
-import { bad, check, type E2eCase, ok, type Verdict } from "../check";
+import { readBytes, readText, write } from "../../../lib/fs";
+import { bad, check, type E2eCase, ok, single, type Verdict } from "../check";
 import { type E2eEnv, exec, runProgram } from "../env";
 
 /** Every file below `dir`, full paths. */
@@ -21,9 +21,12 @@ async function filesBelow(dir: string): Promise<string[]> {
 /** The manifest of an output (`<stem>-<hash>.objects`, src/cli/incremental.xl) ends in this. */
 const MANIFEST = ".objects";
 
-/** The objects below `dir`: every file but the manifests. */
+/** What attribute functions and function macros generated for an output (`<stem>-<hash>.expansions`). */
+const EXPANSIONS = ".expansions";
+
+/** The objects below `dir`: every file but the manifests and the expansions. */
 async function objectsBelow(dir: string): Promise<string[]> {
-  return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST));
+  return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST) && !f.endsWith(EXPANSIONS));
 }
 
 /** 2000-01-01: the time stamp `touch -t 200001010000` gives. */
@@ -171,4 +174,41 @@ const body: E2eCase = {
   },
 };
 
-export const incrementalCases = (): E2eCase[] => [modules, body];
+/**
+ * What attribute functions and function macros generated is kept in the cache and taken by the next
+ * build while the module of the function is the same: a kept text changed by hand shows in the
+ * program. Once that module changes, the function runs again.
+ */
+const expansions = single("incremental/expansions", async (env) => {
+  const dir = await env.dir("incexpand");
+  const src = await env.dir("incexpand/src");
+  const lib = await env.dir("incexpand/src/lib");
+  const cache = await env.dir("incexpand/cache");
+  await copyFile(env.src("inc_expand.xl"), join(src, "inc_expand.xl"));
+  await copyFile(env.src("lib", "expand_gen.xl"), join(lib, "expand_gen.xl"));
+  const main = join(src, "inc_expand.xl");
+  const out = join(dir, `p${env.exe}`);
+  const exits = async (want: number): Promise<Verdict | null> => {
+    const b = await exec("build", [env.xlc.path, main, "--incremental", "--cache-dir", cache, "-o", out]);
+    if (b.code !== 0) return bad("build", b.output);
+    const r = await runProgram([out]);
+    return r.code === want ? null : bad(`exit ${r.code}, want ${want}`, r.output);
+  };
+  const first = await exits(42);
+  if (first) return first;
+  const kept = (await filesBelow(cache)).filter((f) => f.endsWith(EXPANSIONS));
+  if (kept.length !== 1) return bad(`${kept.length} files of expansions in the cache, want 1`);
+  // Bytes, not text: the lengths in the file are binary.
+  const bytes = Buffer.from(await readBytes(kept[0]!));
+  const at = bytes.indexOf("i32 = 40");
+  if (at < 0) return bad("the generated text is not in the file of expansions");
+  bytes.write("i32 = 50", at, "latin1");
+  await writeFile(kept[0]!, bytes);
+  await appendFile(main, "// changed\n");
+  const taken = await exits(52);
+  if (taken) return taken;
+  await appendFile(join(lib, "expand_gen.xl"), "// changed\n");
+  return (await exits(42)) ?? ok();
+});
+
+export const incrementalCases = (): E2eCase[] => [modules, body, expansions];

@@ -173,7 +173,7 @@ if [ "$MODE" = incremental ] && [ -d "$cache/objects" ]; then
         [ -f "$f" ] || continue
         leaf="$(basename "$f")"
         case "$leaf" in
-          *.objects) [ "$f" -nt "$marker" ] || { rm -f "$f" && pruned=$((pruned + 1)); } ;;
+          *.objects | *.expansions) [ "$f" -nt "$marker" ] || { rm -f "$f" && pruned=$((pruned + 1)); } ;;
           *) grep -Fxq "$leaf" "$used" || { rm -f "$f" && pruned=$((pruned + 1)); } ;;
         esac
       done

@@ -1,21 +1,32 @@
 // The macro expander behind the C ABI: `xlcExpandMacros` expands `name!(args...)` calls on the
 // token stream: parameters are substituted as token groups (an `expr` argument with more than one token is
 // parenthesized, so precedence is preserved), `local` names introduced by a macro body are
-// renamed (hygiene), expansion repeats until no call is left (depth limit 64), `define` bodies
-// are not expanded where they are written, only when used, and calls of unknown macros are left
-// in place for a later module-aware stage.
+// renamed (hygiene), expansion repeats until no call is left (depth limit 64), macro bodies
+// are not expanded where they are written, only when used.
+//
+// A variadic last parameter (`items: expr...`) takes the arguments left over. In the body,
+// `items...` is all of them, separated by `,`, and `for x in items... { body }` (or `for x, i in`)
+// is the tokens of `body` once per argument, with `x` the argument and `i` its number. The loop
+// is gone after the expansion: it is no loop of the program. Its `local` names are fresh in
+// every round.
+//
+// A call whose name is no macro here may be one of a function macro (`@macro fn`), which the
+// session runs later (src/session/compilation.xl). The call is left as it is, and when the file
+// is parsed again its result stands in the lines a `CMacroText` names; it replaces every call of
+// that name with that input (render.xl).
 //
 // Callers see `xlcExpandMacros` and `xlcExpandMacrosFree` only; everything here is the
 // implementation behind them.
 from "std" import String, Vec, format
 from "std/str" import fromParts
-from "../abi" import CToken, CError, CLabel, CMacro, CMacroParam, CMacroResult, MP_EXPR,
+from "../abi" import CToken, CError, CLabel, CMacro, CMacroParam, CMacroResult, CMacroText, MP_EXPR,
     MP_TYPE, MP_IDENT, MP_BLOCK, MP_ITEMS
 from "../lexer/tokens" import K_DEFINE, K_IDENT, K_LPAREN, K_RPAREN, K_LBRACE, K_RBRACE,
     K_LBRACKET, K_RBRACKET, K_COLON, K_COMMA, K_LOCAL, K_DOT, K_BANG, K_PRIM_TYPE, K_FN, K_STAR,
-    K_END, K_TYPE
+    K_END, K_TYPE, K_FOR, K_DOT_DOT, K_INT
 from "../preprocess/diag" import DiagSink, Lbl
 from "../macro/table" import MTable, MDef, MParam
+from "../macro/render" import renderTokens
 
 /// The expansion depth limit.
 export const MACRO_DEPTH_LIMIT: i32 = 64
@@ -49,6 +60,82 @@ fn matching(t: *Vec<CToken>, openIndex: usize, end: usize) -> usize {
         }
     }
     return end
+}
+
+fn textOf(t: *CToken) -> str {
+    return fromParts(t.text, t.textLen as usize)
+}
+
+/// True when a macro definition starts at token `i`: `macro name(` with the name on the same line
+/// (`macro` is a name everywhere else), or `define name(`.
+fn definesMacro(t: *Vec<CToken>, i: usize, end: usize) -> bool {
+    local k = t.get(i).kind
+    if k != K_DEFINE && k != K_IDENT { return false }
+    if i + 2 >= end || t.get(i + 1).kind != K_IDENT || t.get(i + 2).kind != K_LPAREN { return false }
+    return k == K_DEFINE || (textOf(t.get(i)) == "macro" && t.get(i + 1).newlineBefore == 0)
+}
+
+/// True when `...` starts at token `i`.
+fn dotsAt(t: *Vec<CToken>, i: usize, end: usize) -> bool {
+    return i + 1 < end && t.get(i).kind == K_DOT_DOT && t.get(i + 1).kind == K_DOT &&
+        adjacent(*t.get(i), *t.get(i + 1))
+}
+
+/// A splice loop of a macro body: `for item, index in rest... { tokens }`.
+struct Loop {
+    found: bool
+    item: str
+    index: str      ///< "" without one
+    begin: usize    ///< the tokens between the braces
+    end: usize
+    next: usize     ///< past the closing brace
+}
+
+/// The splice loop over the variadic parameter `rest` that starts at token `i` of `t`, if one does.
+fn loopAt(t: *Vec<CToken>, i: usize, end: usize, rest: str) -> Loop {
+    local l: Loop = Loop { }
+    if rest.len == 0 || t.get(i).kind != K_FOR || i + 6 >= end || t.get(i + 1).kind != K_IDENT { return l }
+    local p = i + 2
+    l.item = textOf(t.get(i + 1))
+    if t.get(p).kind == K_COMMA && t.get(p + 1).kind == K_IDENT {
+        l.index = textOf(t.get(p + 1))
+        p = p + 2
+    }
+    if p + 4 >= end || t.get(p).kind != K_IDENT || textOf(t.get(p)) != "in" { return l }
+    if t.get(p + 1).kind != K_IDENT || textOf(t.get(p + 1)) != rest || !dotsAt(t, p + 2, end) { return l }
+    if t.get(p + 4).kind != K_LBRACE { return l }
+    l.next = matching(t, p + 4, end)
+    l.begin = p + 5
+    l.end = l.next - 1
+    l.found = true
+    return l
+}
+
+/// What a name of a macro body stands for: the tokens of an argument.
+class Bind {
+    name: str
+    kind: i32
+    toks: *Vec<CToken>
+
+    fn init(self, name: str, kind: i32, toks: *Vec<CToken>) {
+        self.name = name
+        self.kind = kind
+        self.toks = toks
+    }
+}
+
+/// The result of one function macro call: the tokens that replace each call of `name` with the
+/// input `input`.
+class MText {
+    name: str
+    input: str
+    toks: Vec<CToken>
+
+    fn init(self, name: str, input: str) {
+        self.name = name
+        self.input = input
+        self.toks = Vec<CToken>()
+    }
 }
 
 /// One entry of an expansion chain: the call site and the macro name, for the
@@ -101,6 +188,8 @@ export class Expander {
     counter: i32
     /// The `String`s the result tokens point into beyond the inputs; dropped with the block.
     arena: Vec<String>
+    /// The results of the function macro calls the session ran.
+    texts: Vec<*MText>
     /// The spelling of the synthesized `(`/`)` tokens: one valid byte, zero length.
     emptyPtr: *u8
 
@@ -109,6 +198,7 @@ export class Expander {
         self.sink = sink
         self.counter = 0
         self.arena = Vec<String>()
+        self.texts = Vec<*MText>()
         local empty = String(1, 0)
         self.emptyPtr = empty.ptr
         self.arena.push(empty)
@@ -130,13 +220,27 @@ export class Expander {
 
     // --- definitions -----------------------------------------------------------------------
 
-    /// Collects every `define name(params) { ... }` of the range into the table. A second
+    /// E0004 for each use of the variadic parameter of `def` in its body that is not `name...`.
+    fn checkVariadic(self, def: *MDef) {
+        local rest = def.rest()
+        if rest.len == 0 { return }
+        local body = &def.body
+        for i in 0..body.length() {
+            local t = body.get(i)
+            if t.kind != K_IDENT || textOf(t) != rest || dotsAt(body, i + 1, body.length()) { continue }
+            if i > 0 && body.get(i - 1).kind == K_DOT { continue }
+            self.sink.fail(0, t.line, t.column, t.endLine, t.endColumn,
+                           format("`{}` of `{}!` stands for any number of arguments", rest, def.name.asStr()),
+                           format("write `{}...`, or `for x in {}... {{ }}` for one at a time", rest, rest))
+        }
+    }
+
+    /// Collects every `macro name(params) { ... }` of the range into the table. A second
     /// definition of one name is E0004; the first one wins.
     fn collectDefinitions(self, t: *Vec<CToken>, end: usize) {
         local i: usize = 0
         while i + 2 < end {
-            if t.get(i).kind != K_DEFINE || t.get(i + 1).kind != K_IDENT ||
-               t.get(i + 2).kind != K_LPAREN {
+            if !definesMacro(t, i, end) {
                 i = i + 1
                 continue
             }
@@ -166,6 +270,10 @@ export class Expander {
                 def.params.push(MParam(kind,
                                        String(fromParts(t.get(p).text, t.get(p).textLen as usize))))
                 p = p + 3
+                if dotsAt(t, p, paramsEnd) {
+                    def.params.last().variadic = true
+                    p = p + 2
+                }
                 if p < paramsEnd && t.get(p).kind == K_COMMA {
                     p = p + 1
                 }
@@ -183,6 +291,7 @@ export class Expander {
                                format("macro `{}` is defined twice", def.name.asStr()),
                                String("second definition"))
             } else {
+                self.checkVariadic(&def)
                 self.table.put(def)
             }
             i = bodyEnd
@@ -242,7 +351,8 @@ export class Expander {
     /// Checks one argument against its parameter kind; a failure is recorded and reported.
     fn checkArg(self, def: *MDef, index: usize, arg: *Vec<CToken>, callLine: u32, callColumn: u32,
                 callEndLine: u32, callEndColumn: u32, chain: *Vec<Origin>) -> bool {
-        local p = def.params.get(index)
+        // The arguments past the last parameter belong to it: it is variadic.
+        local p = def.params.get(index < def.params.length() ? index : def.params.length() - 1)
         local line = callLine
         local column = callColumn
         local endLine = callEndLine
@@ -299,101 +409,233 @@ export class Expander {
     /// The body of `def` with every parameter replaced by its argument and every `local` name
     /// not a parameter renamed to `name__m<N>`. The first token takes the call's line position.
     fn substitute(self, def: *MDef, args: *Vec<Vec<CToken>>, call: CToken) -> Vec<CToken> {
-        // Hygiene: names bound by `local` inside the body (and not parameters) get fresh names.
+        local rest = def.rest()
+        local fixed = def.params.length() - (rest.len > 0 ? 1 : 0)
+        local binds = Vec<Bind>()
+        for k in 0..fixed {
+            local p = def.params.get(k)
+            binds.push(Bind(p.name.asStr(), p.kind, args.get(k)))
+        }
         local renamed = Vec<Renamed>()
-        self.counter = self.counter + 1
-        local i: usize = 0
-        while i + 1 < def.body.length() {
-            if def.body.get(i).kind == K_LOCAL && def.body.get(i + 1).kind == K_IDENT {
-                local n = fromParts(def.body.get(i + 1).text, def.body.get(i + 1).textLen as usize)
-                local isParam = false
-                for k in 0..def.params.length() {
-                    if def.params.get(k).name.asStr() == n {
-                        isParam = true
-                    }
-                }
-                local already = false
-                for k in 0..renamed.length() {
-                    if renamed.get(k).old == n {
-                        already = true
-                    }
-                }
-                if !isParam && !already {
-                    local fresh = format("{}__m{}", n, self.counter)
-                    self.arena.push(fresh)
-                    // The view borrows from the arena's copy: `fresh` was moved into the arena,
-                    // and a `str` into a moved local would be use-after-move.
-                    renamed.push(Renamed(n, self.arena.get(self.arena.length() - 1).asStr()))
-                }
-            }
-            i = i + 1
-        }
-
+        self.renameLocals(def, 0, def.body.length(), &binds, &renamed)
         local out = Vec<CToken>()
-        for i in 0..def.body.length() {
-            local t = def.body.get(i)
-            if t.kind == K_IDENT {
-                local afterDot = i > 0 && def.body.get(i - 1).kind == K_DOT
-                if !afterDot {
-                    local index: i32 = -1
-                    for k in 0..def.params.length() {
-                        if def.params.get(k).name.asStr() ==
-                           fromParts(t.text, t.textLen as usize) {
-                            index = k as i32
-                        }
-                    }
-                    if index >= 0 && (index as usize) < args.length() {
-                        local arg = args.get(index as usize)
-                        local group = def.params.get(index as usize).kind == MP_EXPR &&
-                                      arg.length() > 1
-                        if group {
-                            local open = *t
-                            open.kind = K_LPAREN
-                            open.text = self.emptyPtr
-                            open.textLen = 0
-                            out.push(open)
-                        }
-                        for a in 0..arg.length() {
-                            local copy = *arg.get(a)
-                            if a == 0 && !group {
-                                copy.newlineBefore = t.newlineBefore
-                            } else if a == 0 {
-                                copy.newlineBefore = 0
-                            }
-                            out.push(copy)
-                        }
-                        if group {
-                            local close = *t
-                            close.kind = K_RPAREN
-                            close.text = self.emptyPtr
-                            close.textLen = 0
-                            close.newlineBefore = 0
-                            out.push(close)
-                        }
-                        continue
-                    }
-                    local hit: i32 = -1
-                    for k in 0..renamed.length() {
-                        if renamed.get(k).old == fromParts(t.text, t.textLen as usize) {
-                            hit = k as i32
-                        }
-                    }
-                    if hit >= 0 {
-                        local copy = *t
-                        local to = renamed.get(hit as usize).fresh
-                        copy.text = to.ptr
-                        copy.textLen = to.len as u32
-                        out.push(copy)
-                        continue
-                    }
-                }
-            }
-            out.push(*t)
-        }
+        self.emitBody(def, 0, def.body.length(), args, &binds, &renamed, &out)
         if out.length() > 0 {
             out.get(0).newlineBefore = call.newlineBefore
         }
         return out
+    }
+
+    /// Hygiene: the names bound by `local` in the tokens `begin..end` of the body of `def` (and not
+    /// bound to an argument) get fresh names, added to `renamed`.
+    fn renameLocals(self, def: *MDef, begin: usize, end: usize, binds: *Vec<Bind>, renamed: *Vec<Renamed>) {
+        self.counter = self.counter + 1
+        local before = renamed.length()
+        for i in begin + 1..end {
+            if def.body.get(i - 1).kind != K_LOCAL || def.body.get(i).kind != K_IDENT { continue }
+            local n = textOf(def.body.get(i))
+            local known = false
+            for k in 0..binds.length() {
+                if binds.get(k).name == n { known = true }
+            }
+            for k in before..renamed.length() {
+                if renamed.get(k).old == n { known = true }
+            }
+            if known { continue }
+            local fresh = format("{}__m{}", n, self.counter)
+            self.arena.push(fresh)
+            // The view borrows from the arena's copy: `fresh` was moved into the arena,
+            // and a `str` into a moved local would be use-after-move.
+            renamed.push(Renamed(n, self.arena.last().asStr()))
+        }
+    }
+
+    /// A token of `kind` the expander invents, at the place of `at`, with no text.
+    fn invented(self, at: *CToken, kind: i32, newlineBefore: u32) -> CToken {
+        local t = *at
+        t.kind = kind
+        t.text = self.emptyPtr
+        t.textLen = 0
+        t.newlineBefore = newlineBefore
+        return t
+    }
+
+    /// Appends the argument `arg` of a `kind` parameter in place of the token `at`.
+    fn putArg(self, arg: *Vec<CToken>, kind: i32, at: *CToken, newlineBefore: u32, out: *Vec<CToken>) {
+        local group = kind == MP_EXPR && arg.length() > 1
+        if group { out.push(self.invented(at, K_LPAREN, newlineBefore)) }
+        for a in 0..arg.length() {
+            local copy = *arg.get(a)
+            if a == 0 { copy.newlineBefore = group ? 0 : newlineBefore }
+            out.push(copy)
+        }
+        if group { out.push(self.invented(at, K_RPAREN, 0)) }
+    }
+
+    /// Appends the tokens `begin..end` of the body of `def`: a bound name becomes its argument,
+    /// a renamed one its fresh name, and the variadic parameter is spread or looped over (see
+    /// the top of the file). `args` are all arguments of the call.
+    fn emitBody(self, def: *MDef, begin: usize, end: usize, args: *Vec<Vec<CToken>>, binds: *Vec<Bind>,
+                renamed: *Vec<Renamed>, out: *Vec<CToken>) {
+        local rest = def.rest()
+        local fixed = def.params.length() - (rest.len > 0 ? 1 : 0)
+        local i = begin
+        while i < end {
+            local t = def.body.get(i)
+            local loop = loopAt(&def.body, i, end, rest)
+            if loop.found {
+                self.emitLoop(def, &loop, t, args, binds, renamed, out)
+                i = loop.next
+                continue
+            }
+            if t.kind != K_IDENT || (i > 0 && def.body.get(i - 1).kind == K_DOT) {
+                out.push(*t)
+                i = i + 1
+                continue
+            }
+            local name = textOf(t)
+            local bound: i32 = -1
+            for k in 0..binds.length() {
+                if binds.get(k).name == name { bound = k as i32 }
+            }
+            if bound >= 0 {
+                local b = binds.get(bound as usize)
+                self.putArg(b.toks, b.kind, t, t.newlineBefore, out)
+                i = i + 1
+                continue
+            }
+            if rest.len > 0 && name == rest && dotsAt(&def.body, i + 1, end) {
+                for k in fixed..args.length() {
+                    if k > fixed { out.push(self.invented(t, K_COMMA, 0)) }
+                    self.putArg(args.get(k), def.params.last().kind, t, k == fixed ? t.newlineBefore : 0, out)
+                }
+                i = i + 3
+                // No argument: the comma that set `items...` off goes too.
+                if args.length() == fixed {
+                    if out.length() > 0 && out.last().kind == K_COMMA {
+                        out.pop()
+                    } else if i < end && def.body.get(i).kind == K_COMMA {
+                        i = i + 1
+                    }
+                }
+                continue
+            }
+            local copy = *t
+            for k in 0..renamed.length() {
+                if renamed.get(k).old == name {
+                    copy.text = renamed.get(k).fresh.ptr
+                    copy.textLen = renamed.get(k).fresh.len as u32
+                }
+            }
+            out.push(copy)
+            i = i + 1
+        }
+    }
+
+    /// Appends the body of the splice loop `loop`, whose `for` is the token `at`, once per
+    /// argument of the variadic parameter. A loop that starts a statement starts one per round.
+    fn emitLoop(self, def: *MDef, loop: *Loop, at: *CToken, args: *Vec<Vec<CToken>>, binds: *Vec<Bind>,
+                renamed: *Vec<Renamed>, out: *Vec<CToken>) {
+        local statement = at.newlineBefore != 0 || out.length() == 0 || out.last().kind == K_LBRACE ||
+                          out.last().kind == K_RBRACE
+        local fixed = def.params.length() - 1
+        for k in fixed..args.length() {
+            local number = Vec<CToken>()
+            if loop.index.len > 0 {
+                self.arena.push(format("{}", k - fixed))
+                local n = self.invented(at, K_INT, 0)
+                n.text = self.arena.last().ptr
+                n.textLen = self.arena.last().length() as u32
+                n.intValue = (k - fixed) as u64
+                number.push(n)
+                binds.push(Bind(loop.index, MP_EXPR, &number))
+            }
+            binds.push(Bind(loop.item, def.params.last().kind, args.get(k)))
+            local renames = renamed.length()
+            self.renameLocals(def, loop.begin, loop.end, binds, renamed)
+            local first = out.length()
+            self.emitBody(def, loop.begin, loop.end, args, binds, renamed, out)
+            if out.length() > first { out.get(first).newlineBefore = statement ? 1 : 0 }
+            while renamed.length() > renames { renamed.pop() }
+            binds.pop()
+            if loop.index.len > 0 { binds.pop() }
+        }
+    }
+
+    // --- function macros -------------------------------------------------------------------
+
+    /// Takes the tokens of the lines `texts` names out of `t` (they stand at the end of the
+    /// file, before its End token): they are the results of function macro calls.
+    fn takeTexts(self, t: *Vec<CToken>, texts: *CMacroText, count: u32) {
+        local kept = Vec<CToken>()
+        kept.reserve(t.length())
+        local r: u32 = 0
+        for i in 0..count {
+            local m = texts[i]
+            self.texts.push(new MText(fromParts(m.name, m.nameLen as usize), fromParts(m.input, m.inputLen as usize)))
+        }
+        for i in 0..t.length() {
+            local tok = *t.get(i)
+            while r < count && tok.line > texts[r].lastLine { r = r + 1 }
+            if tok.kind != K_END && r < count && tok.line >= texts[r].firstLine {
+                local m = *self.texts.get(r as usize)
+                m.toks.push(tok)
+            } else {
+                kept.push(tok)
+            }
+        }
+        *t = kept
+    }
+
+    /// The result of the function macro call at token `i` of `t`, whose closing `)` ends before
+    /// `end`; nil when the session has not run it.
+    fn textFor(self, t: *Vec<CToken>, i: usize, end: usize) -> *MText {
+        if self.texts.length() == 0 || end < i + 4 { return nil }
+        local name = textOf(t.get(i))
+        local input = String()
+        local rendered = false
+        for k in 0..self.texts.length() {
+            local m = *self.texts.get(k)
+            if m.name != name { continue }
+            if !rendered {
+                input = renderTokens(t, i + 3, end - 1)
+                rendered = true
+            }
+            if m.input == input.asStr() { return m }
+        }
+        return nil
+    }
+
+    /// `chain` with the call of `name` at `head` as its newest entry.
+    fn grown(self, chain: *Vec<Origin>, head: *CToken, name: str) -> Vec<Origin> {
+        local out = Vec<Origin>()
+        for k in 0..chain.length() {
+            local prev = chain.get(k)
+            out.push(Origin(prev.line, prev.column, prev.endLine, prev.endColumn, prev.name.clone()))
+        }
+        out.push(Origin(head.line, head.column, head.endLine, head.endColumn, String(name)))
+        return out
+    }
+
+    /// True (E0004) when the call at `head` nests deeper than the limit.
+    fn tooDeep(self, head: *CToken, depth: i32, chain: *Vec<Origin>) -> bool {
+        if depth < MACRO_DEPTH_LIMIT { return false }
+        self.error(head.line, head.column, head.endLine, head.endColumn,
+                   format("macro expansion is deeper than {}", MACRO_DEPTH_LIMIT),
+                   String("recursion limit reached"), chain)
+        return true
+    }
+
+    /// Appends `body`, the tokens the call at `head` stands for, expanded in turn.
+    fn splice(self, body: *Vec<CToken>, head: *CToken, depth: i32, chain: *Vec<Origin>, out: *Vec<CToken>) {
+        local expanded = Vec<CToken>()
+        self.expandRange(body, 0, body.length(), depth + 1, chain, &expanded)
+        // Expression position: keep the result a single operand.
+        local statementPosition = head.newlineBefore != 0 || out.length() == 0 ||
+                                  out.last().kind == K_LBRACE || out.last().kind == K_RBRACE
+        if !statementPosition { out.push(self.invented(head, K_LPAREN, head.newlineBefore)) }
+        for k in 0..expanded.length() { out.push(*expanded.get(k)) }
+        if !statementPosition { out.push(self.invented(head, K_RPAREN, 0)) }
     }
 
     /// Expands the range `[begin, end)` of `t` into `*out`.
@@ -402,8 +644,7 @@ export class Expander {
         local i = begin
         while i < end {
             // Do not expand inside definitions: they expand where they are used.
-            if t.get(i).kind == K_DEFINE && i + 2 < end && t.get(i + 1).kind == K_IDENT &&
-               t.get(i + 2).kind == K_LPAREN {
+            if definesMacro(t, i, end) {
                 local paramsEnd = matching(t, i + 2, end)
                 local bodyEnd = paramsEnd
                 if paramsEnd < end && t.get(paramsEnd).kind == K_LBRACE {
@@ -419,40 +660,41 @@ export class Expander {
             local call = t.get(i).kind == K_IDENT && i + 2 < end &&
                          t.get(i + 1).kind == K_BANG && t.get(i + 2).kind == K_LPAREN &&
                          adjacent(*t.get(i), *t.get(i + 1)) && adjacent(*t.get(i + 1), *t.get(i + 2))
-            local found: i32 = -1
-            if call {
-                found = self.table.find(fromParts(t.get(i).text, t.get(i).textLen as usize))
-            }
-            if !call || found < 0 {
+            if !call {
                 out.push(*t.get(i))
                 i = i + 1
                 continue
             }
+            local head = t.get(i)
+            local found = self.table.find(textOf(head))
+            if found < 0 {
+                // A function macro: its result, or the call as written until the session ran it.
+                local close = matching(t, i + 2, end)
+                local text = self.textFor(t, i, close)
+                if text == nil {
+                    for k in i..close { out.push(*t.get(k)) }
+                } else if !self.tooDeep(head, depth, chain) {
+                    local grown = self.grown(chain, head, text.name)
+                    local body = text.toks.clone()
+                    if body.length() > 0 { body.get(0).newlineBefore = head.newlineBefore }
+                    self.splice(&body, head, depth, &grown, out)
+                }
+                i = close
+                continue
+            }
 
             local def = self.table.defs.get(found as usize)
-            local head = t.get(i)
-            local nextChain = Vec<Origin>()
-            for k in 0..chain.length() {
-                local prev = chain.get(k)
-                nextChain.push(Origin(prev.line, prev.column, prev.endLine, prev.endColumn,
-                                      prev.name.clone()))
-            }
-            nextChain.push(Origin(head.line, head.column, head.endLine, head.endColumn,
-                                  def.name.clone()))
-
+            local nextChain = self.grown(chain, head, def.name.asStr())
             local parsed = self.splitArgs(t, i + 2, end)
             i = parsed.end
 
-            if depth >= MACRO_DEPTH_LIMIT {
+            if self.tooDeep(head, depth, chain) { continue }
+            local variadic = def.rest().len > 0
+            local fixed = def.params.length() - (variadic ? 1 : 0)
+            if parsed.args.length() < fixed || (!variadic && parsed.args.length() > fixed) {
                 self.error(head.line, head.column, head.endLine, head.endColumn,
-                           format("macro expansion is deeper than {}", MACRO_DEPTH_LIMIT),
-                           String("recursion limit reached"), chain)
-                continue
-            }
-            if parsed.args.length() != def.params.length() {
-                self.error(head.line, head.column, head.endLine, head.endColumn,
-                           format("`{}!` takes {} argument(s), {} given", def.name.asStr(),
-                                  def.params.length(), parsed.args.length()),
+                           format("`{}!` takes {}{} argument(s), {} given", def.name.asStr(),
+                                  variadic ? "at least " : "", fixed, parsed.args.length()),
                            String("wrong number of arguments"), chain)
                 continue
             }
@@ -466,33 +708,7 @@ export class Expander {
             }
 
             local body = self.substitute(def, &parsed.args, *head)
-            local expanded = Vec<CToken>()
-            self.expandRange(&body, 0, body.length(), depth + 1, &nextChain, &expanded)
-
-            // Expression position: keep the result a single operand.
-            local statementPosition = head.newlineBefore != 0 || out.length() == 0 ||
-                                      out.get(out.length() - 1).kind == K_LBRACE ||
-                                      out.get(out.length() - 1).kind == K_RBRACE
-            if !statementPosition {
-                local open = *head
-                open.kind = K_LPAREN
-                open.text = self.emptyPtr
-                open.textLen = 0
-                out.push(open)
-                for k in 0..expanded.length() {
-                    out.push(*expanded.get(k))
-                }
-                local close = *head
-                close.kind = K_RPAREN
-                close.text = self.emptyPtr
-                close.textLen = 0
-                close.newlineBefore = 0
-                out.push(close)
-            } else {
-                for k in 0..expanded.length() {
-                    out.push(*expanded.get(k))
-                }
-            }
+            self.splice(&body, head, depth, &nextChain, out)
         }
     }
 }
@@ -536,7 +752,7 @@ class MacroBlock {
             for k in 0..d.params.length() {
                 local p = d.params.get(k)
                 flat.push(CMacroParam { kind: p.kind, name: p.name.ptr,
-                                        nameLen: p.name.len as u32 })
+                                        nameLen: p.name.len as u32, variadic: p.variadic ? 1 : 0 })
             }
             local paramCount = flat.length() as u32
             self.params.push(flat)
@@ -562,10 +778,11 @@ class MacroBlock {
 }
 
 /// `xlcExpandMacros`: expands the macro calls of `tokenCount` tokens against `macroCount` seed
-/// macros and hands the caller the frozen result. The spans carry lines and columns only; the
-/// caller stamps its own file onto them.
+/// macros and hands the caller the frozen result. The `textCount` records at `texts`, ordered by
+/// line, name the lines that hold the results of function macro calls. The spans carry lines and
+/// columns only; the caller stamps its own file onto them.
 export(c) fn xlcExpandMacros(tokens: *CToken, tokenCount: u32, macros: *CMacro,
-                             macroCount: u32) -> CMacroResult {
+                             macroCount: u32, texts: *CMacroText, textCount: u32) -> CMacroResult {
     local table = new MTable()
     table.load(macros, macroCount)
     local seedCount = table.defs.length()
@@ -580,6 +797,13 @@ export(c) fn xlcExpandMacros(tokens: *CToken, tokenCount: u32, macros: *CMacro,
     for i in 0..tokenCount as usize {
         local p = (tokens as usize + i * (sizeOf(CToken) as usize)) as *CToken
         toks.push(*p)
+    }
+    if textCount > 0 {
+        expander.takeTexts(&toks, texts, textCount)
+        for i in 0..expander.texts.length() {
+            local m = *expander.texts.get(i)
+            expander.collectDefinitions(&m.toks, m.toks.length())
+        }
     }
     // Keep the End token out of the scan.
     local hasEnd = toks.length() > 0 && toks.get(toks.length() - 1).kind == K_END

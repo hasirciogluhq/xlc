@@ -13,7 +13,7 @@
 from "std" import String, Vec, format
 from "std/io/files" import exists, isDir
 from "std/io" import eprint, print
-from "../lang/abi" import CDefine, CMacro, CMacroParam, CToken, V_BOOL, V_INT, V_STRING
+from "../lang/abi" import CDefine, CMacro, CMacroParam, CMacroText, CToken, V_BOOL, V_INT, V_STRING
 from "../lang/ast/ast" import XSpan, XStr, XD_IMPORT, XD_EXPORT_FROM, XD_IMPL, XD_DEFINE_MACRO,
     XD_MACRO_CALL, XD_TOP_LEVEL_CALL, XIMP_MODULE, XIMP_STAR, XIMP_STAR_AS, XIMP_NAMES, XEF_STAR,
     XEF_STAR_AS, XEF_NAMES, XTok, XMacroParam
@@ -29,7 +29,9 @@ from "../sema/sema" import Sema, Peers, ImportBinding
 from "../sema/layout" import LayoutHistory
 from "../sema/const_value" import CV_INT as SEMA_CV_INT, CV_BOOL as SEMA_CV_BOOL, CV_STRING as SEMA_CV_STRING
 from "../sema/checks" import analyze
-from "../interp/attribute" import attributeItems
+from "../interp/attribute" import ExpandUse, mayExpand, macroUses, attributeUses, runUses, reportUnknownMacros
+from "../interp/expansions" import Expansions
+from "../util/rapidhash" import hashText
 from "./tests" import TEST_ENTRY, testCount, testItems, testMain
 from "../cli/path" import dirOf, stemOf
 from "./frontend" import spanOfFlat, reportParseErrors, registerAllowScopes
@@ -81,7 +83,7 @@ fn prefetchOne(p: *void, i: usize) {
     local seed = new MacroSeed()
     seed.seal()
     local r = xlcFrontendParse(job.sources, *job.files.get(at), *job.editions.get(at), job.defines.data,
-        job.defines.length() as u32, seed.macros.data, seed.macros.length() as u32, e)
+        job.defines.length() as u32, seed.macros.data, seed.macros.length() as u32, nil, 0, e)
     job.clean.set(at, e.dropped == 0 && r.errCount == 0)
     job.parsed.set(at, r)
     e.endQuiet()
@@ -105,6 +107,25 @@ export class Export {
     }
 }
 
+/// How many rounds of generated code may need another expansion.
+const MAX_ROUNDS: usize = 8
+
+/// The result of a function macro in the text of a module: the source that stands for each call
+/// of `name` with `input` is in the lines `firstLine..=lastLine`.
+class MacroText {
+    name: String
+    input: String
+    firstLine: u32
+    lastLine: u32
+
+    fn init(self, name: str, input: str, firstLine: u32, lastLine: u32) {
+        self.name = String(name)
+        self.input = String(input)
+        self.firstLine = firstLine
+        self.lastLine = lastLine
+    }
+}
+
 /// One source module of the program: its text, its flat AST, its `Sema` and what it exports.
 /// `key` is "" for the root and the module path (`std/mem`) otherwise.
 export class Module {
@@ -123,8 +144,17 @@ export class Module {
     exports: Vec<*Export>
     exportsDone: bool
     exportsBusy: bool
+    /// What was expanded for the module so far (`Compilation.expandModules`): the uses that ran,
+    /// the results of the function macros in its text, and all of the text generated for it
+    /// (`--dump-expanded` only).
+    expandedUses: Vec<String>
+    macroTexts: Vec<MacroText>
+    generated: String
 
     fn init(self) {
+        self.expandedUses = Vec<String>()
+        self.macroTexts = Vec<MacroText>()
+        self.generated = String()
         self.key = String("")
         self.unitRoot = String("")
         self.deps = Vec<*Module>()
@@ -231,7 +261,30 @@ fn lastSegment(spec: str) -> str {
     return spec
 }
 
-/// The seed macros of one parse: the exported `define` macros of the imported modules, in the
+/// Adds `m` and every module it reaches through imports to `out`, each once.
+fn reach(m: *Module, out: *Vec<*Module>) {
+    if hasModule(out, m) { return }
+    out.push(m)
+    for i in 0..m.deps.length() { reach(*m.deps.get(i), out) }
+}
+
+fn hasModule(list: *Vec<*Module>, m: *Module) -> bool {
+    for i in 0..list.length() {
+        if *list.get(i) == m { return true }
+    }
+    return false
+}
+
+/// The 1-based line that text added after `text` starts in.
+fn lineOf(text: str) -> u32 {
+    local n: u32 = 1
+    for i in 0..text.len as usize {
+        if text.ptr[i] == b'\n' { n = n + 1 }
+    }
+    return n
+}
+
+/// The seed macros of one parse: the exported macros of the imported modules, in the
 /// C layout the macro expander reads. The records point into the vectors, which are complete
 /// before any pointer is taken.
 class MacroSeed {
@@ -251,7 +304,7 @@ class MacroSeed {
         self.firstToken = Vec<usize>()
     }
 
-    /// Adds macro declaration `d` of module `m` (a `define name(params) { body }`).
+    /// Adds macro declaration `d` of module `m` (a `macro name(params) { body }`).
     fn add(self, m: *Module, d: usize) {
         local decl = m.sema.declAt(d)
         local name = String(m.sema.text((*decl).name))
@@ -265,7 +318,7 @@ class MacroSeed {
         for i in 0..(*decl).macroParamsCount as usize {
             local p = (m.flat.r.macroParams as usize + ((*decl).macroParamsFirst as usize + i) * sizeOf(XMacroParam)) as *XMacroParam
             self.params.push(CMacroParam { kind: (*p).kind, name: (bytes as usize + (*p).name.off as usize) as *u8,
-                nameLen: (*p).name.len })
+                nameLen: (*p).name.len, variadic: (*p).variadic })
         }
         for i in 0..(*decl).macroBodyCount as usize {
             local t = m.flat.tokAt(((*decl).macroBodyFirst + i as u32) as i32)
@@ -353,6 +406,7 @@ export class Compilation {
     defines: Vec<CDefine>
     history: *LayoutHistory      ///< the `xl.layout` records the session loaded, nil without one
     units: *UnitSet              ///< the units read with `--unit` (src/unit/set.xl)
+    expansions: *Expansions      ///< what earlier builds generated (src/interp/expansions.xl); nil for none
     /// An executable built in one object: a function of a library module that is no root gets
     /// its body lowered only once a lowered body names it (src/lower/items.xl `deferBody`).
     lazyLibraries: bool
@@ -404,6 +458,7 @@ export class Compilation {
         self.defineValues = Vec<*ConfigValue>()
         self.defines = Vec<CDefine>()
         self.history = nil
+        self.expansions = nil
         self.units = new UnitSet()
         self.peers.units = self.units as *void
         config.resolved(&self.defineNames, &self.defineValues)
@@ -639,12 +694,18 @@ export class Compilation {
         }
     }
 
-    /// Parses a module's file under `edition` with the macros of `seed`; syntax errors go to the
-    /// diagnostics.
-    fn parse(self, file: u32, edition: u32, seed: *MacroSeed) -> CParseResult {
+    /// Parses a module's file under `edition` with the macros of `seed` and the results `texts` of
+    /// its function macro calls; syntax errors go to the diagnostics.
+    fn parse(self, file: u32, edition: u32, seed: *MacroSeed, texts: *Vec<MacroText>) -> CParseResult {
         seed.seal()
+        local records = Vec<CMacroText>()
+        for i in 0..texts.length() {
+            local t = texts.get(i)
+            records.push(CMacroText { name: t.name.ptr, nameLen: t.name.length() as u32, input: t.input.ptr,
+                inputLen: t.input.length() as u32, firstLine: t.firstLine, lastLine: t.lastLine })
+        }
         local r = xlcFrontendParse(self.sources, file, edition, self.defines.data, self.defines.length() as u32,
-            seed.macros.data, seed.macros.length() as u32, self.diag)
+            seed.macros.data, seed.macros.length() as u32, records.data, records.length() as u32, self.diag)
         return r
     }
 
@@ -653,7 +714,8 @@ export class Compilation {
     fn parseFile(self, path: str) -> CParseResult {
         local p = String(path)
         local file = self.sources.loadFile(&p)
-        local r = self.parse(file, self.editionOf(path), new MacroSeed())
+        local none = Vec<MacroText>()
+        local r = self.parse(file, self.editionOf(path), new MacroSeed(), &none)
         reportParseErrors(self.diag, &r, file)
         return r
     }
@@ -722,7 +784,7 @@ export class Compilation {
         } else if !stored {
             self.diag.beginQuiet()
             local dropped = self.diag.dropped
-            first = self.parse(m.file, m.edition, new MacroSeed())
+            first = self.parse(m.file, m.edition, new MacroSeed(), &m.macroTexts)
             self.diag.endQuiet()
             clean = self.diag.dropped == dropped && first.errCount == 0
         }
@@ -756,7 +818,7 @@ export class Compilation {
             m.parsed = first
         } else {
             xlcParseFree(first.block)
-            m.parsed = self.parse(m.file, m.edition, seed)
+            m.parsed = self.parse(m.file, m.edition, seed, &m.macroTexts)
             reportParseErrors(self.diag, &m.parsed, m.file)
         }
         self.peers.semas.push(&m.sema)
@@ -795,29 +857,146 @@ export class Compilation {
         registerAllowScopes(self.diag, &m.flat, &m.sema)
     }
 
-    /// Runs the attribute uses of each module (src/interp/attribute.xl) and adds the items they
-    /// generate: the module's text gets the generated source appended, is parsed again and gets
-    /// a new Sema in place. A module loaded from a unit already holds its generated items.
-    fn expandAttributes(self) {
+    /// Runs the function macros and the attribute functions each module uses
+    /// (src/interp/attribute.xl) and adds the source they generate: the module's text gets it
+    /// appended, is parsed again and gets a new Sema in place. A module loaded from a unit
+    /// already holds what was generated for it.
+    ///
+    /// The modules go in batches: one waits while a module it reaches is not done, since that
+    /// one may hold the function it runs. What the modules of a batch need runs together, on
+    /// several threads (`runUses`), and is joined in module order.
+    fn expandModules(self) {
+        local waiting = Vec<*Module>()
+        for i in 0..self.order.length() {
+            local m = *self.order.get(i)
+            if m.unitRoot.length() == 0 && mayExpand(&m.sema) { waiting.push(m) }
+        }
+        while waiting.length() > 0 {
+            local batch = Vec<*Module>()
+            local later = Vec<*Module>()
+            for i in 0..waiting.length() {
+                local m = *waiting.get(i)
+                local reached = Vec<*Module>()
+                reach(m, &reached)
+                local blocked = false
+                for k in 0..i {
+                    local e = *waiting.get(k)
+                    // The registered names of a module are visible everywhere.
+                    if e.hasRegistered() || hasModule(&reached, e) { blocked = true }
+                }
+                if blocked { later.push(m) } else { batch.push(m) }
+            }
+            self.expandBatch(&batch)
+            waiting = later
+        }
         for i in 0..self.order.length() {
             local m = *self.order.get(i)
             if m.unitRoot.length() > 0 { continue }
-            local text = attributeItems(&m.sema)
-            if text.length() == 0 { continue }
-            if self.config.dumpExpanded {
-                print(format("// module {}\n{}\n", &m.path, &text).asStr())
+            reportUnknownMacros(&m.sema)
+            if self.config.dumpExpanded && m.generated.length() > 0 {
+                print(format("// module {}\n{}\n", &m.path, &m.generated).asStr())
             }
-            self.rebuildWith(m, text.asStr())
-            m.sema.ranCompileTime = true
-            // The compile-time Lowerers hold the state of the Sema that was replaced.
+        }
+    }
+
+    /// The expansion of the modules `batch`, in rounds: what one round generates may hold uses
+    /// for the next. A round runs the function macros of a module, or, when none waits, its
+    /// attribute functions: these see the declarations with every macro expanded.
+    fn expandBatch(self, batch: *Vec<*Module>) {
+        for round in 0..MAX_ROUNDS + 1 {
+            local uses = Vec<*ExpandUse>()
+            local ends = Vec<usize>()
+            for i in 0..batch.length() {
+                local m = *batch.get(i)
+                local first = uses.length()
+                macroUses(&m.sema, &m.expandedUses, &uses)
+                if uses.length() == first { attributeUses(&m.sema, &m.expandedUses, &uses) }
+                ends.push(uses.length())
+                if round == MAX_ROUNDS && uses.length() > first {
+                    local u = *uses.get(first)
+                    self.diag.error("E0784", m.sema.span(u.at),
+                        format("the expansion of this module is deeper than {} rounds", MAX_ROUNDS).asStr(),
+                        format("`{}` generates code that has to be expanded again and again", &u.shown()).asStr())
+                }
+            }
+            if round == MAX_ROUNDS || uses.length() == 0 { return }
+            if self.expansions != nil { self.setKeys(&uses) }
+            runUses(&uses, self.expansions)
+            local at: usize = 0
+            for i in 0..batch.length() {
+                local m = *batch.get(i)
+                local text = String()
+                local lines = lineOf(self.sources.file(m.file).text.asStr())
+                while at < *ends.get(i) {
+                    local u = *uses.get(at)
+                    at = at + 1
+                    if !u.done || (!u.isMacro && u.text.length() == 0) { continue }
+                    if u.isMacro {
+                        text.append(format("\n// generated by {}!\n", &u.name).asStr())
+                        local start = lines + lineOf(text.asStr()) - 1
+                        text.append(u.text.asStr())
+                        m.macroTexts.push(MacroText(u.name.asStr(), u.given.asStr(), start,
+                            lines + lineOf(text.asStr()) - 1))
+                    } else {
+                        text.append(format("\n// generated by @{} on {}\n", &u.name, &u.on).asStr())
+                        text.append(u.text.asStr())
+                    }
+                    text.append("\n")
+                }
+                if text.length() == 0 { continue }
+                if self.config.dumpExpanded { m.generated.append(text.asStr()) }
+                self.rebuildWith(m, text.asStr())
+            }
+            for i in 0..uses.length() { delete *uses.get(i) }
+            // The compile-time Lowerers hold the state of the Semas that were replaced.
             self.peers.ct = nil
         }
+    }
+
+    /// Gives each use its key in `expansions`.
+    fn setKeys(self, uses: *Vec<*ExpandUse>) {
+        local owners = Vec<*Sema>()
+        local hashes = Vec<String>()
+        for i in 0..uses.length() {
+            local u = *uses.get(i)
+            local at = owners.length()
+            for k in 0..owners.length() {
+                if *owners.get(k) == u.owner { at = k }
+            }
+            if at == owners.length() {
+                owners.push(u.owner)
+                hashes.push(self.expansionHash(u.owner))
+            }
+            u.key = format("{}{}", hashes.get(at), &u.question())
+        }
+    }
+
+    /// The hash of all the code a function of module `s` can run: the module, all it reaches, and
+    /// the same of every module that registers a name.
+    fn expansionHash(self, s: *Sema) -> String {
+        local mods = Vec<*Module>()
+        for i in 0..self.order.length() {
+            local m = *self.order.get(i)
+            if &m.sema == s { reach(m, &mods) }
+        }
+        for i in 0..self.order.length() {
+            local m = *self.order.get(i)
+            if m.hasRegistered() { reach(m, &mods) }
+        }
+        local all = String()
+        for i in 0..mods.length() {
+            local m = *mods.get(i)
+            all.append(format("{} {} {:016x}\n", &m.key, m.edition,
+                hashText(self.sources.file(m.file).text.asStr())).asStr())
+        }
+        return format("{:016x}", hashText(all.asStr()))
     }
 
     /// Parses module `m` again with `text` after its source, and analyzes it from scratch: its
     /// file, AST, Sema, exports and import bindings. The old items keep their places (the new
     /// ones come after them), so the spans and the bindings other modules made stay valid.
     fn rebuildWith(self, m: *Module, text: str) {
+        local ran = m.sema.ranCompileTime
         local whole = String(self.sources.file(m.file).text.asStr())
         whole.append(text)
         m.file = self.sources.addFile(m.path.asStr(), whole.asStr())
@@ -825,9 +1004,10 @@ export class Compilation {
         local seen = Vec<*Module>()
         seen.push(m)
         for i in 0..m.deps.length() { self.collectMacros(*m.deps.get(i), &seed, &seen) }
-        m.parsed = self.parse(m.file, m.edition, &seed)
+        m.parsed = self.parse(m.file, m.edition, &seed, &m.macroTexts)
         reportParseErrors(self.diag, &m.parsed, m.file)
         self.analyzeParsed(m)
+        m.sema.ranCompileTime = ran
         // The added text may import a module the written text does not: record the target, so
         // `linkImports` binds its names.
         for i in 0..m.sema.items.length() {
@@ -935,7 +1115,7 @@ export class Compilation {
         for i in 0..self.order.length() { self.linkImports(*self.order.get(i)) }
         self.collectRegistered()
         for i in 0..self.order.length() { self.warnImportShadows(*self.order.get(i)) }
-        self.expandAttributes()
+        self.expandModules()
         if self.config.test { self.addTests() }
     }
 

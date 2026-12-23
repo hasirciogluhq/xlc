@@ -38,13 +38,10 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 - xl-std: `std/meta` (the description parsed into records, a source builder) and `std/derive` (`eq`,
   `clone`, `debug`, `hash`, `default`).
-- `macro` in place of `define` for macros, so `define` means a constant only; a variadic last macro
-  parameter (`items: expr...`) and a splice loop over it.
-- Rounds of attribute expansion (limit 8); attribute calls cached in units and the incremental build,
-  keyed by the function's deep hash, the description and the arguments.
-- Function-like compile-time macros (`@macro fn sql(input: str) -> str`, called `sql!(...)`); attribute
-  expansion on several threads, joined in module order.
-- The language docs of attribute functions, compile-time calls and macros (xlang repository).
+- xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
+  constant only.
+- The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+  first release that has them.
 
 ### 9. Verification (docs/verification.md)
 

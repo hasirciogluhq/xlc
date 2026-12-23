@@ -36,11 +36,26 @@
 // `@attribute fn` is left to the rest of the compiler (`@repr`, `@entry`), and on a field it is
 // only described: it is how a derive is configured per field (`@skip x: i32`).
 //
-// One round: an attribute on a generated item is not expanded. A bad definition or use is E0784;
-// a failed evaluation is E0782 or E0783, as for a `const`.
+// Function macros run the same way:
+//
+//   @macro fn sql(input: str) -> str      the definition
+//   sql!(SELECT name FROM users)          a use, wherever a macro call may stand
+//
+// `input` is the text of the tokens between the parentheses (src/lang/macro/render.xl), and the
+// source returned replaces the call. Calls of one macro with the same input run once.
+//
+// The session gathers the uses of a module in rounds (`macroUses`, then `attributeUses`), runs
+// them (`runUses`) and parses the module again with the source they gave; the next round finds the
+// uses in that source. A bad definition or use is E0784; a failed evaluation is E0782 or E0783, as
+// for a `const`.
 from "std" import String, Vec, format
-from "../lang/ast/ast" import XSpan, XAttr, XAttrArg, XAA_IDENT, XAA_INT, XAA_STRING, XD_FN, XD_STRUCT,
-    XD_CLASS, XD_ENUM
+from "../lang/abi" import CToken
+from "../lang/macro/render" import renderTokens
+from "../util/parallel" import threads, workersFor, parallelWorkers
+from "cache" import putText
+from "expansions" import Expansions
+from "../lang/ast/ast" import XSpan, XAttr, XAttrArg, XExpr, XAA_IDENT, XAA_INT, XAA_STRING, XD_FN, XD_STRUCT,
+    XD_CLASS, XD_ENUM, XE_MACRO_CALL
 from "../sema/sema" import Sema, EntityRef, SY_FN
 from "../sema/item" import SDecl
 from "../sema/types" import T_INT, T_BOOL, T_STR, T_SLICE
@@ -61,36 +76,197 @@ struct UseArgs {
     count: u32
 }
 
-/// The source the attribute uses of module `s` generate, "" when there is none. Errors are
-/// reported through the module's diagnostics.
-export fn attributeItems(s: *Sema) -> String {
-    local out = String()
+/// One argument of a use, in terms of its parameter: a number (T_INT of `size` bytes, T_BOOL),
+/// one text (T_STR) or the texts of a `[]str` (T_SLICE).
+class UseArg {
+    kind: i32
+    size: u64
+    number: u64
+    texts: Vec<String>
+
+    fn init(self, kind: i32, size: u64) {
+        self.kind = kind
+        self.size = size
+        self.number = 0
+        self.texts = Vec<String>()
+    }
+}
+
+/// One use of an attribute function or a function macro, checked and ready to run.
+export class ExpandUse {
+    sema: *Sema        ///< the module of the use
+    owner: *Sema       ///< the module of the function
+    at: XSpan
+    isMacro: bool
+    name: String       ///< the name it is used by
+    on: String         ///< the declaration an attribute is on
+    hirName: String
+    given: String      ///< the first argument: the description, or the input of a macro
+    args: Vec<UseArg>  ///< the others
+    key: String        ///< the key of its result in `Expansions`, set by the session
+    text: String       ///< the source it generates, once `done`
+    done: bool
+
+    fn init(self, s: *Sema, owner: *Sema, at: XSpan, isMacro: bool, name: str, hirName: String, given: String) {
+        self.sema = s
+        self.owner = owner
+        self.at = at
+        self.isMacro = isMacro
+        self.name = String(name)
+        self.on = String()
+        self.hirName = hirName
+        self.given = given
+        self.args = Vec<UseArg>()
+        self.key = String()
+        self.text = String()
+        self.done = false
+    }
+
+    /// The use as a diagnostic names it.
+    fn shown(self) -> String {
+        return self.isMacro ? format("{}!", &self.name) : format("@{}", &self.name)
+    }
+
+    /// What the result depends on beside the code: the function and all it is given.
+    fn question(self) -> String {
+        local out = String()
+        putText(&out, self.hirName.asStr())
+        putText(&out, self.given.asStr())
+        for i in 0..self.args.length() {
+            local a = self.args.get(i)
+            out.append(format("{} {} {}\n", a.kind, a.number, a.texts.length()).asStr())
+            for k in 0..a.texts.length() { putText(&out, a.texts.get(k).asStr()) }
+        }
+        return out
+    }
+}
+
+/// True when `key` is in `seen`; else it is added.
+fn known(seen: *Vec<String>, key: String) -> bool {
+    for i in 0..seen.length() {
+        if seen.get(i).asStr() == key.asStr() { return true }
+    }
+    seen.push(key)
+    return false
+}
+
+/// The function `ref` names, seen from module `s`, when it carries the attribute `mark`; nil else.
+fn markedFn(s: *Sema, ref: EntityRef, mark: str) -> *SDecl {
+    if ref.sym < 0 { return nil }
+    local owner = ref.owner != nil ? ref.owner : s
+    local sym = owner.symbols.get(ref.sym as usize)
+    if (*sym).kind != SY_FN { return nil }
+    local fd = owner.declOf((*sym).item)
+    return owner.findAttr((*fd).attrsFirst, (*fd).attrsCount, mark) >= 0 ? fd : nil
+}
+
+/// False when module `s` surely uses neither a function macro nor an attribute function.
+export fn mayExpand(s: *Sema) -> bool {
+    if s.flat.r.tokListCount > 0 { return true }
+    for k in 0..s.items.length() {
+        local d = s.declOfItem(k as i32)
+        if d >= 0 && expands(s, s.declAt(d as usize)) { return true }
+    }
+    return false
+}
+
+/// True when an attribute of `d` is `@derive` or names an attribute function.
+fn expands(s: *Sema, d: *SDecl) -> bool {
+    for a in 0..(*d).attrsCount as usize {
+        local name = String(s.flat.strOf((*s.flat.attrAt(((*d).attrsFirst as usize + a) as i32)).name))
+        if name.asStr() == DERIVE || markedFn(s, lookupEntity(s, name.asStr()), "attribute") != nil { return true }
+    }
+    return false
+}
+
+/// The macro calls of module `s` the expander left whose name is an `@macro fn`, each name and
+/// input once and not again in a later round (`seen`), added to `uses`.
+export fn macroUses(s: *Sema, seen: *Vec<String>, uses: *Vec<*ExpandUse>) {
+    if s.flat.r.tokListCount == 0 { return }
+    for i in 0..s.flat.r.exprCount as usize {
+        local e = s.flat.exprAt(i as i32)
+        if (*e).kind != XE_MACRO_CALL { continue }
+        local name = String(s.flat.strOf((*e).text))
+        local ref = lookupEntity(s, name.asStr())
+        local fd = markedFn(s, ref, "macro")
+        if fd == nil { continue }
+        local input = inputOf(s, e)
+        if known(seen, format("{}!{}", &name, &input)) { continue }
+        local u = useOf(s, (*e).span, true, name.asStr(), ref, input)
+        if u != nil && prepare(u, fd, UseArgs { first: 0, count: 0 }) { uses.push(u) }
+    }
+}
+
+/// E0004 for each macro call of module `s` that names neither a macro nor an `@macro fn`.
+export fn reportUnknownMacros(s: *Sema) {
+    if s.flat.r.tokListCount == 0 { return }
+    for i in 0..s.flat.r.exprCount as usize {
+        local e = s.flat.exprAt(i as i32)
+        if (*e).kind != XE_MACRO_CALL { continue }
+        local name = String(s.flat.strOf((*e).text))
+        if markedFn(s, lookupEntity(s, name.asStr()), "macro") != nil { continue }
+        s.diag.error("E0004", s.span((*e).span), format("no macro named `{}!` is in scope", &name).asStr(),
+            "import the `macro` or the `@macro fn`, or define it in this file")
+    }
+}
+
+/// The input of the macro call `e`: its tokens as text (src/lang/macro/render.xl).
+fn inputOf(s: *Sema, e: *XExpr) -> String {
+    local toks = Vec<CToken>()
+    local list = s.flat.r.tokLists[(*e).macroArgsFirst]
+    for i in 0..list.count {
+        local t = s.flat.tokAt((list.first + i) as i32)
+        local text = s.flat.strOf((*t).text)
+        toks.push(CToken { kind: (*t).kind, text: text.ptr, textLen: text.len as u32, intValue: (*t).intValue,
+            floatValue: (*t).floatValue, line: (*t).line, column: (*t).column, endLine: (*t).endLine,
+            endColumn: (*t).endColumn, newlineBefore: (*t).newlineBefore })
+    }
+    return renderTokens(&toks, 0, toks.length())
+}
+
+/// The use at `at` of the function `ref`, called `name`, with `given`; nil (reported) when the
+/// name is overloaded.
+fn useOf(s: *Sema, at: XSpan, isMacro: bool, name: str, ref: EntityRef, given: String) -> *ExpandUse {
+    local owner = ref.owner != nil ? ref.owner : s
+    local u = new ExpandUse(s, owner, at, isMacro, name, owner.qualify(owner.text(ref.name)), given)
+    if (*owner.symbols.get(ref.sym as usize)).overloadsCount > 1 {
+        bad(s, at, format("`{}` names an overloaded function", &u.shown()).asStr(),
+            isMacro ? "an `@macro fn` has one declaration" : "an `@attribute fn` has one declaration")
+        delete u
+        return nil
+    }
+    return u
+}
+
+/// The uses of attribute functions on the items of module `s`, added to `uses` in the order of
+/// their results. The attributes of a declaration run once: a later round (`seen`) takes only
+/// those of declarations the earlier ones generated. Errors are reported through the module's
+/// diagnostics.
+export fn attributeUses(s: *Sema, seen: *Vec<String>, uses: *Vec<*ExpandUse>) {
     local count = s.items.length()
     for k in 0..count {
         local declIdx = s.declOfItem(k as i32)
         if declIdx < 0 { continue }
         if s.itemInstanceOf(k as i32) >= 0 { continue }
         local d = s.declAt(declIdx as usize)
-        if (*d).attrsCount == 0 { continue }
+        // The description tells the overloads of a function apart, and holds the attributes.
+        if !expands(s, d) || known(seen, describe(s, d)) { continue }
         for a in 0..(*d).attrsCount as usize {
             local at = ((*d).attrsFirst as usize + a) as i32
             local attr = s.flat.attrAt(at)
             local name = String(s.flat.strOf((*attr).name))
             if name.asStr() == DERIVE {
-                derive(s, attr, d, &out)
+                derive(s, attr, d, uses)
                 continue
             }
-            local ref = lookupEntity(s, name.asStr())
-            if ref.sym < 0 { continue }
-            useOne(s, (*attr).span, name.asStr(), ref, UseArgs { first: (*attr).argsFirst, count: (*attr).argsCount },
-                d, &out)
+            useOne(s, (*attr).span, name.asStr(), lookupEntity(s, name.asStr()),
+                UseArgs { first: (*attr).argsFirst, count: (*attr).argsCount }, d, uses)
         }
     }
-    return out
 }
 
 /// `@derive(a, b)` on `d`: each argument names an attribute function, run without arguments.
-fn derive(s: *Sema, attr: *XAttr, d: *SDecl, out: *String) {
+fn derive(s: *Sema, attr: *XAttr, d: *SDecl, uses: *Vec<*ExpandUse>) {
     if (*attr).argsCount == 0 {
         bad(s, (*attr).span, "`@derive` names no attribute function", "list them: `@derive(eq, clone)`")
         return
@@ -99,48 +275,31 @@ fn derive(s: *Sema, attr: *XAttr, d: *SDecl, out: *String) {
         local arg: XAttrArg = s.flat.r.attrArgs[(*attr).argsFirst as usize + i]
         local name = String(s.flat.strOf(arg.text))
         local ref = lookupEntity(s, name.asStr())
-        if arg.kind != XAA_IDENT || s.flat.strOf(arg.key).len > 0 || ref.sym < 0 || !isAttributeFn(s, ref) {
+        if arg.kind != XAA_IDENT || s.flat.strOf(arg.key).len > 0 || markedFn(s, ref, "attribute") == nil {
             local shown = arg.kind == XAA_INT ? format("{}", arg.number) : name.clone()
             bad(s, arg.span, format("`@derive` names `{}`, which is no `@attribute fn` in scope", &shown).asStr(),
                 "import the attribute function, then name it here")
             continue
         }
-        useOne(s, arg.span, name.asStr(), ref, UseArgs { first: 0, count: 0 }, d, out)
+        useOne(s, arg.span, name.asStr(), ref, UseArgs { first: 0, count: 0 }, d, uses)
     }
 }
 
-/// True when `ref` names an `@attribute fn`.
-fn isAttributeFn(s: *Sema, ref: EntityRef) -> bool {
-    local owner = ref.owner != nil ? ref.owner : s
-    local sym = owner.symbols.get(ref.sym as usize)
-    if (*sym).kind != SY_FN { return false }
-    local fd = owner.declOf((*sym).item)
-    return owner.findAttr((*fd).attrsFirst, (*fd).attrsCount, "attribute") >= 0
-}
-
-/// One use of the attribute function `ref` (called `name`, at `at`) on `d`: its source is
-/// appended to `out`. A name that is no `@attribute fn` is skipped.
-fn useOne(s: *Sema, at: XSpan, name: str, ref: EntityRef, args: UseArgs, d: *SDecl, out: *String) {
-    if !isAttributeFn(s, ref) { return }
-    local owner = ref.owner != nil ? ref.owner : s
-    local sym = owner.symbols.get(ref.sym as usize)
-    local fd = owner.declOf((*sym).item)
-    if (*sym).overloadsCount > 1 {
-        bad(s, at, format("`@{}` names an overloaded function", name).asStr(),
-            "an `@attribute fn` has one declaration")
-        return
-    }
+/// One use of the attribute function `ref` (called `name`, at `at`) on `d`, added to `uses`. A
+/// name that is no `@attribute fn` is skipped.
+fn useOne(s: *Sema, at: XSpan, name: str, ref: EntityRef, args: UseArgs, d: *SDecl, uses: *Vec<*ExpandUse>) {
+    local fd = markedFn(s, ref, "attribute")
+    if fd == nil { return }
+    local u = useOf(s, at, false, name, ref, describe(s, d))
+    if u == nil { return }
     local kind = (*d).kind
     if kind != XD_STRUCT && kind != XD_CLASS && kind != XD_ENUM && kind != XD_FN {
         bad(s, at, format("`@{}` cannot be used here", name).asStr(),
             "an attribute goes on a struct, class, enum or function")
         return
     }
-    local text = expand(s, at, name, owner, ref, fd, d, args)
-    if text.length() == 0 { return }
-    out.append(format("\n// generated by @{} on {}\n", name, s.text((*d).name)).asStr())
-    out.append(text.asStr())
-    out.append("\n")
+    u.on = String(s.text((*d).name))
+    if prepare(u, fd, args) { uses.push(u) }
 }
 
 fn bad(s: *Sema, at: XSpan, message: str, label: str) {
@@ -253,12 +412,12 @@ export fn describe(s: *Sema, d: *SDecl) -> String {
 
 /// The kind (T_INT, T_BOOL, T_STR, T_SLICE for `[]str`, or -1 for another type) of the Types
 /// index `t` of `s`, the size of an integer in `bytes`.
-fn paramKind(s: *Sema, ctx: *CtContext, t: i32, bytes: *u64) -> i32 {
+fn paramKind(s: *Sema, t: i32, bytes: *u64) -> i32 {
     local r = resolve(s, t)
     if r < 0 { return -1 }
     local ty = s.types.get(r)
     if ty.kind == T_INT {
-        *bytes = ty.bits == 0 ? ctx.ptrBytes : (ty.bits / 8) as u64
+        *bytes = ty.bits == 0 ? (s.pointerBits / 8) as u64 :(ty.bits / 8) as u64
         return T_INT
     }
     if ty.kind == T_BOOL || ty.kind == T_STR { return ty.kind }
@@ -290,13 +449,13 @@ fn strSlice(m: *Machine, ctx: *CtContext, texts: *Vec<String>) -> Vec<u8> {
     return out
 }
 
-/// Runs the attribute function (`fd` of `owner`, found as `ref`) for the use at `at`, with the
-/// arguments `ua`, on `d`; the source it returns, "" after a diagnostic.
-fn expand(s: *Sema, at: XSpan, name: str, owner: *Sema, ref: EntityRef, fd: *SDecl, d: *SDecl, ua: UseArgs) -> String {
-    local ctx = ctxOf(s)
-    s.ranCompileTime = true
-    local m = Machine(ctx)
-    local fdAt = s.span(at)
+/// Checks the use `u` of the attribute function `fd` against its signature and takes its arguments
+/// `ua`; false after a diagnostic.
+fn prepare(u: *ExpandUse, fd: *SDecl, ua: UseArgs) -> bool {
+    local s = u.sema
+    local owner = u.owner
+    local at = u.at
+    local name = u.name.asStr()
     // The signature: `decl: str`, one parameter per argument, an optional `[]str` last, `-> str`.
     local size: u64 = 0
     local params = Vec<i32>()
@@ -304,82 +463,181 @@ fn expand(s: *Sema, at: XSpan, name: str, owner: *Sema, ref: EntityRef, fd: *SDe
         local p = owner.paramAt((*fd).paramsFirst as usize + i)
         params.push((*p).ty)
     }
-    local ok = (*fd).hasRet != 0 && paramKind(owner, ctx, (*fd).ret, &size) == T_STR && params.length() >= 1 &&
-        paramKind(owner, ctx, *params.get(0), &size) == T_STR
+    local ok = (*fd).hasRet != 0 && paramKind(owner, (*fd).ret, &size) == T_STR && params.length() >= 1 &&
+        paramKind(owner, *params.get(0), &size) == T_STR && (!u.isMacro || params.length() == 1)
     for i in 1..params.length() {
-        local k = paramKind(owner, ctx, *params.get(i), &size)
+        local k = paramKind(owner, *params.get(i), &size)
         if k < 0 || (k == T_SLICE && i + 1 < params.length()) { ok = false }
+    }
+    if !ok && u.isMacro {
+        bad(s, at, format("`{}` is not a valid macro function", name).asStr(),
+            "it must be `@macro fn name(input: str) -> str`")
+        return false
     }
     if !ok {
         bad(s, at, format("`{}` is not a valid attribute function", name).asStr(),
             "it must be `@attribute fn name(decl: str, ...) -> str` with integer, `bool` or `str` parameters and an optional `[]str` last")
-        return String()
+        return false
     }
-    local rest = params.length() > 1 && paramKind(owner, ctx, *params.get(params.length() - 1), &size) == T_SLICE
+    if u.isMacro { return true }
+    local rest = params.length() > 1 && paramKind(owner, *params.get(params.length() - 1), &size) == T_SLICE
     local fixed = params.length() - 1 - (rest ? 1 : 0)
     if (!rest && ua.count as usize != fixed) || (rest && (ua.count as usize) < fixed) {
         local want = rest ? format("at least {}", fixed) : format("{}", fixed)
         bad(s, at, format("`@{}` takes {} argument(s), not {}", name, &want, ua.count).asStr(),
             "one argument per parameter after `decl`")
-        return String()
+        return false
     }
-    // The arguments, as the bytes of the parameters.
-    local args = Vec<Vec<u8>>()
-    local decl = describe(s, d)
-    local first = Vec<u8>()
-    putLE(&first, m.stringAddr(decl.asStr()), ctx.ptrBytes)
-    putLE(&first, decl.length() as u64, ctx.ptrBytes)
-    args.push(first)
     for i in 0..fixed {
         local arg: XAttrArg = s.flat.r.attrArgs[ua.first as usize + i]
-        local k = paramKind(owner, ctx, *params.get(i + 1), &size)
-        local bytes = Vec<u8>()
+        local k = paramKind(owner, *params.get(i + 1), &size)
         local text = s.flat.strOf(arg.text)
+        local v = UseArg(k, size)
         if k == T_INT && arg.kind == XAA_INT {
-            putLE(&bytes, arg.number as u64, size)
+            v.number = arg.number as u64
         } else if k == T_BOOL && arg.kind == XAA_IDENT && (text == "true" || text == "false") {
-            bytes.push(text == "true" ? 1 : 0)
+            v.number = text == "true" ? 1 : 0
         } else if k == T_STR && (arg.kind == XAA_STRING || arg.kind == XAA_IDENT) {
-            putLE(&bytes, m.stringAddr(text), ctx.ptrBytes)
-            putLE(&bytes, text.len as u64, ctx.ptrBytes)
+            v.texts.push(String(text))
         } else {
             local want = k == T_INT ? "an integer" : k == T_BOOL ? "`true` or `false`" : "a string or an identifier"
             bad(s, arg.span, format("argument {} of `@{}` does not fit its parameter", i + 1, name).asStr(),
                 format("expected {}", want).asStr())
-            return String()
+            return false
         }
-        args.push(bytes)
+        u.args.push(v)
     }
     if rest {
-        local texts = Vec<String>()
+        local v = UseArg(T_SLICE, 0)
         for i in fixed..(ua.count as usize) {
             local arg: XAttrArg = s.flat.r.attrArgs[ua.first as usize + i]
-            texts.push(argText(s, &arg, false))
+            v.texts.push(argText(s, &arg, false))
         }
-        args.push(strSlice(&m, ctx, &texts))
+        u.args.push(v)
     }
+    return true
+}
+
+/// The bytes of a `str` that holds `text`.
+fn strBytes(m: *Machine, ctx: *CtContext, text: *String) -> Vec<u8> {
     local out = Vec<u8>()
-    local hirName = owner.qualify(owner.text(ref.name))
-    local errors = s.diag.errorCount()
-    m.invoke(hirName.asStr(), &args, &out)
-    if m.failed {
-        if m.code.length() == 0 { return String() }
-        local what = m.code.asStr() == CODE_REFUSED ? "cannot be evaluated at compile time" : "fails at compile time"
-        local message = format("`@{}` {}: {}", name, what, &m.message)
-        if m.hasAt {
-            s.diag.twoSites(m.code.asStr(), message.asStr(), fdAt, "used here", m.at, "here",
-                "an attribute function runs in the compile-time sandbox")
+    putLE(&out, m.stringAddr(text.asStr()), ctx.ptrBytes)
+    putLE(&out, text.length() as u64, ctx.ptrBytes)
+    return out
+}
+
+/// Runs the function of `u` on the functions and types of `ctx`; sets `u.text` and `u.done` on
+/// success. A failure is reported only with `report`.
+fn runUse(ctx: *CtContext, u: *ExpandUse, report: bool) {
+    local m = Machine(ctx)
+    local args = Vec<Vec<u8>>()
+    args.push(strBytes(&m, ctx, &u.given))
+    for i in 0..u.args.length() {
+        local a = u.args.get(i)
+        if a.kind == T_SLICE {
+            args.push(strSlice(&m, ctx, &a.texts))
+        } else if a.kind == T_STR {
+            args.push(strBytes(&m, ctx, a.texts.get(0)))
         } else {
-            s.diag.error(m.code.asStr(), fdAt, message.asStr(), "used here")
+            local bytes = Vec<u8>()
+            putLE(&bytes, a.number, a.kind == T_INT ? a.size : 1)
+            args.push(bytes)
         }
-        return String()
     }
-    if s.diag.errorCount() > errors { return String() }
+    local diag = u.sema.diag
+    local errors = report ? diag.errorCount() : 0
+    local out = Vec<u8>()
+    m.invoke(u.hirName.asStr(), &args, &out)
     local text = String()
-    if !m.strValue(&out, &text) {
-        s.diag.error("E0783", fdAt, format("`@{}` returned a `str` that does not point at its bytes", name).asStr(),
-            "used here")
-        return String()
+    local isText = !m.failed && m.strValue(&out, &text)
+    if isText && (!report || diag.errorCount() == errors) {
+        u.text = text
+        u.done = true
+        return
     }
-    return text
+    if !report || diag.errorCount() > errors || (m.failed && m.code.length() == 0) { return }
+    local at = u.sema.span(u.at)
+    local shown = u.shown()
+    if !m.failed {
+        diag.error("E0783", at, format("`{}` returned a `str` that does not point at its bytes", &shown).asStr(),
+            "used here")
+        return
+    }
+    local what = m.code.asStr() == CODE_REFUSED ? "cannot be evaluated at compile time" : "fails at compile time"
+    local message = format("`{}` {}: {}", &shown, what, &m.message)
+    if m.hasAt {
+        diag.twoSites(m.code.asStr(), message.asStr(), at, "used here", m.at, "here",
+            u.isMacro ? "a function macro runs in the compile-time sandbox" : "an attribute function runs in the compile-time sandbox")
+    } else {
+        diag.error(m.code.asStr(), at, message.asStr(), "used here")
+    }
+}
+
+/// The work of the threads of `runUses`: the uses, and the view of the context each worker has.
+struct UseJob {
+    uses: *Vec<*ExpandUse>
+    views: *Vec<*CtContext>
+}
+
+fn runShared(p: *void, i: usize, worker: usize) {
+    local job = p as *UseJob
+    runUse(*job.views.get(worker), *job.uses.get(i), false)
+}
+
+/// Fewer uses than this that wait for a thread run on the calling one.
+const MIN_SHARED: usize = 4
+
+/// Runs the function of every use of `uses` whose result `kept` (nil for none) does not hold, and
+/// sets their texts. No use may need what another one generates.
+///
+/// The functions run on the threads of `-j`. What a function needs is lowered on the calling
+/// thread only: the first use of each function runs there, and the threads run the others on what
+/// that lowered (`CtContext.shared`). A use that needs more, or fails, runs again on the calling
+/// thread, in the order of `uses`, so the lowering and the diagnostics do not depend on `-j`.
+export fn runUses(uses: *Vec<*ExpandUse>, kept: *Expansions) {
+    local waiting = Vec<*ExpandUse>()
+    local names = Vec<String>()
+    for i in 0..uses.length() {
+        local u = *uses.get(i)
+        u.sema.ranCompileTime = true
+        if kept != nil {
+            local text = kept.find(&u.key)
+            if text != nil {
+                u.text = text.clone()
+                u.done = true
+                continue
+            }
+        }
+        local first = true
+        for k in 0..names.length() {
+            if names.get(k).asStr() == u.hirName.asStr() { first = false }
+        }
+        if !first {
+            waiting.push(u)
+            continue
+        }
+        names.push(u.hirName.clone())
+        runUse(ctxOf(u.sema), u, true)
+    }
+    if waiting.length() >= MIN_SHARED && threads() > 1 {
+        local ctx = ctxOf((*waiting.get(0)).sema)
+        local views = Vec<*CtContext>()
+        for i in 0..workersFor(waiting.length()) { views.push(ctx.shared((*waiting.get(0)).sema)) }
+        local job = UseJob { uses: &waiting, views: &views }
+        parallelWorkers(waiting.length(), &job as *void, runShared)
+        for i in 0..views.length() {
+            local v = *views.get(i)
+            delete v.lay
+            delete v
+        }
+    }
+    for i in 0..waiting.length() {
+        local u = *waiting.get(i)
+        if !u.done { runUse(ctxOf(u.sema), u, true) }
+    }
+    if kept == nil { return }
+    for i in 0..uses.length() {
+        local u = *uses.get(i)
+        if u.done { kept.keep(&u.key, u.text.asStr()) }
+    }
 }

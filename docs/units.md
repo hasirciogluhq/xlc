@@ -15,7 +15,8 @@ cache; xlc only writes and reads the files it is given.
   module is loaded twice. `--unit` may be repeated, one per module root.
 - `--previous OLD.xlu` with `--emit=unit`: the object of a module whose fingerprint is the one
   OLD stores is copied from OLD instead of generated, and so is the result of a compile-time
-  call whose modules are unchanged (see "Compile-time results"). OLD lends nothing when its compiler,
+  call whose modules are unchanged (see "Compile-time results") and what the attribute functions
+  and function macros generated (see "Expansions"). OLD lends nothing when its compiler,
   target, configuration or root differs. The result is the same file as without `--previous`.
   The instance object is always generated. Measured on macOS arm64: the std unit is written in
   1.6 s instead of 2.1 s when nothing changed.
@@ -66,6 +67,8 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   sections and the inliner's work in `mir:KEY`, the std v1.6.5 unit is 9.8 MB (8.3 MB without).
 - `ct`: the results of the compile-time calls the unit build evaluated (see "Compile-time
   results").
+- `expand`: what the attribute functions and function macros of the unit generated (see
+  "Expansions"). A unit without any has no such section.
 
 A unit whose compiler, target or configuration differs from the compilation is refused with a
 message that says which one. The importer reads the file once; its sections are views of those
@@ -109,7 +112,10 @@ into one object.
 - After a build whose objects are all in place, xlc writes the manifest
   `<stem>-<hash of the output path>.objects`: the file names of the objects that build used, one
   per line. A tool that keeps the cache between builds (the CI action in actions/build) deletes the
-  objects that no manifest of its latest builds names. xlc itself never deletes from the cache.
+  objects that no manifest of its latest builds names. xlc itself deletes no object from the cache.
+- Next to the manifest, `<stem>-<hash of the output path>.expansions` keeps what the attribute
+  functions and function macros of that build generated (see "Expansions"), after the build
+  configuration it holds for. A program without any has no such file.
 
 ## Compile-time results
 
@@ -122,6 +128,15 @@ build of the same root, compiler, target and configuration reads the section `ct
 module of the entry has the same deep hash. A deep hash covers a module's text and all it
 imports, so a taken value is the value the call would compute. A call made while the
 attributes of a module are expanded is neither taken nor recorded.
+
+## Expansions
+
+A unit build and a build with `--incremental` keep the source each attribute function and
+function macro generated (src/interp/expansions.xl), and the next one takes it instead of
+running the function. The key is the deep hash of the function's module, with that of every
+module that registers a name, the function, the description or the input, and the arguments. A
+failure is not kept. Each build writes only the entries it used, so the result is the same with
+and without an earlier build.
 
 ## What the program skips
 

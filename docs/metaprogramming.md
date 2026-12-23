@@ -1,7 +1,7 @@
 # Metaprogramming
 
-How xlang code writes xlang code: the preprocessor, macros, compile-time calls and attribute
-functions. Decided with the user on 2026-12-21.
+How xlang code writes xlang code: the preprocessor, macros, compile-time calls, attribute
+functions and function macros. Decided with the user on 2026-12-21.
 
 ## The layers
 
@@ -9,7 +9,7 @@ functions. Decided with the user on 2026-12-21.
   `#error` over the tokens, before the parser. It does conditional compilation only. `define
   NAME = literal` constants are the values its conditions read. No other feature is added to
   it.
-- Macros (src/lang/macro): `define f(x: expr) { ... }`, called `f!(...)`, expanded over the
+- Macros (src/lang/macro): `macro f(x: expr) { ... }`, called `f!(...)`, expanded over the
   tokens after the preprocessor. Hygienic: a `local` of the body is renamed.
 - Compile-time calls (src/interp): a call in a `const`, an array length or a global initializer
   runs in the MIR interpreter, in a sandbox (no syscall, asm, `declare fn`, mutable global,
@@ -17,9 +17,63 @@ functions. Decided with the user on 2026-12-21.
 - Attribute functions (src/interp/attribute.xl): `@attribute fn` runs in the same interpreter
   on a declaration and returns source. This is the procedural macro of xlang and the base of
   `@derive`.
+- Function macros (the same file): `@macro fn f(input: str) -> str`, called `f!(...)`, runs there
+  too, on the text of its arguments.
 
 Native procedural macros (user code compiled for the host and loaded by the compiler) MUST NOT
 be added: they need a host toolchain, run outside the sandbox and are not deterministic.
+
+## Macros
+
+```
+macro max(a: expr, b: expr) { a > b ? a : b }
+
+macro sum(items: expr...) { 0 for x in items... { + x } }
+
+macro log(level: expr, items: expr...) {
+    for x, i in items... {
+        local text = show(x)
+        write(level, i, text)
+    }
+}
+
+macro forward(f: ident, args: expr...) { f(args...) }
+```
+
+- A parameter is `name: kind`, the kind one of `expr`, `type`, `ident`, `block` and `items`. An
+  `expr` argument of several tokens stays one operand.
+- `macro` is no keyword: it starts a definition only when a name follows on the same line.
+  `define name(...) { ... }` is still accepted for the stdlib, which has one; new code MUST NOT
+  use it.
+- `export macro` makes it importable. An importer gets every exported macro of a module it
+  imports.
+- The last parameter MAY be variadic, `items: kind...`: it takes the arguments left over, also
+  none. In the body it is used in two ways only:
+  - `items...` is all of its arguments, separated by commas. With no argument the comma next to
+    it goes too: `f(1, items...)` is `f(1)`.
+  - `for x in items... { tokens }` is a splice loop: the tokens once per argument, with `x` the
+    argument. `for x, i in items...` also gives its number from 0, an integer literal. It is no
+    loop of the program, so it stands anywhere in the body: between statements, items or fields,
+    or inside an expression. A `local` in it is fresh in every round.
+- A call that names neither a macro nor an `@macro fn` in scope is E0004.
+
+## Function macros
+
+```
+@macro export fn sql(input: str) -> str { ... }
+
+local q = sql!(SELECT name FROM users WHERE id = 3)
+```
+
+- The function takes the input as its one parameter `str` and returns the source that replaces
+  the call: an expression, statements or items, by the place of the call. In an expression the
+  result is one operand.
+- `input` is the text of the tokens between the parentheses (src/lang/macro/render.xl): each
+  token as written, a line break where a token starts a line, nothing between two tokens that
+  touch, else one space. A comment is not in it, and a macro call in it is not expanded. What
+  is written there MUST be xlang tokens with balanced brackets.
+- Two calls of one macro with the same input in a module run once.
+- The call is by the plain name, not `ns.name!(...)`. A `macro` of the same name comes first.
 
 ## Attribute functions
 
@@ -40,13 +94,9 @@ struct Point {
 - A `[]str` last parameter takes the remaining arguments, any number of them: an identifier or
   an integer as written, a string without its quotes, `key=value` for a keyed argument.
 - A use sits on a struct, class, enum or function. The source returned is appended to the
-  using module, which is parsed and analyzed again (src/session/compilation.xl
-  `expandAttributes`). Errors in it point into the added text.
-- One round: an attribute on a generated item is not expanded.
+  using module, which is parsed and analyzed again. Errors in it point into the added text.
 - An attribute that names no attribute function is left to the rest of the compiler. On a
   field it is only described; that is how a derive is configured per field.
-- `--dump-expanded` prints the source each module's attributes generate, in module order, and
-  writes nothing else.
 
 ### The description
 
@@ -79,7 +129,27 @@ in scope, run with no arguments, in the order written. `derive` is the only attr
 compiler reads here; what `eq` or `clone` generate is up to the library that defines them
 (`std/derive`).
 
+## Expansion
+
+src/session/compilation.xl `expandModules` runs the attribute functions and the function macros.
+
+- Rounds: what is generated MAY use attributes and macros again. A round runs the function
+  macros a module calls, or, when none waits, its attribute functions, so a description never
+  holds an unexpanded macro. Generated code that still needs a round after 8 is E0784. The
+  attributes of a declaration run once.
+- Order: a module waits for the modules it imports. The modules that wait for none are expanded
+  together, on the threads of `-j`, and joined in module order. What the functions call is lowered
+  on one thread. The result and the diagnostics do not depend on `-j`.
+- Kept results: a unit built with `--previous` and a build with `--incremental` take what the
+  last build generated instead of running the function, while the code it can reach, its
+  arguments and the description or input are the same (docs/units.md "Expansions").
+- `--dump-expanded` prints the source generated for each module, in module order, and writes
+  nothing else.
+- A module that is compiled from source cannot import by name what an attribute function or a
+  function macro generates in another module (E0711): imports are bound before the expansion.
+
 ## Not planned
 
-What is left to build is in docs/plan.md. Not planned: Zig-style `comptime` parameters and type-returning functions (a second generics
-system beside the monomorphized one); `macro_rules!`-style pattern arms.
+What is left to build is in docs/plan.md. Not planned: Zig-style `comptime` parameters and
+type-returning functions (a second generics system beside the monomorphized one);
+`macro_rules!`-style pattern arms.
