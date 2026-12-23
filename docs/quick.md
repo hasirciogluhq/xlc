@@ -17,7 +17,8 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
 - tools/quick/src/actions: the checks. Each has one declaration (name, text, schema, work); the
   CLI and the MCP server are made from it. A new check is a new entry of actions/index.ts.
 - tools/quick/src/worker.ts, job.ts, lock.ts: jobs, below.
-- tools/quick/programs: the mini program (mini.xl) with its Rust and Go twins, and hello.xl.
+- tools/quick/programs: the mini program (mini.xl) with its Rust, Go, C, C++ and Python twins,
+  and hello.xl.
 - tools/quick/quick.test.ts: tests of the jobs: `bun test tools/quick`, on a Mac.
 - tools/mcp/main.ts: the MCP server. It only passes calls on. `.mcp.json` registers it for the
   project.
@@ -38,9 +39,12 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
 - `bench_quick`: the mini program, the compilers taking turns. `bench_compiler`: how fast they
   compile. A case counts as faster or slower when its best and its median time both moved by more
   than 5 percent.
-- `bench_full`: all of bench/cmp against Rust and Go. `bench_full rc.18` records the release by the
+- `bench_langs`: where xl stands against Rust, Go, C, C++ and Python, by category, in about ten
+  seconds. It measures the mini program; `--full` measures all of bench/cmp and takes minutes.
+  Patterns choose categories (`bench_langs hashmap,vec`). It records nothing.
+- `bench_full`: all of bench/cmp against the five other languages. `bench_full rc.18` records the release by the
   rules of docs/bench.md and compares it with the release recorded before it, when that record still
-  fits. `--old rc.17` names the other side and measures it when it has no record. `bench_full
+  fits. `--old rc.17` names the other side and measures it when it has no record; two releases that both need it are measured in turns. `bench_full
   current` compares the tree with the last release and writes only to .mcp/logs. With patterns it is
   a trial and writes nothing under bench/ either.
 - `doctor`, `clean`: the state of the machine and of .mcp.
@@ -50,6 +54,17 @@ A compiler is named `current` (the tree now), `released` (the pin), `rc.N`, `ref
 
 macOS x64 runs under Rosetta, Windows x64 and x86 with `cxrun`. The other targets are only built.
 Docker is never used.
+
+Every bench but `bench_compiler`, which takes `--levels`, builds the programs of every language in
+one mode: `--mode release` (the default), `o2` or `debug` (docs/bench.md). The compilers under test
+are release builds themselves. Every bench names what it measured: the release, or the branch, the
+commit and the local changes of src that are not committed. It writes results.md and results.json to the log folder of its job, .mcp/logs/JOB; `--out
+DIR` names another folder. `bench_full` of a release keeps its records in bench/history, or in the
+folder of `--out`, and looks there for the older ones.
+
+Every bench runs one program at a time. Builds may run beside each other, but never on all cores,
+and no build runs during a measurement. The twins of the mini program are kept in .mcp/build until
+their source or their compiler changes.
 
 ## Jobs
 

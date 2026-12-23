@@ -114,6 +114,100 @@ fn digest(v: &[u64]) -> u64 {
     v.iter().fold(14695981039346656037, |h, x| (h ^ x).wrapping_mul(1099511628211))
 }
 
+const GRID: usize = 400;
+
+// Values 0 to n - 1, n at most 256.
+fn letters(count: usize, n: u64) -> Vec<u8> {
+    let mut r = Rng(11);
+    (0..count).map(|_| ((r.next() >> 40) % n) as u8).collect()
+}
+
+#[inline(never)]
+fn occurrences(s: &[u8], p: &[u8]) -> u64 {
+    let mut count = 0;
+    for i in 0..s.len() - p.len() + 1 {
+        let mut j = 0;
+        while j < p.len() && s[i + j] == p[j] { j += 1 }
+        if j == p.len() { count += i as u64 }
+    }
+    count
+}
+
+fn crc_table() -> Vec<u32> {
+    (0..256u32).map(|i| (0..8).fold(i, |c, _| if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 })).collect()
+}
+
+#[inline(never)]
+fn crc32(t: &[u32], p: &[u8]) -> u32 {
+    let mut c = 0xffffffffu32;
+    for &b in p { c = t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8) }
+    c ^ 0xffffffff
+}
+
+#[inline(never)]
+fn lcs(a: &[u8], b: &[u8], row: &mut [u32]) -> u64 {
+    for i in 0..a.len() {
+        let mut diagonal = 0;
+        for j in 0..b.len() {
+            let up = row[j + 1];
+            if a[i] == b[j] { row[j + 1] = diagonal + 1 } else if row[j] > up { row[j + 1] = row[j] }
+            diagonal = up;
+        }
+    }
+    row[b.len()] as u64
+}
+
+// Steps from the corner over the cells whose wall is not 0; the sum of the distances.
+#[inline(never)]
+fn bfs(wall: &[u8], dist: &mut [u32], queue: &mut [u32]) -> u64 {
+    let (mut head, mut tail, mut sum) = (0, 1, 0u64);
+    queue[0] = 0;
+    dist[0] = 1;
+    while head < tail {
+        let at = queue[head] as usize;
+        head += 1;
+        let d = dist[at];
+        sum += d as u64;
+        let (x, y) = (at % GRID, at / GRID);
+        for k in 0..4 {
+            let mut to = at;
+            if k == 0 && x > 0 { to = at - 1 }
+            if k == 1 && x + 1 < GRID { to = at + 1 }
+            if k == 2 && y > 0 { to = at - GRID }
+            if k == 3 && y + 1 < GRID { to = at + GRID }
+            if dist[to] == 0 && wall[to] != 0 {
+                dist[to] = d + 1;
+                queue[tail] = to as u32;
+                tail += 1;
+            }
+        }
+    }
+    sum
+}
+
+#[inline(never)]
+fn lookups(v: &[u64], probes: u64) -> u64 {
+    let mut sum = 0;
+    for i in 0..probes {
+        let key = i * 7919 % 300000;
+        let (mut lo, mut hi) = (0, v.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if v[mid] < key { lo = mid + 1 } else { hi = mid }
+        }
+        sum += lo as u64;
+    }
+    sum
+}
+
+// One cycle through all of 0 to n - 1, in random order.
+fn ring(n: usize) -> Vec<u32> {
+    let mut r = Rng(13);
+    let mut v: Vec<u32> = (0..n as u32).collect();
+    for i in (1..n).rev() { v.swap(i, (r.next() >> 20) as usize % i) }
+    v
+}
+
 fn report(name: &str, t: Instant, sum: u64) {
     println!("case {} {} {}", name, t.elapsed().as_nanos(), sum);
 }
@@ -121,39 +215,66 @@ fn report(name: &str, t: Instant, sum: u64) {
 fn main() {
     let only: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     let on = |k: usize| only == 0 || only == k;
-    if on(1) { let t = Instant::now(); let r = fib(black_box(30)); report("fib", t, r) }
-    if on(2) { let t = Instant::now(); let r = sieve(black_box(2000000)); report("sieve", t, r) }
-    if on(3) { let mut v = filled(150000); let t = Instant::now(); quick(&mut v, 0, 149999); report("quicksort", t, digest(&v)) }
-    if on(4) { let mut v = filled(5000); let t = Instant::now(); insertion(&mut v); report("insertion", t, digest(&v)) }
+    if on(1) { let t = Instant::now(); let r = fib(black_box(30)); report("calls/fib", t, r) }
+    if on(2) { let t = Instant::now(); let r = sieve(black_box(2000000)); report("primes/sieve", t, r) }
+    if on(3) { let mut v = filled(150000); let t = Instant::now(); quick(&mut v, 0, 149999); report("sort/quick", t, digest(&v)) }
+    if on(4) { let mut v = filled(5000); let t = Instant::now(); insertion(&mut v); report("sort/insertion", t, digest(&v)) }
     if on(5) {
         let n = black_box(150usize);
         let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
         for i in 0..n * n { a.push((i % 1000) as f64); b.push((i % 7) as f64); c.push(0.0) }
         let t = Instant::now();
         matmul(&a, &b, &mut c, n);
-        report("matmul", t, c[500] as u64);
+        report("numeric/matmul", t, c[500] as u64);
     }
-    if on(6) { let t = Instant::now(); let r = collatz(black_box(60000)); report("collatz", t, r) }
-    if on(7) { let t = Instant::now(); let r = widths(black_box(2000000)); report("widths", t, r) }
+    if on(6) { let t = Instant::now(); let r = collatz(black_box(60000)); report("loops/collatz", t, r) }
+    if on(7) { let t = Instant::now(); let r = widths(black_box(2000000)); report("ints/widths", t, r) }
     if on(8) {
         let t = Instant::now();
         let mut m: HashMap<u64, u64> = HashMap::new();
         for i in 0..60000u64 { m.insert(i * 7919, i); }
         let mut sum = 0;
         for i in 0..120000u64 { if let Some(g) = m.get(&(i * 7919)) { sum += *g } }
-        report("hashmap", t, sum);
+        report("hashmap/put-get", t, sum);
     }
     if on(9) {
         let t = Instant::now();
         let mut w: Vec<u64> = Vec::new();
         for i in 0..1000000u64 { w.push(i * 3) }
         let q = black_box(&w).clone();
-        report("vec", t, digest(&q));
+        report("vec/push-clone", t, digest(&q));
     }
     if on(10) {
         let t = Instant::now();
         let mut s = String::new();
         for _ in 0..500000 { s.push_str(black_box("ab")) }
-        report("string", t, s.len() as u64);
+        report("strings/append", t, s.len() as u64);
+    }
+    if on(11) { let (v, p) = (letters(1000000, 4), letters(6, 4)); let t = Instant::now(); let r = occurrences(&v, &p); report("strings/search", t, r) }
+    if on(12) { let (v, tab) = (letters(1000000, 256), crc_table()); let t = Instant::now(); let r = crc32(&tab, &v); report("hash/crc32", t, r as u64) }
+    if on(13) {
+        let v = letters(3000, 4);
+        let mut row = vec![0u32; 1501];
+        let t = Instant::now();
+        let r = lcs(&v[..1500], &v[1500..], &mut row);
+        report("dp/lcs", t, r);
+    }
+    if on(14) {
+        let wall = letters(GRID * GRID, 8);
+        let (mut dist, mut queue) = (vec![0u32; GRID * GRID], vec![0u32; GRID * GRID]);
+        let t = Instant::now();
+        let r = bfs(&wall, &mut dist, &mut queue);
+        report("graph/bfs", t, r);
+    }
+    if on(15) { let v: Vec<u64> = (0..100000).map(|i| i * 3).collect(); let t = Instant::now(); let r = lookups(&v, 150000); report("search/binary", t, r) }
+    if on(16) {
+        let v = ring(65536);
+        let t = Instant::now();
+        let (mut at, mut sum) = (0u32, 0u64);
+        for _ in 0..1000000 {
+            at = v[at as usize];
+            sum += at as u64;
+        }
+        report("memory/chase", t, sum);
     }
 }

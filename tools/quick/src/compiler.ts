@@ -19,6 +19,8 @@ export interface Compiler {
   path: string;
   /** The version and what it was built from. */
   what: string;
+  /** For a reader of a bench: the release, or the branch, the commit and the local changes. */
+  source: string;
 }
 
 export const HOST_X64 = "x86_64-apple-darwin";
@@ -147,6 +149,26 @@ async function buildRef(ctx: JobContext, ref: string, stage: number, target?: st
   return { bin, commit };
 }
 
+/** `main at 5fb924b "subject"`, with the tag when the commit has one. */
+async function commitName(ctx: JobContext, commit: string, branch?: string): Promise<string> {
+  const [short, subject] = (await git(ctx, "log", "-1", "--format=%h%n%s", commit)).split("\n");
+  const tags = (await git(ctx, "tag", "--points-at", commit)).split("\n").filter(Boolean);
+  return `${branch ? `${branch} at ` : "commit "}${short} "${subject}"${tags.length ? ` (tag ${tags.join(", ")})` : ""}`;
+}
+
+/** Where the tree stands. Only changes of what the compiler is built from make it another compiler. */
+async function treeName(ctx: JobContext): Promise<string> {
+  const inputs = ["src", "tools/harness/toolchain.json"];
+  const branch = await git(ctx, "branch", "--show-current");
+  const head = await commitName(ctx, "HEAD", branch || "detached HEAD");
+  const status = await git(ctx, "status", "--porcelain", "--untracked-files=all", "--", ...inputs);
+  if (!status) return `${head}, no local changes in the compiler`;
+  const lines = await git(ctx, "diff", "HEAD", "--shortstat", "--", ...inputs);
+  const count = (s: RegExp) => s.exec(lines)?.[1] ?? "0";
+  const n = status.split("\n").length;
+  return `${head}, WITH LOCAL CHANGES in the compiler: ${n} file${n > 1 ? "s" : ""}, +${count(/(\d+) insertion/)} -${count(/(\d+) deletion/)} lines, not committed`;
+}
+
 const RELEASE = /^v?(?:\d+\.\d+\.\d+(?:-[\w.]+)?|rc\.?\d+)$/;
 
 /** `rc.17`, `rc17` and `v1.0.0-rc.17` are 1.0.0-rc.17. */
@@ -158,27 +180,28 @@ export function releaseVersion(spec: string): string | undefined {
 /** The compiler `spec` names. `target`: a compiler that itself runs on that target. */
 export async function compiler(ctx: JobContext, spec: string, target?: string): Promise<Compiler> {
   const m = /^(current|ref:.+?)(?:@([123]))?$/.exec(spec);
-  const { path, from } = await ctx.lock("heavy", () => ctx.lock("cache", async () => {
+  const { path, from, source } = await ctx.lock("heavy", () => ctx.lock("cache", async () => {
     if (m) {
       const stage = Number(m[2] ?? 1);
       if (m[1] === "current") {
         const { bin, hash } = await buildCurrent(ctx, stage, target);
-        return { path: bin, from: `src ${hash.slice(0, 12)}` };
+        return { path: bin, from: `src ${hash.slice(0, 12)}`, source: `${await treeName(ctx)} (src ${hash.slice(0, 12)})` };
       }
       const { bin, commit } = await buildRef(ctx, m[1]!.slice(4), stage, target);
-      return { path: bin, from: `commit ${commit.slice(0, 9)}` };
+      return { path: bin, from: `commit ${commit.slice(0, 9)}`, source: await commitName(ctx, commit) };
     }
     if (target) throw new CheckError(`${spec} cannot be built for ${target}: use current or ref:GITREF`);
-    if (spec === "released") return { path: (await toolchain.releasedXlc()).path, from: "the pinned release" };
+    if (spec === "released") return { path: (await toolchain.releasedXlc()).path, from: "the pinned release", source: "" };
     const version = releaseVersion(spec);
-    if (version) return { path: await release(ctx, version), from: "the release" };
+    if (version) return { path: await release(ctx, version), from: "the release", source: "" };
     const file = resolve(root, spec);
     if (!existsSync(file)) throw new CheckError(`no compiler ${spec}: current, released, rc.N, ref:GITREF or a path`);
-    return { path: file, from: dirname(file) };
+    return { path: file, from: dirname(file), source: `the file ${file}` };
   }));
   const version = await ctx.exec([path, "--version"], { quiet: true });
   if (version.code !== 0) throw new CheckError(`${spec} (${path}) does not run: ${tail(version)}`);
-  return { spec, path, what: `${version.stdout.trim()}, ${from}` };
+  const v = version.stdout.trim();
+  return { spec, path, what: `${v}, ${from}`, source: source || `release ${v}` };
 }
 
 /** Each compiler once, in order. */

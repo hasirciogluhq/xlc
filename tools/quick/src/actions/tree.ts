@@ -29,7 +29,7 @@ export const doctor = define({
   schema: {},
   async run(ctx) {
     const text = async (argv: string[]) => (await ctx.exec(argv, { quiet: true })).stdout.trimEnd();
-    const tools = ["cxrun", "rustc", "go", "objdump", "sample", "lldb", "git"];
+    const tools = ["cxrun", "rustc", "go", "clang", "clang++", "python3", "objdump", "sample", "lldb", "git"];
     const missing = tools.filter((t) => !Bun.which(t));
     const load = loadavg()[0]!;
     const running = listJobs().filter((j) => !ended(j) && j.id !== ctx.job.id);

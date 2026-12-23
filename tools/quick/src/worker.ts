@@ -49,6 +49,8 @@ export class CheckError extends Error {}
 
 export class JobContext {
   #lastWrite = 0;
+  /** What runs now: more than one only while twins are built. */
+  readonly #running = new Set<Live>();
   stopping = false;
 
   constructor(readonly job: Job) {
@@ -104,6 +106,7 @@ export class JobContext {
     });
     const live: Live = { label, pid: child.pid, start: "", marker: o.marker, runMs: 0, cpuMs: 0, rssMb: 0, idleMs: 0, outputBytes: 0 };
     this.job.live = live;
+    this.#running.add(live);
     let verdict: Verdict | undefined;
     let stack: string | undefined;
     let lastProgress = Bun.nanoseconds();
@@ -171,7 +174,8 @@ export class JobContext {
     if (!drained) killProgram(live, "SIGKILL");
     const [stdout, stderr] = await Promise.all(texts);
     await watch;
-    this.job.live = undefined;
+    this.#running.delete(live);
+    if (this.job.live === live) this.job.live = undefined;
     const ru = child.resourceUsage();
     const ran: Ran = {
       verdict: verdict ?? (child.signalCode ? "signal" : "exit"),
@@ -204,7 +208,7 @@ export class JobContext {
   /** Stops the program that runs now; the check ends with it. */
   stop(): void {
     this.stopping = true;
-    if (this.job.live) killProgram(this.job.live, "SIGKILL");
+    for (const p of this.#running) killProgram(p, "SIGKILL");
   }
 }
 
