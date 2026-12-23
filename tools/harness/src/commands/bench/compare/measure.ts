@@ -1,19 +1,47 @@
-// One bench/cmp program in three languages: each built several times with its release settings,
+// One bench/cmp program in every language: each built several times in one build mode,
 // then each case run in a process of its own, so that its CPU time and peak memory are its own.
+// The languages, and a second xlc when there is one, take turns run by run, so that a change of
+// the machine's load meets all of them. One program runs at a time; only the twins' builds, each
+// of about one thread, run beside each other.
 // Everything is kept: the statistics and every sample, of the builds, the processes and the
 // usage each case reports itself.
 import { join } from "pathe";
-import { rustc, type Xlc } from "../../../lib/cmd";
+import { cc, go, MODE_FLAGS, type Mode, python, rustc, type Xlc } from "../../../lib/cmd";
 import { size } from "../../../lib/fs";
 import { host } from "../../../lib/host";
+import { BUILD_SLOTS, BUILD_THREADS, waitQuiet } from "../../../lib/host/quiet";
+import { orderedMap } from "../../../lib/pool";
 import { type Stats, stats, type Usage } from "../../../lib/metrics";
 import { capture, type CapturedResult } from "../../../lib/process";
 import { type Case, parseCases } from "../programs/measure";
 import type { BenchProgram as CmpProgram } from "../shared/discover";
-import { goBuilds, isSeries, measure, measureEach, type Series } from "../shared/measure";
+import { goBuilds, isSeries, measureEach } from "../shared/measure";
 
-export const LANGS = ["xl", "rs", "go"] as const;
+export const LANGS = ["xl", "rs", "go", "c", "cpp", "py"] as const;
 export type Lang = (typeof LANGS)[number];
+/** The compiler or interpreter of each twin's language on this machine. */
+export type Tools = Partial<Record<Exclude<Lang, "xl">, string>>;
+
+const FINDERS: Record<Exclude<Lang, "xl">, () => string | null> = {
+  rs: rustc.find,
+  go: go.find,
+  c: cc.find,
+  cpp: cc.findCpp,
+  py: python.find,
+};
+
+/** The tools of `langs`, and the languages that have none. */
+export function findTools(langs: readonly Lang[]): { tools: Tools; missing: Lang[] } {
+  const tools: Tools = {};
+  const missing: Lang[] = [];
+  for (const l of langs) {
+    if (l === "xl") continue;
+    const tool = FINDERS[l]();
+    if (tool) tools[l] = tool;
+    else missing.push(l);
+  }
+  return { tools, missing };
+}
 
 /** The statistics of every field of a series of process usages. */
 export interface UsageStats {
@@ -66,17 +94,18 @@ export interface Pass {
 }
 
 export interface LangResult {
-  /** The compiler: wall time, CPU time and peak memory of each build. */
-  build: UsageStats;
+  /** The compiler: wall time, CPU time and peak memory of each build. None for Python. */
+  build?: UsageStats;
   /** xlc only: the stages and passes of one more build with `--time-passes`. */
   passes?: Pass[];
+  /** The size of the binary, 0 for Python. */
   binary: number;
   /** The size after `strip`, 0 without a strip tool. */
   stripped: number;
   /** The size of each segment and section of the binary, by `size`. */
   sections: Record<string, number>;
-  /** One run of every case in one process. */
-  whole: UsageStats;
+  /** One run of every case in one process. Not for Python, whose cases run once each. */
+  whole?: UsageStats;
   cases: Map<string, CaseRun>;
 }
 
@@ -92,12 +121,16 @@ export interface CmpResult {
 export interface CmpSetup {
   xlc: Xlc;
   stdFlags: readonly string[];
-  rustc: string | null;
-  go: string | null;
+  /** Another xlc, measured in turns with the first. */
+  base?: Xlc;
+  tools: Tools;
   dir: string;
   runs: number;
   warmup: number;
+  /** The runs of each Python case, without a warmup: it is many times slower. */
+  pyRuns: number;
   buildRuns: number;
+  mode: Mode;
 }
 
 export class CmpFailure extends Error {
@@ -106,28 +139,34 @@ export class CmpFailure extends Error {
   }
 }
 
-const xlArgv = (p: CmpProgram, bin: string, s: CmpSetup, extra: string[] = []) =>
-  s.xlc.compileArgv(p.xl, { flags: [...s.stdFlags, "-O3", ...extra], out: bin });
-
-/** The release build command lines of one language: one per measured build. */
-async function builds(p: CmpProgram, lang: Lang, bin: string, s: CmpSetup): Promise<string[][]> {
-  if (lang === "go") return goBuilds(s.go!, p.go!, bin, s.dir, s.buildRuns);
-  const argv =
-    lang === "xl" ? xlArgv(p, bin, s) : [...rustc.argv(s.rustc!, p.rs!, bin).filter((a) => a !== "-O"), "-C", "opt-level=3"];
-  return Array.from({ length: s.buildRuns }, () => argv);
+async function xlArgv(xlc: Xlc, p: CmpProgram, bin: string, s: CmpSetup, extra: string[] = []): Promise<string[]> {
+  // An older compiler has no -j, and one thread.
+  const threads = (await xlc.supports("--jobs")) ? ["-j", String(BUILD_THREADS)] : [];
+  return xlc.compileArgv(p.xl, { flags: [...s.stdFlags, ...MODE_FLAGS[s.mode].xl, ...threads, ...extra], out: bin });
 }
 
-async function buildSeries(p: CmpProgram, lang: Lang, bin: string, s: CmpSetup): Promise<Series> {
-  const r = await measureEach(await builds(p, lang, bin, s), { label: `${p.name} (${lang} build)`, cwd: s.dir });
-  if (!isSeries(r)) throw new CmpFailure(p.name, `${lang} build`, r);
-  return r;
+/** The build command lines of a twin: one per measured build. */
+async function twinBuilds(p: CmpProgram, lang: Exclude<Lang, "xl" | "py">, bin: string, s: CmpSetup): Promise<string[][]> {
+  const tool = s.tools[lang]!;
+  const flags = MODE_FLAGS[s.mode][lang];
+  if (lang === "go") {
+    const builds = await goBuilds(tool, p.go!, bin, s.dir, s.buildRuns);
+    return builds.map(([exe, build, ...rest]) => [exe!, build!, ...flags, ...rest]);
+  }
+  const argv =
+    lang === "rs"
+      ? [...rustc.argv(tool, p.rs!, bin).filter((a) => a !== "-O"), ...flags]
+      : lang === "c"
+        ? [tool, ...flags, ...cc.flags, p.c!, "-o", bin]
+        : [tool, ...flags, ...cc.cppFlags, p.cpp!, "-o", bin];
+  return Array.from({ length: s.buildRuns }, () => argv);
 }
 
 const PASS = /^\s+([\w/.-]+)\s+([\d.]+) ms(?:\s+\((\d+) bodies changed\))?$/;
 
 /** The stages and passes of one xlc build with `--time-passes` (printed on stderr). */
-async function xlPasses(p: CmpProgram, s: CmpSetup): Promise<Pass[]> {
-  const r = await capture(xlArgv(p, join(s.dir, "passes.bin"), s, ["--time-passes"]), {
+async function xlPasses(xlc: Xlc, p: CmpProgram, s: CmpSetup): Promise<Pass[]> {
+  const r = await capture(await xlArgv(xlc, p, join(s.dir, "passes.bin"), s, ["--time-passes"]), {
     cwd: s.dir,
     label: `${p.name} (xl --time-passes)`,
   });
@@ -178,53 +217,89 @@ async function sections(bin: string): Promise<Record<string, number>> {
   return out;
 }
 
-async function runCases(p: CmpProgram, lang: Lang, bin: string, names: readonly string[], s: CmpSetup) {
-  const cases = new Map<string, CaseRun>();
-  for (const [i, name] of names.entries()) {
-    const r = await measure([bin, String(i + 1)], {
-      runs: s.runs,
-      warmup: s.warmup,
-      cwd: s.dir,
-      label: `${p.name}/${name} (${lang})`,
-    });
-    if (!isSeries(r)) throw new CmpFailure(p.name, `${lang} case ${name}`, r);
-    const parsed = parseCases(r.stdouts).cases;
-    const k = parsed.find((c) => c.name === name);
-    if (!k || parsed.length !== 1) throw new CmpFailure(p.name, `${lang} case ${name} (case line)`, r.first);
-    cases.set(name, { sum: k.sum, ms: k.ms, samples: k.samples, fields: k.fields, process: usageStats(r.samples) });
-  }
-  return cases;
+/** One program that runs the cases: a language, or the second xlc. */
+interface Side {
+  lang: Lang;
+  what: string;
+  argv: string[];
+  result: LangResult;
 }
 
-export async function measureCmp(p: CmpProgram, s: CmpSetup): Promise<CmpResult> {
-  const stem = p.name.replaceAll("/", "-");
-  const langs: Partial<Record<Lang, LangResult>> = {};
-  let names: string[] = [];
-  for (const lang of LANGS) {
-    if (lang === "rs" && (!p.rs || !s.rustc)) continue;
-    if (lang === "go" && (!p.go || !s.go)) continue;
-    const bin = join(s.dir, `${stem}-${lang}${host.exe}`);
-    const build = await buildSeries(p, lang, bin, s);
-    // One run of every case tells the case names and their order.
-    const whole = await capture([bin], { cwd: s.dir, label: `${p.name} (${lang})` });
-    if (whole.code !== 0) throw new CmpFailure(p.name, `${lang} run`, whole);
-    const listed = parseCases([whole.stdout]).cases.map((c) => c.name);
-    if (lang === "xl") names = listed;
-    else if (listed.join(" ") !== names.join(" ")) throw new CmpFailure(p.name, `${lang} case names`, whole);
-    const result: LangResult = {
-      build: usageStats(build.samples),
-      binary: await size(bin),
-      stripped: await strippedSize(bin),
-      sections: await sections(bin),
-      whole: usageStats([whole.usage]),
-      cases: await runCases(p, lang, bin, names, s),
-    };
-    if (lang === "xl") result.passes = await xlPasses(p, s);
-    langs[lang] = result;
+async function buildSide(p: CmpProgram, lang: Lang, s: CmpSetup, xlc?: Xlc): Promise<Side> {
+  const what = xlc === s.base && xlc ? "xl base" : lang;
+  if (lang === "py") return { lang, what, argv: [s.tools.py!, p.py!], result: { binary: 0, stripped: 0, sections: {}, cases: new Map() } };
+  const bin = join(s.dir, `${p.name.replaceAll("/", "-")}-${what.replace(" ", "-")}${host.exe}`);
+  const argvs = lang === "xl" ? Array<string[]>(s.buildRuns).fill(await xlArgv(xlc!, p, bin, s)) : await twinBuilds(p, lang, bin, s);
+  const build = await measureEach(argvs, { label: `${p.name} (${what} build)`, cwd: s.dir, env: { GOMAXPROCS: "2" } });
+  if (!isSeries(build)) throw new CmpFailure(p.name, `${what} build`, build);
+  const result: LangResult = {
+    build: usageStats(build.samples),
+    binary: await size(bin),
+    stripped: await strippedSize(bin),
+    sections: await sections(bin),
+    cases: new Map(),
+  };
+  if (lang === "xl") result.passes = await xlPasses(xlc!, p, s);
+  return { lang, what, argv: [bin], result };
+}
+
+/** Every case alone in its process, the sides taking turns. */
+async function runCases(p: CmpProgram, sides: readonly Side[], names: readonly string[], s: CmpSetup): Promise<void> {
+  for (const [i, name] of names.entries()) {
+    const samples = new Map<Side, { usage: Usage; stdout: string }[]>(sides.map((x) => [x, []]));
+    for (let run = -s.warmup; run < Math.max(s.runs, s.pyRuns); run++) {
+      for (const side of sides) {
+        const py = side.lang === "py";
+        if (py ? run < 0 || run >= s.pyRuns : run >= s.runs) continue;
+        const r = await capture([...side.argv, String(i + 1)], { cwd: s.dir, label: `${p.name}/${name} (${side.what})` });
+        if (r.code !== 0) throw new CmpFailure(p.name, `${side.what} case ${name}`, r);
+        const printed = parseCases([r.stdout]).cases;
+        if (printed.length !== 1 || printed[0]!.name !== name) throw new CmpFailure(p.name, `${side.what} case ${name} (case line)`, r);
+        if (run >= 0) samples.get(side)!.push({ usage: r.usage, stdout: r.stdout });
+      }
+    }
+    for (const [side, runs] of samples) {
+      const k = parseCases(runs.map((r) => r.stdout)).cases[0]!;
+      side.result.cases.set(name, { sum: k.sum, ms: k.ms, samples: k.samples, fields: k.fields, process: usageStats(runs.map((r) => r.usage)) });
+    }
   }
-  const differ = names.filter((n) => {
-    const sums = new Set(LANGS.flatMap((l) => (langs[l] ? [langs[l]!.cases.get(n)!.sum] : [])));
-    return sums.size > 1;
+}
+
+/** The result of `xlc`, and that of `base` beside the same twins. */
+export async function measureCmp(p: CmpProgram, s: CmpSetup): Promise<{ result: CmpResult; base?: CmpResult }> {
+  const base = s.base ? await buildSide(p, "xl", s, s.base) : undefined;
+  const xl = await buildSide(p, "xl", s, s.xlc);
+  const others = LANGS.filter((l) => l !== "xl" && p[l] && s.tools[l]);
+  const twins = await orderedMap(others, BUILD_SLOTS, (lang) => buildSide(p, lang, s));
+  const sides = [...(base ? [base] : []), xl, ...twins];
+  let names: string[] = [];
+  for (const side of [xl, ...sides.filter((x) => x !== xl)]) {
+    if (side.lang === "py") continue;
+    // One run of every case tells the case names and their order.
+    const whole = await capture(side.argv, { cwd: s.dir, label: `${p.name} (${side.what})` });
+    if (whole.code !== 0) throw new CmpFailure(p.name, `${side.what} run`, whole);
+    const listed = parseCases([whole.stdout]).cases.map((c) => c.name);
+    if (side === xl) names = listed;
+    else if (listed.join(" ") !== names.join(" ")) throw new CmpFailure(p.name, `${side.what} case names`, whole);
+    side.result.whole = usageStats([whole.usage]);
+  }
+  await waitQuiet();
+  await runCases(p, sides, names, s);
+  const differ = names.filter((n) => new Set(sides.map((x) => x.result.cases.get(n)!.sum)).size > 1);
+  const of = (x: Side): CmpResult => ({
+    name: p.name,
+    cases: names,
+    langs: Object.fromEntries([x, ...twins].map((y) => [y.lang, y.result])),
+    differ,
   });
-  return { name: p.name, cases: names, langs, differ };
+  return { result: of(xl), base: base && of(base) };
+}
+
+/** A case is unsteady when its middle run is this much over its best one. */
+const UNSTEADY = 1.15;
+
+/** The unsteady share of the cases of the compiled languages, those that ran more than once. */
+export function noise(results: readonly CmpResult[]): number {
+  const all = results.flatMap((r) => LANGS.flatMap((l) => (l === "py" ? [] : [...(r.langs[l]?.cases.values() ?? [])]))).filter((c) => c.ms.n > 1);
+  return all.length ? all.filter((c) => c.ms.median > c.ms.min * UNSTEADY).length / all.length : 0;
 }

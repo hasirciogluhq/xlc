@@ -15,6 +15,7 @@ export interface Tables {
   rows: string[][];
 }
 
+const TWINS = LANGS.filter((l) => l !== "xl");
 const perLang = (name: string) => LANGS.map((l) => `${l} ${name}`);
 
 /** One row per program: the compiler's wall time, CPU time and peak memory over the builds. */
@@ -25,9 +26,9 @@ export function buildTable(results: readonly CmpResult[]): Tables {
     head: ["program", ...perLang("build ms"), ...perLang("build cpu ms"), ...perLang("compiler peak MiB")],
     rows: results.map((r) => [
       r.name,
-      ...of(r, (l) => ms(l.build.wallMs.median)),
-      ...of(r, (l) => ms(l.build.cpuMs.median)),
-      ...of(r, (l) => mib(l.build.maxRss.max)),
+      ...of(r, (l) => ms(l.build?.wallMs.median)),
+      ...of(r, (l) => ms(l.build?.cpuMs.median)),
+      ...of(r, (l) => mib(l.build?.maxRss.max)),
     ]),
   };
 }
@@ -89,11 +90,10 @@ const nsToMs = (n: number | undefined) => (n === undefined ? undefined : n / 1e6
 export function speedTable(results: readonly CmpResult[]): Tables {
   return {
     title: "Case time (ms, measured in the program, median)",
-    head: ["case", "xl ms", "rs ms", "go ms", "xl / rs", "xl / go", "checksum"],
+    head: ["case", ...perLang("ms"), ...TWINS.map((l) => `xl / ${l}`), "checksum"],
     rows: caseRows(results, (get, r, name) => [
       ...LANGS.map((l) => ms(get(l)?.ms.median)),
-      ratio(get("xl")?.ms.median, get("rs")?.ms.median),
-      ratio(get("xl")?.ms.median, get("go")?.ms.median),
+      ...TWINS.map((l) => ratio(get("xl")?.ms.median, get(l)?.ms.median)),
       r.differ.includes(name) ? "DIFFERS" : "same",
     ]),
   };

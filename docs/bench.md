@@ -1,8 +1,8 @@
 # Benchmarks
 
 bench/ holds xlang programs that measure two things: how fast xlc builds a program, and how fast
-the program it builds runs. Each program has twins in Rust and Go that do the same work and print
-the same checksums. They are plain programs on the stdlib: no test framework. The harness builds
+the program it builds runs. Each program has twins in other languages that do the same work and
+print the same checksums: Rust and Go, and in bench/cmp also C, C++ and Python. They are plain programs on the stdlib: no test framework. The harness builds
 and runs them (`bench programs`, `bench compare`, docs/harness.md).
 
 ```
@@ -22,6 +22,9 @@ Every program lives in a folder of its own, with one file per language:
 bench/GROUP/NAME/NAME.xl    the xlang program
 bench/GROUP/NAME/NAME.rs    its Rust twin
 bench/GROUP/NAME/NAME.go    its Go twin
+bench/GROUP/NAME/NAME.c     its C twin (bench/cmp)
+bench/GROUP/NAME/NAME.cpp   its C++ twin (bench/cmp)
+bench/GROUP/NAME/NAME.py    its Python twin (bench/cmp)
 ```
 
 The harness names it GROUP/NAME. A twin that is missing is skipped. A new program is a new
@@ -33,12 +36,13 @@ folder and a new group a new directory; the harness finds them.
   to the twins: a Rust twin takes it with `#[path = "../../lib/bench/bench.rs"] mod bench; use
   bench::Instant;` and reports with `bench::report`; the harness builds a Go twin with bench.go
   in its package, and the twin takes a start with `markNow()` and reports with `reportMark`. The
-  twins carry their own Rng and case selector.
+  twins carry their own Rng and case selector. bench.h gives C and C++ the clock, the case line,
+  the Rng and the selector; bench.py gives Python the same.
 - bench/algo: algorithms, several cases per program: sort, search, hash, primes, graph, dp,
   strings, numeric. Measured by `bench programs`.
 - bench/lang: language and stdlib forms, one checksum per program: loops, recursion, structs,
   vecs, hashmap. Measured by `bench programs`.
-- bench/cmp: the three-language comparison, measured by `bench compare`: sort10 (ten sorting
+- bench/cmp: the comparison of the six languages, measured by `bench compare`: sort10 (ten sorting
   algorithms), hash, hashmap, vec, memory, fileio, and the algorithms of bench/algo with a case
   selector. Each case runs in a process of its own, so its CPU time and peak memory are its own.
 - bench/util: the compiler's own data structures and algorithms (src/util, docs/util.md) against
@@ -60,7 +64,28 @@ folder and a new group a new directory; the harness finds them.
   case over the runs. This is the speed of one algorithm, free of process start, input setup and
   the other cases.
 
-`bench compare`, in release mode: xlc `-O3`, `rustc -C opt-level=3`, `go build -trimpath`.
+`bench compare` builds every language in the same mode. Python has no build. A record is always a
+release run.
+
+| `--mode` | xlc | rustc | go build | clang, clang++ |
+| --- | --- | --- | --- | --- |
+| `release` (default) | `-O3` | `-C opt-level=3` | `-trimpath` | `-O3` |
+| `o2` | `-O2` | `-C opt-level=2` | `-trimpath` | `-O2` |
+| `debug` | `-O0 -g` | `-C opt-level=0 -g` | `-trimpath -gcflags='all=-N -l'` | `-O0 -g` |
+
+C is C17 and C++ is C++20. A language whose tool is missing is
+skipped.
+
+- Load: programs are measured strictly one at a time. Only builds of twins run beside each other,
+  at most half of the cores less one; xlc builds alone, on three quarters of the cores. The cases
+  start when other programs use less than a quarter of the CPU, or after 20 seconds.
+- Turns: a case runs once in every language, then again in every language, so a load on the
+  machine meets all of them. `--base XLC` puts a second xlc into the same turns, beside the same
+  twins.
+- Python has no build, and each of its cases runs once (`--py-runs`), without a warmup.
+- Noise: a case is unsteady when its median is more than 15 percent over its best time. When more
+  than a fifth of them are, `--record` writes nothing and the command fails; `--allow-noise`
+  records anyway.
 
 - Compiler: the wall time, CPU time and peak memory of the compiler over `--build-runs` builds.
   Go keeps a cache: each Go build compiles a copy of the source with its own last line, so the
@@ -98,7 +123,7 @@ measures the tree and records nothing.
 agrees; it refuses a NAME that is already there. meta.json gives the date; the note of `--note`;
 the xlc version and the sha256 of its binary; the commit, `git describe` and src changes of the
 checkout at the time of the record (`tree`), which is not always the state xlc was built from,
-so the note says how xlc was built; the stdlib tag and commit; the rustc and go versions; the
+so the note says how xlc was built; the stdlib tag and commit; the version of each language's tool; the
 flags of each language; the OS, CPU and memory of the machine; and the runs, warmup and builds.
 
 - rcN names the run of release candidate N, built from its tag. rc13 is the base.
@@ -132,7 +157,7 @@ taken at both ends:
 - nvcsw, nivcsw: voluntary and involuntary context switches.
 - inblock, oublock: block input and output operations.
 
-The fields are the same in the three languages (bench/lib/bench), on macOS and Linux. The other
+The fields are the same in every language (bench/lib/bench), on macOS and Linux. The other
 stdout lines are the text of the program. In xlang:
 
 ```
@@ -181,7 +206,9 @@ that case's block, so a case run alone holds only its own memory. In xlang:
   every language alike.
 - The twin is the same algorithm written the plain way, not a faster one. The std cases
   (`std-sort`, hash maps, `Vec` and `String`) use each language's standard library as a user
-  would. A bench/util twin is the other language's standard library container or sort, since
+  would. C has none: its twins carry a plain growable array and hash map. No twin uses a library
+  from outside its language. A Python twin writes the algorithm out and does not call a builtin
+  that does the work in C, except in the std cases. A bench/util twin is the other language's standard library container or sort, since
   the point there is the choice a compiler makes.
 - In a bench/util program each timed loop is a function that borrows its data and holds no value
   with a destructor. xlc keeps every value of a function that holds such a value in a stack slot,

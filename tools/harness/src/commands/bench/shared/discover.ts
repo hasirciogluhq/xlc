@@ -3,8 +3,8 @@ import { exists, glob } from "../../../lib/fs";
 import { repo } from "../../../lib/paths";
 
 /**
- * A bench program: bench/GROUP/NAME/NAME.xl, with its Rust twin NAME.rs and its Go twin NAME.go
- * in the same folder when there are some (docs/bench.md).
+ * A bench program: bench/GROUP/NAME/NAME.xl, with its twins NAME.rs, NAME.go, NAME.c, NAME.cpp and
+ * NAME.py in the same folder when there are some (docs/bench.md).
  */
 export interface BenchProgram {
   /** GROUP/NAME. */
@@ -12,6 +12,9 @@ export interface BenchProgram {
   xl: string;
   rs?: string;
   go?: string;
+  c?: string;
+  cpp?: string;
+  py?: string;
 }
 
 /**
@@ -38,7 +41,7 @@ export async function discoverPrograms(
         const f = xl.replace(/\.xl$/, ext);
         return (await exists(f)) ? f : undefined;
       };
-      return { name, xl, rs: await twin(".rs"), go: await twin(".go") };
+      return { name, xl, rs: await twin(".rs"), go: await twin(".go"), c: await twin(".c"), cpp: await twin(".cpp"), py: await twin(".py") };
     }),
   );
 }

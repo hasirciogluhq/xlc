@@ -265,14 +265,18 @@ removed after the run. The stdlib of std_args.xl is the one of the toolchain.
   time of each case the programs measured themselves. The twins must print the same text and
   checksums as xlc; the command fails when they differ. A pattern keeps the programs whose
   GROUP/NAME holds it.
-- `bench compare [-n RUNS] [-w WARMUP] [--build-runs B] [--xlc XLC] [--json FILE] [--markdown
-  FILE] [--record NAME [--note TEXT]] [patterns]`: every bench/cmp/NAME/NAME.xl is built B times
-  in release mode (xlc `-O3`) with its twins NAME.rs (`rustc -C opt-level=3`) and NAME.go (`go
-  build -trimpath`), and once more by xlc with `--time-passes`. Each case then runs alone in a
-  temp directory, WARMUP times unmeasured and RUNS times. The tables give the compiler's wall
-  time, CPU time and peak memory; the binary, stripped, its code and its data; the xlc stages;
-  the time each case measured itself and its ratios; the CPU time, memory, page faults and
-  context switches each case measured itself; and the wall time, CPU time and peak memory of
+- `bench compare [-n RUNS] [-w WARMUP] [--build-runs B] [--py-runs P] [--langs LIST] [--mode MODE]
+  [--xlc XLC] [--json FILE] [--markdown FILE] [--record NAME [--note TEXT]] [--allow-noise]
+  [patterns]`: every bench/cmp/NAME/NAME.xl is built B times in the build mode MODE (release, o2,
+  debug) with its twins in Rust, Go, C, C++ and Python, and once more by xlc with `--time-passes`.
+  `--langs` names the languages (xl,rs,go,c,cpp,py). Each case then runs alone in a temp directory,
+  one process at a time, the languages taking turns: WARMUP times unmeasured and RUNS times, Python
+  P times. `--base XLC` measures a second xlc in the same turns, with `--base-json`,
+  `--base-markdown` and `--base-record` for its results. `--history DIR` keeps the records in DIR,
+  not in bench/history. An unsteady run is not recorded (docs/bench.md). The tables give the
+  compiler's wall time, CPU time and peak memory; the binary, stripped, its code and its data; the
+  xlc stages; the time each case measured itself and its ratios; the CPU time, memory, page faults
+  and context switches each case measured itself; and the wall time, CPU time and peak memory of
   each case's process (docs/bench.md). `--markdown FILE` also writes the tables as Markdown.
   `--record NAME` keeps the results and what made them in bench/history/NAME, with the note of
   `--note`. The languages must print the same checksums; the command fails when they differ.
