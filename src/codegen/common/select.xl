@@ -1,4 +1,4 @@
-// Selects for the native code generators: a branch that only picks the value of one local.
+// Selects for the native code generators: a branch that only picks the values of one or two locals.
 //
 // `if c { t = a } else { t = b }` and `t = c ? a : b` reach the MIR as a diamond: the head ends in
 // `branch c -> Y, N`, each arm copies a value into `t` and goes to the join. A backend emits such a
@@ -13,10 +13,14 @@
 // whole. `v` is a constant (an integer, a bool or nil) or such a local, directly or through folded
 // copies. Both values are then computed before the choice, which is safe because neither can trap.
 //
-// A `rich` backend (arm64), whose arithmetic leaves the flags alone and which has registers to
-// spare, takes more: `v` may be up to `MOST_OPS` operations on such values, and the arms may pick the
-// values of two locals, as the step of a binary search does (`lo = mid + 1` or `hi = mid`). Then no
-// value may read the other local, as an arm writes them one after the other.
+// `v` may also be computed, by what leaves the flags alone: on a `rich` backend (arm64) up to
+// `MOST_OPS` operations on such values, on x86-64 a sum one `lea` computes (`sumOf`).
+//
+// The arms may pick the values of two locals, as the step of a binary search does (`lo = mid + 1` or
+// `hi = mid`). Then no value may read the other local, as an arm writes them one after the other.
+//
+// x86-64 takes neither of these two for the last condition of `if a && b { t = v }`: the branch on `a`
+// stays, and the select would make `t` wait for `b` (a breadth-first search was 12% slower).
 from "std" import Vec
 from "../../mir/model" import Body, Statement, Operand, Rvalue, TK_GOTO, TK_BRANCH, RK_USE, RK_BINARY,
     OK_CONSTANT, CK_INT, CK_BOOL, CK_NIL
@@ -106,6 +110,22 @@ export fn predCounts(b: *Body, seen: *Vec<u8>) -> Vec<u32> {
     return n
 }
 
+/// Per block that a branch goes to, the other target of that branch; -1 for none.
+fn siblings(b: *Body, seen: *Vec<u8>) -> Vec<i32> {
+    local other = Vec<i32>()
+    for i in 0..b.blocks.length() {
+        other.push(-1)
+    }
+    for i in 0..b.blocks.length() {
+        local t = &b.blocks.get(i).terminator
+        if *seen.get(i) != 0 && t.kind == TK_BRANCH {
+            other.set(*t.targets.get(0) as usize, *t.targets.get(1) as i32)
+            other.set(*t.targets.get(1) as usize, *t.targets.get(0) as i32)
+        }
+    }
+    return other
+}
+
 /// Whether operand `o` is a constant or an eligible local, directly or through folded copies.
 export fn cheap(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, o: *Operand) -> bool {
     if o.kind == OK_CONSTANT {
@@ -188,9 +208,110 @@ fn foldedValue(b: *Body, info: *BodyInfo, i: u32) -> *Rvalue {
     return &b.blocks.get(*info.defBlock.get(i as usize) as usize).statements.get(*info.defStmt.get(i as usize) as usize).value
 }
 
+/// `base + index * scale + disp`, the address form of x86: `base` and `index` are cheap operands or nil,
+/// `scale` is 1, 2, 4 or 8.
+export struct Sum {
+    base: *Operand
+    index: *Operand
+    scale: u32
+    disp: i64
+}
+
+/// The integer constant operand `o` is, directly or through folded copies.
+fn intConst(b: *Body, info: *BodyInfo, o: *Operand, out: *i64) -> bool {
+    if o.kind == OK_CONSTANT {
+        *out = o.constant.intBits as i64
+        return o.constant.kind == CK_INT
+    }
+    if !o.place.isLocal() || !info.isFolded(o.place.localId) {
+        return false
+    }
+    local v = foldedValue(b, info, o.place.localId)
+    return v.kind == RK_USE && intConst(b, info, v.operands.get(0), out)
+}
+
+/// Adds operand `o` to `sum`, false when it does not fit. A folded operation counts only at the type
+/// `ty` of the whole: a narrower one wraps by itself.
+fn addOperand(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, o: *Operand, ty: str, sum: *Sum) -> bool {
+    local n: i64 = 0
+    if intConst(b, info, o, &n) {
+        sum.disp += n
+        return true
+    }
+    if cheap(b, info, eligible, o) {
+        if sum.base == nil {
+            sum.base = o
+            return true
+        }
+        if sum.index != nil {
+            return false
+        }
+        sum.index = o
+        return true
+    }
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || !info.isFolded(o.place.localId) {
+        return false
+    }
+    local id = o.place.localId
+    return b.locals.get(id as usize).typeName.asStr() == ty && addValue(b, info, eligible, foldedValue(b, info, id), ty, sum)
+}
+
+/// Adds value `v` of type `ty` to `sum`, false when it does not fit.
+fn addValue(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, v: *Rvalue, ty: str, sum: *Sum) -> bool {
+    if v.kind == RK_USE {
+        return addOperand(b, info, eligible, v.operands.get(0), ty, sum)
+    }
+    if v.kind != RK_BINARY {
+        return false
+    }
+    local op = v.op.asStr()
+    local left = v.operands.get(0)
+    local right = v.operands.get(1)
+    if op == "+" {
+        return addOperand(b, info, eligible, left, ty, sum) && addOperand(b, info, eligible, right, ty, sum)
+    }
+    local n: i64 = 0
+    if !intConst(b, info, right, &n) {
+        return false
+    }
+    if op == "-" {
+        sum.disp -= n
+        return addOperand(b, info, eligible, left, ty, sum)
+    }
+    if op == "<<" && n >= 1 && n <= 3 {
+        n = (1 as i64) << n
+    } else if op != "*" {
+        return false
+    }
+    if sum.index != nil || !cheap(b, info, eligible, left) {
+        return false
+    }
+    if n == 3 || n == 5 || n == 9 {
+        if sum.base != nil {
+            return false
+        }
+        sum.base = left
+        n -= 1
+    }
+    if n != 2 && n != 4 && n != 8 {
+        return false
+    }
+    sum.index = left
+    sum.scale = n as u32
+    return true
+}
+
+/// Whether value `v` of type `ty` is a sum of eligible locals and constants one `lea` computes, put in
+/// `sum`. The sum is right modulo the width of `ty`.
+export fn sumOf(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, v: *Rvalue, ty: str, sum: *Sum) -> bool {
+    *sum = Sum { base: nil, index: nil, scale: 1, disp: 0 }
+    return addValue(b, info, eligible, v, ty, sum) && sum.disp >= -0x80000000 && sum.disp <= 0x7fffffff &&
+        (sum.base != nil || sum.index != nil)
+}
+
 /// Whether arm copy `s` is `t = v` with an eligible whole local `t` and a `v` to compute before the
-/// choice: a cheap one, or for a `rich` backend a plain one.
-fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement, rich: bool) -> bool {
+/// choice: a cheap one, for a `rich` backend a plain one, for another a sum unless `guarded`.
+fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement, rich: bool, guarded: bool) -> bool {
     if !s.place.isLocal() || !*eligible.get(s.place.localId as usize) {
         return false
     }
@@ -198,7 +319,14 @@ fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement, rich
         local ops: u32 = 0
         return plainValue(b, info, eligible, &s.value, &ops)
     }
-    return s.value.kind == RK_USE && cheap(b, info, eligible, s.value.operands.get(0))
+    if s.value.kind == RK_USE && cheap(b, info, eligible, s.value.operands.get(0)) {
+        return true
+    }
+    if guarded {
+        return false
+    }
+    local sum = Sum { base: nil, index: nil, scale: 1, disp: 0 }
+    return sumOf(b, info, eligible, &s.value, b.locals.get(s.place.localId as usize).typeName.asStr(), &sum)
 }
 
 /// Whether plain value `v` reads local `x`.
@@ -217,7 +345,7 @@ fn readsLocal(b: *Body, info: *BodyInfo, v: *Rvalue, x: u32) -> bool {
 }
 
 /// Takes the copies of both arms as the select of block `at` when they fit one.
-fn takeCopies(plan: *SelectPlan, b: *Body, info: *BodyInfo, eligible: *Vec<bool>, at: usize, yes: *Arm, no: *Arm, rich: bool) -> bool {
+fn takeCopies(plan: *SelectPlan, b: *Body, info: *BodyInfo, eligible: *Vec<bool>, at: usize, yes: *Arm, no: *Arm, rich: bool, guarded: bool) -> bool {
     local d0: i32 = -1
     local d1: i32 = -1
     for k in 0..4 {
@@ -226,7 +354,7 @@ fn takeCopies(plan: *SelectPlan, b: *Body, info: *BodyInfo, eligible: *Vec<bool>
         if s == nil {
             continue
         }
-        if !goodCopy(b, info, eligible, s, rich) {
+        if !goodCopy(b, info, eligible, s, rich, guarded) {
             return false
         }
         local d = s.place.localId as i32
@@ -236,7 +364,7 @@ fn takeCopies(plan: *SelectPlan, b: *Body, info: *BodyInfo, eligible: *Vec<bool>
         }
         if d0 < 0 || d0 == d {
             d0 = d
-        } else if rich && (d1 < 0 || d1 == d) {
+        } else if !guarded && (d1 < 0 || d1 == d) {
             d1 = d
         } else {
             return false
@@ -274,6 +402,7 @@ export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligi
         plan.skip.push(false)
     }
     local preds: Vec<u32> = predCounts(b, seen)
+    local other: Vec<i32> = siblings(b, seen)
     for i in 0..b.blocks.length() {
         if *seen.get(i) != mark || *plan.skip.get(i) || (dispatch.length() > 0 && *dispatch.get(i) != -1) {
             continue
@@ -287,7 +416,8 @@ export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligi
         if yes.join != no.join || (yes.block < 0 && no.block < 0) {
             continue
         }
-        if !takeCopies(&plan, b, info, eligible, i, &yes, &no, rich) {
+        local guarded = !rich && *preds.get(i) == 1 && *other.get(i) == yes.join as i32
+        if !takeCopies(&plan, b, info, eligible, i, &yes, &no, rich, guarded) {
             continue
         }
         plan.isSel.set(i, true)

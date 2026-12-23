@@ -663,8 +663,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   as an imm32, a memory operand (32 bits only) or ecx. A store whose place needs no register but
   ecx (`storeInPlace`) leaves the value in eax[:edx]; any other operand is staged in a frame
   temporary. A select
-  (common/select.xl, as on arm64) on x86-64 becomes the flags, the two values in r10 and r11 and
-  `cmov` (or `setcc` for 1 and 0); the `jmp` of a `return` to an epilog that follows is left out.
+  (common/select.xl, as on arm64) of one or two locals on x86-64 becomes the flags, the values and
+  `cmov` (or `setcc` for 1 and 0). A value is in its own register or is loaded by what leaves the flags
+  alone; a sum of locals and constants is one `lea` (`sumOf`). After `a &&` only a value with no sum and
+  only one local is selected: the branch on `a` stays (test/unit/select_sums.test.xl). The `jmp` of a `return` to an epilog that follows is left out.
 - **Peephole pass, x86-64** (x86_64/isel/peephole.xl, from `-O1`): it reads the bytes of one function
   back (decode.xl), changes instructions inside a block and writes the function again, before its
   branches are resolved. Copies and addresses move into the instructions that read them, a value is
@@ -677,7 +679,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   - The selector tells it which registers a call reads (`Gen.calls`), which stores hold a word one load
     reads (`Gen.staged`) and where the `asm` bytes are (`Gen.opaque`).
   - A frame of 0 bytes has no `sub rsp`.
-  - test/unit/x86_decode.test.xl, test/unit/condition_chains.test.xl, test/e2e/machine_code.xl.
+  - The new code of a function may be longer than the old: an address with a long displacement goes into
+    each of its uses.
+  - test/unit/x86_decode.test.xl, test/unit/condition_chains.test.xl, test/unit/far_fields.test.xl,
+    test/e2e/machine_code.xl.
 - **Conventions:** x86-64 xlang convention: scalars in rdi, rsi, rdx, rcx, r8, r9 then the stack,
   aggregates by pointer, sret in rdi. The C convention (`export(c)`, `declare`) is SysV on Linux and
   macOS (eightbyte classes). Win64 C (x86_64 windows): the four positions rcx, rdx, r8, r9 (or

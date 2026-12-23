@@ -56,7 +56,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 6. Small selections
 
-- x86-64 selects a sum with `lea` and `cmov`, and two locals with one test, as arm64 does.
 - Divisions of 64-bit values by a constant: they need the high half of a product in the MIR.
 
 ### 7. `-O3` passes

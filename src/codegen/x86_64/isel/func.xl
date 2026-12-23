@@ -27,10 +27,10 @@ from "std" import Vec
 from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, TK_BRANCH, TK_CALL,
     TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, CL_SYSCALL, CL_INTERFACE, BI_ASM, OK_CONSTANT, CK_INT,
-    CK_BOOL, CK_NIL, OK_COPY, placeOf, placeOperand
+    CK_BOOL, CK_NIL, OK_COPY, RK_USE, placeOf, placeOperand
 from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, RA_FLOAT, allocate
 from "../../common/varplaces" import Home, homeNone, homeFrame, homeReg, describeVars
-from "../../common/select" import Arm, SelectPlan, findSelects
+from "../../common/select" import Arm, SelectPlan, Sum, cheap, findSelects, sumOf
 from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
     SS_TABLE
 from "../../common/layout" import K_INT
@@ -45,7 +45,7 @@ from "../../common/mirinfo" import analyzeBody, placeType
 from "peephole" import FnStart, fnStart, peephole
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop
-from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleInto, simpleLocalInto, storeToPlace,
+from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleReg, simpleLocalInto, sumInto, storeToPlace,
     inRegister
 
 /// The caller-saved registers a local may take when its range crosses no call: r8, rsi, rdi (a
@@ -423,10 +423,10 @@ fn jumpTo(g: *Gen, target: u32, next: i32) {
 // ---------------------------------------------------------------------------------------------
 // Selects
 //
-// A branch that only picks the value of one integer-class local (common/select.xl) becomes
-// `cmov` (or `setcc` for 1 and 0) and a jump to the join. The flags come first; the values are
-// then read into r10 and r11 by `mov`, `movzx`/`movsx` and constant moves, none of which sets the
-// flags.
+// A branch that only picks the values of one or two integer-class locals (common/select.xl) becomes
+// `cmov` (or `setcc` for 1 and 0) and a jump to the join. The flags come first; a value that is in no
+// register is then read by `mov`, `movzx`/`movsx`, a constant move or, for a sum, `lea`, none of which
+// sets the flags.
 
 /// The locals a select may read and write: integer-class scalars not held by address.
 fn selectEligible(g: *Gen) -> Vec<bool> {
@@ -441,7 +441,7 @@ fn selectEligible(g: *Gen) -> Vec<bool> {
 /// The 0/1 value of an arm when it is that constant; -1 otherwise.
 fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32) -> i32 {
     local s: *Statement = plan.copyOf(g.body, a, dest)
-    if s == nil {
+    if s == nil || s.value.kind != RK_USE {
         return -1
     }
     local o: *Operand = s.value.operands.get(0)
@@ -458,9 +458,9 @@ fn armBit(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32) -> i32 {
     return -1
 }
 
-/// The register holding the value an arm gives local `dest`: its copy's operand loaded into `d`,
-/// or the local itself (its register, or its slot loaded into `d`).
-fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
+/// The register holding the value an arm gives local `dest`: the register of a local, else `d`, where
+/// its copy's operand or sum or the slot of the local itself is read. `t` is scratch.
+fn armValue(g: *Gen, plan: *SelectPlan, eligible: *Vec<bool>, a: *Arm, dest: u32, d: u32, t: u32) -> u32 {
     local s: *Statement = plan.copyOf(g.body, a, dest)
     if s == nil {
         local h: i32 = *g.reg.get(dest as usize)
@@ -470,12 +470,54 @@ fn armValue(g: *Gen, plan: *SelectPlan, a: *Arm, dest: u32, d: u32) -> u32 {
         simpleLocalInto(g, dest, d)
         return d
     }
-    simpleInto(g, s.value.operands.get(0), d)
+    if s.value.kind == RK_USE && cheap(g.body, &g.info, eligible, s.value.operands.get(0)) {
+        return simpleReg(g, s.value.operands.get(0), d)
+    }
+    local sum = Sum { base: nil, index: nil, scale: 1, disp: 0 }
+    local ty: str = localType(g, dest)
+    if !sumOf(g.body, &g.info, eligible, &s.value, ty, &sum) {
+        g.fail("this value of a select")
+        return d
+    }
+    sumInto(g, &sum, ty, d, t)
     return d
 }
 
-/// The select that ends block `bi`: the flags, both values, `cmov` into the local, the jump.
-fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
+/// d = `cc` holds ? a : b. `d` may be one of them.
+fn choose(g: *Gen, cc: u32, d: u32, a: u32, b: u32) {
+    if a == d {
+        // The taken arm keeps the local: only the other one moves.
+        if b != d { cmov(&g.code, 8, cc ^ 1, d, b) }
+        return
+    }
+    if b != d { movRR(&g.code, 8, d, b) }
+    cmov(&g.code, 8, cc, d, a)
+}
+
+/// The select of two locals after the flags: all four values are read before either local is written.
+/// The first local may share its register with a value of the second, whose range can end in an arm
+/// before the first is written; it is then built in r11, as is one in a slot.
+fn genSelect2(g: *Gen, plan: *SelectPlan, eligible: *Vec<bool>, yes: *Arm, no: *Arm, d0: u32, d1: u32, cc: u32) {
+    local a0: u32 = armValue(g, plan, eligible, yes, d0, RAX, R11)
+    local b0: u32 = armValue(g, plan, eligible, no, d0, RCX, R11)
+    local a1: u32 = armValue(g, plan, eligible, yes, d1, RDX, R11)
+    local b1: u32 = armValue(g, plan, eligible, no, d1, R10, R11)
+    local h0: i32 = *g.reg.get(d0 as usize)
+    local h1: i32 = *g.reg.get(d1 as usize)
+    local r0: u32 = h0 < 0 || h0 == a1 as i32 || h0 == b1 as i32 ? R11 : h0 as u32
+    choose(g, cc, r0, a0, b0)
+    choose(g, cc, h1 >= 0 ? h1 as u32 : RAX, a1, b1)
+    if h1 < 0 { g.storeValue(localType(g, d1), RBP, *g.slot.get(d1 as usize)) }
+    if h0 >= 0 {
+        if r0 == R11 { movRR(&g.code, 8, h0 as u32, R11) }
+    } else {
+        movRR(&g.code, 8, RAX, R11)
+        g.storeValue(localType(g, d0), RBP, *g.slot.get(d0 as usize))
+    }
+}
+
+/// The select that ends block `bi`: the flags, the values, `cmov` into the locals, the jump.
+fn genSelect(g: *Gen, plan: *SelectPlan, eligible: *Vec<bool>, bi: u32, next: i32) {
     local t: *Terminator = &g.body.blocks.get(bi as usize).terminator
     local yes: *Arm = plan.arms.get(2 * bi as usize)
     local no: *Arm = plan.arms.get(2 * bi as usize + 1)
@@ -483,6 +525,12 @@ fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
     local h: i32 = *g.reg.get(dest as usize)
     local d: u32 = h >= 0 ? h as u32 : RAX
     local cc: u32 = flagsOf(g, &t.operand)
+    local second: i32 = *plan.dests.get(2 * bi as usize + 1)
+    if second >= 0 {
+        genSelect2(g, plan, eligible, yes, no, dest, second as u32, cc)
+        jumpTo(g, yes.join, next)
+        return
+    }
     local by: i32 = armBit(g, plan, yes, dest)
     local bn: i32 = armBit(g, plan, no, dest)
     if by >= 0 && bn >= 0 && by != bn {
@@ -491,17 +539,9 @@ fn genSelect(g: *Gen, plan: *SelectPlan, bi: u32, next: i32) {
             movRR(&g.code, 8, d, RAX)
         }
     } else {
-        local a: u32 = armValue(g, plan, yes, dest, R10)
-        local b: u32 = armValue(g, plan, no, dest, R11)
-        if a == d {
-            // The taken arm keeps the local: only the other one moves.
-            cmov(&g.code, 8, cc ^ 1, d, b)
-        } else {
-            if b != d {
-                movRR(&g.code, 8, d, b)
-            }
-            cmov(&g.code, 8, cc, d, a)
-        }
+        local a: u32 = armValue(g, plan, eligible, yes, dest, R10, RCX)
+        local b: u32 = armValue(g, plan, eligible, no, dest, R11, RCX)
+        choose(g, cc, d, a, b)
     }
     if h < 0 {
         local s: *Statement = plan.copyOf(g.body, yes, dest)
@@ -657,7 +697,7 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         }
         if *plan.isSel.get(bi as usize) {
             local top: u32 = g.tempTop
-            genSelect(g, &plan, bi, next)
+            genSelect(g, &plan, &eligible, bi, next)
             g.tempTop = top
             continue
         }
