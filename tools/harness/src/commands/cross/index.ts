@@ -16,7 +16,7 @@ export const cross = defineCommand<CrossOptions>({
     "  macos-x86_64    x86_64-apple-darwin under Rosetta (`arch -x86_64`), on an arm64 Mac",
     "  linux-x86_64    x86_64-unknown-linux-gnu in Docker (linux/amd64), image alpine:3.22",
     "  linux-arm64     aarch64-unknown-linux-gnu in Docker (linux/arm64), image alpine:3.22",
-    "  windows-x86_64  x86_64-pc-windows-msvc under Wine (`kr`), a Mac path P is Z:P",
+    "  windows-x86_64  x86_64-pc-windows-msvc under Wine (`kr`), in a folder of drive C:",
   ],
   examples: [
     { command: "cross build/xlc", what: "every target whose environment is here" },

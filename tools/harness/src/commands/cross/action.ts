@@ -6,7 +6,7 @@
 //   host       stage 1x (made on the host) and stage 2 (made on the target) are the same bytes:
 //              the same source compiled and linked by xlc's own linker for the same target.
 // No stage needs a system tool: xlc links with its own linkers.
-import { realpath } from "node:fs/promises";
+import { cp, realpath } from "node:fs/promises";
 import { dirname, join } from "pathe";
 import type { Context } from "../../cli";
 import { COMPILER_LEVEL } from "../../lib/cmd";
@@ -29,7 +29,7 @@ const IMAGE = "alpine:3.22";
 /** The state of one run: the paths, the flags, the counts. */
 interface Run {
   xlc: string;
-  /** The tree, physical (no symlink): Docker mounts it and Wine names it as Z:ROOT. */
+  /** The tree, physical (no symlink): Docker mounts it. */
   root: string;
   work: string;
   /** The stdlib flags, every `-M NAME=DIR` with a physical DIR, and the level xlc is built at. */
@@ -138,17 +138,51 @@ async function linux(run: Run, name: Target, triple: string, platform: string): 
   if (await chain(run, name, "xlc", `in a ${platform} container`, argv, {})) await compare(run, name, "xlc");
 }
 
-/** x86_64-pc-windows-msvc under Wine: `kr EXE ARGS`, where a Mac path P is Z:P. */
+/** The Mac path of drive C: of the bottle `kr` runs in, undefined when there is none. */
+async function driveC(): Promise<string | undefined> {
+  for (const bottle of Bun.env.KR_BOTTLE ? [Bun.env.KR_BOTTLE] : ["cs2", "cs2v"]) {
+    const info = await capture(["kadeh", "bottle", "info", bottle, "--json"], { label: "kadeh bottle info" });
+    if (info.code === 0) return join(JSON.parse(info.stdout).data.path, "prefix", "drive_c");
+  }
+  return undefined;
+}
+
+/**
+ * x86_64-pc-windows-msvc under Wine: `kr EXE ARGS`. The sandbox of the bottle hides the Mac's folders,
+ * and a drive mounted now shows only after the bottle restarts, so the sources and the stages are in a
+ * folder of its drive C: during the run.
+ */
 async function windowsX86(run: Run): Promise<void> {
   const name = "windows-x86_64";
-  if (!Bun.which("kr")) return skip(run, name, "no kr");
-  const d = join(run.work, name);
-  await remove(d);
-  await mkdirs(d);
-  if (!(await crossBuild(run, name, "x86_64-pc-windows-msvc", join(d, "stage1x", "xlc.exe")))) return;
-  const wargs = run.args.map((a, i) => (run.args[i - 1] === "-M" ? `${a.split("=")[0]}=Z:${a.slice(a.indexOf("=") + 1)}` : a));
-  const argv = (prev: string, out: string) => ["kr", prev,`Z:${run.root}/src/main.xl`, ...wargs, "-o", `Z:${out}`];
-  if (await chain(run, name, "xlc.exe", "under Wine", argv, {})) await compare(run, name, "xlc.exe");
+  if (!Bun.which("kr") || !Bun.which("kadeh")) return skip(run, name, "no kr");
+  const c = await driveC();
+  if (!c) return skip(run, name, "no bottle");
+  const work = join(c, `xlc-cross-${process.pid}`);
+  const inside: Run = { ...run, work };
+  const win = (p: string) => `C:${p.slice(c.length)}`;
+  try {
+    await cp(join(run.root, "src"), join(work, "src"), { recursive: true });
+    const wargs = [...run.args];
+    for (const [i, a] of run.args.entries()) {
+      if (run.args[i - 1] !== "-M") continue;
+      const eq = a.indexOf("=");
+      const copy = join(work, "modules", a.slice(0, eq));
+      await cp(a.slice(eq + 1), copy, { recursive: true });
+      wargs[i] = `${a.slice(0, eq)}=${win(copy)}`;
+    }
+    const d = join(work, name);
+    if (await crossBuild(inside, name, "x86_64-pc-windows-msvc", join(d, "stage1x", "xlc.exe"))) {
+      const argv = (prev: string, out: string) => ["kr", prev, win(join(work, "src/main.xl")), ...wargs, "-o", win(out)];
+      if (await chain(inside, name, "xlc.exe", "under Wine", argv, {})) await compare(inside, name, "xlc.exe");
+    }
+    const kept = join(run.work, name);
+    await remove(kept);
+    await cp(d, kept, { recursive: true });
+  } finally {
+    await remove(work);
+    run.pass = inside.pass;
+    run.fail = inside.fail;
+  }
 }
 
 export async function cross({ opts, args, toolchain }: Context<CrossOptions>): Promise<number> {
