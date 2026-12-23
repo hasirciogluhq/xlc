@@ -167,12 +167,26 @@ function blocks(text: string, pattern: string | undefined): string[] {
   return out.filter((b) => b.trim() && (!re || re.test(b.split("\n")[0]!)));
 }
 
+/** One line of a function's MIR: its name, its lines and its calls with their counts. */
+function callsOf(block: string): string {
+  const [head, ...lines] = block.split("\n");
+  const calls = new Map<string, number>();
+  for (const l of lines) {
+    const name = /(?:^|= |\s)(?:call|drop) (.+?)(?:\(| ->|$)/.exec(l)?.[1];
+    if (name) calls.set(name, (calls.get(name) ?? 0) + 1);
+  }
+  const list = [...calls].sort((x, y) => y[1] - x[1]).map(([n, c]) => (c > 1 ? `${n} x${c}` : n));
+  return `${head} [${lines.length} lines]${list.length ? `: ${list.join(", ")}` : ""}`;
+}
+
 export const dump = define({
   name: "dump",
-  summary: "What the compiler makes of a program between the source and the machine code: ast, expanded, hir, mir (after a pass) or layout.",
+  summary:
+    "What the compiler makes of a program between the source and the machine code: ast, expanded, hir, mir (after a pass) or layout. " +
+    "calls: the calls each function still makes after the optimizer (or after pass), and the size of its MIR: what was not inlined.",
   schema: {
     ...sourceArgs,
-    kind: z.enum(["ast", "expanded", "hir", "mir", "layout"]).default("mir"),
+    kind: z.enum(["ast", "expanded", "hir", "mir", "calls", "layout"]).default("mir"),
     pass: z.string().optional().describe("mir: the pass after which it is printed; `opt`: optimized"),
     function: z.string().optional().describe("a regular expression on the first line of a block, such as `fn main`"),
     compiler: compilerSpec.default("current"),
@@ -183,10 +197,15 @@ export const dump = define({
   positional: "file",
   async run(ctx, a) {
     const c = await compiler(ctx, a.compiler);
-    const kind = `--dump-${a.kind}${a.kind === "mir" && a.pass ? `=${a.pass}` : ""}`;
+    const pass = a.pass ?? (a.kind === "calls" ? "opt" : undefined);
+    const kind = a.kind === "mir" || a.kind === "calls" ? `--dump-mir${pass ? `=${pass}` : ""}` : `--dump-${a.kind}`;
     const r = await build(ctx, c, sourceFile(ctx, a), { level: a.level, flags: [kind, ...a.flags], std: a.std, out: join(ctx.dir, "none") });
     if (!passed(r)) return { ok: false, summary: `the compiler: ${describe(r)}`, data: { output: errorText(r, 4000), stack: r.stack } };
     const found = blocks(r.stdout, a.function);
+    if (a.kind === "calls") {
+      const rows = found.filter((b) => b.startsWith("fn ")).map(callsOf);
+      return { ok: rows.length > 0, summary: `${rows.length} functions`, data: { text: cut(rows.join("\n"), 12000) } };
+    }
     return { ok: found.length > 0, summary: `${found.length} blocks`, data: { text: cut(found.join("\n"), 12000) } };
   },
 });

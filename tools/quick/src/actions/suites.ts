@@ -106,12 +106,21 @@ export const selfhost = define({
   run: (ctx, a) => suite(ctx, a, (xlc) => ["selfhost", "--only", "chain", "-j", String(a.jobs), xlc]),
 });
 
+const STEPS = ["tags", "levels", "hosts", "cross", "determinism", "fixpoint", "unit", "e2e"] as const;
+
 export const smoke = define({
   name: "smoke",
   summary:
     "A little of everything, one after the other, before a commit: the comment tags, a build, the mini program at every level with the MIR verifier and on macOS arm64, macOS x64 and Windows x64, " +
-    "objects for every target, thread determinism and the self-host fixpoint.",
-  schema: { compiler: compilerSpec.default("current"), windows: z.boolean().default(true), fixpoint: z.boolean().default(true) },
+    "objects for every target, thread determinism and the self-host fixpoint. steps chooses among them and adds the whole unit suite (unit) and the e2e tests of patterns (e2e): one call for the end of the work.",
+  schema: {
+    compiler: compilerSpec.default("current"),
+    steps: z.array(z.enum(STEPS)).min(1).default(["tags", "levels", "hosts", "cross", "determinism", "fixpoint"]),
+    cpu: cpu.describe("for fixpoint, unit and e2e; x64 runs under Rosetta"),
+    jobs,
+    patterns: z.array(z.string()).default([]).describe("the e2e tests to run"),
+    windows: z.boolean().default(true),
+  },
   async run(ctx, a) {
     const steps: { step: string; ok: boolean; summary: string; data?: unknown }[] = [];
     const one = async (step: string, body: () => Promise<Result>) => {
@@ -127,18 +136,24 @@ export const smoke = define({
     };
     const c = { compilers: [a.compiler], flags: [] as string[], std: true };
     const program = { ...c, args: [], expect_exit: 0, repeat: 1, timeout_s: 30, idle_s: 15 };
-    await one("tags", async () => {
+    const wants = (s: (typeof STEPS)[number]) => a.steps.includes(s);
+    if (wants("e2e") && a.patterns.length === 0) throw new CheckError("e2e needs patterns: the whole suite runs in CI only");
+    const own = { compiler: a.compiler, cpu: a.cpu, timeout_s: 900 };
+    const j = String(a.jobs);
+    if (wants("tags")) await one("tags", async () => {
       const r = await ctx.exec(["sh", "scripts/tags.sh", "check"], { cwd: root });
       return { ok: passed(r), summary: `${r.stdout}${r.stderr}`.trim().slice(-600) };
     });
     // Without a compiler the rest says nothing.
     if (await one("build", async () => ({ ok: true, summary: (await compiler(ctx, a.compiler)).what }))) {
       const windows = a.windows && !("skip" in runner("windows-x64", "x.exe", []));
-      await one("levels", () => runVariants(ctx, { ...program, targets: ["macos-arm64"], levels: ["-O0", "-O1", "-O2", "-O3"], flags: ["--verify-mir"] }, MINI_FILE));
-      await one("hosts", () => runVariants(ctx, { ...program, targets: ["macos-arm64", "macos-x64", ...(windows ? (["windows-x64"] as const) : [])], levels: ["-O0", "-O3"] }, MINI_FILE));
-      await one("cross", () => crossBuild(ctx, { ...c, targets: ALL_TARGETS, levels: ["-O0", "-O3"] }));
-      await one("determinism", () => determinismOf(ctx, { compiler: a.compiler, jobs: [1, 8], repeat: 2, target: "macos-arm64", level: "-O3" }));
-      if (a.fixpoint) await one("fixpoint", () => suite(ctx, { compiler: a.compiler, cpu: ["arm64"], timeout_s: 900 }, (xlc) => ["selfhost", "--only", "chain", "-j", "4", xlc]));
+      if (wants("levels")) await one("levels",() => runVariants(ctx, { ...program, targets: ["macos-arm64"], levels: ["-O0", "-O1", "-O2", "-O3"], flags: ["--verify-mir"] }, MINI_FILE));
+      if (wants("hosts")) await one("hosts",() => runVariants(ctx, { ...program, targets: ["macos-arm64", "macos-x64", ...(windows ? (["windows-x64"] as const) : [])], levels: ["-O0", "-O3"] }, MINI_FILE));
+      if (wants("cross")) await one("cross",() => crossBuild(ctx, { ...c, targets: ALL_TARGETS, levels: ["-O0", "-O3"] }));
+      if (wants("determinism")) await one("determinism",() => determinismOf(ctx, { compiler: a.compiler, jobs: [1, 8], repeat: 2, target: "macos-arm64", level: "-O3" }));
+      if (wants("fixpoint")) await one("fixpoint", () => suite(ctx, own, (xlc) => ["selfhost", "--only", "chain", "-j", j, xlc]));
+      if (wants("unit")) await one("unit", () => suite(ctx, own, (xlc) => ["unit", xlc, "-j", j]));
+      if (wants("e2e")) await one("e2e", () => suite(ctx, own, (xlc) => ["e2e", xlc, "-j", j, ...a.patterns]));
     }
     const bad = steps.filter((s) => !s.ok);
     return { ok: bad.length === 0, summary: bad.length ? `fails: ${bad.map((s) => s.step).join(", ")}` : `${steps.length} steps pass`, data: { steps } };

@@ -260,7 +260,8 @@ export const benchCompiler = define({
     compilers: z.array(compilerSpec).min(1).max(4).default(["ref:HEAD", "current"]),
     levels: z.array(level).min(1).default(["-O0", "-O3"]),
     runs: z.number().int().min(2).max(20).default(4),
-    self: z.boolean().default(true).describe("also the compiler's own source, the longest part"),
+    inputs: z.array(z.enum(["hello", "mini", "self"])).min(1).default(["hello", "mini", "self"]).describe("what they compile; self, the compiler's own source, takes longest"),
+    jobs: z.number().int().min(1).max(64).optional().describe("their threads (`-j`); 1 gives the steadiest times"),
     out: outArg,
   },
   async run(ctx, a) {
@@ -268,19 +269,18 @@ export const benchCompiler = define({
     return ctx.lock("heavy", async () => {
       const busy = await waitQuiet(10_000);
       const std = await stdFlags(ctx);
-      const inputs: [string, string][] = [["hello", join(PROGRAMS, "hello.xl")], ["mini", MINI]];
-      if (a.self) {
-        // A copy: the tree may change while we measure.
-        cpSync(join(root, "src"), join(ctx.dir, "src"), { recursive: true });
-        inputs.push(["self", join(ctx.dir, "src", "main.xl")]);
-      }
+      const files = { hello: join(PROGRAMS, "hello.xl"), mini: MINI, self: join(ctx.dir, "src", "main.xl") };
+      const inputs = [...new Set(a.inputs)].map((n) => [n, files[n]] as const);
+      // A copy: the tree may change while we measure.
+      if (a.inputs.includes("self")) cpSync(join(root, "src"), join(ctx.dir, "src"), { recursive: true });
+      const threads = a.jobs ? ["-j", String(a.jobs)] : [];
       ctx.step("measure");
       const rows = [];
       const lines: string[][] = [];
       for (const [name, file] of inputs) for (const l of a.levels) {
         const samples = cs.map(() => [] as Ran[]);
         for (let i = -1; i < a.runs; i++) for (const [k, c] of cs.entries()) {
-          const r = ok(await ctx.exec([c.path, file, ...std, l, "-o", join(ctx.dir, "out")], { quiet: true, pollMs: POLL, cwd: ctx.dir }), `${c.spec} builds ${name}`);
+          const r = ok(await ctx.exec([c.path, file, ...std, l, ...threads, "-o", join(ctx.dir, "out")], { quiet: true, pollMs: POLL, cwd: ctx.dir }), `${c.spec} builds ${name}`);
           if (i >= 0) samples[k]!.push(r);
         }
         const wall = samples.map((s) => stats(s.map((r) => r.ms)));
@@ -292,7 +292,7 @@ export const benchCompiler = define({
         });
       }
       const summary = `${rows.length} builds, best of ${a.runs}${warn(busy) && `; ${warn(busy)}`}`;
-      const data = { measured: measured(cs), rows };
+      const data = { measured: measured(cs), compilerKb: Object.fromEntries(cs.map((c) => [c.spec, Math.round(statSync(c.path).size / 1024)])), rows };
       const table = mdTable(["build", ...cs.flatMap((c) => [`${c.spec} ms`, `${c.spec} CPU ms`]), ...cs.slice(1).map((c) => `${c.spec} against ${cs[0]!.spec}`)], lines);
       return { ok: true, summary, data: { ...data, file: saveResults(ctx, a.out, "bench_compiler", cs, `Builds at ${a.levels.join(" and ")}; ${COMPILERS_BUILT}`, summary, table, data) } };
     });

@@ -30,14 +30,16 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
 - `build`: a compiler. The others build what they need; an unchanged tree is not built again.
 - `run`: a program in every combination of compilers, targets and levels; all must exit and print
   the same. The main check.
-- `check`: the diagnostics. `dump`: AST, HIR, MIR, layout. `asm`: the machine code of functions and
+- `check`: the diagnostics. `dump`: AST, HIR, MIR, layout, and with `--kind calls` the calls each
+  function still makes and the size of its MIR. `asm`: the machine code of functions and
   their instruction counts, for one compiler or several side by side.
 - `cross`: objects for every target; two compilers must write the same bytes.
 - `determinism`: many builds with different thread counts; all must be the same bytes.
 - `unit`, `e2e`, `native`, `selfhost`: the harness's suites; `unit` and `e2e` by pattern.
-- `smoke`: a little of all of these, before a commit.
+- `smoke`: a little of all of these, before a commit. `--steps levels,unit,e2e` chooses; `unit` is the
+  whole suite, `e2e` takes `--patterns`.
 - `bench_quick`: the mini program, the compilers taking turns. `bench_compiler`: how fast they
-  compile. A case counts as faster or slower when its best and its median time both moved by more
+  compile (`--inputs hello,mini,self`, `--jobs 1`) and how large they are. A case counts as faster or slower when its best and its median time both moved by more
   than 5 percent.
 - `bench_langs`: where xl stands against Rust, Go, C, C++ and Python, by category, in about ten
   seconds. It measures the mini program; `--full` measures all of bench/cmp and takes minutes.
