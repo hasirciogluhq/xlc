@@ -37,7 +37,7 @@ from "../encode" import X0, X16, X17, SP, XZR, EQ, NE, CS, CC, MI, PL, VS, VC, H
     movReg64, add64Imm, sub64Imm, add64Reg, sub64Reg, add64Lsl, mul64, madd64, sdiv64, udiv64, msub64, mvn64,
     cmp64Reg, cmp64Imm, cset64, csel64, and64Reg, orr64Reg, eor64Reg, and64Imm, orr64Imm,
     eor64Imm, logicalImm64, lsl64Reg, lsr64Reg, asr64Reg, lsl64Imm, lsr64Imm, asr64Imm, ldr64Imm,
-    ldrbImm, b, bCond, cbz64, cbnz64, adrp, cmn64Imm, cmp64ImmHi
+    ldrbImm, b, bCond, cbz64, cbnz64, adrp, cmn64Imm, cmp64ImmHi, ubfm64, sbfm64
 from "../encode/float" import fadd, fsub, fmul, fdiv, fneg, fcmp, fmovFromGp, fmovReg, scvtf, ucvtf,
     fcvtzs, fcvtzu, fcvtToDouble, fcvtToSingle, ldrFloat
 from "../../obj" import R_PAGE21, R_PAGEOFF12
@@ -443,6 +443,11 @@ fn indexStep(g: *Gen, cur: Place, have: bool, root: u32, ty: str, pr: *Projectio
     } else {
         base = srcLocalI(g, root, d)
     }
+    if !pr.checked && foldedConst(g, pr.index, &constIdx) {
+        // A constant index through a pointer or a view is an offset too.
+        local at: i64 = canonical(constIdx, scalarOfT(g, localType(g, pr.index))) as i64
+        if at >= 0 && at < 4096 { return Place { reg: base, off: at * es as i64 } }
+    }
     local itmp: u32 = g.allocI()
     local idx: u32 = srcLocalI(g, pr.index, itmp)
     if pr.checked {
@@ -644,7 +649,7 @@ export fn genRvalueI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             // logical NOT.
             mvn64(&g.code, d, a)
         }
-        normalizeReg(&g.code, d, d, s)
+        normalizeLast(&g.code, d, s)
     } else if k == RK_BINARY {
         genBinaryI(g, r, ty, d)
     } else if k == RK_CAST {
@@ -749,14 +754,143 @@ fn foldedMul(g: *Gen, o: *Operand, ty: str) -> *Rvalue {
     if g.lay.kind(mt) != K_INT || scalarOfT(g, mt).bits != scalarOfT(g, ty).bits {
         return nil
     }
-    // A product with a power of two is a shift.
+    // A product with a power of two is a shift, and one with the number after it a shifted sum: both are
+    // cheaper than `madd` and the constant it needs in a register.
     for i in 0..2 as usize {
         local cv: u64 = 0
-        if operandConst(g, r.operands.get(i), &cv) && log2Exact(canonical(cv, scalarOfT(g, mt))) >= 0 {
-            return nil
+        if operandConst(g, r.operands.get(i), &cv) {
+            local v: u64 = canonical(cv, scalarOfT(g, mt))
+            if log2Exact(v) >= 0 || (i == 1 && log2Exact(v - 1) > 0) { return nil }
         }
     }
     return r
+}
+
+/// The folded definition behind operand `o`; nil when it has none.
+fn foldedRvalue(g: *Gen, o: *Operand) -> *Rvalue {
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || !g.info.isFolded(o.place.localId) {
+        return nil
+    }
+    return &foldedDef(g, o.place.localId).value
+}
+
+/// The shifts of a register operand, bits 22..23 of the instruction.
+const BY_LSL: u32 = 0
+const BY_LSR: u32 = 1
+const BY_ASR: u32 = 2
+const BY_ROR: u32 = 3
+
+/// `of` shifted by the constant `by`, 1 to its width less one.
+struct Shift {
+    of: *Operand
+    how: u32
+    by: u32
+}
+
+/// Whether `r` shifts an integer of the width and sign of `t` by a constant.
+fn constShift(g: *Gen, r: *Rvalue, t: Scalar, out: *Shift) -> bool {
+    if r == nil || r.kind != RK_BINARY { return false }
+    local op: u32 = opCode(r.op.asStr())
+    if op != OP_SHL && op != OP_SHR { return false }
+    local s: Scalar = scalarOfT(g, operandType(g.body, r.operands.get(0)))
+    local n: u64 = 0
+    if s.kind != KIND_INT || s.bits != t.bits || s.signed != t.signed || !operandConst(g, r.operands.get(1), &n) ||
+       n == 0 || n >= t.bits as u64 {
+        return false
+    }
+    out.of = r.operands.get(0)
+    out.how = op == OP_SHL ? BY_LSL : t.signed ? BY_ASR : BY_LSR
+    out.by = n as u32
+    return true
+}
+
+/// Whether `r` is a rotation: `(x >> n) | (x << (w - n))`, either way around, of an unsigned local `x` of
+/// `w` bits, 32 or 64. Also with `+` or `^`, as the two halves share no bit.
+fn rotation(g: *Gen, r: *Rvalue, t: Scalar, out: *Shift) -> bool {
+    if r == nil || r.kind != RK_BINARY || t.kind != KIND_INT || t.signed || t.bits < 32 { return false }
+    local op: u32 = opCode(r.op.asStr())
+    if op != OP_OR && op != OP_XOR && op != OP_ADD { return false }
+    local x = Shift { of: nil, how: 0, by: 0 }
+    local y = Shift { of: nil, how: 0, by: 0 }
+    if !constShift(g, foldedRvalue(g, r.operands.get(0)), t, &x) || !constShift(g, foldedRvalue(g, r.operands.get(1)), t, &y) ||
+       x.how == y.how || x.by + y.by != t.bits {
+        return false
+    }
+    // One local, not folded, as a folded one is read once.
+    if x.of.kind == OK_CONSTANT || y.of.kind == OK_CONSTANT || !x.of.place.isLocal() || !y.of.place.isLocal() ||
+       x.of.place.localId != y.of.place.localId {
+        return false
+    }
+    out.of = x.of
+    out.how = BY_ROR
+    out.by = x.how == BY_LSR ? x.by : y.by
+    return true
+}
+
+/// What `op` on integers of type `t` takes as a shifted register in place of operand `o`.
+fn shiftedOperand(g: *Gen, op: u32, o: *Operand, t: Scalar, out: *Shift) -> bool {
+    local logic = op == OP_AND || op == OP_OR || op == OP_XOR
+    if t.kind != KIND_INT || (!logic && op != OP_ADD && op != OP_SUB) { return false }
+    local r = foldedRvalue(g, o)
+    if r == nil { return false }
+    // Only a short left shift is free (Apple cores and the Neoverse ones alike). With any other the
+    // instruction takes a cycle more from both operands: the value that arrives last, often a load, would
+    // wait for a shift that a separate instruction does ahead of it.
+    if !constShift(g, r, t, out) || out.how != BY_LSL || out.by > 4 { return false }
+    // A logical operation is not made canonical after: a left shift of a narrow value would leave bits
+    // above it. The 32-bit form drops them for a `u32`.
+    return !logic || t.bits == 64 || (t.bits == 32 && !t.signed)
+}
+
+/// `d = a op (b shifted as s)`; `base` is the 64-bit instruction with no operands.
+fn shiftedReg(g: *Gen, base: u32, t: Scalar, d: u32, a: u32, b: u32, s: *Shift) {
+    local w = base | (s.how << 22) | (b << 16) | (s.by << 10) | (a << 5) | d
+    g.code.push(t.bits == 32 && !t.signed ? w & 0x7fffffff : w)
+}
+
+/// `x op (y << n)` for a short shift and `x & ~y` in one instruction; false when `r` is neither. The operands are evaluated left to right, the first into `d`.
+fn genShifted(g: *Gen, r: *Rvalue, op: u32, t: Scalar, d: u32) -> bool {
+    local lhs: *Operand = r.operands.get(0)
+    local rhs: *Operand = r.operands.get(1)
+    local base: u32 = 0
+    switch {
+        case op == OP_ADD { base = 0x8b000000 }
+        case op == OP_SUB { base = 0xcb000000 }
+        case op == OP_AND { base = 0x8a000000 }
+        case op == OP_OR { base = 0xaa000000 }
+        case op == OP_XOR { base = 0xca000000 }
+        default { return false }
+    }
+    local cv: u64 = 0
+    if t.kind != KIND_INT || operandConst(g, rhs, &cv) || operandConst(g, lhs, &cv) { return false }
+    local s = Shift { of: nil, how: 0, by: 0 }
+    if shiftedOperand(g, op, rhs, t, &s) {
+        local a: u32 = srcI(g, lhs, d)
+        local tb: u32 = g.allocI()
+        shiftedReg(g, base, t, d, a, srcI(g, s.of, tb), &s)
+        g.freeI(tb)
+        return true
+    }
+    if op != OP_SUB && shiftedOperand(g, op, lhs, t, &s) {
+        local b: u32 = srcI(g, s.of, d)
+        local ta: u32 = g.allocI()
+        shiftedReg(g, base, t, d, srcI(g, rhs, ta), b, &s)
+        g.freeI(ta)
+        return true
+    }
+    if op != OP_AND { return false }
+    for i in 0..2 as usize {
+        local n = foldedRvalue(g, r.operands.get(i))
+        if n == nil || n.kind != RK_UNARY || n.op.at(0) == b'-' { continue }
+        local x: u32 = srcI(g, i == 0 ? n.operands.get(0) : lhs, d)
+        local ty: u32 = g.allocI()
+        local y: u32 = srcI(g, i == 0 ? rhs : n.operands.get(0), ty)
+        // bic: `and` with the second operand inverted.
+        g.code.push(0x8a200000 | ((i == 0 ? x : y) << 16) | ((i == 0 ? y : x) << 5) | d)
+        g.freeI(ty)
+        return true
+    }
+    return false
 }
 
 fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
@@ -815,6 +949,19 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             return
         }
     }
+    if t.bits == rs.bits && t.signed == rs.signed {
+        local s = Shift { of: nil, how: 0, by: 0 }
+        if rotation(g, r, t, &s) {
+            // ror, the alias of extr with one register twice.
+            local x: u32 = srcI(g, s.of, d)
+            g.code.push((t.bits == 64 ? 0x93c00000 : 0x13800000 as u32) | (x << 16) | (s.by << 10) | (x << 5) | d)
+            return
+        }
+        if genShifted(g, r, op, t, d) {
+            if op == OP_ADD || op == OP_SUB { normalizeLast(&g.code, d, rs) }
+            return
+        }
+    }
     // The left operand is read in place when it is a register local; otherwise it is built in `d`.
     local a: u32 = srcI(g, lhs, d)
     // Immediate forms of the common operations.
@@ -847,6 +994,13 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             }
             return
         }
+        // `x * 3`, `x * 5`, `x * 9`: `add d, x, x, lsl #k`.
+        local next: i32 = log2Exact(canonical(cv, t) - 1)
+        if next > 0 {
+            add64Lsl(&g.code, d, a, a, next as u32)
+            normalizeLast(&g.code, d, rs)
+            return
+        }
     }
     if (op == OP_AND || op == OP_OR || op == OP_XOR) && isConst {
         local enc: i32 = logicalImm64(canonical(cv, t))
@@ -863,7 +1017,10 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
     }
     if (op == OP_SHL || op == OP_SHR) && isConst && cv < t.bits as u64 {
         local n: u32 = cv as u32
-        if n > 0 {
+        if n > 0 && op == OP_SHL && t.bits < 64 && t.bits == rs.bits && t.signed == rs.signed {
+            // The bits that stay, moved up and extended: ubfiz or sbfiz.
+            if t.signed { sbfm64(&g.code, d, a, 64 - n, t.bits - n - 1) } else { ubfm64(&g.code, d, a, 64 - n, t.bits - n - 1) }
+        } else if n > 0 {
             if op == OP_SHL {
                 lsl64Imm(&g.code, d, a, n)
             } else if t.signed {
@@ -871,7 +1028,8 @@ fn genBinaryI(g: *Gen, r: *Rvalue, ty: str, d: u32) {
             } else {
                 lsr64Imm(&g.code, d, a, n)
             }
-            normalizeReg(&g.code, d, d, rs)
+            // A canonical value shifted down stays canonical.
+            if op == OP_SHL || t.bits != rs.bits || t.signed != rs.signed { normalizeReg(&g.code, d, d, rs) }
         } else {
             normalizeReg(&g.code, d, a, rs)
         }
@@ -1417,12 +1575,13 @@ export fn operandIsAtHand(g: *Gen, o: *Operand) -> bool {
     return o.kind == OK_CONSTANT || operandHome(g, o) >= 0
 }
 
-/// Whether `r`, whose destination register one of its operands is held in, may be computed there: every
-/// operand is a register local or, on the right, a constant, so all are read before the result is written.
+/// Whether `r`, whose destination register one of its operands is held in, may be computed there: all
+/// operands are read before the result is written. In a binary operation the destination holds nothing
+/// but the left operand before that; the right one is built in a temporary. So the left operand being
+/// a register local is enough.
 export fn readsFirst(g: *Gen, r: *Rvalue) -> bool {
     if r.kind == RK_BINARY {
-        local rhs: *Operand = r.operands.get(1)
-        return operandHome(g, r.operands.get(0)) >= 0 && (rhs.kind == OK_CONSTANT || operandHome(g, rhs) >= 0)
+        return operandHome(g, r.operands.get(0)) >= 0
     }
     return (r.kind == RK_UNARY || r.kind == RK_CAST) && operandHome(g, r.operands.get(0)) >= 0
 }

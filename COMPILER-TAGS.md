@@ -289,7 +289,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (44)
+### @spec (45)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -322,7 +322,7 @@ src/link/elf.xl:583:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0
 src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:37:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
-src/link/macho.xl:1401:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
+src/link/macho.xl:1405:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
 src/link/pdb.xl:3:// @spec https://llvm.org/docs/PDB/index.html (the MSF container and each stream)
 src/link/pdb.xl:4:// @spec https://github.com/microsoft/microsoft-pdb
 src/link/pe.xl:39:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
@@ -336,6 +336,7 @@ src/link/symbols.xl:8:// @spec https://learn.microsoft.com/en-us/windows/win32/d
 src/mir/opt/divide.xl:14:// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
 src/util/cvdefs.xl:3:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
+src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)
 ```
 
 ### @todo (4)
@@ -372,5 +373,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 204 tag lines.
+Total: 205 tag lines.
 <!-- END COLLECTED TAGS -->

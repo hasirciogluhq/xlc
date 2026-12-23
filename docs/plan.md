@@ -5,6 +5,11 @@ deleted from this file. No other document holds steps, tasks or progress.
 
 - Each step lands with the tests that fail without it and keeps the self-host fixpoint
   (docs/harness.md).
+- Generated code MUST be at most 1 percent slower than the fastest other language in every case of
+  `bench_langs` (docs/quick.md).
+- The steps are taken in the order of their dependencies, not of their numbers: the selectors first (steps 5
+  and 6), then the MIR passes (inliner, steps 4 and 7), then what is built on them (steps 8 and 9).
+- The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
   Rosetta, Windows x86-64 with `cxrun`. Windows arm64 is written with them and runs only in CI. i686,
@@ -42,12 +47,16 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 5. Calls
 
-- Shrink wrapping: register saves move to the path that needs them (`Vec.reserve` first).
-- Tail calls as jumps.
+- Shrink wrapping. arm64 (not Windows) tests and returns before the prolog; x86-64 and Windows arm64 do not
+  yet, and a slow path in the middle of a function still saves its registers at the start.
+- Tail calls as jumps, and a recursion whose result is added to (`f(n - 1) + f(n - 2)`) as a loop.
+- Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the fixed
+  limits of src/mir/opt/inline.xl, a larger budget at `-O3`, and `@inline` and `@noinline` (a language
+  change in the xlang repository first).
 
 ### 6. Small selections
 
-- x86-64 selects a sum with `lea` and `cmov`.
+- x86-64 selects a sum with `lea` and `cmov`, and two locals with one test, as arm64 does.
 - Divisions of 64-bit values by a constant: they need the high half of a product in the MIR.
 
 ### 7. `-O3` passes
@@ -97,9 +106,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 Each starts only when the user says so.
 
-- Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the fixed
-  limits of src/mir/opt/inline.xl, a larger budget at `-O3`, and `@inline` and `@noinline` (a language
-  change in the xlang repository first).
 - A debugger test on Windows arm64: it needs a released xlc for that host.
 
 ## Backlog

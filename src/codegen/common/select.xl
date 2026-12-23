@@ -11,42 +11,75 @@
 // both arms reach the same join. `t` and every local `v` reads must be `eligible`: the backend
 // marks the locals it can read with no side effect and no change of the flags, and write as a
 // whole. `v` is a constant (an integer, a bool or nil) or such a local, directly or through folded
-// copies, or one sum of two of those where the backend's `add` leaves the flags alone. Both values
-// are then computed before the choice, which is safe because neither can trap.
+// copies. Both values are then computed before the choice, which is safe because neither can trap.
+//
+// A `rich` backend (arm64), whose arithmetic leaves the flags alone and which has registers to
+// spare, takes more: `v` may be up to `MOST_OPS` operations on such values, and the arms may pick the
+// values of two locals, as the step of a binary search does (`lo = mid + 1` or `hi = mid`). Then no
+// value may read the other local, as an arm writes them one after the other.
 from "std" import Vec
 from "../../mir/model" import Body, Statement, Operand, Rvalue, TK_GOTO, TK_BRANCH, RK_USE, RK_BINARY,
     OK_CONSTANT, CK_INT, CK_BOOL, CK_NIL
 from "mirinfo" import BodyInfo
 
-/// One arm of a select: `block` is the arm block to leave out (-1: the arm is the join), `stmt`
-/// its copy (-1: the arm keeps the local), `join` where it goes.
+/// The most operations a value computed before the choice takes.
+const MOST_OPS: u32 = 2
+
+/// One arm of a select: `block` is the arm block to leave out (-1: the arm is the join), `first` and
+/// `second` its copies (-1: none), `join` where it goes.
 export struct Arm {
     block: i32
-    stmt: i32
+    first: i32
+    second: i32
     join: u32
 }
 
 /// The selects of the blocks of one layout pass: `isSel[b]` says block `b` ends in one, with
-/// arms `arms[2b]` (taken when the condition holds) and `arms[2b + 1]`; `skip[b]` says block `b`
-/// is an arm block that is not laid out.
+/// arms `arms[2b]` (taken when the condition holds) and `arms[2b + 1]`, that writes the locals
+/// `dests[2b]` and `dests[2b + 1]` (-1: only one); `skip[b]` says block `b` is an arm block that is
+/// not laid out.
 export class SelectPlan {
     isSel: Vec<bool>
     arms: Vec<Arm>
+    dests: Vec<i32>
     skip: Vec<bool>
 
     fn init(self) {
         self.isSel = Vec<bool>()
         self.arms = Vec<Arm>()
+        self.dests = Vec<i32>()
         self.skip = Vec<bool>()
     }
 
-    /// The copy of arm `a`, or nil when it keeps the local.
-    fn copyOf(self, b: *Body, a: *Arm) -> *Statement {
-        if a.stmt < 0 {
+    /// The copy of arm `a` into local `dest`, or nil when it keeps the local.
+    fn copyOf(self, b: *Body, a: *Arm, dest: u32) -> *Statement {
+        local s: *Statement = armCopy(b, a, a.first)
+        if s != nil && s.place.localId == dest {
+            return s
+        }
+        s = armCopy(b, a, a.second)
+        if s != nil && s.place.localId != dest {
             return nil
         }
-        return b.blocks.get(a.block as usize).statements.get(a.stmt as usize)
+        return s
     }
+
+    /// Makes block `to` end in the select of block `from_`.
+    fn move(self, from_: usize, to: usize) {
+        self.isSel.set(to, true)
+        for k in 0..2 as usize {
+            self.arms.set(2 * to + k, *self.arms.get(2 * from_ + k))
+            self.dests.set(2 * to + k, *self.dests.get(2 * from_ + k))
+        }
+    }
+}
+
+/// Statement `stmt` of the block of arm `a`, nil for -1.
+fn armCopy(b: *Body, a: *Arm, stmt: i32) -> *Statement {
+    if stmt < 0 {
+        return nil
+    }
+    return b.blocks.get(a.block as usize).statements.get(stmt as usize)
 }
 
 /// The predecessor count of every block reached (`seen` not 0); the entry and the pad count one
@@ -93,47 +126,151 @@ export fn cheap(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, o: *Operand) ->
 /// The arm that starts at block `target`.
 fn armOf(b: *Body, info: *BodyInfo, target: u32, preds: *Vec<u32>) -> Arm {
     local blk = b.blocks.get(target as usize)
+    local none = Arm { block: -1, first: -1, second: -1, join: target }
     if *preds.get(target as usize) != 1 || blk.terminator.kind != TK_GOTO {
-        return Arm { block: -1, stmt: -1, join: target }
+        return none
     }
-    local stmt: i32 = -1
+    local arm = Arm { block: target as i32, first: -1, second: -1, join: *blk.terminator.targets.get(0) }
     for si in 0..blk.statements.length() {
         local s = blk.statements.get(si)
         if s.place.isLocal() && info.isFolded(s.place.localId) {
             continue
         }
-        if stmt >= 0 {
-            return Arm { block: -1, stmt: -1, join: target }
+        if arm.second >= 0 {
+            return none
         }
-        stmt = si as i32
+        if arm.first < 0 { arm.first = si as i32 } else { arm.second = si as i32 }
     }
-    return Arm { block: target as i32, stmt: stmt, join: *blk.terminator.targets.get(0) }
+    return arm
 }
 
-/// Whether arm copy `s` is `t = v` with an eligible whole local `t` and a cheap `v`.
-/// With `sums` also `x + y`, `x - y`, `x & y`, `x | y` and `x ^ y` of two cheap operands.
-fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement, sums: bool) -> bool {
+/// The operation `v` computes from two operands, when it is one the selectors compute with no trap and
+/// a `rich` backend with no change of the flags. A shift by a count not known sets them.
+fn plainOp(v: *Rvalue) -> bool {
+    if v.kind != RK_BINARY {
+        return false
+    }
+    local op = v.op.asStr()
+    if op == "<<" || op == ">>" {
+        // Any count from the width of the type on is not one instruction; 8 is the least width.
+        local n = v.operands.get(1)
+        return n.kind == OK_CONSTANT && n.constant.kind == CK_INT && n.constant.intBits < 8
+    }
+    return op == "+" || op == "-" || op == "*" || op == "&" || op == "|" || op == "^"
+}
+
+/// Counts the operations of value `v` in `ops`; false when it is not made of plain operations on
+/// constants and eligible locals, or takes more than `MOST_OPS`.
+fn plainValue(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, v: *Rvalue, ops: *u32) -> bool {
+    if v.kind == RK_USE {
+        return plainOperand(b, info, eligible, v.operands.get(0), ops)
+    }
+    if !plainOp(v) {
+        return false
+    }
+    *ops = *ops + 1
+    return *ops <= MOST_OPS && plainOperand(b, info, eligible, v.operands.get(0), ops) &&
+        plainOperand(b, info, eligible, v.operands.get(1), ops)
+}
+
+fn plainOperand(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, o: *Operand, ops: *u32) -> bool {
+    if cheap(b, info, eligible, o) {
+        return true
+    }
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || !info.isFolded(o.place.localId) {
+        return false
+    }
+    return plainValue(b, info, eligible, foldedValue(b, info, o.place.localId), ops)
+}
+
+/// The value of folded local `i`.
+fn foldedValue(b: *Body, info: *BodyInfo, i: u32) -> *Rvalue {
+    return &b.blocks.get(*info.defBlock.get(i as usize) as usize).statements.get(*info.defStmt.get(i as usize) as usize).value
+}
+
+/// Whether arm copy `s` is `t = v` with an eligible whole local `t` and a `v` to compute before the
+/// choice: a cheap one, or for a `rich` backend a plain one.
+fn goodCopy(b: *Body, info: *BodyInfo, eligible: *Vec<bool>, s: *Statement, rich: bool) -> bool {
     if !s.place.isLocal() || !*eligible.get(s.place.localId as usize) {
         return false
     }
-    if s.value.kind == RK_BINARY && sums {
-        local op = s.value.op.asStr()
-        return (op == "+" || op == "-" || op == "&" || op == "|" || op == "^") &&
-            cheap(b, info, eligible, s.value.operands.get(0)) && cheap(b, info, eligible, s.value.operands.get(1))
+    if rich {
+        local ops: u32 = 0
+        return plainValue(b, info, eligible, &s.value, &ops)
     }
     return s.value.kind == RK_USE && cheap(b, info, eligible, s.value.operands.get(0))
 }
 
+/// Whether plain value `v` reads local `x`.
+fn readsLocal(b: *Body, info: *BodyInfo, v: *Rvalue, x: u32) -> bool {
+    for i in 0..v.operands.length() {
+        local o = v.operands.get(i)
+        if o.kind == OK_CONSTANT {
+            continue
+        }
+        local id = o.place.localId
+        if id == x || (info.isFolded(id) && readsLocal(b, info, foldedValue(b, info, id), x)) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Takes the copies of both arms as the select of block `at` when they fit one.
+fn takeCopies(plan: *SelectPlan, b: *Body, info: *BodyInfo, eligible: *Vec<bool>, at: usize, yes: *Arm, no: *Arm, rich: bool) -> bool {
+    local d0: i32 = -1
+    local d1: i32 = -1
+    for k in 0..4 {
+        local a = k < 2 ? yes : no
+        local s: *Statement = armCopy(b, a, k % 2 == 0 ? a.first : a.second)
+        if s == nil {
+            continue
+        }
+        if !goodCopy(b, info, eligible, s, rich) {
+            return false
+        }
+        local d = s.place.localId as i32
+        // An arm that writes one local twice is no choice of two values.
+        if k % 2 == 1 && armCopy(b, a, a.first).place.localId as i32 == d {
+            return false
+        }
+        if d0 < 0 || d0 == d {
+            d0 = d
+        } else if rich && (d1 < 0 || d1 == d) {
+            d1 = d
+        } else {
+            return false
+        }
+    }
+    if d0 < 0 {
+        return false
+    }
+    if d1 >= 0 {
+        for k in 0..4 {
+            local a = k < 2 ? yes : no
+            local s: *Statement = armCopy(b, a, k % 2 == 0 ? a.first : a.second)
+            if s != nil && readsLocal(b, info, &s.value, (s.place.localId as i32 == d0 ? d1 : d0) as u32) {
+                return false
+            }
+        }
+    }
+    plan.dests.set(2 * at, d0)
+    plan.dests.set(2 * at + 1, d1)
+    return true
+}
+
 /// The selects among the blocks marked `mark` in `seen` (the reached blocks are those not 0).
-/// `dispatch` is `SwitchFind.at` (switch.xl): the compares of a dispatch end in no select. `sums` says the
-/// backend computes a sum with no change of the flags.
-export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligible: *Vec<bool>, dispatch: *Vec<i32>, sums: bool) -> SelectPlan {
+/// `dispatch` is `SwitchFind.at` (switch.xl): the compares of a dispatch end in no select. `rich` says
+/// what the backend takes (above).
+export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligible: *Vec<bool>, dispatch: *Vec<i32>, rich: bool) -> SelectPlan {
     local plan = SelectPlan()
-    local none = Arm { block: -1, stmt: -1, join: 0 }
+    local none = Arm { block: -1, first: -1, second: -1, join: 0 }
     for i in 0..b.blocks.length() {
         plan.isSel.push(false)
         plan.arms.push(none)
         plan.arms.push(none)
+        plan.dests.push(-1)
+        plan.dests.push(-1)
         plan.skip.push(false)
     }
     local preds: Vec<u32> = predCounts(b, seen)
@@ -150,15 +287,7 @@ export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligi
         if yes.join != no.join || (yes.block < 0 && no.block < 0) {
             continue
         }
-        local sy: *Statement = plan.copyOf(b, &yes)
-        local sn: *Statement = plan.copyOf(b, &no)
-        if sy == nil && sn == nil {
-            continue
-        }
-        if (sy != nil && !goodCopy(b, info, eligible, sy, sums)) || (sn != nil && !goodCopy(b, info, eligible, sn, sums)) {
-            continue
-        }
-        if sy != nil && sn != nil && sy.place.localId != sn.place.localId {
+        if !takeCopies(&plan, b, info, eligible, i, &yes, &no, rich) {
             continue
         }
         plan.isSel.set(i, true)
@@ -172,13 +301,4 @@ export fn findSelects(b: *Body, info: *BodyInfo, seen: *Vec<u8>, mark: u8, eligi
         }
     }
     return plan
-}
-
-/// The local a select at block `bi` writes.
-export fn selectDest(plan: *SelectPlan, b: *Body, bi: u32) -> u32 {
-    local sy: *Statement = plan.copyOf(b, plan.arms.get(2 * bi as usize))
-    if sy != nil {
-        return sy.place.localId
-    }
-    return plan.copyOf(b, plan.arms.get(2 * bi as usize + 1)).place.localId
 }

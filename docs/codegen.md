@@ -154,9 +154,11 @@ relies on, each with its source. Keep it current with every codegen change.
   used in place. A folded `x * y` under `+` or `-` becomes `madd`/`msub` (no constant factor;
   operands evaluated left to right). `add`, `sub` and `cmp` take a 12-bit immediate or one
   shifted by 12; a compare with a small negative constant is `cmn`; `and`, `orr`, `eor` take
-  bitmask immediates. `x == 0` and `x != 0` (and nil) branch with `cbz`/`cbnz`. A select
-  (common/select.xl: a branch whose arms only copy a constant or a register or slot local into one
-  integer-class local) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
+  bitmask immediates. Two shifts that rotate a `u32` or `u64` local are one `ror`, `x & ~y` is `bic`,
+  and an operand shifted left by 1 to 4 is part of the operation; any other shift stays an instruction
+  of its own, as a fused one delays both operands (crc32 was 13% slower). `x == 0` and `x != 0` (and nil)
+  branch with `cbz`/`cbnz`. A select (common/select.xl: a branch whose arms only give one or two
+  integer-class locals a constant, a local or up to two plain operations on them) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
   its arm blocks are not laid out. The `b` of a `return` to an epilog that follows is left out.
   When a form does not apply, the general sequence is emitted. test/e2e/isel_forms.xl,
   test/native/encode.xl (the register-offset, `cmn`, shifted `cmp`, `ccmp` and `ccmn` encodings).
@@ -168,7 +170,7 @@ relies on, each with its source. Keep it current with every codegen change.
   branches are resolved: copies and zeros move into the words that read them, address sums and the low
   bits of a global's address into the load or store, shifts into the operation, neighbour loads and
   stores become `ldp` and `stp`, a compare with 0 or an `and` of one bit and its branch become `tbz` or
-  `tbnz`. Two loads stay apart when the function stores one of the two alone: a pair that waits for
+  `tbnz`, an `and` and its compare with 0 become `tst`. Two loads stay apart when the function stores one of the two alone: a pair that waits for
   such a store was 13% slower in the loop of a map iterator.
   - Words only go or change in place, so branches only get shorter: `tbz`, which reaches 32 KiB, is
     chosen by the distance before the pass, and past it the compare and the branch stay.
