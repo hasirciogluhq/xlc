@@ -289,7 +289,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (45)
+### @spec (46)
 
 ```
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -308,6 +308,7 @@ src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-a
 src/codegen/arm64/isel/winunwind.xl:18:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
+src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/native/debug.xl:48:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
@@ -373,5 +374,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 205 tag lines.
+Total: 206 tag lines.
 <!-- END COLLECTED TAGS -->

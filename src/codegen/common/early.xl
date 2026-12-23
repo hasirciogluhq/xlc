@@ -1,0 +1,295 @@
+// The paths of a function that need no frame, for the arm64 and x86-64 generators.
+//
+// `if n < 2 { return n }` at the start of a function, or a fast path beside a slow one that calls
+// (`if len == cap { grow() } data[len] = x`), needs no frame and no saved register. A backend emits
+// such paths before the prolog, from the start of the function to their returns, with the parameters
+// read in the registers they arrive in; every edge out of them goes to the prolog, and only what is
+// behind it pays for the frame. This is shrink wrapping (Chow, "Minimizing Register Usage Penalty at
+// Procedure Calls", PLDI 1988) by a copy of the blocks: a local keeps one home for its whole life
+// behind the prolog, and the copy has homes of its own.
+//
+// The region. A block belongs to it when it holds only integer-class values and stores with no check,
+// no slot and no float, ends in a jump, a branch or a return, and lies in no loop. A block is `FULL`
+// when every path from it stays in the region up to a return, and `CLEAN` when some path leaves: a
+// clean block stores nothing, so nothing has happened yet on an edge to the prolog and the function can
+// start again behind it. With one such edge, reached by one path, the rest goes on where the edge
+// leads (`on`) after the definitions of that path (`path`) are made again; else it starts at block 0.
+// @spec https://doi.org/10.1145/53990.53999
+from "std" import Vec
+from "../../mir/model" import Body, Statement, Terminator, Operand, Rvalue, Place, TK_GOTO, TK_BRANCH, TK_RETURN, TK_CALL,
+    TK_DROP, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, OK_CONSTANT, CK_NONE, CK_INT, CK_BOOL, CK_NIL, PK_INDEX
+from "../../util/collections/vecs" import filled
+from "layout" import Layouts, K_INT
+from "mirinfo" import BodyInfo, operandType, placeType
+
+const NEW: u8 = 0
+const OPEN: u8 = 1    // on the path being looked at
+const OUT: u8 = 2
+const CLEAN: u8 = 3
+const FULL: u8 = 4
+
+/// The most blocks one after the other in the region of a function with a call, and in any other, where
+/// only the frame record is saved: the test, a jump and the return.
+const DEEP: u32 = 6
+const SHALLOW: u32 = 2
+
+/// The most statements a region of `DEEP` copies.
+const MOST_COPIED: usize = 20
+
+/// How deep the operations of one expression may nest: the registers for its values are few.
+const MOST_NESTED: u32 = 3
+
+export class Early {
+    b: *Body
+    info: *BodyInfo
+    lay: *Layouts
+    ok: bool
+    on: u32             ///< the block the rest starts at
+    path: Vec<u32>      ///< the blocks whose definitions are made again behind the prolog, before `on`
+    order: Vec<u32>     ///< the blocks of the region in layout order; block 0 comes first
+    reg: Vec<i32>       ///< per local: its register in the region, -1 for none
+    named: Vec<bool>    ///< per local: the region reads or writes it
+    state: Vec<u8>
+    depth: u32
+
+    fn init(self, b: *Body, info: *BodyInfo, lay: *Layouts) {
+        self.b = b
+        self.info = info
+        self.lay = lay
+        self.ok = false
+        self.on = 0
+        self.path = Vec<u32>()
+        self.order = Vec<u32>()
+        self.reg = Vec<i32>()
+        self.named = Vec<bool>()
+        self.state = Vec<u8>()
+        self.depth = SHALLOW
+    }
+
+    fn isInt(self, ty: str) -> bool {
+        return self.lay.kind(ty) == K_INT
+    }
+
+    /// Whether the region can read local `x`: a parameter that arrives in a register, or an
+    /// integer-class local, which gets one.
+    fn local(self, x: u32) -> bool {
+        self.named.set(x as usize, true)
+        if x < self.b.paramCount { return *self.reg.get(x as usize) >= 0 }
+        return self.isInt(self.b.locals.get(x as usize).typeName.asStr())
+    }
+
+    /// Whether the value of local `x`, folded or not, can be computed in the region.
+    fn value(self, x: u32, nested: u32) -> bool {
+        if !self.info.isFolded(x) { return self.local(x) }
+        if !self.isInt(self.b.locals.get(x as usize).typeName.asStr()) { return false }
+        local s = self.b.blocks.get(*self.info.defBlock.get(x as usize) as usize).statements.get(*self.info.defStmt.get(x as usize) as usize)
+        return self.rvalue(&s.value, nested)
+    }
+
+    fn place(self, p: *Place, nested: u32) -> bool {
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_INDEX && (pr.checked || !self.value(pr.index, nested + 1)) { return false }
+        }
+        return self.isInt(placeType(self.b, p)) && self.value(p.localId, nested)
+    }
+
+    fn operand(self, o: *Operand, nested: u32) -> bool {
+        if o.kind == OK_CONSTANT {
+            return o.constant.kind == CK_INT || o.constant.kind == CK_BOOL || o.constant.kind == CK_NIL
+        }
+        return self.place(&o.place, nested)
+    }
+
+    fn rvalue(self, r: *Rvalue, nested: u32) -> bool {
+        if nested > MOST_NESTED || (r.kind != RK_USE && r.kind != RK_UNARY && r.kind != RK_BINARY && r.kind != RK_CAST) {
+            return false
+        }
+        // A division may panic.
+        if r.kind == RK_BINARY && (r.op.at(0) == b'/' || r.op.at(0) == b'%') { return false }
+        for i in 0..r.operands.length() {
+            local o = r.operands.get(i)
+            if !self.isInt(operandType(self.b, o)) || !self.operand(o, nested + 1) { return false }
+        }
+        return true
+    }
+
+    /// Whether the statements of block `bi` can be in the region; `stores` is set when one writes
+    /// memory.
+    fn statements(self, bi: u32, stores: *bool) -> bool {
+        local blk = self.b.blocks.get(bi as usize)
+        for i in 0..blk.statements.length() {
+            local s = blk.statements.get(i)
+            if s.place.isLocal() {
+                local x = s.place.localId
+                if self.info.isFolded(x) { continue }
+                // The rest starts with the parameters as they came.
+                if x < self.b.paramCount || !self.local(x) { return false }
+            } else {
+                if !self.place(&s.place, 0) { return false }
+                *stores = true
+            }
+            if !self.rvalue(&s.value, 0) { return false }
+        }
+        return true
+    }
+
+    /// Finds the state of block `bi`, `deep` blocks after the first.
+    fn visit(self, bi: u32, deep: u32) -> u8 {
+        local at = bi as usize
+        // Every cycle has a block of depth 1 or more (mirinfo.xl `loopDepths`).
+        if *self.state.get(at) == OPEN || deep > self.depth || *self.info.depth.get(at) > 0 { return OUT }
+        if *self.state.get(at) != NEW { return *self.state.get(at) }
+        self.state.set(at, OPEN)
+        local found = self.classify(bi, deep)
+        self.state.set(at, found)
+        return found
+    }
+
+    fn classify(self, bi: u32, deep: u32) -> u8 {
+        local t: *Terminator = &self.b.blocks.get(bi as usize).terminator
+        local stores = false
+        if (t.kind != TK_GOTO && t.kind != TK_BRANCH && t.kind != TK_RETURN) || !self.statements(bi, &stores) { return OUT }
+        if t.kind == TK_RETURN {
+            local none = t.operand.kind == OK_CONSTANT && t.operand.constant.kind == CK_NONE
+            return none || (self.isInt(self.b.ret.asStr()) && self.operand(&t.operand, 0)) ? FULL : OUT
+        }
+        local yes = self.visit(*t.targets.get(0), deep + 1)
+        if t.kind == TK_GOTO { return stores && yes != FULL ? OUT : yes }
+        if *t.targets.get(0) == *t.targets.get(1) || !self.operand(&t.operand, 0) { return OUT }
+        local no = self.visit(*t.targets.get(1), deep + 1)
+        if yes == FULL && no == FULL { return FULL }
+        return stores || (yes == OUT && no == OUT) ? OUT : CLEAN
+    }
+
+    fn inRegion(self, bi: u32) -> bool {
+        return *self.state.get(bi as usize) >= CLEAN
+    }
+
+    /// The block that follows entry `k` of `order` in the code: the next one, and after the last one the
+    /// block behind the prolog it leads to; -1 for none.
+    fn next(self, k: usize) -> i32 {
+        if k + 1 < self.order.length() { return *self.order.get(k + 1) as i32 }
+        local t: *Terminator = &self.b.blocks.get(*self.order.get(k) as usize).terminator
+        for i in 0..t.targets.length() {
+            if !self.inRegion(*t.targets.get(i)) { return *t.targets.get(i) as i32 }
+        }
+        return -1
+    }
+
+    /// Puts the blocks of the region that `bi` leads to in `order`.
+    fn layOut(self, bi: u32, placed: *Vec<bool>) {
+        if *placed.get(bi as usize) { return }
+        placed.set(bi as usize, true)
+        self.order.push(bi)
+        local t: *Terminator = &self.b.blocks.get(bi as usize).terminator
+        for k in 0..t.targets.length() {
+            if self.inRegion(*t.targets.get(k)) { self.layOut(*t.targets.get(k), placed) }
+        }
+    }
+
+    /// Finds the region with at most `depth` blocks in a row and gives its locals the registers `temps`.
+    fn find(self, depth: u32, temps: *Vec<u32>) -> bool {
+        local n = self.b.blocks.length()
+        self.depth = depth
+        self.on = 0
+        self.order.truncate(0)
+        self.path.truncate(0)
+        self.state = filled<u8>(n, NEW)
+        self.named = filled(self.b.locals.length(), false)
+        for i in self.b.paramCount as usize..self.b.locals.length() { self.reg.set(i, -1) }
+        local first = self.visit(0, 0)
+        if first == OUT { return false }
+        if first == FULL && !self.leave() { return false }
+        local placed = filled(n, false)
+        self.layOut(0, &placed)
+        // The registers, for what these blocks name.
+        self.named = filled(self.b.locals.length(), false)
+        local copied: usize = 0
+        for i in 0..self.order.length() {
+            local stores = false
+            local blk = self.b.blocks.get(*self.order.get(i) as usize)
+            copied += blk.statements.length() + 1
+            self.statements(*self.order.get(i), &stores)
+            if blk.terminator.kind != TK_GOTO { self.operand(&blk.terminator.operand, 0) }
+        }
+        if depth > SHALLOW && copied > MOST_COPIED { return false }
+        local used: usize = 0
+        for i in self.b.paramCount as usize..self.b.locals.length() {
+            if !*self.named.get(i) { continue }
+            if used == temps.length() { return false }
+            self.reg.set(i, *temps.get(used) as i32)
+            used++
+        }
+        self.resume()
+        return true
+    }
+
+    /// No path from block 0 leaves the region: one side of its branch is put behind the prolog then, not
+    /// a return when the other is one. The states are found again, as a block that stores may lead there.
+    fn leave(self) -> bool {
+        local t: *Terminator = &self.b.blocks.get(0).terminator
+        if t.kind != TK_BRANCH { return false }
+        local k: usize = self.b.blocks.get(*t.targets.get(0) as usize).terminator.kind == TK_RETURN ? 1 : 0
+        for side in 0..2 as usize {
+            self.state = filled<u8>(self.b.blocks.length(), NEW)
+            self.state.set(*t.targets.get(side == 0 ? k : 1 - k) as usize, OUT)
+            if self.visit(0, 0) == CLEAN { return true }
+        }
+        return false
+    }
+
+    /// Sets `on` and `path` when one edge leaves the region and one path leads to it.
+    fn resume(self) {
+        local n = self.b.blocks.length()
+        local from_ = filled<i32>(n, -1)
+        local ways = filled<u32>(n, 0)
+        local edges: u32 = 0
+        local source: u32 = 0
+        local to: u32 = 0
+        for i in 0..self.order.length() {
+            local bi = *self.order.get(i)
+            local t: *Terminator = &self.b.blocks.get(bi as usize).terminator
+            for k in 0..t.targets.length() {
+                local w = *t.targets.get(k)
+                if self.inRegion(w) {
+                    from_.set(w as usize, bi as i32)
+                    ways.set(w as usize, *ways.get(w as usize) + 1)
+                } else {
+                    edges += 1
+                    source = bi
+                    to = w
+                }
+            }
+        }
+        if edges != 1 { return }
+        local back = Vec<u32>()
+        local at = source as i32
+        while at >= 0 {
+            if *ways.get(at as usize) > 1 { return }
+            back.push(at as u32)
+            at = *from_.get(at as usize)
+        }
+        for i in 0..back.length() { self.path.push(*back.get(back.length() - 1 - i)) }
+        self.on = to
+    }
+}
+
+/// No region: every block is behind the prolog.
+export fn noEarly(b: *Body, info: *BodyInfo, lay: *Layouts) -> Early {
+    return Early(b, info, lay)
+}
+
+/// The region of `b`. `arrive` has the register each parameter arrives in, -1 for one that does not;
+/// `temps` are the registers the other locals may take.
+export fn findEarly(b: *Body, info: *BodyInfo, lay: *Layouts, arrive: *Vec<i32>, temps: *Vec<u32>) -> Early {
+    local e = Early(b, info, lay)
+    for i in 0..b.locals.length() { e.reg.push(i < b.paramCount as usize ? *arrive.get(i) : -1) }
+    local calls = false
+    for i in 0..b.blocks.length() {
+        local k = b.blocks.get(i).terminator.kind
+        if k == TK_CALL || k == TK_DROP { calls = true }
+    }
+    e.ok = (calls && e.find(DEEP, temps)) || e.find(SHALLOW, temps)
+    return e
+}

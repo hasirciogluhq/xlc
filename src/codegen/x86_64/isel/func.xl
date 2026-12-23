@@ -42,6 +42,8 @@ from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_
 from "gen" import Gen, Cold, PadRec, RT_CHKSTK
 from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
 from "../../common/mirinfo" import analyzeBody, placeType
+from "../../common/early" import Early, findEarly, noEarly
+from "decode" import Ins, decode, bit, F_STOP, F_ANY, F_EXIT
 from "peephole" import FnStart, fnStart, peephole
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop
@@ -668,8 +670,9 @@ fn genSwitch(g: *Gen, sw: *SwitchPlan, next: i32) {
 }
 
 /// Emits the blocks marked `mark` in `seen`, in block order; the arm blocks of selects and the
-/// compares a dispatch replaces are left out.
-fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
+/// compares a dispatch replaces are left out. The branches of the blocks of `early.path` were taken
+/// before the prolog: their definitions come first, and then block `early.on`.
+fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8, early: *Early) {
     local eligible: Vec<bool> = selectEligible(g)
     local sw: SwitchFind = findSwitches(g.body, &g.info, &g.lay, seen, mark, g.target.optLevel, 64)
     local plan: SelectPlan = findSelects(g.body, &g.info, seen, mark, &eligible, &sw.at, false)
@@ -678,6 +681,16 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         if *seen.get(i) == mark && !*plan.skip.get(i) && !sw.gone(i) {
             order.push(i as u32)
         }
+    }
+    if mark == 1 && early.path.length() > 0 {
+        for k in 0..early.path.length() {
+            local head = g.body.blocks.get(*early.path.get(k) as usize)
+            for si in 0..head.statements.length() {
+                g.pos.step(g.here(), *early.path.get(k), si as u32)
+                genStatement(g, head.statements.get(si))
+            }
+        }
+        jumpTo(g, early.on, *order.get(0) as i32)
     }
     for k in 0..order.length() {
         local bi = *order.get(k)
@@ -704,6 +717,103 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
         // The blocks of the body (mark 1) are followed by the epilog; the pad's are not.
         genTerminator(g, &blk.terminator, next, next < 0 && mark == 1)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The paths before the prolog (common/early.xl)
+//
+// The parameters are read in the registers they arrive in; the other locals of the region and `hold` take
+// the registers of SCRATCH_LOCALS, rdi, rsi, r8 and r9, that bring no parameter. The selector also uses
+// rcx and rdx, where the third and the fourth parameter arrive, and may need the machine stack: the code
+// is read back, and one that writes a parameter or names the stack is taken away again.
+
+/// The registers the code before the prolog leaves alone: those a callee saves, and the stack.
+const KEPT: u32 = 0xf038
+
+/// Whether the code from byte `start` on needs no frame and writes none of the registers `params`.
+fn frameless(g: *Gen, start: u32, params: u32) -> bool {
+    local at: usize = start as usize
+    while at < g.code.length() {
+        local d: Ins = decode(&g.code, at, 0)
+        if d.len == 0 || d.flow == F_STOP || d.flow == F_ANY { return false }
+        if d.flow != F_EXIT && (((d.uses | d.defs) & KEPT) != 0 || (d.defs & params) != 0) { return false }
+        at += d.len as usize
+    }
+    return true
+}
+
+/// Emits the region of the function before its prolog, the function's first code; `ok` is false when
+/// there is none.
+fn genEarly(g: *Gen, from0: *FnStart) -> Early {
+    local ret_: str = g.body.ret.asStr()
+    if g.target.optLevel == 0 || g.cabi || g.info.tries || g.isMem(ret_) || g.scalar(ret_).kind == KIND_FLOAT {
+        return noEarly(g.body, &g.info, &g.lay)
+    }
+    local conv: Conv = newConv(false, false)
+    local arrive = Vec<i32>()
+    local params: u32 = 0
+    for i in 0..g.body.paramCount {
+        local l: ArgLoc = classify(g, localType(g, i), &conv)
+        arrive.push(l.cls == AC_REGS ? l.r0 as i32 : -1)
+        if l.cls == AC_REGS { params |= bit(l.r0) }
+    }
+    local spare = Vec<u32>()
+    for r in RSI..R9 + 1 {
+        if (params & bit(r)) == 0 { spare.push(r) }
+    }
+    local e: Early = findEarly(g.body, &g.info, &g.lay, &arrive, &spare)
+    if !e.ok { return e }
+    // The locals have their homes only behind the prolog, where the debug information names them.
+    g.pos.stepNone(g.here())
+    local reg: Vec<i32> = g.reg.clone()
+    local holds: Vec<u32> = g.holds.clone()
+    local labels: Vec<u32> = g.blockLabel.clone()
+    for i in 0..e.reg.length() {
+        g.reg.set(i, *e.reg.get(i))
+        local at: i32 = *e.reg.get(i)
+        if at >= 0 && i < g.body.paramCount as usize && *e.named.get(i) && !g.isMem(localType(g, i as u32)) {
+            normReg(g, g.scalar(localType(g, i as u32)), at as u32)
+        }
+    }
+    g.holds.truncate(0)
+    for k in 0..spare.length() {
+        local free = true
+        for i in g.body.paramCount as usize..e.reg.length() {
+            if *e.reg.get(i) == *spare.get(k) as i32 { free = false }
+        }
+        if free { g.holds.push(*spare.get(k)) }
+    }
+    local start = g.code.length() as u32
+    local behind: u32 = g.newLabel()
+    for i in 0..labels.length() { g.blockLabel.set(i, behind) }
+    for k in 0..e.order.length() { g.blockLabel.set(*e.order.get(k) as usize, g.newLabel()) }
+    for k in 0..e.order.length() {
+        local bi = *e.order.get(k)
+        local blk = g.body.blocks.get(bi as usize)
+        g.bind(*g.blockLabel.get(bi as usize))
+        for i in 0..blk.statements.length() { genStatement(g, blk.statements.get(i)) }
+        g.enter(blk.terminator.span, blk.terminator.scope)
+        if blk.terminator.kind == TK_RETURN {
+            genReturn(g, &blk.terminator, true)
+            ret(&g.code)
+        } else {
+            genTerminator(g, &blk.terminator, e.next(k), false)
+        }
+    }
+    g.bind(behind)
+    g.reg = reg
+    g.holds = holds
+    g.blockLabel = labels
+    if frameless(g, start, params) { return e }
+    g.code.truncate(g.fnStart as usize)
+    g.fixups.truncate(from0.fixups)
+    g.rels.truncate(from0.rels)
+    g.binds.truncate(from0.binds + 1)
+    g.staged.truncate(0)
+    g.calls.truncate(0)
+    g.cold.truncate(0)
+    g.pos.restart(g.body.span)
+    return noEarly(g.body, &g.info, &g.lay)
 }
 
 /// The DWARF number of a general register (System V psABI for x86-64, figure 3.36): its order of
@@ -766,16 +876,19 @@ export fn genFunction(g: *Gen, fi: u32) {
     for i in 0..g.body.blocks.length() {
         seen.push(0)
     }
-    reach(g.body, 0, &seen, 1)
-    if g.body.hasPad {
-        reach(g.body, g.body.padBlock, &seen, 2)
-    }
-
     local from0: FnStart = fnStart(g)
     g.bind(fi)
     g.fnStart = g.code.length() as u32
     g.pos.beginBody(fi, g.body)
     local home = g.pos.current()
+    local early: Early = genEarly(g, &from0)
+    reach(g.body, early.on, &seen, 1)
+    // Of these blocks only the definitions are left (`genBlocks`), but their edges still count.
+    for k in 0..early.path.length() { seen.set(*early.path.get(k) as usize, 3) }
+    if g.body.hasPad {
+        reach(g.body, g.body.padBlock, &seen, 2)
+    }
+    g.leave(home)
     push(&g.code, RBP)
     g.pos.marks().pushed = g.here()
     movRR(&g.code, 8, RBP, RSP)
@@ -818,7 +931,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
     if g.sretSlot != 0 { movMR(&g.code, 8, mem(RBP, g.sretSlot), sretReg(g, g.cabi)) }
     genParams(g)
-    genBlocks(g, &seen, 1)
+    genBlocks(g, &seen, 1, &early)
 
     g.bind(g.epilog)
     g.pos.stepNone(g.here())
@@ -852,7 +965,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.tempTop = base
         g.pushed = 0
         local cold0 = g.cold.length()
-        genBlocks(g, &seen, 2)
+        genBlocks(g, &seen, 2, &early)
         g.emitCold(cold0)
     }
     local total: u32 = (g.frame + 15) & ~(15 as u32)

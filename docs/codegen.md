@@ -37,7 +37,23 @@ relies on, each with its source. Keep it current with every codegen change.
   (`Positions`: the source place of each byte range of a function's code, and the rules by which
   a selector sets it; inlined code has a scope that names the call, from `Body.inlined`, and a
   bounds check a pass moved keeps its place, from `Projection.origin`), repeat.xl (`[v; n]` on x86-64, i686 and arm32: a zero value is one block of
-  zeroes, a longer repeat than 16 of another value a few stores and one forward copy).
+  zeroes, a longer repeat than 16 of another value a few stores and one forward copy), early.xl (the
+  paths before the prolog, below).
+- **Paths before the prolog** (common/early.xl, arm64 and x86-64, from `-O1`; `genEarly` of each
+  func.xl). A test and a return at the start of a function, or a fast path beside a slow one that
+  calls (`if len == cap { grow() } data[len] = x`), needs no frame. Such blocks are emitted first, with
+  the parameters in the registers they arrive in, and every edge out of them goes to the prolog: only
+  the rest pays for the frame and the saved registers.
+  - The blocks hold only integer-class values, loads and stores; no check, division, float, slot, call
+    or loop. A block that stores has only returns behind it, so the rest may start again: at the one
+    block the paths leave to, after the definitions on the way are made again, or at block 0.
+  - At most 7 blocks in a row and 20 statements and terminators in a function that calls, else 3 blocks
+    in a row. A C function, one with a `try` and one that returns a float or an aggregate have none.
+  - x86-64 needs rcx and rdx as scratch, where parameters arrive too. `frameless` reads the code back
+    and takes it away again when it writes a parameter or names the stack.
+  - The Windows unwind records of arm64 and x86-64 begin at the prolog. Code of no record is a leaf
+    function to the system, whose return address is in x30 or at rsp: true there.
+  - A variable has no place in this code. test/unit/early_return.test.xl.
 - **Threads.** With 64 functions or more to define and more than one thread (util/parallel.xl),
   each selector's `select` cuts the functions, in index order, into contiguous parts of about
   equal MIR weight, at least 16 functions each. Each part runs on a worker with a generator of
@@ -553,11 +569,11 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
   boot", Exports), and its import library is written next to it.
-- Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, all with one
-  `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
+- Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, from its prolog on,
+  all with one `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
 - Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
   epilog scope, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
-  `.pdata` entry of two ADDR32NB words (function, record). Spec:
+  `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
   registers of a frame suspended in a call with stack arguments are read from shifted slots (sp
   is lowered around that `bl`; the walk itself is right); the boot stubs have no records.

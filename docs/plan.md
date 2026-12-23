@@ -47,8 +47,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 5. Calls
 
-- Shrink wrapping. arm64 (not Windows) tests and returns before the prolog; x86-64 and Windows arm64 do not
-  yet, and a slow path in the middle of a function still saves its registers at the start.
 - Tail calls as jumps, and a recursion whose result is added to (`f(n - 1) + f(n - 2)`) as a loop.
 - Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the fixed
   limits of src/mir/opt/inline.xl, a larger budget at `-O3`, and `@inline` and `@noinline` (a language
