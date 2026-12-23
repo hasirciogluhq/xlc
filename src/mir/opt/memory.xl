@@ -1,0 +1,339 @@
+// What a store or a call surely does not write, for gvn and licm.
+//
+// `Memory.apart` compares two places by the object they lie in and the bytes they take. The object is
+// found by following a stable pointer (facts.xl) to where its value comes from:
+//
+//   local    the slot of a local of this function, `&_1.f`, `_1[..]`
+//   global   a global, `const &name`
+//   pointer  whatever a stable local points to that comes from elsewhere: a parameter, a loaded value
+//
+// Two places are apart when
+//   - they are in one object, at known offsets, and their bytes do not meet;
+//   - they are in different locals, in different globals this program defines, or in a local and a global;
+//   - one is in a local and the other behind a pointer parameter: the caller made that pointer before
+//     the local existed.
+// Types say nothing: a program may read memory at another type. The slot of an aggregate parameter may be
+// the caller's memory, so it counts as no local.
+//
+// `findPure` finds the functions that write no memory of their caller's: on every path to a `return` they
+// write only their own locals and call only such functions. What was known of memory before a call to
+// one still holds after it.
+from "std" import Vec
+from "../../util/sym" import Sym, noSym
+from "../../util/collections/vecs" import filled
+from "../model" import Body, Place, Terminator, PK_DEREF, PK_INDEX, PK_FIELD, OK_CONSTANT, CK_GLOBAL, RK_USE,
+    RK_ADDRESS_OF, RK_SLICE, RK_CAST, TK_GOTO, TK_BRANCH, TK_CALL, TK_RETURN, CL_DIRECT, LK_PARAM
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STR, K_SLICE, K_INTERFACE, K_ARRAY, K_STRUCT, K_TUPLE
+from "context" import OptContext
+from "cfg" import predsOf
+from "facts" import Facts
+
+const O_NONE: u8 = 0      ///< not known
+const O_LOCAL: u8 = 1
+const O_GLOBAL: u8 = 2
+const O_POINTER: u8 = 3
+
+/// How many definitions of pointers are followed.
+const DEPTH: u32 = 8
+
+/// Bytes of an object. Without `exact` they may be anywhere in it.
+export struct Range {
+    object: u8
+    id: u32       ///< local: its number; pointer: the local that holds it
+    name: Sym     ///< global
+    exact: bool
+    off: u64
+    size: u64
+}
+
+fn rangeIn(object: u8, id: u32) -> Range {
+    return Range { object: object, id: id, name: noSym(), exact: true, off: 0, size: 0 }
+}
+
+export class Memory {
+    cx: *OptContext
+    b: *Body
+    f: *Facts
+    known: Vec<bool>    ///< per local: `at` holds what it points to; empty until the first question
+    at: Vec<Range>
+
+    fn init(self, cx: *OptContext, b: *Body, f: *Facts) {
+        self.cx = cx
+        self.b = b
+        self.f = f
+        self.known = Vec<bool>()
+        self.at = Vec<Range>()
+    }
+
+    /// Follows every pointer now: for a pass that moves the definitions afterwards. `f` is not read again.
+    fn resolveAll(self) {
+        for i in 0..self.b.locals.length() {
+            self.pointee(i as u32, 0)
+        }
+    }
+
+    /// Where stable local `id`, a pointer, slice or `str`, points.
+    fn pointee(self, id: u32, depth: u32) -> Range {
+        if self.known.length() == 0 {
+            self.known = filled(self.f.defBlock.length(), false)
+            self.at = filled<Range>(self.f.defBlock.length(), rangeIn(O_NONE, 0))
+        }
+        // A local the pass added after the facts were made, maybe before the first question.
+        if id as usize >= self.known.length() {
+            return rangeIn(O_NONE, 0)
+        }
+        if *self.known.get(id as usize) {
+            return *self.at.get(id as usize)
+        }
+        if depth == DEPTH {
+            return rangeIn(O_NONE, 0)
+        }
+        local r = self.follow(id, depth)
+        self.known.set(id as usize, true)
+        self.at.set(id as usize, r)
+        return r
+    }
+
+    fn follow(self, id: u32, depth: u32) -> Range {
+        if !self.f.isStable(id) {
+            return rangeIn(O_NONE, 0)
+        }
+        local own = rangeIn(O_POINTER, id)
+        local bi = *self.f.defBlock.get(id as usize)
+        local si = *self.f.defPos.get(id as usize)
+        if bi < 0 || si < 0 {
+            return own
+        }
+        local v = &self.b.blocks.get(bi as usize).statements.get(si as usize).value
+        if v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE {
+            local r = self.range(&v.place, v.place.projections.length(), depth + 1)
+            if v.kind == RK_SLICE {
+                // A slice of a slice or of a pointer goes through it.
+                local n = v.place.projections.length()
+                local ty = n > 0 ? &v.place.projections.get(n - 1).typeName : &self.b.locals.get(v.place.localId as usize).typeName
+                if self.cx.lay.kind(ty.asStr()) != K_ARRAY {
+                    r = n == 0 ? self.pointee(v.place.localId, depth + 1) : rangeIn(O_NONE, 0)
+                }
+                r.exact = false
+            }
+            return r.object == O_NONE ? own : r
+        }
+        if v.kind != RK_USE && v.kind != RK_CAST {
+            return own
+        }
+        local o = v.operands.get(0)
+        if o.kind == OK_CONSTANT {
+            if o.constant.kind != CK_GLOBAL {
+                return own
+            }
+            local r = rangeIn(O_GLOBAL, 0)
+            r.name = o.constant.text
+            return r
+        }
+        local from_: str = self.b.locals.get(o.place.localId as usize).typeName.asStr()
+        local to: str = self.b.locals.get(id as usize).typeName.asStr()
+        local n = o.place.projections.length()
+        local k = self.cx.lay.kind(from_)
+        local same = n == 0 && (v.kind == RK_USE || (isPointer(from_) && isPointer(to)))
+        // The pointer of a slice.
+        if n == 1 && v.kind == RK_USE && (k == K_STR || k == K_SLICE) {
+            local pr = o.place.projections.get(0)
+            same = pr.kind == PK_FIELD && pr.field == 0
+        }
+        if !same {
+            return own
+        }
+        local r = self.pointee(o.place.localId, depth + 1)
+        return r.object == O_NONE ? own : r
+    }
+
+    /// Whether the layout knows where the fields of `ty`, of kind `k`, lie.
+    fn hasOffsets(self, ty: str, k: u32) -> bool {
+        if k == K_STRUCT {
+            return self.cx.lay.aggregate(ty) != nil
+        }
+        return k == K_TUPLE || k == K_STR || k == K_SLICE || k == K_INTERFACE
+    }
+
+    /// The bytes that the first `n` steps of `p` name.
+    fn range(self, p: *Place, n: usize, depth: u32) -> Range {
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        local r = rangeIn(O_LOCAL, p.localId)
+        for i in 0..n {
+            local pr = p.projections.get(i)
+            local k = self.cx.lay.kind(ty)
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && k != K_ARRAY) {
+                if i > 0 {
+                    return rangeIn(O_NONE, 0)
+                }
+                r = self.pointee(p.localId, depth)
+                if pr.kind == PK_INDEX { r.exact = false }
+            } else if pr.kind == PK_INDEX {
+                r.exact = false
+            } else if self.hasOffsets(ty, k) {
+                r.off += self.cx.lay.fieldOff(ty, pr.field)
+            } else {
+                r.exact = false
+            }
+            ty = pr.typeName.asStr()
+        }
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(ty, &r.size, &align)
+        return r
+    }
+
+    fn rangeOf(self, p: *Place) -> Range {
+        return self.range(p, p.projections.length(), 0)
+    }
+
+    /// Whether `r` is in the slot of a local that only this call can name.
+    fn isOwn(self, r: *Range) -> bool {
+        return r.object == O_LOCAL && self.b.locals.get(r.id as usize).kind != LK_PARAM
+    }
+
+    /// Whether `r` is behind a pointer the caller passed.
+    fn isPassed(self, r: *Range) -> bool {
+        return r.object == O_POINTER && self.b.locals.get(r.id as usize).kind == LK_PARAM
+    }
+
+    /// Whether a write to `x` surely leaves `y` as it is.
+    fn apart(self, x: *Range, y: *Range) -> bool {
+        if x.object == O_NONE || y.object == O_NONE {
+            return false
+        }
+        if x.object == y.object {
+            local one = x.object == O_GLOBAL ? x.name.equals(&y.name) : x.id == y.id
+            if one {
+                return x.exact && y.exact && (x.off + x.size <= y.off || y.off + y.size <= x.off)
+            }
+            switch {
+                case x.object == O_LOCAL { return self.isOwn(x) && self.isOwn(y) }
+                // Two declared names may be one global of another program.
+                case x.object == O_GLOBAL {
+                    return self.cx.declared.find(x.name.asStr()) < 0 && self.cx.declared.find(y.name.asStr()) < 0
+                }
+                default { return false }
+            }
+        }
+        return (self.isOwn(x) && (y.object == O_GLOBAL || self.isPassed(y))) ||
+            (self.isOwn(y) && (x.object == O_GLOBAL || self.isPassed(x)))
+    }
+}
+
+fn isPointer(ty: str) -> bool {
+    return ty.len > 0 && ty[0] == b'*'
+}
+
+/// Whether `t` calls a function that writes no memory and comes back only to the next block.
+export fn callsPure(cx: *OptContext, t: *Terminator) -> bool {
+    if cx.pure.length() == 0 || t.kind != TK_CALL || t.callee.kind != CL_DIRECT || t.hasUnwind || t.targets.length() != 1 {
+        return false
+    }
+    local j = cx.indexOf(t.callee.name.asStr())
+    return j >= 0 && *cx.pure.get(j as usize)
+}
+
+/// Whether a write to `p` stays in the frame: no step through a pointer, and no aggregate parameter.
+fn writesFrame(cx: *OptContext, b: *Body, p: *Place) -> bool {
+    local l = b.locals.get(p.localId as usize)
+    local ty: str = l.typeName.asStr()
+    if l.kind == LK_PARAM {
+        local k = cx.lay.kind(ty)
+        if k != K_INT && k != K_FLOAT { return false }
+    }
+    for i in 0..p.projections.length() {
+        local pr = p.projections.get(i)
+        if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && cx.lay.kind(ty) != K_ARRAY) {
+            return false
+        }
+        ty = pr.typeName.asStr()
+    }
+    return true
+}
+
+/// Whether block `bi` of `b` writes only the frame, the functions it calls aside: they go to `calls`.
+fn blockPure(cx: *OptContext, b: *Body, bi: usize, calls: *Vec<u32>) -> bool {
+    local blk = b.blocks.get(bi)
+    for si in 0..blk.statements.length() {
+        if !writesFrame(cx, b, &blk.statements.get(si).place) { return false }
+    }
+    local t = &blk.terminator
+    if t.kind == TK_GOTO || t.kind == TK_BRANCH || t.kind == TK_RETURN {
+        return true
+    }
+    if t.kind != TK_CALL || t.callee.kind != CL_DIRECT || t.hasUnwind || (t.hasDestination && !writesFrame(cx, b, &t.destination)) {
+        return false
+    }
+    local j = cx.indexOf(t.callee.name.asStr())
+    if j < 0 {
+        return false
+    }
+    calls.push(j as u32)
+    return true
+}
+
+/// The blocks of `b` from which a `return` is reached.
+fn reachReturn(b: *Body) -> Vec<bool> {
+    local out = filled(b.blocks.length(), false)
+    local preds = predsOf(b)
+    local work = Vec<u32>()
+    for bi in 0..b.blocks.length() {
+        if b.blocks.get(bi).terminator.kind == TK_RETURN {
+            out.set(bi, true)
+            work.push(bi as u32)
+        }
+    }
+    while work.length() > 0 {
+        local ps = preds.get(work.pop() as usize)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if !*out.get(p as usize) {
+                out.set(p as usize, true)
+                work.push(p)
+            }
+        }
+    }
+    return out
+}
+
+/// Per body of the module: whether it writes no memory of its caller's before it returns.
+export fn findPure(cx: *OptContext) -> Vec<bool> {
+    local n = cx.module.bodies.length()
+    local pure = filled(n, false)
+    local calls = Vec<Vec<u32>>()
+    for i in 0..n {
+        local b = cx.module.bodies.get(i)
+        local to = Vec<u32>()
+        local ok = b.blocks.length() > 0
+        local reach = Vec<bool>()
+        for bi in 0..b.blocks.length() {
+            local before = to.length()
+            if blockPure(cx, b, bi, &to) { continue }
+            // What a path that never returns writes, nobody reads after the call.
+            to.truncate(before)
+            if reach.length() == 0 { reach = reachReturn(b) }
+            if *reach.get(bi) {
+                ok = false
+                break
+            }
+        }
+        pure.set(i, ok)
+        calls.push(to)
+    }
+    local again = true
+    while again {
+        again = false
+        for i in 0..n {
+            if !*pure.get(i) { continue }
+            local to = calls.get(i)
+            for k in 0..to.length() {
+                if !*pure.get(*to.get(k) as usize) {
+                    pure.set(i, false)
+                    again = true
+                    break
+                }
+            }
+        }
+    }
+    return pure
+}
