@@ -8,6 +8,8 @@
 //   len    a == len(v)    `a = copy v.1` of a `str` or slice local `v`
 //   cond   a == (x op y)  `a = x op y`, a comparison of unsigned integers
 //   lt     a <u b, a <u c, a <u len(v): on the edge a branch on a `cond` local takes
+//   ge     a >=u c        of an unsigned `a`; a join keeps the least `c`
+//   le     a <=u len(v)
 //
 // A write to a local ends every fact that names it; a copy `t = copy a` gives `t` the facts of
 // `a`; a join keeps the facts every incoming edge has. A checked element access `v[k]` (a
@@ -26,16 +28,20 @@
 //   x >> c     x unsigned, c below the width, x < n: x >> c < n
 //   i + c      i unsigned, i < n, c >= 0 (below 2^63), n + c - 1 <= the maximum of the type: no
 //              wrap-around, since i + c <= n - 1 + c; then i + c < n + c
+//   x - c      x unsigned, 1 <= c <= x: no wrap-around, so x - c < x, and below all x is not above
 //
 // The sum needs its overflow argument: a sum past the maximum of the type wraps to a small value,
 // so no fact is made for it.
 //
 // A branch on a `cond` the facts decide becomes a jump to the side it takes: a guard the program
 // writes again, or one an inlined callee brings along (`Vec.get` in a loop up to `length()`).
+//
+// At -O3 a check that stays although its index has a bound goes to version.xl, which compares the
+// bound with the length once before the loop.
 from "std" import String, Vec
 from "std/mem" import memcpy
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
-    PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
+    Projection, PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, CL_INDIRECT, CL_INTERFACE
 from "../../codegen/common/layout" import K_STR, K_SLICE, K_ARRAY, K_INT
 from "../../codegen/common/types" import KIND_INT, Scalar
@@ -44,6 +50,7 @@ from "../../util/collections/vecs" import filled, copied
 from "cfg" import countUses, Uses
 from "facts" import buildGraph
 from "constprop" import intConst
+from "version" import Candidate, versionLoops, B_LOCAL, B_LEN, B_CONST
 
 const F_EQ: u8 = 0
 const F_CONST: u8 = 1
@@ -52,6 +59,10 @@ const F_COND: u8 = 3
 const F_LT_LOCAL: u8 = 4
 const F_LT_CONST: u8 = 5
 const F_LT_LEN: u8 = 6
+const F_GE_CONST: u8 = 7   ///< a state holds at most one for a local
+const F_LE_LEN: u8 = 8
+
+const U64_MAX: u64 = 0xffffffffffffffff
 
 /// Comparison operators of a `cond` fact.
 const OP_LT: u8 = 0
@@ -73,8 +84,8 @@ const MAX_ROUNDS: i32 = 20
 struct Fact {
     kind: u8
     a: u32
-    b: u32      ///< eq, lt-local: the other local; len, lt-len: the view; cond: the left side
-    c: u64      ///< const, lt-const: the value; cond: the left constant
+    b: u32      ///< eq, lt-local: the other local; len, lt-len, le-len: the view; cond: the left side
+    c: u64      ///< const, lt-const, ge-const: the value; cond: the left constant
     op: u8      ///< cond: the operator
     ls: u8      ///< cond: the kind of the left side
     rs: u8      ///< cond: the kind of the right side
@@ -90,11 +101,12 @@ fn cmpU64(x: u64, y: u64) -> i32 {
     return x < y ? -1 : x > y ? 1 : 0
 }
 
-/// The order the facts of a state are kept in: -1, 0 or 1.
+/// The order the facts of a state are kept in: -1, 0 or 1. Two ge-const facts of one local are equal.
 fn compareFacts(x: *Fact, y: *Fact) -> i32 {
     local c = cmpU64(x.kind as u64, y.kind as u64)
     if c == 0 { c = cmpU64(x.a as u64, y.a as u64) }
     if c == 0 { c = cmpU64(x.b as u64, y.b as u64) }
+    if c == 0 && x.kind == F_GE_CONST { return 0 }
     if c == 0 { c = cmpU64(x.c, y.c) }
     if c == 0 { c = cmpU64(x.op as u64, y.op as u64) }
     if c == 0 { c = cmpU64(x.ls as u64, y.ls as u64) }
@@ -109,7 +121,7 @@ fn names(f: *Fact, id: u32) -> bool {
     if f.a == id {
         return true
     }
-    if f.kind == F_EQ || f.kind == F_LEN || f.kind == F_LT_LOCAL || f.kind == F_LT_LEN {
+    if f.kind == F_EQ || f.kind == F_LEN || f.kind == F_LT_LOCAL || f.kind == F_LT_LEN || f.kind == F_LE_LEN {
         return f.b == id
     }
     if f.kind == F_COND {
@@ -154,6 +166,7 @@ class State {
         }
         local i = self.lowerBound(&f)
         if i < self.facts.length() && compareFacts(self.facts.get(i), &f) == 0 {
+            if f.kind == F_GE_CONST && f.c > self.facts.get(i).c { self.facts.get(i).c = f.c }
             return
         }
         self.facts.insert(i, f)
@@ -182,8 +195,9 @@ class State {
         self.reached = o.reached
     }
 
-    /// Keeps only the facts `o` has too; true when something was dropped.
+    /// Keeps only the facts `o` has too; true when something was dropped or a lower bound sank.
     fn meet(self, o: *State) -> bool {
+        local sank = false
         // Both are sorted: one walk over the two keeps the common facts in order.
         local w: usize = 0
         local j: usize = 0
@@ -194,6 +208,10 @@ class State {
                 j++
             }
             if j < o.facts.length() && compareFacts(o.facts.get(j), f) == 0 {
+                if f.kind == F_GE_CONST && o.facts.get(j).c < f.c {
+                    f.c = o.facts.get(j).c
+                    sank = true
+                }
                 if w != i {
                     self.facts.set(w, *self.facts.get(i))
                 }
@@ -202,7 +220,7 @@ class State {
             }
         }
         self.facts.truncate(w)
-        return w != n
+        return w != n || sank
     }
 }
 
@@ -212,8 +230,12 @@ class Prover {
     cx: *OptContext
     uses: Uses
     wanted: Vec<bool>   ///< per local: facts about it are kept (findWanted)
+    block: u32          ///< the block the checks are cleared in
+    kept: Vec<Candidate> ///< at -O3: the checks that stay although their index has a bound
 
     fn init(self, b: *Body, cx: *OptContext) {
+        self.block = 0
+        self.kept = Vec<Candidate>()
         self.b = b
         self.cx = cx
         self.uses = Uses()
@@ -292,10 +314,15 @@ class Prover {
         local keep = s.place.isLocal() && self.tracked(dest)
         local wanted = keep && *self.wanted.get(dest as usize)
         local hasPend = wanted && self.arithFact(st, dest, &s.value, &pend)
+        local steps = Vec<Fact>()
+        if wanted { self.stepFacts(st, dest, &s.value, &steps) }
         st.kill(dest)
         if hasPend {
             pend.a = dest
             st.add(pend)
+        }
+        for i in 0..steps.length() {
+            st.add(*steps.get(i))
         }
         local v = &s.value
         if !keep || (!wanted && v.kind != RK_BINARY) {
@@ -308,12 +335,18 @@ class Prover {
                 local c: u64 = 0
                 if o.constant.kind == CK_INT && intConst(self.cx, &o.constant, &c) {
                     st.add(fact(F_CONST, dest, 0, c))
+                    // Kept by a join with other values, where the constant itself is lost.
+                    if c > 0 && c < U64_MAX && self.unsigned(self.typeOf(dest)) {
+                        st.add(fact(F_GE_CONST, dest, 0, c))
+                        st.add(fact(F_LT_CONST, dest, 0, c + 1))
+                    }
                 }
                 return
             }
             local view: u32 = 0
             if self.lenOperand(o, &view) {
                 st.add(fact(F_LEN, dest, view, 0))
+                st.add(fact(F_LE_LEN, dest, view, 0))
                 return
             }
             if o.place.isLocal() && self.tracked(o.place.localId) && o.place.localId != dest {
@@ -342,11 +375,20 @@ class Prover {
             if opText == "<=" { op = OP_LE }
             if opText == ">" { op = OP_GT }
             if opText == ">=" { op = OP_GE }
+            local lhs = v.operands.get(0)
+            local rhs = v.operands.get(1)
+            // x != 0 is 0 < x, and x == 0 is 0 >= x.
+            local zero: u64 = 1
+            if (opText == "!=" || opText == "==") && rhs.kind == OK_CONSTANT && rhs.constant.kind == CK_INT &&
+                intConst(self.cx, &rhs.constant, &zero) && zero == 0 {
+                op = opText == "!=" ? OP_LT : OP_GE
+                local held = lhs
+                lhs = rhs
+                rhs = held
+            }
             if op == 255 {
                 return
             }
-            local lhs = v.operands.get(0)
-            local rhs = v.operands.get(1)
             local lty = lhs.kind == OK_CONSTANT ? lhs.constant.typeName.asStr()
                 : self.placeType(&lhs.place)
             if !self.unsigned(lty) {
@@ -390,6 +432,88 @@ class Prover {
             }
         }
         return found
+    }
+
+    /// The greatest constant known to be at most local `k`; 0 when nothing is known.
+    fn lower(self, st: *State, k: u32) -> u64 {
+        local n: u64 = 0
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.a == k && (f.kind == F_GE_CONST || f.kind == F_CONST) && f.c > n { n = f.c }
+        }
+        return n
+    }
+
+    /// Whether `x + 1` cannot wrap in the `bits` of `x`: `x` is below a value of its own width.
+    fn hasRoom(self, st: *State, x: u32, bits: u32) -> bool {
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.a != x { continue }
+            if f.kind == F_LT_LEN && bits as u64 == self.cx.opts.ptrBytes * 8 { return true }
+            if f.kind == F_LT_LOCAL {
+                local s = self.cx.lay.scalar(self.typeOf(f.b))
+                if s.kind == KIND_INT && !s.signed && s.bits as u32 == bits { return true }
+            }
+        }
+        return false
+    }
+
+    /// The facts of `dest` = `x + c` or `x - c` of unsigned values, `c >= 1`, that `arithFact` does not
+    /// give, read from the state before the write.
+    fn stepFacts(self, st: *State, dest: u32, v: *Rvalue, out: *Vec<Fact>) {
+        if v.kind != RK_BINARY || v.operands.length() != 2 {
+            return
+        }
+        local op = v.op.asStr()
+        local lhs = v.operands.get(0)
+        local rhs = v.operands.get(1)
+        local c: u64 = 0
+        if (op != "+" && op != "-") || lhs.kind == OK_CONSTANT || !lhs.place.isLocal() || rhs.kind != OK_CONSTANT ||
+            !self.tracked(lhs.place.localId) || !intConst(self.cx, &rhs.constant, &c) || c == 0 {
+            return
+        }
+        local x = lhs.place.localId
+        local ds: Scalar = self.cx.lay.scalar(self.typeOf(dest))
+        local xs: Scalar = self.cx.lay.scalar(self.typeOf(x))
+        if ds.kind != KIND_INT || xs.kind != KIND_INT || ds.signed || xs.signed || ds.bits != xs.bits {
+            return
+        }
+        local low = self.lower(st, x)
+        if op == "+" {
+            local n: u64 = 0
+            local top = ds.bits < 64 ? ((1 as u64) << (ds.bits as u64)) - 1 : U64_MAX
+            if (c == 1 && self.hasRoom(st, x, ds.bits as u32)) ||
+                (c <= top && self.constBound(st, x, &n) && n > 0 && n - 1 <= top - c) {
+                out.push(fact(F_GE_CONST, dest, 0, low + c))
+            }
+            return
+        }
+        if low < c {
+            return
+        }
+        if x != dest { out.push(fact(F_LT_LOCAL, dest, x, 0)) }
+        for i in 0..st.facts.length() {
+            local f = *st.facts.get(i)
+            if f.kind == F_EQ && f.b == x && f.a != dest {
+                out.push(fact(F_LT_LOCAL, dest, f.a, 0))
+            }
+            if f.a != x { continue }
+            switch {
+                case f.kind == F_LT_CONST {
+                    if f.c > c { out.push(fact(F_LT_CONST, dest, 0, f.c - c)) }
+                    // The bound of `x` itself: what a loop that counts down keeps.
+                    out.push(fact(F_LT_CONST, dest, 0, f.c))
+                }
+                case f.kind == F_LT_LOCAL || f.kind == F_EQ {
+                    if f.b != dest { out.push(fact(F_LT_LOCAL, dest, f.b, 0)) }
+                }
+                case f.kind == F_LT_LEN || f.kind == F_LE_LEN {
+                    out.push(fact(F_LT_LEN, dest, f.b, 0))
+                    out.push(fact(F_LE_LEN, dest, f.b, 0))
+                }
+                default {}
+            }
+        }
     }
 
     /// The `lt` fact of `dest` from the arithmetic `v` (see the header), read from the state before
@@ -535,22 +659,76 @@ class Prover {
         }
     }
 
-    /// `x < y` is known: the `lt` facts it gives, about `x` and every local equal to it.
-    fn learnLess(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) {
-        if xs != S_LOCAL {
-            return
-        }
-        local subjects = Vec<u32>()
-        subjects.push(x)
+    /// Local `x` and every local equal to it.
+    fn equals(self, st: *State, x: u32) -> Vec<u32> {
+        local out = Vec<u32>()
+        out.push(x)
         for i in 0..st.facts.length() {
             local f = st.facts.get(i)
             if f.kind == F_EQ && f.a == x {
-                subjects.push(f.b)
+                out.push(f.b)
             }
             if f.kind == F_EQ && f.b == x {
-                subjects.push(f.a)
+                out.push(f.a)
             }
         }
+        return out
+    }
+
+    /// The least value of a side of a `cond`.
+    fn least(self, st: *State, kind: u8, id: u32, c: u64) -> u64 {
+        return kind == S_CONST ? c : kind == S_LOCAL ? self.lower(st, id) : 0
+    }
+
+    /// `y >= low` is known, of a side of a `cond`.
+    fn learnLower(self, st: *State, ys: u8, y: u32, low: u64) {
+        if ys != S_LOCAL || low == 0 {
+            return
+        }
+        local subjects = self.equals(st, y)
+        for i in 0..subjects.length() {
+            st.add(fact(F_GE_CONST, *subjects.get(i), 0, low))
+        }
+    }
+
+    /// `x <= y` is known: the facts it gives about both.
+    fn learnAtMost(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) {
+        self.learnLower(st, ys, y, self.least(st, xs, x, xc))
+        if xs != S_LOCAL {
+            return
+        }
+        local bounds = Vec<Fact>()
+        local n: u64 = 0
+        if self.constSide(st, ys, y, yc, &n) && n < U64_MAX { bounds.push(fact(F_LT_CONST, 0, 0, n + 1)) }
+        if ys == S_LEN { bounds.push(fact(F_LE_LEN, 0, y, 0)) }
+        if ys == S_LOCAL {
+            for i in 0..st.facts.length() {
+                local f = st.facts.get(i)
+                if f.a == y && (f.kind == F_LE_LEN || f.kind == F_LT_LEN) { bounds.push(fact(f.kind, 0, f.b, 0)) }
+            }
+        }
+        if bounds.length() == 0 {
+            return
+        }
+        local subjects = self.equals(st, x)
+        for s in 0..subjects.length() {
+            for k in 0..bounds.length() {
+                local f = *bounds.get(k)
+                f.a = *subjects.get(s)
+                st.add(f)
+            }
+        }
+    }
+
+    /// `x < y` is known: the `lt` facts it gives, about `x` and every local equal to it, and the least
+    /// value of `y`.
+    fn learnLess(self, st: *State, xs: u8, x: u32, xc: u64, ys: u8, y: u32, yc: u64) {
+        local low = self.least(st, xs, x, xc)
+        if low < U64_MAX { self.learnLower(st, ys, y, low + 1) }
+        if xs != S_LOCAL {
+            return
+        }
+        local subjects = self.equals(st, x)
         // The bound, in every form the state knows it.
         local bounds = Vec<Fact>()
         if ys == S_CONST {
@@ -591,11 +769,15 @@ class Prover {
                 continue
             }
             local taken = k == 0
-            // x < y, x <= y (as y >= x), x > y (as y < x), x >= y.
+            // The left side is below the right one, not above it, not below it, or above it.
             if (f.op == OP_LT && taken) || (f.op == OP_GE && !taken) {
                 self.learnLess(st, f.ls, f.b, f.c, f.rs, f.r, f.rc)
             } else if (f.op == OP_GT && taken) || (f.op == OP_LE && !taken) {
                 self.learnLess(st, f.rs, f.r, f.rc, f.ls, f.b, f.c)
+            } else if f.op == OP_LE || f.op == OP_GT {
+                self.learnAtMost(st, f.ls, f.b, f.c, f.rs, f.r, f.rc)
+            } else {
+                self.learnAtMost(st, f.rs, f.r, f.rc, f.ls, f.b, f.c)
             }
             return
         }
@@ -740,6 +922,9 @@ class Prover {
         if yConst && self.constSide(st, xs, x, xc, &xv) {
             return xv < yv
         }
+        if ys == S_LOCAL && self.constSide(st, xs, x, xc, &xv) && self.lower(st, y) > xv {
+            return true
+        }
         if xs != S_LOCAL {
             return false
         }
@@ -769,6 +954,9 @@ class Prover {
         local xv: u64 = 0
         local yv: u64 = 0
         if self.constSide(st, ys, y, yc, &yv) && (yv == 0 || (self.constSide(st, xs, x, xc, &xv) && xv >= yv)) {
+            return true
+        }
+        if self.constSide(st, ys, y, yc, &yv) && xs == S_LOCAL && self.lower(st, x) >= yv {
             return true
         }
         return self.sameSide(st, xs, x, ys, y) || self.less(st, ys, y, yc, xs, x, xc)
@@ -824,7 +1012,11 @@ class Prover {
                     if isConst && g.kind == F_CONST && g.c <= n {
                         return true
                     }
-                    if !isConst && g.kind == F_LEN && g.b == view {
+                    if !isConst && (g.kind == F_LEN || g.kind == F_LE_LEN) && g.b == view {
+                        return true
+                    }
+                    // k < m and m < c, so k < c - 1.
+                    if isConst && g.kind == F_LT_CONST && g.c > 0 && g.c - 1 <= n {
                         return true
                     }
                 }
@@ -834,6 +1026,33 @@ class Prover {
             }
         }
         return false
+    }
+
+    /// Notes the bounds index local `k` of the check `step` has, for version.xl; the length is as in
+    /// `below`.
+    fn keep(self, st: *State, step: *Projection, k: u32, isArray: bool, n: u64, view: u32) {
+        if self.cx.opts.level < 3 {
+            return
+        }
+        for i in 0..st.facts.length() {
+            local f = st.facts.get(i)
+            if f.a != k { continue }
+            local c = Candidate { block: self.block, step: step, kind: B_LOCAL, bound: f.b, value: 0, isArray: isArray, view: view, length: n }
+            if f.kind == F_LT_LOCAL {
+                // The comparison is made in the type of the bound, which must hold the length.
+                local s = self.cx.lay.scalar(self.typeOf(f.b))
+                if isArray ? (s.signed || (s.bits < 64 && (n >> (s.bits as u64)) != 0)) : self.typeOf(f.b) != "usize" { continue }
+            } else if f.kind == F_LT_LEN {
+                c.kind = B_LEN
+            } else if f.kind == F_LT_CONST && !isArray {
+                c.kind = B_CONST
+                c.bound = 0
+                c.value = f.c
+            } else {
+                continue
+            }
+            self.kept.push(c)
+        }
     }
 
     /// Clears the `checked` mark of each element step of `p` the state proves in bounds.
@@ -848,11 +1067,15 @@ class Prover {
                     if self.below(st, pr.index, true, self.cx.lay.arrayLen(ty), 0) {
                         pr.checked = false
                         changed = true
+                    } else {
+                        self.keep(st, pr, pr.index, true, self.cx.lay.arrayLen(ty), 0)
                     }
                 } else if (k == K_STR || k == K_SLICE) && i == 0 && self.tracked(p.localId) {
                     if self.below(st, pr.index, false, 0, p.localId) {
                         pr.checked = false
                         changed = true
+                    } else {
+                        self.keep(st, pr, pr.index, false, 0, p.localId)
                     }
                 }
             }
@@ -1062,6 +1285,7 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
             continue
         }
         st.copyFrom(inState)
+        pv.block = bi as u32
         local blk = b.blocks.get(bi)
         for si in 0..blk.statements.length() {
             local s = blk.statements.get(si)
@@ -1081,5 +1305,6 @@ export fn bce(b: *Body, cx: *OptContext) -> bool {
             any = true
         }
     }
+    if versionLoops(b, &pv.kept) { any = true }
     return any
 }

@@ -39,8 +39,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 4. Loops and memory
 
-- Bounds checks bce cannot remove leave the loop when the loop bound proves them; differences `x - c`
-  get facts.
 - Loads leave loops whose stores surely go elsewhere; calls that write no memory keep what is known. No
   type-based aliasing: a program may read memory at another type.
 - Dead code elimination after each round.

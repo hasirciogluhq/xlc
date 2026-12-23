@@ -1,0 +1,237 @@
+// Loop versioning, the second half of bce at -O3: one comparison before a loop takes the place of a
+// bounds check in every turn.
+//
+// bce knows `i < n` at the access `v[i]`, but not `n <= len(v)`. When the loop writes neither `n` nor
+// `v`, that comparison has one answer for the whole loop:
+//
+//   ph: goto h      ->      ph: c = n <= len(v); if c h else h2
+//
+// `h` is the loop without the check and `h2` a copy of it that keeps every check, so an access out of
+// bounds still fails in its own turn, after everything the turns before it did.
+//
+// Only an innermost loop without calls and with at most `STATEMENT_LIMIT` statements gets a copy, and
+// it tests at most `GUARD_LIMIT` bounds.
+from "std" import Vec
+from "../../util/sym" import sym
+from "../../util/collections/vecs" import filled
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Rvalue, Local, Projection, Constant,
+    PK_FIELD, OK_COPY, OK_MOVE, CK_INT, RK_BINARY, TK_GOTO, TK_BRANCH, LK_TEMP, LK_USER, placeOf,
+    placeOperand, constantOperand
+from "cfg" import Cfg, buildCfg, blocksOfLoop, countUses, countStatement, countTerminator, noUses
+from "loops" import preheader
+from "rewrite" import mapPlace, mapRvalue, mapTerminator, mapTargets
+
+const STATEMENT_LIMIT: usize = 40
+const GUARD_LIMIT: usize = 3
+
+/// What an index is known to be below.
+export const B_LOCAL: u8 = 0
+export const B_LEN: u8 = 1
+export const B_CONST: u8 = 2
+
+/// A check bce could not remove: it goes when `bound <= length` holds. A check may have several.
+export struct Candidate {
+    block: u32
+    step: *Projection   ///< the checked step
+    kind: u8            ///< the bound: a local, the length of a view local, or a constant
+    bound: u32
+    value: u64          ///< the constant bound
+    isArray: bool       ///< the length: `length` for an array, else that of view local `view`
+    view: u32
+    length: u64
+}
+
+fn sameGuard(x: *Candidate, y: *Candidate) -> bool {
+    return x.kind == y.kind && x.bound == y.bound && x.value == y.value && x.isArray == y.isArray &&
+        x.view == y.view && x.length == y.length
+}
+
+fn numberOf(ty: str, v: u64) -> Operand {
+    local c = Constant()
+    c.kind = CK_INT
+    c.typeName = sym(ty)
+    c.intBits = v
+    return constantOperand(c)
+}
+
+fn lengthOf(view: u32) -> Operand {
+    local p = placeOf(view)
+    local pr = Projection()
+    pr.kind = PK_FIELD
+    pr.field = 1
+    pr.typeName = sym("usize")
+    p.projections.push(pr)
+    return placeOperand(OK_COPY, p)
+}
+
+/// Whether every block of the loop `h` is its own (no loop inside) and ends in a jump or a branch, and
+/// the loop is small.
+fn copyable(b: *Body, g: *Cfg, h: u32, inLoop: *Vec<bool>) -> bool {
+    local count: usize = 0
+    for x in 0..g.n {
+        if !*inLoop.get(x) { continue }
+        local blk = b.blocks.get(x)
+        if *g.header.get(x) != h as i32 || (blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH) {
+            return false
+        }
+        count += blk.statements.length() + 1
+    }
+    return count <= STATEMENT_LIMIT
+}
+
+/// Ends block `at` with the test of `c`: `yes` when it holds, else `no`.
+fn guard(b: *Body, at: u32, c: *Candidate, yes: u32, no: u32) {
+    local ty: str = c.kind == B_LOCAL ? b.locals.get(c.bound as usize).typeName.asStr() : "usize"
+    local r = Rvalue()
+    r.kind = RK_BINARY
+    r.op = sym("<=")
+    r.typeName = sym("bool")
+    switch {
+        case c.kind == B_LOCAL { r.operands.push(placeOperand(OK_COPY, placeOf(c.bound))) }
+        case c.kind == B_LEN { r.operands.push(lengthOf(c.bound)) }
+        default { r.operands.push(numberOf("usize", c.value)) }
+    }
+    r.operands.push(c.isArray ? numberOf(ty, c.length) : lengthOf(c.view))
+    local l = Local()
+    l.kind = LK_TEMP
+    l.typeName = sym("bool")
+    local id = b.locals.length() as u32
+    b.locals.push(l)
+    local blk = b.blocks.get(at as usize)
+    local s = Statement()
+    s.place = placeOf(id)
+    s.value = r
+    s.span = blk.terminator.span
+    s.scope = blk.terminator.scope
+    blk.statements.push(s)
+    blk.terminator.kind = TK_BRANCH
+    blk.terminator.operand = placeOperand(OK_MOVE, placeOf(id))
+    blk.terminator.targets.clear()
+    blk.terminator.targets.push(yes)
+    blk.terminator.targets.push(no)
+}
+
+fn versionLoop(b: *Body, cands: *Vec<Candidate>, h: u32) -> bool {
+    local g = buildCfg(b)
+    local inLoop = blocksOfLoop(b, &g, h)
+    if !copyable(b, &g, h, &inLoop) {
+        return false
+    }
+    local n = b.locals.length()
+    local all = countUses(b)
+    local own = noUses(n)
+    local written = filled(n, false)
+    for x in 0..g.n {
+        if !*inLoop.get(x) { continue }
+        local blk = b.blocks.get(x)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            countStatement(b, &own, s)
+            written.set(s.place.localId as usize, true)
+        }
+        countTerminator(b, &own, &blk.terminator)
+    }
+    local guards = Vec<Candidate>()
+    local steps = Vec<*Projection>()
+    for k in 0..cands.length() {
+        local c = cands.get(k)
+        if !*inLoop.get(c.block as usize) || (steps.length() > 0 && *steps.get(steps.length() - 1) == c.step) ||
+            (!c.isArray && *written.get(c.view as usize)) || (c.kind != B_CONST && *written.get(c.bound as usize)) {
+            continue
+        }
+        local known = false
+        for i in 0..guards.length() {
+            if sameGuard(guards.get(i), c) { known = true }
+        }
+        if !known {
+            if guards.length() == GUARD_LIMIT { continue }
+            guards.push(*c)
+        }
+        steps.push(c.step)
+    }
+    if guards.length() == 0 {
+        return false
+    }
+    local ph = preheader(b, &g, h, &inLoop)
+    if ph < 0 {
+        return false
+    }
+    // A local only the loop uses is a new one in the copy, so that it keeps its one definition.
+    local locals = Vec<u32>()
+    for i in 0..n {
+        local id = i as u32
+        locals.push(id)
+        local l = b.locals.get(i)
+        if *written.get(i) && !all.isTaken(id) && (l.kind == LK_TEMP || l.kind == LK_USER) &&
+            *all.defs.get(i) == *own.defs.get(i) && *all.partial.get(i) == *own.partial.get(i) &&
+            all.readCount(id) == own.readCount(id) {
+            locals.set(i, b.locals.length() as u32)
+            b.locals.push(l.clone())
+        }
+    }
+    local blocks = Vec<u32>()
+    local next = b.blocks.length() as u32
+    for x in 0..b.blocks.length() {
+        if x < g.n && *inLoop.get(x) {
+            blocks.push(next)
+            next++
+        } else {
+            blocks.push(x as u32)
+        }
+    }
+    for x in 0..g.n {
+        if !*inLoop.get(x) { continue }
+        local copy = b.blocks.get(x).clone()
+        for si in 0..copy.statements.length() {
+            local s = copy.statements.get(si)
+            mapPlace(&s.place, &locals)
+            mapRvalue(&s.value, &locals)
+            if s.declares { b.declareCount++ }
+        }
+        mapTerminator(&copy.terminator, &locals)
+        mapTargets(&copy.terminator, &blocks)
+        b.blocks.push(copy)
+    }
+    local slow = *blocks.get(h as usize)
+    local at = ph as u32
+    for i in 0..guards.length() {
+        local yes = h
+        if i + 1 < guards.length() {
+            yes = b.blocks.length() as u32
+            local blk = BasicBlock()
+            blk.terminator.kind = TK_GOTO
+            blk.terminator.targets.push(h)
+            blk.terminator.span = b.blocks.get(ph as usize).terminator.span
+            blk.terminator.scope = b.blocks.get(ph as usize).terminator.scope
+            b.blocks.push(blk)
+        }
+        guard(b, at, guards.get(i), yes, slow)
+        at = yes
+    }
+    for i in 0..steps.length() {
+        (*steps.get(i)).checked = false
+    }
+    return true
+}
+
+/// Versions the innermost loops that hold a check of `cands`; true when `b` changed. The steps `cands`
+/// names must still be where they were found.
+export fn versionLoops(b: *Body, cands: *Vec<Candidate>) -> bool {
+    if cands.length() == 0 {
+        return false
+    }
+    // Versioning adds blocks and renames none, so a header keeps its number.
+    local heads = Vec<u32>()
+    local g = buildCfg(b)
+    for k in 0..cands.length() {
+        local x = cands.get(k).block as usize
+        if !*g.reachable.get(x) || *g.header.get(x) < 0 { continue }
+        local h = *g.header.get(x) as u32
+        if !heads.contains(&h) { heads.push(h) }
+    }
+    local changed = false
+    for i in 0..heads.length() {
+        if versionLoop(b, cands, *heads.get(i)) { changed = true }
+    }
+    return changed
+}
