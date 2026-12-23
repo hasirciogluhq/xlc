@@ -12,7 +12,7 @@ deleted from this file. No other document holds steps, tasks or progress.
 - The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
-  Rosetta, Windows x86-64 with `cxrun`. Windows arm64 is written with them and runs only in CI. i686,
+  Rosetta, Windows x86-64 with `kr`. Windows arm64 is written with them and runs only in CI. i686,
   arm32 and Linux follow in step 10. CI is the last check.
 
 ## Measurements

@@ -377,7 +377,7 @@ linker for the same target). TARGET is one of:
   the stdlib, the module roots and the work directory are mounted at their physical host paths,
   so every stage sees the same paths. The cost of a stage there is that of the docker client;
   the container is not measured;
-- windows-x86_64: x86_64-pc-windows-msvc under CrossOver: `cxrun EXE -- ARGS` runs a 64-bit
+- windows-x86_64: x86_64-pc-windows-msvc under Wine: `kr EXE ARGS` runs a 64-bit
   Windows program in the bottle, where a Mac path P is Z:P.
 The default is all four. A target whose environment is missing is skipped, not failed. `-k DIR`
 keeps the stages and their logs in DIR; a target's old stages there are removed first. CI does

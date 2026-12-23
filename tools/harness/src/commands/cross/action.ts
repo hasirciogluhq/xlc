@@ -29,7 +29,7 @@ const IMAGE = "alpine:3.22";
 /** The state of one run: the paths, the flags, the counts. */
 interface Run {
   xlc: string;
-  /** The tree, physical (no symlink): Docker mounts it and CrossOver names it as Z:ROOT. */
+  /** The tree, physical (no symlink): Docker mounts it and Wine names it as Z:ROOT. */
   root: string;
   work: string;
   /** The stdlib flags, every `-M NAME=DIR` with a physical DIR, and the level xlc is built at. */
@@ -138,17 +138,17 @@ async function linux(run: Run, name: Target, triple: string, platform: string): 
   if (await chain(run, name, "xlc", `in a ${platform} container`, argv, {})) await compare(run, name, "xlc");
 }
 
-/** x86_64-pc-windows-msvc under CrossOver: `cxrun EXE -- ARGS`, where a Mac path P is Z:P. */
+/** x86_64-pc-windows-msvc under Wine: `kr EXE ARGS`, where a Mac path P is Z:P. */
 async function windowsX86(run: Run): Promise<void> {
   const name = "windows-x86_64";
-  if (!Bun.which("cxrun")) return skip(run, name, "no cxrun (CrossOver)");
+  if (!Bun.which("kr")) return skip(run, name, "no kr");
   const d = join(run.work, name);
   await remove(d);
   await mkdirs(d);
   if (!(await crossBuild(run, name, "x86_64-pc-windows-msvc", join(d, "stage1x", "xlc.exe")))) return;
   const wargs = run.args.map((a, i) => (run.args[i - 1] === "-M" ? `${a.split("=")[0]}=Z:${a.slice(a.indexOf("=") + 1)}` : a));
-  const argv = (prev: string, out: string) => ["cxrun", prev, "--", `Z:${run.root}/src/main.xl`, ...wargs, "-o", `Z:${out}`];
-  if (await chain(run, name, "xlc.exe", "under CrossOver", argv, {})) await compare(run, name, "xlc.exe");
+  const argv = (prev: string, out: string) => ["kr", prev,`Z:${run.root}/src/main.xl`, ...wargs, "-o", `Z:${out}`];
+  if (await chain(run, name, "xlc.exe", "under Wine", argv, {})) await compare(run, name, "xlc.exe");
 }
 
 export async function cross({ opts, args, toolchain }: Context<CrossOptions>): Promise<number> {
