@@ -295,7 +295,7 @@ src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sy
 src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
 src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
-src/codegen/arm64/encode/index.xl:460:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
+src/codegen/arm64/encode/index.xl:470:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
 src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 src/codegen/arm64/isel/call.xl:25:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
@@ -334,7 +334,7 @@ src/link/reloc.xl:9:// @spec https://github.com/ARM-software/abi-aa/blob/main/aa
 src/link/symbols.xl:6:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.symtab.html (ELF symbol table)
 src/link/symbols.xl:7:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/nlist.h (nlist_64)
 src/link/symbols.xl:8:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-symbol-table
-src/mir/opt/divide.xl:14:// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
+src/mir/opt/divide.xl:21:// @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
 src/util/cvdefs.xl:3:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)

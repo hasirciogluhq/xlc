@@ -1,5 +1,5 @@
-// divide: a division or remainder of a value of at most 32 bits by a constant becomes a multiply and a
-// shift of 64 bits, a few cycles in place of a divide instruction:
+// divide: a division or remainder by a constant becomes a multiply and a shift of 64 bits, a few cycles in
+// place of a divide instruction. For a value of at most 32 bits:
 //
 //   q = x / 10  ->  w = x as u64; p = w * 3435973837; h = p >> 35; q = h as u32
 //   r = x % 10  ->  the same `h`; t = h * 10; d = w - t; r = d as u32
@@ -9,11 +9,20 @@
 // the two exists for every `c`. A signed x takes `m` rounded up, within `2^(s - 31)`, and a quotient below
 // zero is rounded towards zero by adding 1.
 //
-// Only for 64-bit targets. A division of a 64-bit value needs the high half of a product, which the MIR
-// has no operator for.
+// A 64-bit value takes the high half of the product, the operator `*^` that only this pass makes:
+//
+//   q = x / 10  ->  h = x *^ 0xcccccccccccccccd; q = h >> 3
+//
+// The multipliers are those of src/util/bits/divmagic.xl. One of 65 bits (`add`) is avoided for an even
+// divisor by a shift of x before; for an odd one the lost bit is added back. A signed division by a power
+// of two adds `c - 1` to a value below zero and shifts.
+//
+// Only for 64-bit targets.
 // @spec https://doi.org/10.1145/178243.178249 (Granlund and Montgomery, Division by Invariant Integers)
 from "std" import Vec
 from "../../util/sym" import sym
+from "../../util/bits/bits" import ctz64
+from "../../util/bits/divmagic" import UDivMagic, SDivMagic, udivMagic, sdivMagic
 from "../../codegen/common/types" import Scalar, KIND_INT, canonical
 from "../model" import Body, Statement, Operand, Rvalue, Local, Constant, OK_COPY, OK_CONSTANT, CK_INT,
     RK_BINARY, RK_CAST, LK_TEMP, placeOf, placeOperand, constantOperand
@@ -107,6 +116,11 @@ class Steps {
         self.list.push(s)
         return id
     }
+
+    /// Local `x` of type `ty` shifted right by `n`.
+    fn shifted(self, ty: str, x: u32, n: u32) -> u32 {
+        return n == 0 ? x : self.hold(binary(ty, copyOf(x), ">>", constant(ty, n as u64)))
+    }
 }
 
 /// The steps that compute the value of `s`, whose division is by the constant `c`, but for the last,
@@ -136,8 +150,73 @@ fn expand(b: *Body, s: *Statement, c: u64, signed: bool, g: *Magic) -> Vec<State
     return out
 }
 
-/// Whether `v` is a division `divide` replaces: `c` is its divisor.
-fn divides(cx: *OptContext, v: *Rvalue, signed: *bool, c: *u64, g: *Magic) -> bool {
+/// The unsigned quotient of local `x` by `c`, not a power of two.
+fn quotientU64(st: *Steps, x: u32, c: u64) -> u32 {
+    local g: UDivMagic = udivMagic(c, 64)
+    local k: u32 = ctz64(c)
+    if g.add && k == 0 {
+        // The multiplier is 2^64 + mul: x + h may not fit, (x - h) / 2 + h does.
+        local h = st.hold(binary("u64", copyOf(x), "*^", constant("u64", g.mul)))
+        local d = st.hold(binary("u64", copyOf(x), "-", copyOf(h)))
+        local half = st.hold(binary("u64", copyOf(d), ">>", constant("u64", 1)))
+        local t = st.hold(binary("u64", copyOf(half), "+", copyOf(h)))
+        return st.shifted("u64", t, g.shift - 1)
+    }
+    if !g.add {
+        return st.shifted("u64", st.hold(binary("u64", copyOf(x), "*^", constant("u64", g.mul))), g.shift)
+    }
+    // x >> k has 64 - k bits, and its multiplier at most 65 - k.
+    g = udivMagic(c >> k as u64, 64 - k)
+    local m: u64 = g.mul << k as u64
+    local shift: u32 = g.shift
+    if g.add {
+        m = (g.mul | ((1 as u64) << (64 - k) as u64)) << (k - 1) as u64
+        shift -= 1
+    }
+    local low = st.shifted("u64", x, k)
+    return st.shifted("u64", st.hold(binary("u64", copyOf(low), "*^", constant("u64", m))), shift)
+}
+
+/// The signed quotient of local `x` by `c`, 2 or more.
+fn quotientI64(st: *Steps, x: u32, c: u64) -> u32 {
+    // -1 for a value below zero.
+    local below = st.hold(binary("i64", copyOf(x), ">>", constant("i64", 63)))
+    if (c & (c - 1)) == 0 {
+        local k: u32 = ctz64(c)
+        local ones = st.hold(cast("u64", copyOf(below)))
+        local add = st.hold(cast("i64", copyOf(st.shifted("u64", ones, 64 - k))))
+        return st.shifted("i64", st.hold(binary("i64", copyOf(x), "+", copyOf(add))), k)
+    }
+    local g: SDivMagic = sdivMagic(c as i64, 64)
+    local h = st.hold(binary("i64", copyOf(x), "*^", constant("i64", g.mul as u64)))
+    if g.mul < 0 {
+        h = st.hold(binary("i64", copyOf(h), "+", copyOf(x)))
+    }
+    return st.hold(binary("i64", copyOf(st.shifted("i64", h, g.shift)), "-", copyOf(below)))
+}
+
+/// `expand` for a 64-bit value.
+fn expandWide(b: *Body, s: *Statement, c: u64, signed: bool) -> Vec<Statement> {
+    local st = Steps(b, s)
+    local wide: str = signed ? "i64" : "u64"
+    local ty = s.value.typeName.clone()
+    local x = st.hold(cast(wide, s.value.operands.get(0).clone()))
+    local q = signed ? quotientI64(&st, x, c) : quotientU64(&st, x, c)
+    if s.value.op.asStr() == "%" {
+        local t = st.hold(binary(wide, copyOf(q), "*", constant(wide, c)))
+        q = st.hold(binary(wide, copyOf(x), "-", copyOf(t)))
+    }
+    s.value = cast(ty.asStr(), copyOf(q))
+    local out = Vec<Statement>()
+    for i in 0..st.list.length() {
+        out.push(st.list.get(i).clone())
+    }
+    return out
+}
+
+/// Whether `v` is a division `divide` replaces: `c` is its divisor, `wide` is set for a 64-bit one, and
+/// `g` for any other.
+fn divides(cx: *OptContext, v: *Rvalue, signed: *bool, c: *u64, wide: *bool, g: *Magic) -> bool {
     if v.kind != RK_BINARY || v.operands.length() != 2 || v.operands.get(1).kind != OK_CONSTANT ||
         v.operands.get(0).kind == OK_CONSTANT {
         return false
@@ -148,12 +227,20 @@ fn divides(cx: *OptContext, v: *Rvalue, signed: *bool, c: *u64, g: *Magic) -> bo
         return false
     }
     local t: Scalar = cx.lay.scalar(v.typeName.asStr())
-    if t.kind != KIND_INT || t.bits > 32 {
+    if t.kind != KIND_INT || t.bits > 64 {
         return false
     }
     *signed = t.signed
     *c = canonical(k.intBits, t)
-    return *c >= 2 && (*c as i64) > 0 && magicOf(*c, t.signed, g)
+    *wide = t.bits == 64
+    if *c < 2 || (*c as i64) <= 0 {
+        return false
+    }
+    if *wide {
+        // An unsigned power of two is a shift or a mask already (inst-simplify).
+        return t.signed || (*c & (*c - 1)) != 0
+    }
+    return magicOf(*c, t.signed, g)
 }
 
 /// `divide`.
@@ -167,13 +254,14 @@ export fn divide(b: *Body, cx: *OptContext) -> bool {
         while si < b.blocks.get(bi).statements.length() {
             local signed = false
             local c: u64 = 0
+            local wide = false
             local g = Magic { m: 0, s: 0, next: false }
             local s = b.blocks.get(bi).statements.get(si)
-            if !divides(cx, &s.value, &signed, &c, &g) {
+            if !divides(cx, &s.value, &signed, &c, &wide, &g) {
                 si++
                 continue
             }
-            local steps = expand(b, s, c, signed, &g)
+            local steps = wide ? expandWide(b, s, c, signed) : expand(b, s, c, signed, &g)
             for k in 0..steps.length() {
                 b.blocks.get(bi).statements.insert(si + k, steps.get(k).clone())
             }

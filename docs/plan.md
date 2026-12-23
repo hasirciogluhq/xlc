@@ -7,8 +7,8 @@ deleted from this file. No other document holds steps, tasks or progress.
   (docs/harness.md).
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
-- The steps are taken in the order of their dependencies, not of their numbers: the selectors first (steps 5
-  and 6), then the MIR passes (inliner, steps 4 and 7), then what is built on them (steps 8 and 9).
+- The steps are taken in the order of their dependencies, not of their numbers: the MIR passes first (steps
+  5, 4 and 7), then what is built on them (steps 8 and 9).
 - The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
@@ -33,7 +33,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   std-sort 8.2x, hashmap/lookup-hit 6.0x, matmul-f64 6.0x, hashmap/remove 5.3x, vec/push-grow 4.9x,
   sum-rows 4.6x, vec/string-build 4.5x, hashmap/string-keys 4.1x, matmul-u64 3.8x, hashmap/iterate
   3.6x, vec/push-reserved 3.4x, hashmap/insert 3.2x, vec/pop-all 3.1x. Target: none over 3x after step
-  6 but the loops step 7 vectorizes, none over 2x after step 7.
+  5 but the loops step 7 vectorizes, none over 2x after step 7.
 
 ## Steps
 
@@ -51,10 +51,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 - Inliner: a cost model (size of the callee, constant arguments, call in a loop) in place of the fixed
   limits of src/mir/opt/inline.xl, a larger budget at `-O3`, and `@inline` and `@noinline` (a language
   change in the xlang repository first).
-
-### 6. Small selections
-
-- Divisions of 64-bit values by a constant: they need the high half of a product in the MIR.
 
 ### 7. `-O3` passes
 
