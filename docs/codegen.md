@@ -54,6 +54,14 @@ relies on, each with its source. Keep it current with every codegen change.
   - The Windows unwind records of arm64 and x86-64 begin at the prolog. Code of no record is a leaf
     function to the system, whose return address is in x30 or at rsp: true there.
   - A variable has no place in this code. test/unit/early_return.test.xl.
+- **Vectors** (common/vector.xl holds the types and the statements; vec.xl of each 64-bit selector, avx.xl
+  for 32 bytes). Only `-O3` passes make them: src/mir/opt/vectorize.xl for loops, slp.xl for neighbours in
+  memory. No vector lives across a call, so no callee has to save one.
+  - arm64 uses NEON, x86-64 SSE2. A `--cpu` with AVX2 (`hasAvx2`: x86-64-v3, haswell, znver1 and later)
+    gives loops vectors of 32 bytes; the output then runs only on such a CPU. slp.xl stays at 16 bytes.
+  - Every instruction on a ymm register is VEX-coded, and `vzeroupper` stands where a block without such
+    vectors follows (`clearAfter`, `clearBefore`). The peephole pass does not look into VEX forms.
+  - A sum of floats keeps its order and is not vectorized.
 - **Threads.** With 64 functions or more to define and more than one thread (util/parallel.xl),
   each selector's `select` cuts the functions, in index order, into contiguous parts of about
   equal MIR weight, at least 16 functions each. Each part runs on a worker with a generator of

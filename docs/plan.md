@@ -7,8 +7,6 @@ deleted from this file. No other document holds steps, tasks or progress.
   (docs/harness.md).
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
-- The steps are taken in the order of their dependencies, not of their numbers: the MIR passes first (step
-  7), then what is built on them (steps 8 and 9).
 - The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
@@ -29,19 +27,12 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   link 27, sema 25. At `-O3` opt takes 481 ms and codegen 157.
 - The largest passes at `-O3`, summed over all threads: copy-prop 431 ms, licm 357, bce 327,
   simplify-cfg 289, gvn 258, sroa 251.
-- Generated code at `-O3` against Rust, the cases over 3x: vec/clone 11.6x, hashmap/lookup-miss 9.3x,
-  std-sort 8.2x, hashmap/lookup-hit 6.0x, matmul-f64 6.0x, hashmap/remove 5.3x, vec/push-grow 4.9x,
-  sum-rows 4.6x, vec/string-build 4.5x, hashmap/string-keys 4.1x, matmul-u64 3.8x, hashmap/iterate
-  3.6x, vec/push-reserved 3.4x, hashmap/insert 3.2x, vec/pop-all 3.1x. Target: none over 2x
-  after step 7.
+- Generated code at `-O3` against Rust, the cases over 2x: hashmap/lookup-miss 8.9x, vec/clone 8.8x,
+  std-sort 6.9x, hashmap/lookup-hit 5.5x, hashmap/remove 5.5x, vec/pop-all 4.8x, vec/push-grow 4.0x,
+  hashmap/iterate 3.5x, vec/string-build 3.4x, hashmap/string-keys 3.3x, hashmap/insert 3.0x,
+  vec/struct-vec 2.0x. Target: none over 2x.
 
 ## Steps
-
-### 7. `-O3` passes
-
-- Unrolling of small loops with a known or bounded trip count; induction variable simplification.
-- Vectorization of simple loops with NEON on arm64 and SSE2 (AVX2 with `--cpu`) on x86-64; then
-  straight-line (SLP) vectorization.
 
 ### 8. Metaprogramming (docs/metaprogramming.md)
 

@@ -1,0 +1,955 @@
+// vectorize: a loop that does the same to every element does it to a vector of them (common/vector.xl), and
+// a small loop that cannot have vectors gets several of its turns in one.
+//
+//   bb1: t = p[i] * k; q[i] = q[i] + t; i = i + 1; c = i < n; if c bb1 else bb2
+//
+// Like widen.xl, which has the copies and the fills and whose `Shape` follows the addresses, it takes a loop
+// of one block that jumps back to itself and a counter that ends it, and puts blocks before it: they run as
+// many whole vector turns as leave one turn or more to the loop as it was. So everything the loop
+// leaves behind is computed by the loop itself.
+//
+// A loop has a vector form when
+//   - it loads and stores elements at addresses that grow by the size of the element, and stores at most
+//     once; no load follows the store;
+//   - between them are only operations the target has on lanes. Values may have several widths: a turn covers
+//     as many elements as fill a vector of the narrowest, or two of the widest on x86-64 and four on
+//     arm64, and a wider value takes several registers;
+//   - an integer that only collects (`s = s + x`, also & | ^) is not read otherwise. Each of its registers
+//     collects by itself, and they are joined after the loop. A sum of floats depends on the order and stays.
+//
+// Checks before the vector turns send the loop to its old form when the store may meet what is read: a wide
+// turn reads all its elements before it writes one. That is right when the destination is at or before the
+// source, or a turn or more behind it; elements of different sizes, and values the loop reads again
+// each turn, must lie wholly elsewhere.
+//
+// `unroll` runs UNROLL turns of a loop of a few statements per compare and jump. The turns stay in their
+// order, so it needs no such checks. A loop with a small constant number of turns loses its jumps.
+from "std" import String, Vec, format
+from "../../util/sym" import sym
+from "../../codegen/common/layout" import K_INT, K_FLOAT
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT, KIND_OTHER, canonical
+from "../../codegen/common/vector" import V_SPLAT, V_ZLOW, V_ZHIGH, V_SLOW, V_SHIGH, V_FOLD, V_PACK, vectorWith,
+    elemName, mulLanes
+from "../model" import Body, Statement, Terminator, Place, Operand, Rvalue, Projection, PK_FIELD, OK_CONSTANT, CK_INT,
+    CK_FLOAT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, OK_COPY, placeOperand
+from "context" import OptContext
+from "cfg" import Uses, countUses, reachableBlocks
+from "loops" import landsAt, samePlace
+from "facts" import hasCheckedIndex
+from "rewrite" import mapPlace, mapOperand, mapRvalue
+from "widen" import Shape, Ending, Writer, endingOf, copyOf, use_, deref, log2, endType, isWidened, V_STEP, V_OTHER, V_UNSEEN
+
+const V_LANES: u8 = 4     ///< a value with a vector form
+const V_COLLECT: u8 = 5   ///< a local that only collects
+
+/// The turns `unroll` puts in one, and the most statements of a loop it takes.
+const UNROLL: u64 = 4
+const UNROLL_STATEMENTS: usize = 12
+/// The most turns and statements of a loop that loses its jumps.
+const PEEL_TURNS: u64 = 8
+const PEEL_STATEMENTS: u64 = 64
+
+/// An address that moves by one element each turn.
+class Stream {
+    at: usize       ///< the statement that uses it
+    place: Place
+    elem: Scalar
+    stored: bool
+    address: u32    ///< the word local with the address of its next element
+
+    fn init(self, at: usize, place: Place, elem: Scalar, stored: bool) {
+        self.at = at
+        self.place = place
+        self.elem = elem
+        self.stored = stored
+        self.address = 0
+    }
+}
+
+/// A scalar every lane holds: operand `k` of statement `at`.
+class Same {
+    at: usize
+    k: usize
+    value: Operand
+    elem: Scalar
+    held: u32       ///< the scalar local with its value before the loop
+    vector: u32
+
+    fn init(self, at: usize, k: usize, value: Operand, elem: Scalar) {
+        self.at = at
+        self.k = k
+        self.value = value
+        self.elem = elem
+        self.held = 0
+        self.vector = 0
+    }
+}
+
+/// A local that collects with operator `op`: `parts` are its registers.
+class Collector {
+    id: u32
+    op: String
+    elem: Scalar
+    parts: Vec<u32>
+
+    fn init(self, id: u32, op: str, elem: Scalar) {
+        self.id = id
+        self.op = String(op)
+        self.elem = elem
+        self.parts = Vec<u32>()
+    }
+}
+
+class Lanes {
+    sh: *Shape
+    neon: bool
+    bits: u32              ///< of a vector
+    streams: Vec<Stream>
+    sames: Vec<Same>
+    collectors: Vec<Collector>
+    firstStep: usize       ///< the first statement that moves a counter
+    least: u32             ///< the bits of the narrowest and the widest element
+    most: u32
+    turn: u64              ///< the elements a vector turn covers
+    values: Vec<Vec<u32>>  ///< per local of the loop: the registers of its lanes, while they are written
+
+    fn init(self, sh: *Shape) {
+        self.sh = sh
+        self.neon = sh.cx.opts.fixedWidth
+        self.bits = sh.cx.opts.vectorBits
+        self.streams = Vec<Stream>()
+        self.sames = Vec<Same>()
+        self.collectors = Vec<Collector>()
+        self.firstStep = 0
+        self.least = 64
+        self.most = 8
+        self.turn = 0
+        self.values = Vec<Vec<u32>>()
+    }
+
+    /// The element type `ty` makes; `KIND_OTHER` for none.
+    fn elemOf(self, ty: str) -> Scalar {
+        local k = self.sh.cx.lay.kind(ty)
+        local none = Scalar { kind: KIND_OTHER, bits: 0, signed: false }
+        if k != K_INT && k != K_FLOAT { return none }
+        local s: Scalar = self.sh.cx.lay.scalar(ty)
+        return (s.kind == KIND_INT || s.kind == KIND_FLOAT) && s.bits >= 8 ? s : none
+    }
+
+    fn note(self, e: Scalar) {
+        if e.bits < self.least { self.least = e.bits }
+        if e.bits > self.most { self.most = e.bits }
+    }
+
+    /// The step of the address of `p`, or -1 when it has none.
+    fn stepOf(self, p: *Place, at: usize) -> i64 {
+        local by = self.sh.placeStep(p, at)
+        if !self.sh.ok {
+            self.sh.ok = true
+            return -1
+        }
+        return by
+    }
+
+    /// Takes operand `k` of statement `at`, a value of element `e`: false when it has no lanes.
+    fn operand(self, o: *Operand, at: usize, k: usize, e: Scalar) -> bool {
+        self.note(e)
+        if o.kind == OK_CONSTANT {
+            if o.constant.kind != CK_INT && o.constant.kind != CK_FLOAT { return false }
+            self.sames.push(Same(at, k, o.clone(), e))
+            return true
+        }
+        local sh = self.sh
+        local id = o.place.localId as usize
+        if o.place.projections.length() == 0 {
+            if *sh.defined.get(id) {
+                if *sh.state.get(id) == V_LANES { return true }
+                if *sh.state.get(id) != V_STEP || *sh.step.get(id) != 0 { return false }
+            } else if sh.u.isTaken(id as u32) {
+                sh.again(&o.place, 0, at)
+                if !sh.ok { return false }
+            }
+            self.sames.push(Same(at, k, o.clone(), e))
+            return true
+        }
+        local by = self.stepOf(&o.place, at)
+        if by == 0 {
+            sh.again(&o.place, o.place.projections.length(), at)
+            if !sh.ok { return false }
+            self.sames.push(Same(at, k, o.clone(), e))
+            return true
+        }
+        if by != (e.bits / 8) as i64 || sh.store >= 0 { return false }
+        self.streams.push(Stream(at, o.place.clone(), e, false))
+        return true
+    }
+
+    /// Takes the value of statement `at`; `ty` is its type. False when it has no lanes.
+    fn value(self, v: *Rvalue, ty: str, at: usize) -> bool {
+        local e: Scalar = self.elemOf(ty)
+        if e.kind == KIND_OTHER || v.operands.length() == 0 { return false }
+        local x = v.operands.get(0)
+        local from_: Scalar = self.elemOf(self.sh.operandType(x))
+        if v.kind == RK_USE { return self.operand(x, at, 0, e) }
+        if v.kind == RK_CAST {
+            if e.kind != KIND_INT || from_.kind != KIND_INT || x.kind == OK_CONSTANT { return false }
+            self.note(e)
+            return self.operand(x, at, 0, from_)
+        }
+        if v.kind != RK_BINARY || v.checked || from_.kind != e.kind || from_.bits != e.bits { return false }
+        local op = v.op.asStr()
+        if op == "<<" || op == ">>" {
+            local k = v.operands.get(1)
+            if e.kind != KIND_INT || k.kind != OK_CONSTANT || k.constant.kind != CK_INT || k.constant.intBits >= e.bits as u64 { return false }
+            // SSE2 shifts no bytes, and has no arithmetic shift of 64 bits.
+            if !self.neon && (e.bits == 8 || (op == ">>" && e.signed && e.bits == 64)) { return false }
+            return self.operand(x, at, 0, e)
+        }
+        local float = e.kind == KIND_FLOAT
+        local known = op == "+" || op == "-" || (op == "*" && mulLanes(e, self.neon)) || (float && op == "/") ||
+            (!float && (op == "&" || op == "|" || op == "^"))
+        return known && self.operand(x, at, 0, e) && self.operand(v.operands.get(1), at, 1, e)
+    }
+
+    /// How often the loop reads local `id`.
+    fn reads(self, id: u32) -> usize {
+        local blk = self.sh.b.blocks.get(self.sh.blk as usize)
+        local refs = Vec<u32>()
+        for si in 0..blk.statements.length() { statementRefs(blk.statements.get(si), false, &refs) }
+        local n: usize = 0
+        for i in 0..refs.length() {
+            if *refs.get(i) == id { n += 1 }
+        }
+        return n
+    }
+
+    /// Whether statement `s` collects: `x = x op v` or `x = v op x`.
+    fn collects(self, s: *Statement, at: usize) -> bool {
+        local v = &s.value
+        local id = s.place.localId
+        if v.kind != RK_BINARY || v.checked { return false }
+        local op = v.op.asStr()
+        if op != "+" && op != "&" && op != "|" && op != "^" { return false }
+        local e: Scalar = self.elemOf(self.sh.typeOf(id))
+        if e.kind != KIND_INT || e.bits < 32 || self.reads(id) != 1 { return false }
+        for k in 0..2 as usize {
+            local o = v.operands.get(k)
+            if o.kind != OK_CONSTANT && o.place.isLocal() && o.place.localId == id {
+                if !self.operand(v.operands.get(1 - k), at, 1 - k, e) { return false }
+                self.collectors.push(Collector(id, op, e))
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The one store of the loop.
+    fn takeStore(self, s: *Statement, at: usize) -> bool {
+        local ty = endType(self.sh.b, &s.place)
+        local e: Scalar = self.elemOf(ty.asStr())
+        if self.sh.store >= 0 || e.kind == KIND_OTHER || self.stepOf(&s.place, at) != (e.bits / 8) as i64 ||
+            !self.value(&s.value, ty.asStr(), at) {
+            return false
+        }
+        self.note(e)
+        self.sh.store = at as i64
+        self.streams.push(Stream(at, s.place.clone(), e, true))
+        return true
+    }
+
+    /// Reads the block; true when the loop has a vector form.
+    fn read(self) -> bool {
+        local sh = self.sh
+        local blk = sh.b.blocks.get(sh.blk as usize)
+        local cond = blk.terminator.operand.place.localId
+        self.firstStep = blk.statements.length()
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if s.place.projections.length() > 0 {
+                if !self.takeStore(s, si) { return false }
+                continue
+            }
+            local id = s.place.localId as usize
+            if *sh.state.get(id) == V_STEP {
+                if si < self.firstStep { self.firstStep = si }
+                continue
+            }
+            if id == cond as usize {
+                sh.compare = si as i64
+                sh.state.set(id, V_OTHER)
+                continue
+            }
+            local loads = sh.loads.length()
+            local by = sh.valueStep(&s.value, sh.typeOf(id as u32), si)
+            if sh.ok {
+                sh.state.set(id, V_STEP)
+                sh.step.set(id, by)
+                continue
+            }
+            sh.ok = true
+            sh.loads.truncate(loads)
+            if self.collects(s, si) {
+                sh.state.set(id, V_COLLECT)
+                continue
+            }
+            if !self.value(&s.value, sh.typeOf(id as u32), si) { return false }
+            sh.state.set(id, V_LANES)
+        }
+        if sh.compare < 0 || self.streams.length() == 0 || (sh.store < 0 && self.collectors.length() == 0) { return false }
+        local wide: u64 = (self.neon ? 4 : 2) * self.bits as u64 / self.most as u64
+        local narrow: u64 = (self.bits / self.least) as u64
+        self.turn = wide > narrow ? wide : narrow
+        // The registers of the widest value.
+        return self.turn * self.most as u64 / self.bits as u64 <= (self.neon ? 8 : 4)
+    }
+
+    // ---- the blocks before the loop -------------------------------------------------------------
+
+    /// The registers a value of element `e` takes.
+    fn partsOf(self, e: Scalar) -> usize {
+        return (self.turn * e.bits as u64 / self.bits as u64) as usize
+    }
+
+    fn vectorOf(self, e: Scalar) -> String { return vectorWith(e, self.bits) }
+
+    /// The stream that starts at the same address as stream `i`, `i` itself when it is the first.
+    fn sameStream(self, i: usize) -> usize {
+        local s = self.streams.get(i)
+        for k in 0..i {
+            local t = self.streams.get(k)
+            if t.elem.bits == s.elem.bits && samePlace(&t.place, &s.place) && (t.at > self.firstStep) == (s.at > self.firstStep) { return k }
+        }
+        return i
+    }
+
+    fn unary(self, w: *Writer, op: str, ty: str, x: Operand) -> u32 {
+        local id = w.temp(ty)
+        local r = Rvalue()
+        r.kind = RK_UNARY
+        r.op = sym(op)
+        r.typeName = sym(ty)
+        r.operands.push(x)
+        w.set(id, r)
+        return id
+    }
+
+    /// The vector with every lane `v`, a local or constant of element `e`.
+    fn splat(self, w: *Writer, v: Operand, e: Scalar) -> u32 {
+        return self.unary(w, V_SPLAT, self.vectorOf(e).asStr(), v)
+    }
+
+    /// Part `k` of the memory at `pointer`, a pointer to a tuple of vectors.
+    fn part(self, pointer: u32, tuple: str, vector: str, k: usize) -> Place {
+        local p = deref(pointer, tuple)
+        local pr = Projection()
+        pr.kind = PK_FIELD
+        pr.field = k as u32
+        pr.typeName = sym(vector)
+        p.projections.push(pr)
+        return p
+    }
+
+    /// The type of the elements of element `e` one turn covers.
+    fn tupleOf(self, e: Scalar) -> String {
+        local v = self.vectorOf(e)
+        local out = String("(")
+        for k in 0..self.partsOf(e) {
+            if k > 0 { out.append(", ") }
+            out.append(v.asStr())
+        }
+        if self.partsOf(e) == 1 { out.append(",") }
+        out.append(")")
+        return out
+    }
+
+    /// The registers with operand `k` of statement `at`, loaded when it is memory.
+    fn lanes(self, w: *Writer, o: *Operand, at: usize, k: usize, e: Scalar) -> Vec<u32> {
+        local out = Vec<u32>()
+        for i in 0..self.sames.length() {
+            local s = self.sames.get(i)
+            if s.at == at && s.k == k {
+                for p in 0..self.partsOf(e) { out.push(s.vector) }
+                return out
+            }
+        }
+        if o.place.isLocal() { return self.values.get(o.place.localId as usize).clone() }
+        for i in 0..self.streams.length() {
+            local s = self.streams.get(i)
+            if s.at != at || s.stored || !samePlace(&s.place, &o.place) { continue }
+            local v = self.vectorOf(e)
+            local tuple = self.tupleOf(e)
+            local q = w.cast(self.streams.get(self.sameStream(i)).address, format("*{}", &tuple).asStr())
+            for p in 0..self.partsOf(e) {
+                out.push(w.hold(v.asStr(), placeOperand(OK_COPY, self.part(q, tuple.asStr(), v.asStr(), p))))
+            }
+            return out
+        }
+        return out
+    }
+
+    /// The registers with `x`, lanes of element `from_`, as integers of element `to`.
+    fn convert(self, w: *Writer, x: Vec<u32>, from_: Scalar, to: Scalar) -> Vec<u32> {
+        local now = x.clone()
+        local bits = from_.bits
+        while bits < to.bits {
+            bits *= 2
+            local ty = self.vectorOf(Scalar { kind: KIND_INT, bits: bits, signed: from_.signed })
+            local next = Vec<u32>()
+            for i in 0..now.length() {
+                next.push(self.unary(w, from_.signed ? V_SLOW : V_ZLOW, ty.asStr(), copyOf(*now.get(i))))
+                next.push(self.unary(w, from_.signed ? V_SHIGH : V_ZHIGH, ty.asStr(), copyOf(*now.get(i))))
+            }
+            now = next.clone()
+        }
+        while bits > to.bits {
+            bits /= 2
+            local ty = self.vectorOf(Scalar { kind: KIND_INT, bits: bits, signed: to.signed })
+            local next = Vec<u32>()
+            for i in 0..now.length() / 2 {
+                next.push(w.binary(ty.asStr(), *now.get(2 * i), V_PACK, copyOf(*now.get(2 * i + 1))))
+            }
+            now = next.clone()
+        }
+        return now
+    }
+
+    /// The registers with the value of statement `at`, of type `ty`.
+    fn compute(self, w: *Writer, v: *Rvalue, ty: str, at: usize) -> Vec<u32> {
+        local e: Scalar = self.elemOf(ty)
+        local x = v.operands.get(0)
+        if v.kind == RK_USE { return self.lanes(w, x, at, 0, e) }
+        if v.kind == RK_CAST {
+            local from_: Scalar = self.elemOf(self.sh.operandType(x))
+            return self.convert(w, self.lanes(w, x, at, 0, from_), from_, e)
+        }
+        local a = self.lanes(w, x, at, 0, e)
+        local op = v.op.asStr()
+        local out = Vec<u32>()
+        local vec = self.vectorOf(e)
+        if op == "<<" || op == ">>" {
+            for i in 0..a.length() { out.push(w.binary(vec.asStr(), *a.get(i), op, v.operands.get(1).clone())) }
+            return out
+        }
+        local b = self.lanes(w, v.operands.get(1), at, 1, e)
+        for i in 0..a.length() { out.push(w.binary(vec.asStr(), *a.get(i), op, copyOf(*b.get(i)))) }
+        return out
+    }
+
+    fn collectorOf(self, id: u32) -> *Collector {
+        for i in 0..self.collectors.length() {
+            if self.collectors.get(i).id == id { return self.collectors.get(i) }
+        }
+        return nil
+    }
+
+    /// The statements of one vector turn.
+    fn body(self, w: *Writer, statements: *Vec<Statement>) {
+        local sh = self.sh
+        for i in 0..sh.defined.length() { self.values.push(Vec<u32>()) }
+        for si in 0..statements.length() {
+            local s = statements.get(si)
+            w.like = s.clone()
+            if si == sh.store as usize && sh.store >= 0 {
+                local ty = endType(sh.b, &s.place)
+                local e: Scalar = self.elemOf(ty.asStr())
+                local from_ = self.compute(w, &s.value, ty.asStr(), si)
+                local at = self.streams.length() - 1
+                for i in 0..self.streams.length() {
+                    if self.streams.get(i).stored { at = i }
+                }
+                local tuple = self.tupleOf(e)
+                local v = self.vectorOf(e)
+                local q = w.cast(self.streams.get(self.sameStream(at)).address, format("*{}", &tuple).asStr())
+                for p in 0..from_.length() {
+                    w.push(self.part(q, tuple.asStr(), v.asStr(), p), use_(v.asStr(), copyOf(*from_.get(p))))
+                }
+                continue
+            }
+            local id = s.place.localId
+            local state = *sh.state.get(id as usize)
+            if state == V_LANES {
+                self.values.set(id as usize, self.compute(w, &s.value, sh.typeOf(id), si))
+            } else if state == V_COLLECT {
+                local c = self.collectorOf(id)
+                local first = s.value.operands.get(0)
+                local k: usize = first.kind != OK_CONSTANT && first.place.isLocal() && first.place.localId == id ? 1 : 0
+                local x = self.lanes(w, s.value.operands.get(k), si, k, c.elem)
+                for p in 0..x.length() {
+                    w.binaryInto(*c.parts.get(p), self.vectorOf(c.elem).asStr(), *c.parts.get(p), c.op.asStr(), copyOf(*x.get(p)))
+                }
+            }
+        }
+    }
+
+    /// Leaves the vector turns out unless the `size` bytes at `x` and the `span` bytes at `dst` do not meet.
+    fn elsewhere(self, w: *Writer, x: u32, size: Operand, dst: u32, span: u32) {
+        w.check(w.binary("usize", x, "-", copyOf(dst)), ">=", copyOf(span), self.sh.blk)
+        w.check(w.binary("usize", dst, "-", copyOf(x)), ">=", size, self.sh.blk)
+    }
+
+    /// Puts the vector turns before the loop, which `end` ends.
+    fn rewrite(self, end: *Ending) {
+        local sh = self.sh
+        local b = sh.b
+        local count = b.blocks.length()
+        local statements = Vec<Statement>()
+        for si in 0..b.blocks.get(sh.blk as usize).statements.length() {
+            statements.push(b.blocks.get(sh.blk as usize).statements.get(si).clone())
+        }
+        local w = Writer(b, statements.get(sh.compare as usize).clone())
+        local entry = w.block()
+
+        // The first turn as far as its addresses and bounds go, in locals of its own.
+        local map = Vec<u32>()
+        for i in 0..sh.defined.length() {
+            map.push(*sh.state.get(i) == V_STEP ? w.temp(w.typeOf(i as u32).asStr()) : i as u32)
+        }
+        for i in 0..sh.ivs.length() {
+            local id = *sh.ivs.get(i)
+            w.set(*map.get(id as usize), use_(w.typeOf(id).asStr(), copyOf(id)))
+        }
+        local fixed = Vec<u32>()
+        for k in 0..sh.loads.length() { fixed.push(0) }
+        local ends = statements.get(sh.compare as usize)
+        local cty = sym(sh.operandType(ends.value.operands.get(0)))
+        local x: u32 = 0
+        local y: u32 = 0
+        for si in 0..statements.length() {
+            local s = statements.get(si)
+            for k in 0..sh.loads.length() {
+                local l = sh.loads.get(k)
+                if l.at != si || sh.store < 0 { continue }
+                local p = l.place.clone()
+                mapPlace(&p, &map)
+                fixed.set(k, w.address(p, endType(b, &l.place).asStr()))
+            }
+            for k in 0..self.streams.length() {
+                local t = self.streams.get(k)
+                if t.at != si || self.sameStream(k) != k { continue }
+                local p = t.place.clone()
+                mapPlace(&p, &map)
+                t.address = w.address(p, endType(b, &t.place).asStr())
+            }
+            for k in 0..self.sames.length() {
+                local t = self.sames.get(k)
+                if t.at != si || t.value.kind == OK_CONSTANT { continue }
+                local o = t.value.clone()
+                mapOperand(&o, &map)
+                t.held = w.hold(sh.operandType(&t.value), o)
+            }
+            if si == sh.compare as usize {
+                x = w.hold(cty.asStr(), mapped(ends.value.operands.get(end.side), &map))
+                y = w.hold(cty.asStr(), mapped(ends.value.operands.get(1 - end.side), &map))
+            } else if s.place.projections.length() == 0 && *sh.state.get(s.place.localId as usize) == V_STEP {
+                local v = s.value.clone()
+                mapRvalue(&v, &map)
+                w.set(*map.get(s.place.localId as usize), v)
+            }
+        }
+        local more = turnsAfter(&w, sh, end, x, y, cty.asStr())
+        local turns = w.word(more, ">>", log2(self.turn))
+        w.check(turns, "!=", w.constant("usize", 0), sh.blk)
+        local done = w.word(turns, "<<", log2(self.turn))
+        self.guard(&w, done, &fixed)
+
+        // What every turn uses.
+        for k in 0..self.sames.length() {
+            local t = self.sames.get(k)
+            if isShift(statements.get(t.at)) && t.k == 1 { continue }
+            local earlier: i64 = -1
+            for j in 0..k {
+                local r = self.sames.get(j)
+                if r.elem.bits == t.elem.bits && r.elem.kind == t.elem.kind && sameValue(&r.value, &t.value, &sh.defined) { earlier = j as i64 }
+            }
+            t.vector = earlier >= 0 ? self.sames.get(earlier as usize).vector
+                : self.splat(&w, t.value.kind == OK_CONSTANT ? t.value.clone() : copyOf(t.held), t.elem)
+        }
+        for k in 0..self.collectors.length() {
+            local c = self.collectors.get(k)
+            local none = w.constant(elemName(c.elem).asStr(), c.op.equals("&") ? canonical(~(0 as u64), c.elem) : 0)
+            for p in 0..self.partsOf(c.elem) { c.parts.push(self.splat(&w, none.clone(), c.elem)) }
+        }
+
+        local before = w.at
+        local top = w.block()
+        w.goto_(before, top)
+        self.body(&w, &statements)
+        w.like = statements.get(sh.compare as usize).clone()
+        for k in 0..self.streams.length() {
+            local t = self.streams.get(k)
+            if self.sameStream(k) == k {
+                w.binaryInto(t.address, "usize", t.address, "+", w.constant("usize", self.turn * t.elem.bits as u64 / 8))
+            }
+        }
+        w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+        local c = w.compare(turns, "!=", w.constant("usize", 0))
+        local next = w.block()
+        w.branch(top, c, top, next)
+
+        for k in 0..self.collectors.length() { self.join(&w, self.collectors.get(k)) }
+        // The counters stand where that many turns leave them.
+        for i in 0..sh.ivs.length() {
+            local id = *sh.ivs.get(i)
+            local ty = w.typeOf(id)
+            local by = *sh.step.get(id as usize)
+            local n = ty.asStr() == "usize" ? done : w.cast(done, ty.asStr())
+            if by != 1 && by != -1 {
+                n = w.binary(ty.asStr(), n, "*", w.constant(ty.asStr(), canonical(by as u64, sh.cx.lay.scalar(ty.asStr()))))
+            }
+            w.binaryInto(id, ty.asStr(), id, by == -1 ? "-" : "+", copyOf(n))
+        }
+        w.goto_(w.at, sh.blk)
+        enterAt(b, count, sh.blk, entry)
+    }
+
+    /// The checks that the store of `done` turns leaves what they read alone.
+    fn guard(self, w: *Writer, done: u32, fixed: *Vec<u32>) {
+        if self.sh.store < 0 { return }
+        local at: usize = 0
+        for i in 0..self.streams.length() {
+            if self.streams.get(i).stored { at = i }
+        }
+        local size = (self.streams.get(at).elem.bits / 8) as u64
+        local dst = self.streams.get(self.sameStream(at)).address
+        local span: i64 = -1
+        for i in 0..self.streams.length() {
+            if i == at || self.sameStream(i) != i || self.sameStream(at) == i { continue }
+            local s = self.streams.get(i)
+            local bytes = (s.elem.bits / 8) as u64
+            if bytes == size {
+                // 0 is the element itself: read, then written.
+                local gap = w.word(w.binary("usize", dst, "-", copyOf(s.address)), "-", 1)
+                w.check(gap, ">=", w.constant("usize", self.turn * size - 1), self.sh.blk)
+                continue
+            }
+            if span < 0 { span = w.word(done, "*", size) as i64 }
+            self.elsewhere(w, s.address, copyOf(w.word(done, "*", bytes)), dst, span as u32)
+        }
+        for i in 0..fixed.length() {
+            if span < 0 { span = w.word(done, "*", size) as i64 }
+            local bytes = self.sh.sizeOf(endType(self.sh.b, &self.sh.loads.get(i).place).asStr())
+            self.elsewhere(w, *fixed.get(i), w.constant("usize", bytes), dst, span as u32)
+        }
+    }
+
+    /// Joins the registers of `c` and adds them to its local.
+    fn join(self, w: *Writer, c: *Collector) {
+        local vec = self.vectorOf(c.elem)
+        local n = c.parts.length()
+        while n > 1 {
+            n /= 2
+            for p in 0..n {
+                w.binaryInto(*c.parts.get(p), vec.asStr(), *c.parts.get(p), c.op.asStr(), copyOf(*c.parts.get(p + n)))
+            }
+        }
+        local ty = w.typeOf(c.id)
+        local x = self.unary(w, format("{}{} ", V_FOLD, &c.op).asStr(), ty.asStr(), copyOf(*c.parts.get(0)))
+        w.binaryInto(c.id, ty.asStr(), c.id, c.op.asStr(), copyOf(x))
+    }
+}
+
+fn mapped(o: *Operand, map: *Vec<u32>) -> Operand {
+    local out = o.clone()
+    mapOperand(&out, map)
+    return out
+}
+
+fn isShift(s: *Statement) -> bool {
+    return s.value.kind == RK_BINARY && (s.value.op.asStr() == "<<" || s.value.op.asStr() == ">>")
+}
+
+/// Whether two operands no turn changes are the same constant or the same local.
+fn sameValue(x: *Operand, y: *Operand, defined: *Vec<bool>) -> bool {
+    if (x.kind == OK_CONSTANT) != (y.kind == OK_CONSTANT) { return false }
+    if x.kind == OK_CONSTANT {
+        if x.constant.kind != y.constant.kind { return false }
+        if x.constant.kind == CK_INT { return x.constant.intBits == y.constant.intBits }
+        // Not for 0.0, which equals -0.0.
+        return x.constant.floatValue == y.constant.floatValue && x.constant.floatValue != 0.0
+    }
+    return x.place.isLocal() && y.place.isLocal() && x.place.localId == y.place.localId && !*defined.get(x.place.localId as usize)
+}
+
+/// Writes the test that a turn follows the first one, and returns the word with how many do. `x` and `y`
+/// hold the compared values of the first turn.
+fn turnsAfter(w: *Writer, sh: *Shape, end: *Ending, x: u32, y: u32, cty: str) -> u32 {
+    if !end.equal { w.check(x, end.by > 0 ? "<" : ">", copyOf(y), sh.blk) }
+    local more = end.by > 0 ? w.binary(cty, y, "-", copyOf(x)) : w.binary(cty, x, "-", copyOf(y))
+    if sh.cx.lay.scalar(cty).bits == 32 { more = w.cast(more, "u32") }
+    return w.cast(more, "usize")
+}
+
+/// Sends every edge of the first `count` blocks that entered loop `blk` to `entry`.
+fn enterAt(b: *Body, count: usize, blk: u32, entry: u32) {
+    for bi in 0..count {
+        if bi as u32 == blk { continue }
+        local t = &b.blocks.get(bi).terminator
+        for k in 0..t.targets.length() {
+            if *t.targets.get(k) == blk { t.targets.set(k, entry) }
+        }
+    }
+}
+
+// ---- unrolling ----------------------------------------------------------------------------------
+
+/// Reads the loop for `unroll`: what moves with its counters. False when it is no loop for it.
+fn readSteps(sh: *Shape) -> bool {
+    local blk = sh.b.blocks.get(sh.blk as usize)
+    local cond = blk.terminator.operand.place.localId
+    local stores = false
+    for si in 0..blk.statements.length() {
+        local s = blk.statements.get(si)
+        if s.place.projections.length() > 0 {
+            stores = true
+            continue
+        }
+        local id = s.place.localId as usize
+        if *sh.state.get(id) == V_STEP { continue }
+        if id == cond as usize {
+            sh.compare = si as i64
+            sh.state.set(id, V_OTHER)
+            continue
+        }
+        local by = sh.valueStep(&s.value, sh.typeOf(id as u32), si)
+        sh.state.set(id, sh.ok ? V_STEP : V_OTHER)
+        sh.step.set(id, sh.ok ? by : 0)
+        sh.ok = true
+    }
+    return sh.compare >= 0 && (!stores || sh.loads.length() == 0)
+}
+
+/// Whether nothing after the compare changes what the next turn compares, and the loop reads its
+/// condition only to jump.
+fn endsClean(sh: *Shape) -> bool {
+    local blk = sh.b.blocks.get(sh.blk as usize)
+    return sh.compare as usize + 1 == blk.statements.length() && sh.u.readCount(blk.terminator.operand.place.localId) == 1
+}
+
+/// Appends the statements of a turn, without its compare.
+fn oneTurn(w: *Writer, sh: *Shape, statements: *Vec<Statement>) {
+    for si in 0..statements.length() {
+        if si != sh.compare as usize {
+            w.b.blocks.get(w.at as usize).statements.push(statements.get(si).clone())
+        }
+    }
+}
+
+/// The value local `id` surely has where loop `sh` is entered: a constant its one block before it sets.
+fn startOf(sh: *Shape, id: u32, out: *u64) -> bool {
+    local from_: i64 = -1
+    for bi in 0..sh.b.blocks.length() {
+        if bi as u32 == sh.blk { continue }
+        local succ = sh.b.blocks.get(bi).terminator.successors()
+        for k in 0..succ.length() {
+            if *succ.get(k) != sh.blk { continue }
+            if from_ >= 0 { return false }
+            from_ = bi as i64
+        }
+    }
+    // The block before may only test whether the loop runs at all.
+    for hop in 0..3 {
+        if from_ < 0 { return false }
+        local blk = sh.b.blocks.get(from_ as usize)
+        if blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH { return false }
+        local si = blk.statements.length()
+        while si > 0 {
+            si -= 1
+            local s = blk.statements.get(si)
+            if s.place.localId != id { continue }
+            local o = s.value.kind == RK_USE ? s.value.operands.get(0) : nil
+            if !s.place.isLocal() || o == nil || o.kind != OK_CONSTANT || o.constant.kind != CK_INT { return false }
+            *out = o.constant.intBits
+            return true
+        }
+        local before: i64 = -1
+        for bi in 0..sh.b.blocks.length() {
+            local succ = sh.b.blocks.get(bi).terminator.successors()
+            for k in 0..succ.length() {
+                if *succ.get(k) as i64 != from_ { continue }
+                if before >= 0 { return false }
+                before = bi as i64
+            }
+        }
+        from_ = before
+    }
+    return false
+}
+
+/// How many turns the loop makes when its bounds are constants; 0 when they are not.
+fn constantTurns(sh: *Shape, end: *Ending) -> u64 {
+    local v = &sh.b.blocks.get(sh.blk as usize).statements.get(sh.compare as usize).value
+    local x = v.operands.get(end.side)
+    local y = v.operands.get(1 - end.side)
+    if y.kind != OK_CONSTANT || y.constant.kind != CK_INT || x.kind == OK_CONSTANT || !x.place.isLocal() { return 0 }
+    local id = x.place.localId
+    local counter = false
+    for i in 0..sh.ivs.length() {
+        if *sh.ivs.get(i) == id { counter = true }
+    }
+    local from_: u64 = 0
+    if !counter || !startOf(sh, id, &from_) { return 0 }
+    local signed = sh.cx.lay.scalar(sh.typeOf(id)).signed
+    local n = end.by > 0 ? y.constant.intBits - from_ : from_ - y.constant.intBits
+    // Past the bound from the start: one turn at least, which the test before the loop allowed.
+    return n <= PEEL_TURNS && (!signed || (n as i64) >= 0) ? n : 0
+}
+
+/// Whether one of the statements may panic: that test costs more than the jump of the loop.
+fn checks(statements: *Vec<Statement>) -> bool {
+    for i in 0..statements.length() {
+        local s = statements.get(i)
+        if s.value.checked || hasCheckedIndex(&s.place) || hasCheckedIndex(&s.value.place) { return true }
+        for k in 0..s.value.operands.length() {
+            if hasCheckedIndex(&s.value.operands.get(k).place) { return true }
+        }
+    }
+    return false
+}
+
+/// Unrolls loop `sh`, which `end` ends; false when it is not worth it.
+fn unroll(sh: *Shape, end: *Ending) -> bool {
+    local b = sh.b
+    local statements = Vec<Statement>()
+    for si in 0..b.blocks.get(sh.blk as usize).statements.length() {
+        statements.push(b.blocks.get(sh.blk as usize).statements.get(si).clone())
+    }
+    local count = b.blocks.length()
+    local fixed = constantTurns(sh, end)
+    if fixed > 0 && fixed * statements.length() as u64 <= PEEL_STATEMENTS {
+        local w = Writer(b, statements.get(sh.compare as usize).clone())
+        local entry = w.block()
+        for k in 0..fixed { oneTurn(&w, sh, &statements) }
+        local t = &b.blocks.get(sh.blk as usize).terminator
+        local out = *t.targets.get(0) == sh.blk ? *t.targets.get(1) : *t.targets.get(0)
+        w.goto_(entry, out)
+        enterAt(b, count, sh.blk, entry)
+        return true
+    }
+    if statements.length() > UNROLL_STATEMENTS || checks(&statements) { return false }
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    local entry = w.block()
+    local map = Vec<u32>()
+    for i in 0..sh.defined.length() {
+        map.push(*sh.state.get(i) == V_STEP ? w.temp(w.typeOf(i as u32).asStr()) : i as u32)
+    }
+    for i in 0..sh.ivs.length() {
+        local id = *sh.ivs.get(i)
+        w.set(*map.get(id as usize), use_(w.typeOf(id).asStr(), copyOf(id)))
+    }
+    for si in 0..statements.length() {
+        local s = statements.get(si)
+        if s.place.projections.length() > 0 || *sh.state.get(s.place.localId as usize) != V_STEP { continue }
+        local v = s.value.clone()
+        mapRvalue(&v, &map)
+        w.set(*map.get(s.place.localId as usize), v)
+    }
+    local ends = statements.get(sh.compare as usize)
+    local cty = sym(sh.operandType(ends.value.operands.get(0)))
+    local x = w.hold(cty.asStr(), mapped(ends.value.operands.get(end.side), &map))
+    local y = w.hold(cty.asStr(), mapped(ends.value.operands.get(1 - end.side), &map))
+    local turns = w.word(turnsAfter(&w, sh, end, x, y, cty.asStr()), ">>", log2(UNROLL))
+    w.check(turns, "!=", w.constant("usize", 0), sh.blk)
+    local before = w.at
+    local top = w.block()
+    w.goto_(before, top)
+    for k in 0..UNROLL { oneTurn(&w, sh, &statements) }
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local c = w.compare(turns, "!=", w.constant("usize", 0))
+    w.branch(top, c, top, sh.blk)
+    enterAt(b, count, sh.blk, entry)
+    return true
+}
+
+/// Whether block `i` jumps back to itself, or on, by a condition in a local.
+fn candidate(b: *Body, i: u32) -> bool {
+    local t = &b.blocks.get(i as usize).terminator
+    return t.kind == TK_BRANCH && t.targets.length() == 2 && (*t.targets.get(0) == i) != (*t.targets.get(1) == i) &&
+        t.operand.kind != OK_CONSTANT && t.operand.place.isLocal()
+}
+
+/// Lets the statements of loop `i` read `x` itself for a copy `t = x`, when `x` keeps its value until the last
+/// of them has read. `*v.get(i)` leaves such copies, and a sum must read its own local to be one.
+fn forwardCopies(b: *Body, i: usize) -> bool {
+    local u = countUses(b)
+    local blk = b.blocks.get(i)
+    local changed = false
+    local si: usize = 0
+    while si < blk.statements.length() {
+        local s = blk.statements.get(si)
+        local t = s.place.localId
+        local o = s.value.kind == RK_USE ? s.value.operands.get(0) : nil
+        if o == nil || o.kind == OK_CONSTANT || !s.place.isLocal() || !o.place.isLocal() || o.place.localId == t || !u.singleDef(t) ||
+            u.isTaken(t) || u.isTaken(o.place.localId) ||
+            !b.locals.get(t as usize).typeName.equals(&b.locals.get(o.place.localId as usize).typeName) {
+            si += 1
+            continue
+        }
+        local x = o.place.localId
+        local found: u32 = 0
+        local last = si
+        for j in si + 1..blk.statements.length() {
+            local refs = Vec<u32>()
+            statementRefs(blk.statements.get(j), false, &refs)
+            for k in 0..refs.length() {
+                if *refs.get(k) == t {
+                    found += 1
+                    last = j
+                }
+            }
+            if blk.statements.get(j).place.isLocal() && blk.statements.get(j).place.localId == x { break }
+        }
+        if found == 0 || found != u.readCount(t) {
+            si += 1
+            continue
+        }
+        local map = Vec<u32>()
+        for k in 0..b.locals.length() { map.push(k as u32 == t ? x : k as u32) }
+        for j in si + 1..last + 1 {
+            local r = blk.statements.get(j)
+            // `move t` ends t, not x.
+            for k in 0..r.value.operands.length() {
+                local a = r.value.operands.get(k)
+                if a.kind != OK_CONSTANT && a.place.localId == t { a.kind = OK_COPY }
+            }
+            mapRvalue(&r.value, &map)
+            mapPlace(&r.place, &map)
+        }
+        blk.statements.remove(si)
+        changed = true
+    }
+    return changed
+}
+
+/// `vectorize`.
+export fn vectorize(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 { return false }
+    local n = b.blocks.length()
+    local changed = false
+    local reached = Vec<bool>()
+    for i in 1..n {
+        if !candidate(b, i as u32) || landsAt(b, i as u32) { continue }
+        if reached.length() == 0 { reached = reachableBlocks(b) }
+        if !*reached.get(i) { continue }
+        if forwardCopies(b, i) { changed = true }
+        local u = countUses(b)
+        if isWidened(cx, b, &u, i as u32) { continue }
+        local end = Ending { side: 0, by: 0, equal: false }
+        local sh = Shape(cx, b, &u, i as u32)
+        sh.size = WIDE_BYTES
+        sh.findCounters()
+        if !sh.ok || sh.ivs.length() == 0 { continue }
+        local lanes = Lanes(&sh)
+        if lanes.read() && endingOf(&sh, &end) {
+            lanes.rewrite(&end)
+            changed = true
+            continue
+        }
+        local again = Shape(cx, b, &u, i as u32)
+        again.size = WIDE_BYTES
+        again.findCounters()
+        if readSteps(&again) && endsClean(&again) && endingOf(&again, &end) && unroll(&again, &end) { changed = true }
+    }
+    return changed
+}

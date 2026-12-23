@@ -1,0 +1,178 @@
+// The vector statements of the arm64 selector (common/vector.xl), with Advanced SIMD. A vector local has a
+// vector register, of which a callee keeps only the lower half, or a frame slot of 16 bytes.
+from "../../../mir/model" import Statement, Operand, Place as MPlace, OK_CONSTANT, RK_USE, RK_UNARY, RK_BINARY
+from "../encode" import X16, X17, SP, and64Reg, orr64Reg, eor64Reg, lsr64Imm
+from "../encode/float" import fmovToGp
+from "../encode/vector" import SIMD_ADD, SIMD_SUB, SIMD_MUL, SIMD_UZP1, SIMD_AND, SIMD_ORR, SIMD_EOR, SIMD_FADD,
+    SIMD_FSUB, SIMD_FMUL, SIMD_FDIV, simd3, simdBits, simdFloat, simdShl, simdShr, simdWiden, dupGp, dupLane, simdZero,
+    simdSum, simdSwap, ldrQ, strQ
+from "../../common/mirinfo" import placeType, operandType
+from "../../common/repeat" import isZeroConstant
+from "../../common/types" import Scalar, KIND_FLOAT
+from "../../common/vector" import isVector, laneOf, V_SPLAT, V_ZLOW, V_ZHIGH, V_SLOW, V_SHIGH, V_PACK
+from "emit" import addOff, normalizeReg, storeTyped
+from "expr" import genPlace, srcI, srcF
+from "gen" import Gen, Place
+from "regs" import LK_REG
+
+/// Whether `s` is a vector statement, which `genVector` generates.
+export fn isVectorStatement(g: *Gen, s: *Statement, ty: str) -> bool {
+    if isVector(ty) { return true }
+    return s.value.kind == RK_UNARY && isVector(operandType(g.body, s.value.operands.get(0)))
+}
+
+/// The base register of a 16-byte access at `p`, whose offset is left in `off`.
+fn reach(g: *Gen, p: Place, off: *u32) -> u32 {
+    if p.off >= 0 && p.off % 16 == 0 && p.off < 65536 {
+        *off = p.off as u32
+        return p.reg
+    }
+    addOff(&g.code, X17, p.reg, p.off)
+    *off = 0
+    return X17
+}
+
+fn load(g: *Gen, d: u32, p: Place) {
+    local off: u32 = 0
+    local base = reach(g, p, &off)
+    ldrQ(&g.code, d, base, off)
+}
+
+fn store(g: *Gen, v: u32, p: Place) {
+    local off: u32 = 0
+    local base = reach(g, p, &off)
+    strQ(&g.code, v, base, off)
+}
+
+/// The register that holds vector operand `o`: its own, or `d`.
+fn srcV(g: *Gen, o: *Operand, d: u32) -> u32 {
+    if o.place.isLocal() {
+        local i = o.place.localId as usize
+        if *g.fr.kind.get(i) == LK_REG { return *g.fr.home.get(i) as u32 }
+        load(g, d, Place { reg: SP, off: *g.fr.off.get(i) as i64 })
+        return d
+    }
+    local a = g.allocI()
+    load(g, d, genPlace(g, &o.place, a))
+    g.freeI(a)
+    return d
+}
+
+/// d = every lane is `o`.
+fn splat(g: *Gen, o: *Operand, e: Scalar, d: u32) {
+    if isZeroConstant(o) {
+        simdZero(&g.code, d)
+    } else if e.kind == KIND_FLOAT {
+        local f = g.allocF()
+        dupLane(&g.code, e.bits, d, srcF(g, o, f))
+        g.freeF(f)
+    } else {
+        local t = g.allocI()
+        dupGp(&g.code, e.bits, d, srcI(g, o, t))
+        g.freeI(t)
+    }
+}
+
+fn binary(g: *Gen, op: str, e: Scalar, d: u32, x: u32, y: u32) {
+    local c = &g.code
+    if op == "&" || op == "|" || op == "^" {
+        simdBits(c, op == "&" ? SIMD_AND : op == "|" ? SIMD_ORR : SIMD_EOR, d, x, y)
+    } else if op == V_PACK {
+        simd3(c, SIMD_UZP1, e.bits, d, x, y)
+    } else if e.kind == KIND_FLOAT {
+        simdFloat(c, op == "+" ? SIMD_FADD : op == "-" ? SIMD_FSUB : op == "*" ? SIMD_FMUL : SIMD_FDIV, e.bits == 64, d, x, y)
+    } else {
+        simd3(c, op == "+" ? SIMD_ADD : op == "-" ? SIMD_SUB : SIMD_MUL, e.bits, d, x, y)
+    }
+}
+
+/// The general register `d` = the lanes of `v`, of element `e`, joined by operator `op`; `t` is a vector
+/// temporary.
+fn fold(g: *Gen, op: u8, e: Scalar, d: u32, v: u32, t: u32) {
+    local c = &g.code
+    if op == b'+' {
+        simdSum(c, e.bits, t, v)
+        fmovToGp(c, e.bits == 64, d, t)
+    } else {
+        simdSwap(c, t, v)
+        simdBits(c, op == b'&' ? SIMD_AND : op == b'|' ? SIMD_ORR : SIMD_EOR, t, t, v)
+        fmovToGp(c, true, d, t)
+        if e.bits == 32 {
+            lsr64Imm(c, X16, d, 32)
+            if op == b'&' { and64Reg(c, d, d, X16) } else if op == b'|' { orr64Reg(c, d, d, X16) } else { eor64Reg(c, d, d, X16) }
+        }
+    }
+    if e.bits == 32 { normalizeReg(c, d, d, e) }
+}
+
+/// Generates vector statement `s`, whose place has type `ty`.
+export fn genVector(g: *Gen, s: *Statement, ty: str) {
+    local v = &s.value
+    local x = v.operands.get(0)
+    local i = s.place.localId as usize
+    local t = g.allocF()
+    if !isVector(ty) {
+        local u = g.allocF()
+        local from_ = srcV(g, x, u)
+        local e = laneOf(operandType(g.body, x))
+        local r = g.allocI()
+        // "fold", then the operator.
+        fold(g, v.op.asStr().ptr[4], e, r, from_, t)
+        if s.place.isLocal() {
+            g.storeLocalI(r, s.place.localId)
+        } else {
+            local a = g.allocI()
+            local p = genPlace(g, &s.place, a)
+            storeTyped(&g.code, r, p.reg, p.off, e)
+            g.freeI(a)
+        }
+        g.freeI(r)
+        g.freeF(u)
+        g.freeF(t)
+        return
+    }
+    local home = s.place.isLocal() && *g.fr.kind.get(i) == LK_REG
+    local d = home ? *g.fr.home.get(i) as u32 : t
+    local e = laneOf(ty)
+    if v.kind == RK_USE {
+        local r = srcV(g, x, d)
+        if home && r != d { simdBits(&g.code, SIMD_ORR, d, r, r) }
+        d = r
+    } else if v.kind == RK_BINARY {
+        local op = v.op.asStr()
+        local u = g.allocF()
+        local a = srcV(g, x, t)
+        if op == "<<" || op == ">>" {
+            local k = v.operands.get(1).constant.intBits as u32
+            if k == 0 {
+                simdBits(&g.code, SIMD_ORR, d, a, a)
+            } else if op == "<<" {
+                simdShl(&g.code, e.bits, d, a, k)
+            } else {
+                simdShr(&g.code, e.bits, e.signed, d, a, k)
+            }
+        } else {
+            binary(g, op, e, d, a, srcV(g, v.operands.get(1), u))
+        }
+        g.freeF(u)
+    } else if v.kind == RK_UNARY {
+        local op = v.op.asStr()
+        if op == V_SPLAT {
+            splat(g, x, e, d)
+        } else {
+            simdWiden(&g.code, e.bits / 2, op == V_SLOW || op == V_SHIGH, op == V_ZHIGH || op == V_SHIGH, d, srcV(g, x, t))
+        }
+    } else {
+        g.fail("this vector statement")
+    }
+    if !home {
+        if s.place.isLocal() {
+            store(g, d, Place { reg: SP, off: *g.fr.off.get(i) as i64 })
+        } else {
+            local a = g.allocI()
+            store(g, d, genPlace(g, &s.place, a))
+            g.freeI(a)
+        }
+    }
+    g.freeF(t)
+}

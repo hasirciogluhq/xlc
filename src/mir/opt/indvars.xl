@@ -1,0 +1,311 @@
+// indvars: fewer values that move with a loop, at -O3.
+//
+// One value for equal ones. Two sums or products of the same operands in one block are computed once, so
+// strength-reduce makes one induction variable of `i * n` and not one for every place that indexes with it.
+//
+// The fixed part of an index goes into the pointer:
+//
+//   t = a + i; x = p[t]     ->     before the loop: q = &p[a]; x = q[i]
+//
+// where the loop changes neither `p` nor `a`. The access needs no sum of its own then, and vectorize.xl sees
+// the same address in `p[a + i] = p[a + i] + x`. The address of an element is computed modulo 2^64, as the
+// sum of an index is, so it is the same one; nothing is read before the loop.
+from "std" import Vec, format
+from "../../util/sym" import sym
+from "../../codegen/common/layout" import K_INT, K_SLICE
+from "../../codegen/common/types" import Scalar, KIND_INT
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Local, Projection, PK_INDEX, OK_COPY,
+    OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, RK_ADDRESS_OF, RK_SLICE, LK_TEMP, placeOf, placeOperand
+from "context" import OptContext
+from "copyprop" import copyProp
+from "cfg" import Uses, buildCfg, countUses, blocksOfLoop, mayLoop
+from "loops" import LoopFacts, loopFacts, headers, preheader
+
+/// How many values of a block are compared with a new one, and the most pointers made for a loop.
+const WINDOW: usize = 24
+const POINTERS: usize = 4
+
+/// Whether `o` is an integer constant or a whole local that only statements change.
+fn plain(o: *Operand, u: *Uses) -> bool {
+    if o.kind == OK_CONSTANT { return o.constant.kind == CK_INT }
+    return o.place.isLocal() && !u.isTaken(o.place.localId)
+}
+
+fn sameOperand(x: *Operand, y: *Operand) -> bool {
+    if x.kind == OK_CONSTANT || y.kind == OK_CONSTANT {
+        return x.kind == y.kind && x.constant.intBits == y.constant.intBits
+    }
+    return x.place.localId == y.place.localId
+}
+
+fn reads(v: *Rvalue, id: u32) -> bool {
+    for k in 0..v.operands.length() {
+        local o = v.operands.get(k)
+        if o.kind != OK_CONSTANT && o.place.localId == id { return true }
+    }
+    return false
+}
+
+/// Makes the second of two equal values of a block a copy of the first.
+fn mergeEqual(b: *Body, cx: *OptContext, u: *Uses) -> bool {
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        local seen = Vec<usize>()
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if !s.place.isLocal() { continue }
+            local id = s.place.localId
+            local kept: usize = 0
+            for k in 0..seen.length() {
+                local at = *seen.get(k)
+                if reads(&blk.statements.get(at).value, id) { continue }
+                seen.set(kept, at)
+                kept += 1
+            }
+            seen.truncate(kept)
+            local v = &s.value
+            if v.kind != RK_BINARY || v.checked || v.operands.length() != 2 || !u.singleDef(id) { continue }
+            local op = v.op.asStr()
+            local ty = &b.locals.get(id as usize).typeName
+            if (op != "+" && op != "-" && op != "*" && op != "<<") || cx.lay.kind(ty.asStr()) != K_INT ||
+                !plain(v.operands.get(0), u) || !plain(v.operands.get(1), u) || reads(v, id) {
+                continue
+            }
+            local first: i64 = -1
+            for k in 0..seen.length() {
+                local t = blk.statements.get(*seen.get(k))
+                if t.value.op.equals(&v.op) && b.locals.get(t.place.localId as usize).typeName.equals(ty) &&
+                    sameOperand(t.value.operands.get(0), v.operands.get(0)) && sameOperand(t.value.operands.get(1), v.operands.get(1)) {
+                    first = t.place.localId as i64
+                    break
+                }
+            }
+            if first < 0 {
+                if seen.length() < WINDOW { seen.push(si) }
+                continue
+            }
+            local r = Rvalue()
+            r.kind = RK_USE
+            r.typeName = ty.clone()
+            r.operands.push(placeOperand(OK_COPY, placeOf(first as u32)))
+            s.value = r
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// A pointer made before the loop: `&base[fixed]`.
+struct Based {
+    base: u32
+    fixed: u32
+    pointer: u32
+}
+
+/// The places statement `s` names, `k` counting from 0; nil past the last.
+fn placeAt(s: *Statement, k: usize) -> *Place {
+    if k == 0 { return &s.place }
+    if k == 1 { return &s.value.place }
+    if k - 2 < s.value.operands.length() { return &s.value.operands.get(k - 2).place }
+    return nil
+}
+
+/// Whether statement `s` has a place at `k`: the unused ones name local 0.
+fn hasPlace(s: *Statement, k: usize) -> bool {
+    if k == 0 { return true }
+    if k == 1 { return s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE }
+    return s.value.operands.get(k - 2).kind != OK_CONSTANT
+}
+
+class Rebase {
+    b: *Body
+    cx: *OptContext
+    u: *Uses
+    lf: *LoopFacts
+    made: Vec<Based>
+
+    fn init(self, b: *Body, cx: *OptContext, u: *Uses, lf: *LoopFacts) {
+        self.b = b
+        self.cx = cx
+        self.u = u
+        self.lf = lf
+        self.made = Vec<Based>()
+    }
+
+    /// Whether the loop leaves local `id` as it is. A pointer made for this loop does not count: it is new.
+    fn stays(self, id: u32) -> bool {
+        return id as usize < self.lf.defined.length() && !*self.lf.defined.get(id as usize) && !self.u.isTaken(id)
+    }
+
+    /// Whether `p` is `base[t]` and more, with a base that can take the fixed part.
+    fn indexes(self, p: *Place, t: u32) -> bool {
+        if p.projections.length() == 0 || !self.stays(p.localId) { return false }
+        local pr = p.projections.get(0)
+        if pr.kind != PK_INDEX || pr.index != t || pr.checked { return false }
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        if !(ty.len > 0 && ty.ptr[0] == b'*') && self.cx.lay.kind(ty) != K_SLICE { return false }
+        for i in 1..p.projections.length() {
+            if p.projections.get(i).kind == PK_INDEX && p.projections.get(i).index == t { return false }
+        }
+        return true
+    }
+
+    /// Whether every read of `t`, the sum statement `si` of `blk` computes with the moving part `by`, is an index
+    /// after it that a pointer can take over, with `by` unchanged until then. `bases` gets the bases.
+    fn allIndexes(self, blk: *BasicBlock, si: usize, t: u32, by: u32, bases: *Vec<u32>) -> bool {
+        local found: u32 = 0
+        for j in si + 1..blk.statements.length() {
+            local s = blk.statements.get(j)
+            for k in 0..s.value.operands.length() + 2 {
+                if !hasPlace(s, k) { continue }
+                local p = placeAt(s, k)
+                if !self.indexes(p, t) { continue }
+                found += 1
+                if !bases.contains(&p.localId) { bases.push(p.localId) }
+            }
+            if s.place.isLocal() && s.place.localId == by { break }
+        }
+        return found > 0 && found == self.u.readCount(t)
+    }
+
+    /// The local `id` is a copy of, or `id`: a block that sets both, each its only definition, leaves them equal
+    /// for every block after it.
+    fn origin(self, id: u32) -> u32 {
+        if !self.u.singleDef(id) { return id }
+        for bi in 0..self.b.blocks.length() {
+            local blk = self.b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                if !s.place.isLocal() || s.place.localId != id { continue }
+                if s.value.kind != RK_USE { return id }
+                local o = s.value.operands.get(0)
+                if o.kind == OK_CONSTANT || !plain(o, self.u) { return id }
+                local y = o.place.localId
+                if !self.u.singleDef(y) || !self.b.locals.get(y as usize).typeName.equals(&self.b.locals.get(id as usize).typeName) { return id }
+                for k in 0..si {
+                    local d = blk.statements.get(k)
+                    if d.place.isLocal() && d.place.localId == y { return self.origin(y) }
+                }
+                return id
+            }
+        }
+        return id
+    }
+
+    fn pointerFor(self, base: u32, fixed: u32) -> i64 {
+        for i in 0..self.made.length() {
+            local m = self.made.get(i)
+            if m.base == base && m.fixed == fixed { return m.pointer as i64 }
+        }
+        return -1
+    }
+
+    /// Takes statement `si` of block `bi` apart when it is the sum of an index; `ph` is the preheader.
+    fn take(self, bi: usize, si: usize, ph: u32) -> bool {
+        local blk = self.b.blocks.get(bi)
+        local s = blk.statements.get(si)
+        local v = &s.value
+        if !s.place.isLocal() || v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" { return false }
+        local t = s.place.localId
+        local x = v.operands.get(0)
+        local y = v.operands.get(1)
+        if x.kind == OK_CONSTANT || y.kind == OK_CONSTANT || !plain(x, self.u) || !plain(y, self.u) || !self.u.singleDef(t) {
+            return false
+        }
+        local n: Scalar = self.cx.lay.scalar(self.b.locals.get(t as usize).typeName.asStr())
+        if n.kind != KIND_INT || n.bits != 64 || self.cx.opts.ptrBytes != 8 { return false }
+        local first = self.stays(x.place.localId)
+        if first == self.stays(y.place.localId) { return false }
+        local fixed = first ? x.place.localId : y.place.localId
+        local by = first ? y.place.localId : x.place.localId
+        local bases = Vec<u32>()
+        if !self.allIndexes(blk, si, t, by, &bases) { return false }
+        fixed = self.origin(fixed)
+        local more: usize = 0
+        for i in 0..bases.length() {
+            if self.pointerFor(*bases.get(i), fixed) < 0 { more += 1 }
+        }
+        if self.made.length() + more > POINTERS { return false }
+        local span = s.span
+        local scope = s.scope
+        for j in si + 1..blk.statements.length() {
+            local r = blk.statements.get(j)
+            for k in 0..r.value.operands.length() + 2 {
+                if !hasPlace(r, k) { continue }
+                local p = placeAt(r, k)
+                if !self.indexes(p, t) { continue }
+                local q = self.pointerFor(p.localId, fixed)
+                if q < 0 {
+                    q = self.b.locals.length() as i64
+                    self.made.push(Based { base: p.localId, fixed: fixed, pointer: q as u32 })
+                    local ty = format("*{}", p.projections.get(0).typeName.asStr())
+                    local l = Local()
+                    l.kind = LK_TEMP
+                    l.typeName = sym(ty.asStr())
+                    self.b.locals.push(l)
+                    local a = Statement()
+                    a.place = placeOf(q as u32)
+                    a.value.kind = RK_ADDRESS_OF
+                    a.value.typeName = sym(ty.asStr())
+                    a.value.place = placeOf(p.localId)
+                    local pr: Projection = p.projections.get(0).clone()
+                    pr.index = fixed
+                    a.value.place.projections.push(pr)
+                    a.span = span
+                    a.scope = scope
+                    self.b.blocks.get(ph as usize).statements.push(a)
+                }
+                p.localId = q as u32
+                p.projections.get(0).index = by
+            }
+            if r.place.isLocal() && r.place.localId == by { break }
+        }
+        blk.statements.remove(si)
+        return true
+    }
+}
+
+/// `indvars`.
+export fn indvars(b: *Body, cx: *OptContext) -> bool {
+    if !mayLoop(b) { return false }
+    local u = countUses(b)
+    local changed = mergeEqual(b, cx, &u)
+    if changed {
+        // The sums that read a copy name the value itself, so one pointer serves them.
+        copyProp(b, cx)
+        u = countUses(b)
+    }
+    local g = buildCfg(b)
+    local hs = headers(&g)
+    for i in 0..hs.length() {
+        if b.blocks.length() != g.n { g = buildCfg(b) }
+        local h = *hs.get(i)
+        local lf = loopFacts(b, blocksOfLoop(b, &g, h), nil)
+        local r = Rebase(b, cx, &u, &lf)
+        local ph: i64 = -1
+        for bi in 0..g.n {
+            if !*lf.inLoop.get(bi) { continue }
+            local si: usize = 0
+            while si < b.blocks.get(bi).statements.length() {
+                local s = b.blocks.get(bi).statements.get(si)
+                if s.value.kind != RK_BINARY || s.value.op.asStr() != "+" {
+                    si += 1
+                    continue
+                }
+                if ph < 0 {
+                    ph = preheader(b, &g, h, &lf.inLoop)
+                    if ph < 0 { break }
+                }
+                if r.take(bi, si, ph as u32) {
+                    changed = true
+                    u = countUses(b)
+                } else {
+                    si += 1
+                }
+            }
+        }
+        if ph >= 0 { changed = true }
+    }
+    return changed
+}

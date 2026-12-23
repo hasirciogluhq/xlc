@@ -1,0 +1,217 @@
+// The vector statements of the x86-64 selector (common/vector.xl), with SSE2, which every x86-64 CPU has. A
+// vector local has an xmm register or a frame slot of 16 bytes. xmm0, xmm1 and one register of `holdXmm`
+// are scratch. Vectors of 32 bytes are in avx.xl.
+from "../../../mir/model" import Statement, Operand, RK_USE, RK_UNARY, RK_BINARY
+from "../../x86/encode" import RAX, RBP, mem, SSE_ADD, SSE_SUB, SSE_MUL, SSE_DIV, PS_SRL, PS_SRA, PS_SLL, movaps, movupsXM,
+    movupsMX, xorps, packed, packedFloat, packedShift, pshufd, pshuflw, shufps, movqToXmm, movqFromXmm, movsxRR
+from "../../common/mirinfo" import operandType
+from "../../common/repeat" import isZeroConstant
+from "../../common/types" import Scalar, KIND_FLOAT
+from "../../common/vector" import isVector, vectorBytes, laneOf, V_SPLAT, V_ZHIGH, V_SLOW, V_SHIGH, V_PACK
+from "avx" import genWide, foldHalves
+from "expr" import genPlace, inRegister, storeToPlace
+from "float" import floatInto
+from "gen" import Gen
+
+/// Whether `s` is a vector statement, which `genVector` generates.
+export fn isVectorStatement(g: *Gen, s: *Statement, ty: str) -> bool {
+    if isVector(ty) { return true }
+    return s.value.kind == RK_UNARY && isVector(operandType(g.body, s.value.operands.get(0)))
+}
+
+fn move(g: *Gen, d: u32, s: u32) {
+    if d != s { movaps(&g.code, d, s) }
+}
+
+/// The register that holds vector operand `o`: its own, or `d`.
+fn srcV(g: *Gen, o: *Operand, d: u32) -> u32 {
+    if !o.place.isLocal() {
+        movupsXM(&g.code, d, genPlace(g, &o.place, RAX))
+        return d
+    }
+    local i = o.place.localId as usize
+    if *g.xmm.get(i) >= 0 { return *g.xmm.get(i) as u32 }
+    movupsXM(&g.code, d, mem(RBP, *g.slot.get(i)))
+    return d
+}
+
+/// d = every lane is `o`.
+fn splat(g: *Gen, o: *Operand, e: Scalar, d: u32) {
+    local c = &g.code
+    if isZeroConstant(o) {
+        xorps(c, d, d)
+        return
+    }
+    if e.kind == KIND_FLOAT {
+        floatInto(g, o, d)
+    } else {
+        movqToXmm(c, e.bits == 64 ? 8 : 4, d, inRegister(g, o))
+    }
+    if e.bits == 64 {
+        packed(c, 0x6c, d, d)               // punpcklqdq
+        return
+    }
+    if e.bits == 8 { packed(c, 0x60, d, d) } // punpcklbw
+    if e.bits < 32 { pshuflw(c, d, d, 0) }
+    pshufd(c, d, d, 0)
+}
+
+/// xmm0 = `x * y` of 32-bit lanes: SSE2 multiplies the even lanes only.
+fn mul32(g: *Gen, x: *Operand, y: *Operand) {
+    local c = &g.code
+    local h = g.holdXmm()
+    if h < 0 {
+        g.fail("a vector product without a free register")
+        return
+    }
+    local odd = h as u32
+    pshufd(c, odd, srcV(g, x, 0), 0xf5)
+    pshufd(c, 1, srcV(g, y, 1), 0xf5)
+    packed(c, 0xf4, odd, 1)                 // pmuludq
+    pshufd(c, odd, odd, 8)
+    move(g, 0, srcV(g, x, 0))
+    packed(c, 0xf4, 0, srcV(g, y, 1))
+    pshufd(c, 0, 0, 8)
+    packed(c, 0x62, 0, odd)                 // punpckldq
+    g.releaseXmm()
+}
+
+/// xmm0 = the low halves of the lanes of `x`, then of `y`; `e` is the element of the result.
+fn pack(g: *Gen, x: *Operand, y: *Operand, e: Scalar) {
+    local c = &g.code
+    move(g, 0, srcV(g, x, 0))
+    local b = srcV(g, y, 1)
+    if e.bits == 32 {
+        shufps(c, 0, b, 0x88)
+        return
+    }
+    move(g, 1, b)
+    // The packs saturate: first make every lane one that fits.
+    for r in 0..2 as u32 {
+        packedShift(c, e.bits * 2, PS_SLL, r, e.bits)
+        packedShift(c, e.bits * 2, e.bits == 8 ? PS_SRL : PS_SRA, r, e.bits)
+    }
+    packed(c, e.bits == 8 ? 0x67 : 0x6b, 0, 1)
+}
+
+/// The opcode of `op` on integer lanes of `e`, for `packed`.
+export fn opcode(op: str, e: Scalar) -> u32 {
+    if op == "&" { return 0xdb }
+    if op == "|" { return 0xeb }
+    if op == "^" { return 0xef }
+    if op == "*" { return 0xd5 }
+    if op == "+" { return e.bits == 64 ? 0xd4 : e.bits == 32 ? 0xfe : e.bits == 16 ? 0xfd : 0xfc }
+    return e.bits == 64 ? 0xfb : e.bits == 32 ? 0xfa : e.bits == 16 ? 0xf9 : 0xf8
+}
+
+/// The value of the binary statement `s` of element `e`; returns the register, `d` or xmm0.
+fn binary(g: *Gen, s: *Statement, e: Scalar, d: u32) -> u32 {
+    local c = &g.code
+    local op = s.value.op.asStr()
+    local x = s.value.operands.get(0)
+    local y = s.value.operands.get(1)
+    if op == V_PACK {
+        pack(g, x, y, e)
+        return 0
+    }
+    if op == "*" && e.kind != KIND_FLOAT && e.bits == 32 {
+        mul32(g, x, y)
+        return 0
+    }
+    if op == "<<" || op == ">>" {
+        local k = y.constant.intBits as u32
+        move(g, d, srcV(g, x, d))
+        if k > 0 { packedShift(c, e.bits, op == "<<" ? PS_SLL : e.signed ? PS_SRA : PS_SRL, d, k) }
+        return d
+    }
+    local b = srcV(g, y, 1)
+    // The result is built in d unless that holds the right side.
+    local r = b == d ? 0 : d
+    move(g, r, srcV(g, x, r))
+    if e.kind == KIND_FLOAT {
+        packedFloat(c, e.bits == 64, op == "+" ? SSE_ADD : op == "-" ? SSE_SUB : op == "*" ? SSE_MUL : SSE_DIV, r, b)
+    } else {
+        packed(c, opcode(op, e), r, b)
+    }
+    return r
+}
+
+/// The lanes of `x`, of element `e`, at twice the width; returns the register, `d` or xmm0.
+fn widen(g: *Gen, x: *Operand, e: Scalar, signed: bool, high: bool, d: u32) -> u32 {
+    local c = &g.code
+    local a = srcV(g, x, 0)
+    local op: u32 = (e.bits == 8 ? 0x60 : e.bits == 16 ? 0x61 : 0x62 as u32) + (high ? 8 : 0)
+    if signed && e.bits < 32 {
+        move(g, d, a)
+        packed(c, op, d, d)
+        packedShift(c, e.bits * 2, PS_SRA, d, e.bits)
+        return d
+    }
+    // The upper halves: the sign, or zero.
+    if signed {
+        move(g, 1, a)
+        packedShift(c, 32, PS_SRA, 1, 31)
+    } else {
+        xorps(c, 1, 1)
+    }
+    move(g, d, a)
+    packed(c, op, d, 1)
+    return d
+}
+
+/// Generates vector statement `s`, whose place has type `ty`.
+export fn genVector(g: *Gen, s: *Statement, ty: str) {
+    local c = &g.code
+    local v = &s.value
+    local x = v.operands.get(0)
+    local i = s.place.localId as usize
+    if !isVector(ty) {
+        // "fold", then the operator.
+        local op = opcode(v.op.asStr().ptr[4] == b'+' ? "+" : v.op.asStr().ptr[4] == b'&' ? "&" : v.op.asStr().ptr[4] == b'|' ? "|" : "^",
+            laneOf(operandType(g.body, x)))
+        local e = laneOf(operandType(g.body, x))
+        local a: u32 = 0
+        if vectorBytes(operandType(g.body, x)) == 32 { foldHalves(g, x, op) } else { a = srcV(g, x, 0) }
+        pshufd(c, 1, a, 0x4e)
+        move(g, 0, a)
+        packed(c, op, 0, 1)
+        if e.bits == 32 {
+            pshufd(c, 1, 0, 0x55)
+            packed(c, op, 0, 1)
+        }
+        movqFromXmm(c, e.bits / 8, RAX, 0)
+        if e.bits == 32 && e.signed { movsxRR(c, 8, 4, RAX, RAX) }
+        storeToPlace(g, &s.place, ty)
+        return
+    }
+    if vectorBytes(ty) == 32 {
+        genWide(g, s, ty)
+        return
+    }
+    local home: i32 = s.place.isLocal() ? *g.xmm.get(i) : -1
+    local d: u32 = home >= 0 ? home as u32 : 0
+    local e = laneOf(ty)
+    local r = d
+    if v.kind == RK_USE {
+        r = srcV(g, x, d)
+    } else if v.kind == RK_BINARY {
+        r = binary(g, s, e, d)
+    } else if v.kind == RK_UNARY {
+        local op = v.op.asStr()
+        if op == V_SPLAT {
+            splat(g, x, e, d)
+        } else {
+            local half = laneOf(operandType(g.body, x))
+            r = widen(g, x, half, op == V_SLOW || op == V_SHIGH, op == V_ZHIGH || op == V_SHIGH, d)
+        }
+    } else {
+        g.fail("this vector statement")
+    }
+    if home >= 0 {
+        move(g, d, r)
+    } else if s.place.isLocal() {
+        movupsMX(c, mem(RBP, *g.slot.get(i)), r)
+    } else {
+        movupsMX(c, genPlace(g, &s.place, RAX), r)
+    }
+}

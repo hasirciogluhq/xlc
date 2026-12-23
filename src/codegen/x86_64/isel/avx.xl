@@ -1,0 +1,193 @@
+// The vector statements (common/vector.xl) with vectors of 32 bytes, which the passes make only for a `--cpu`
+// with AVX2. A vector local has a ymm register, the one its xmm register is the lower half of, or a frame slot
+// of 32 bytes. ymm0 and ymm1 are scratch. Every instruction on a ymm register has a VEX prefix.
+//
+// The code after them is SSE, which would wait for the upper halves: `clearAfter` and `clearBefore` say where
+// func.xl puts `vzeroupper`. No vector lives across a call or into a block without vectors of 32 bytes.
+from "std" import Vec
+from "../../../mir/model" import Body, Statement, Operand, RK_USE, RK_UNARY, RK_BINARY
+from "../../../util/collections/vecs" import filled
+from "../../x86/encode" import RAX, RBP, mem, imm8, SSE_ADD, SSE_SUB, SSE_MUL, SSE_DIV, PS_SRL, PS_SRA, PS_SLL, packed, movqToXmm
+from "../../x86/encode/vex" import M_0F, M_0F38, PP_NONE, PP_66, vexRR, vexRM, vextractHigh, vpermMiddle
+from "../../common/mirinfo" import operandType, placeType
+from "../../common/repeat" import isZeroConstant
+from "../../common/types" import Scalar, KIND_FLOAT
+from "../../common/vector" import isVector, vectorBytes, laneOf, V_SPLAT, V_ZHIGH, V_SLOW, V_SHIGH, V_PACK
+from "expr" import genPlace, inRegister
+from "float" import floatInto
+from "gen" import Gen
+from "vec" import opcode
+
+fn move(g: *Gen, d: u32, s: u32) {
+    if d != s { vexRR(&g.code, M_0F, PP_NONE, false, 0x28, d, 0, s) }
+}
+
+/// The register that holds vector operand `o`: its own, or `d`.
+fn source(g: *Gen, o: *Operand, d: u32) -> u32 {
+    if !o.place.isLocal() {
+        vexRM(&g.code, M_0F, PP_NONE, 0x10, d, genPlace(g, &o.place, RAX))
+        return d
+    }
+    local i = o.place.localId as usize
+    if *g.xmm.get(i) >= 0 { return *g.xmm.get(i) as u32 }
+    vexRM(&g.code, M_0F, PP_NONE, 0x10, d, mem(RBP, *g.slot.get(i)))
+    return d
+}
+
+/// d = s shifted by `k`.
+fn shift(g: *Gen, bits: u32, ext: u32, d: u32, s: u32, k: u32) {
+    vexRR(&g.code, M_0F, PP_66, false, bits == 16 ? 0x71 : bits == 32 ? 0x72 : 0x73, ext, d, s)
+    imm8(&g.code, k as u64)
+}
+
+/// d = every lane is `o`.
+fn splat(g: *Gen, o: *Operand, e: Scalar, d: u32) {
+    local c = &g.code
+    if isZeroConstant(o) {
+        vexRR(c, M_0F, PP_66, false, 0xef, d, d, d)
+        return
+    }
+    if e.kind == KIND_FLOAT {
+        floatInto(g, o, d)
+    } else {
+        movqToXmm(c, e.bits == 64 ? 8 : 4, d, inRegister(g, o))
+    }
+    vexRR(c, M_0F38, PP_66, false, e.bits == 8 ? 0x78 : e.bits == 16 ? 0x79 : e.bits == 32 ? 0x58 : 0x59, d, 0, d)
+}
+
+/// d = the low halves of the lanes of `x`, then of `y`; `e` is the element of the result.
+fn pack(g: *Gen, x: *Operand, y: *Operand, e: Scalar, d: u32) {
+    local c = &g.code
+    local a = source(g, x, 0)
+    local b = source(g, y, 1)
+    // Each half of the registers is packed by itself; the last step puts the quarters in order.
+    if e.bits == 32 {
+        vexRR(c, M_0F, PP_NONE, false, 0xc6, 0, a, b)
+        imm8(c, 0x88)
+    } else {
+        // The packs saturate: first make every lane one that fits.
+        local down = e.bits == 8 ? PS_SRL : PS_SRA
+        shift(g, e.bits * 2, PS_SLL, 0, a, e.bits)
+        shift(g, e.bits * 2, down, 0, 0, e.bits)
+        shift(g, e.bits * 2, PS_SLL, 1, b, e.bits)
+        shift(g, e.bits * 2, down, 1, 1, e.bits)
+        vexRR(c, M_0F, PP_66, false, e.bits == 8 ? 0x67 : 0x6b, 0, 0, 1)
+    }
+    vpermMiddle(c, d, 0)
+}
+
+/// d = the value of binary statement `s` of element `e`.
+fn binary(g: *Gen, s: *Statement, e: Scalar, d: u32) {
+    local c = &g.code
+    local op = s.value.op.asStr()
+    local x = s.value.operands.get(0)
+    local y = s.value.operands.get(1)
+    if op == V_PACK {
+        pack(g, x, y, e, d)
+        return
+    }
+    if op == "<<" || op == ">>" {
+        shift(g, e.bits, op == "<<" ? PS_SLL : e.signed ? PS_SRA : PS_SRL, d, source(g, x, 0), y.constant.intBits as u32)
+        return
+    }
+    local a = source(g, x, 0)
+    local b = source(g, y, 1)
+    if e.kind == KIND_FLOAT {
+        vexRR(c, M_0F, e.bits == 64 ? PP_66 : PP_NONE, false, op == "+" ? SSE_ADD : op == "-" ? SSE_SUB : op == "*" ? SSE_MUL : SSE_DIV, d, a, b)
+    } else if op == "*" && e.bits == 32 {
+        vexRR(c, M_0F38, PP_66, false, 0x40, d, a, b)   // vpmulld
+    } else {
+        vexRR(c, M_0F, PP_66, false, opcode(op, e), d, a, b)
+    }
+}
+
+/// xmm0 = the two halves of vector `x` of element `e` joined by the operator with opcode `op`.
+export fn foldHalves(g: *Gen, x: *Operand, op: u32) {
+    local a = source(g, x, 0)
+    vextractHigh(&g.code, 1, a)
+    move(g, 0, a)
+    packed(&g.code, op, 0, 1)
+}
+
+/// Generates vector statement `s`, whose place has type `ty`, a vector of 32 bytes.
+export fn genWide(g: *Gen, s: *Statement, ty: str) {
+    local c = &g.code
+    local v = &s.value
+    local x = v.operands.get(0)
+    local i = s.place.localId as usize
+    local home: i32 = s.place.isLocal() ? *g.xmm.get(i) : -1
+    local d: u32 = home >= 0 ? home as u32 : 0
+    local e = laneOf(ty)
+    local r = d
+    if v.kind == RK_USE {
+        r = source(g, x, d)
+    } else if v.kind == RK_BINARY {
+        binary(g, s, e, d)
+    } else if v.kind == RK_UNARY {
+        local op = v.op.asStr()
+        if op == V_SPLAT {
+            splat(g, x, e, d)
+        } else {
+            // vpmovzx and vpmovsx take a lower half.
+            local a = source(g, x, 0)
+            if op == V_ZHIGH || op == V_SHIGH {
+                vextractHigh(c, 1, a)
+                a = 1
+            }
+            local form: u32 = e.bits == 16 ? 0 : e.bits == 32 ? 3 : 5
+            vexRR(c, M_0F38, PP_66, false, (op == V_SLOW || op == V_SHIGH ? 0x20 : 0x30 as u32) + form, d, 0, a)
+        }
+    } else {
+        g.fail("this vector statement")
+    }
+    if home >= 0 {
+        move(g, d, r)
+    } else if s.place.isLocal() {
+        vexRM(c, M_0F, PP_NONE, 0x11, r, mem(RBP, *g.slot.get(i)))
+    } else {
+        vexRM(c, M_0F, PP_NONE, 0x11, r, genPlace(g, &s.place, RAX))
+    }
+}
+
+/// Per block of `b` whether it has vectors of 32 bytes; empty when none has.
+export fn wideBlocks(b: *Body) -> Vec<bool> {
+    local out = Vec<bool>()
+    local some = false
+    for i in 0..b.locals.length() {
+        if vectorBytes(b.locals.get(i).typeName.asStr()) == 32 { some = true }
+    }
+    if !some { return out }
+    out = filled(b.blocks.length(), false)
+    for bi in 0..b.blocks.length() {
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() {
+            local s = blk.statements.get(si)
+            if vectorBytes(placeType(b, &s.place)) == 32 { out.set(bi, true) }
+            if s.value.kind == RK_UNARY && vectorBytes(operandType(b, s.value.operands.get(0))) == 32 { out.set(bi, true) }
+        }
+    }
+    return out
+}
+
+/// Whether block `bi`, with vectors of 32 bytes, clears the upper halves at its end: no block after it has any.
+export fn clearAfter(b: *Body, wide: *Vec<bool>, bi: usize) -> bool {
+    if wide.length() == 0 || !*wide.get(bi) { return false }
+    local to = b.blocks.get(bi).terminator.successors()
+    for k in 0..to.length() {
+        if *wide.get(*to.get(k) as usize) { return false }
+    }
+    return true
+}
+
+/// Whether block `bi`, without such vectors, clears them at its start: a block before it left them.
+export fn clearBefore(b: *Body, wide: *Vec<bool>, bi: usize) -> bool {
+    if wide.length() == 0 || *wide.get(bi) { return false }
+    for p in 0..b.blocks.length() {
+        if !*wide.get(p) || clearAfter(b, wide, p) { continue }
+        local to = b.blocks.get(p).terminator.successors()
+        for k in 0..to.length() {
+            if *to.get(k) as usize == bi { return true }
+        }
+    }
+    return false
+}

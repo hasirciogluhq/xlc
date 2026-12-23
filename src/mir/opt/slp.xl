@@ -1,0 +1,599 @@
+// slp: straight-line code that does the same to neighbours in memory does it to a vector, at -O3.
+//
+//   r.x = a.x * k + b.x; r.y = a.y * k + b.y     ->     r.xy = a.xy * splat k + b.xy
+//
+// The stores of one block to places that lie side by side and fill a vector (common/vector.xl) are a group. Its
+// values are followed up together, one operand at a time: every lane has the same operation on lanes, or loads
+// the neighbour of the lane before it, or has the same scalar as all the others. The loop passes come first, so
+// what a loop does to every element is theirs.
+//
+// The whole tree is written where the last store of the group was. So
+//   - no other statement after a load of the tree, up to there, may write what it reads;
+//   - no statement after a store of the group, up to there, may read or write what it writes;
+//   - the locals the tree and the addresses read keep their values up to there.
+// memory.xl answers for places with different bases; with one base the offsets do.
+from "std" import Vec, format
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_ARRAY, K_STRUCT, K_TUPLE
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT
+from "../../codegen/common/vector" import VEC_BYTES, V_SPLAT, vectorOf, mulLanes
+from "../../util/collections/vecs" import filled
+from "../../util/sym" import Sym, sym
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Rvalue, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY,
+    OK_CONSTANT, CK_INT, CK_FLOAT, RK_USE, RK_UNARY, RK_BINARY, RK_ADDRESS_OF, RK_SLICE, RK_AGGREGATE, LK_PARAM, Projection, placeOperand
+from "sroa" import fieldTypesOf, fieldsGiven
+from "context" import OptContext
+from "cfg" import Uses, countUses
+from "facts" import Facts, computeFacts
+from "memory" import Memory, Range
+from "widen" import Writer, copyOf, use_, deref, endType
+
+/// How far apart the stores of a group may be, how deep its values are followed and how many groups a block gets.
+const REACH: usize = 64
+const DEEP: u32 = 6
+const ROUNDS: usize = 64
+
+const NONE: u32 = 0xffffffff
+
+/// Where a place lies: `off` bytes from a base, which is the local `root` or what it points to, plus the local
+/// `by` times `scale`.
+struct Spot {
+    ok: bool
+    root: u32
+    through: bool
+    by: u32
+    since: usize   ///< the statement from which on `by` must keep its value
+    scale: u64
+    off: u64
+}
+
+fn sameBase(x: *Spot, y: *Spot) -> bool {
+    return x.ok && y.ok && x.root == y.root && x.through == y.through && x.by == y.by && x.scale == y.scale
+}
+
+/// A load or store of the group.
+struct Touch {
+    at: usize
+    size: u64
+}
+
+/// A vector load or store: `pointer` holds the address of the place at `spot`, in the object of `range`.
+struct Wide {
+    pointer: u32
+    spot: Spot
+    range: Range
+}
+
+/// A local that must keep its value from statement `at` on.
+struct Kept {
+    id: u32
+    at: usize
+}
+
+class Slp {
+    cx: *OptContext
+    b: *Body
+    u: *Uses
+    m: *Memory
+    blk: usize
+    neon: bool
+    locals: usize         ///< how many the body had: the later ones are vectors and their addresses
+    fixed: Vec<bool>      ///< per local: its one definition is the integer constant `values`
+    values: Vec<u64>
+    defs: Vec<i64>        ///< per local: the statement of the block that is its one definition, or -1
+    lanes: Vec<usize>     ///< the stores of the group
+    loads: Vec<usize>     ///< the statements whose operands the tree loads
+    kept: Vec<Kept>
+    work: u32             ///< the operations of the tree
+    splats: u32
+    gone: Vec<usize>      ///< the statements of the tree: nothing else reads their values
+    made: Vec<Wide>       ///< the vector stores written so far
+
+    fn init(self, cx: *OptContext, b: *Body, u: *Uses, m: *Memory) {
+        self.cx = cx
+        self.b = b
+        self.u = u
+        self.m = m
+        self.blk = 0
+        self.neon = cx.opts.fixedWidth
+        self.locals = b.locals.length()
+        self.fixed = filled(self.locals, false)
+        self.values = filled<u64>(self.locals, 0)
+        self.defs = Vec<i64>()
+        self.lanes = Vec<usize>()
+        self.loads = Vec<usize>()
+        self.kept = Vec<Kept>()
+        self.work = 0
+        self.splats = 0
+        self.gone = Vec<usize>()
+        self.made = Vec<Wide>()
+        for bi in 0..b.blocks.length() {
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() {
+                local s = blk.statements.get(si)
+                if !s.place.isLocal() || s.value.kind != RK_USE || !u.singleDef(s.place.localId) { continue }
+                local o = s.value.operands.get(0)
+                if o.kind != OK_CONSTANT || o.constant.kind != CK_INT { continue }
+                self.fixed.set(s.place.localId as usize, true)
+                self.values.set(s.place.localId as usize, o.constant.intBits)
+            }
+        }
+    }
+
+    fn at(self, si: usize) -> *Statement { return self.b.blocks.get(self.blk).statements.get(si) }
+
+    fn count(self) -> usize { return self.b.blocks.get(self.blk).statements.length() }
+
+    /// Notes the definitions of the block.
+    fn enter(self) {
+        self.defs = filled<i64>(self.locals, -1)
+        for si in 0..self.count() {
+            local p = &self.at(si).place
+            if p.isLocal() && (p.localId as usize) < self.locals && self.u.singleDef(p.localId) { self.defs.set(p.localId as usize, si as i64) }
+        }
+    }
+
+    /// Where `p`, which statement `si` names, lies.
+    fn spot(self, p: *Place, si: usize) -> Spot {
+        local r = Spot { ok: false, root: p.localId, through: false, by: NONE, since: si, scale: 0, off: 0 }
+        if p.localId as usize >= self.locals { return r }
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            local k = self.cx.lay.kind(ty)
+            local pointer = ty.len > 0 && ty.ptr[0] == b'*'
+            if pr.checked || (pr.kind == PK_INDEX && !pointer && k != K_ARRAY) { return r }
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && pointer) {
+                if i > 0 { return r }
+                r.through = true
+            }
+            if pr.kind == PK_FIELD {
+                if k != K_TUPLE && (k != K_STRUCT || self.cx.lay.aggregate(ty) == nil) { return r }
+                r.off += self.cx.lay.fieldOff(ty, pr.field)
+            }
+            ty = pr.typeName.asStr()
+            if pr.kind == PK_INDEX && !self.index(&r, pr.index, self.sizeOf(ty), si) { return r }
+        }
+        r.ok = true
+        return r
+    }
+
+    /// Adds element `id`, of `size` bytes, to `r`.
+    fn index(self, r: *Spot, id: u32, size: u64, si: usize) -> bool {
+        if id as usize >= self.locals { return false }
+        if *self.fixed.get(id as usize) {
+            r.off += *self.values.get(id as usize) * size
+            return true
+        }
+        if r.by != NONE || self.u.isTaken(id) { return false }
+        r.scale = size
+        r.by = id
+        // `t = i + 1`
+        local d = *self.defs.get(id as usize)
+        local n: Scalar = self.cx.lay.scalar(self.b.locals.get(id as usize).typeName.asStr())
+        if d < 0 || d >= si as i64 || n.bits != 64 { return true }
+        local v = &self.at(d as usize).value
+        if v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" { return true }
+        local x = v.operands.get(0)
+        local k = v.operands.get(1)
+        if x.kind == OK_CONSTANT || !x.place.isLocal() || self.u.isTaken(x.place.localId) || k.kind != OK_CONSTANT ||
+            k.constant.kind != CK_INT {
+            return true
+        }
+        r.by = x.place.localId
+        r.since = d as usize
+        r.off += k.constant.intBits * size
+        return true
+    }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    /// Whether `p` lies in a local that no pointer reaches.
+    fn direct(self, p: *Place) -> bool {
+        if p.localId as usize >= self.locals || self.u.isTaken(p.localId) || self.b.locals.get(p.localId as usize).kind == LK_PARAM { return false }
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && self.cx.lay.kind(ty) != K_ARRAY) { return false }
+            ty = pr.typeName.asStr()
+        }
+        return true
+    }
+
+    /// Whether the place `p` of statement `i` and the place `q` of statement `j` surely have no byte in common.
+    fn apart(self, p: *Place, i: usize, q: *Place, j: usize) -> bool {
+        // A local this pass made holds an address or a vector, and no pointer reaches it.
+        if (p.isLocal() && p.localId as usize >= self.locals) || (q.isLocal() && q.localId as usize >= self.locals) { return true }
+        if p.localId != q.localId && (self.direct(p) || self.direct(q)) && p.localId as usize < self.locals && q.localId as usize < self.locals { return true }
+        local u = self.wideAt(p)
+        local v = self.wideAt(q)
+        if (p.localId as usize >= self.locals && u == nil) || (q.localId as usize >= self.locals && v == nil) { return false }
+        local x = u != nil ? u.spot : self.spot(p, i)
+        local y = v != nil ? v.spot : self.spot(q, j)
+        if sameBase(&x, &y) {
+            local gap = y.off - x.off
+            local back = x.off - y.off
+            return gap != 0 && ((gap as i64 > 0 && gap >= self.sizeOf(endType(self.b, p).asStr())) ||
+                (back as i64 > 0 && back >= self.sizeOf(endType(self.b, q).asStr())))
+        }
+        local a: Range = u != nil ? u.range : self.m.rangeOf(p)
+        local c: Range = v != nil ? v.range : self.m.rangeOf(q)
+        return self.m.apart(&a, &c)
+    }
+
+    /// The vector load or store of this pass that place `p` is, or nil.
+    fn wideAt(self, p: *Place) -> *Wide {
+        if (p.localId as usize) < self.locals { return nil }
+        for i in 0..self.made.length() {
+            if self.made.get(i).pointer == p.localId { return self.made.get(i) }
+        }
+        return nil
+    }
+
+    fn keep(self, id: u32, at: usize) { self.kept.push(Kept { id: id, at: at }) }
+
+    /// Notes what the address of `p`, named by statement `si`, reads.
+    fn keepPlace(self, p: *Place, r: *Spot, si: usize) {
+        if r.through { self.keep(p.localId, si) }
+        if r.by != NONE { self.keep(r.by, r.since) }
+        for i in 0..p.projections.length() {
+            if p.projections.get(i).kind == PK_INDEX { self.keep(p.projections.get(i).index, si) }
+        }
+    }
+
+    /// The statement of lane `k`'s operand when it is a value of this block computed for it alone; -1 otherwise.
+    fn defOf(self, o: *Operand, before: usize) -> i64 {
+        if o.kind == OK_CONSTANT || !o.place.isLocal() || o.place.localId as usize >= self.locals { return -1 }
+        local d = *self.defs.get(o.place.localId as usize)
+        return d >= 0 && d < before as i64 && !self.u.isTaken(o.place.localId) && self.u.readCount(o.place.localId) == 1 ? d : -1
+    }
+
+    fn sameScalar(self, x: *Operand, y: *Operand) -> bool {
+        if x.kind == OK_CONSTANT || y.kind == OK_CONSTANT {
+            if x.kind != y.kind || x.constant.kind != y.constant.kind { return false }
+            if x.constant.kind == CK_INT { return x.constant.intBits == y.constant.intBits }
+            // Not for 0.0, which equals -0.0.
+            return x.constant.kind == CK_FLOAT && x.constant.floatValue == y.constant.floatValue && x.constant.floatValue != 0.0
+        }
+        return x.place.isLocal() && y.place.isLocal() && x.place.localId == y.place.localId
+    }
+
+    /// The vector of operand `k` of the statements `of`, one per lane, of element `e`. With `w` nil it only
+    /// asks whether there is one; the answer is negative when there is none.
+    fn operand(self, w: *Writer, of: *Vec<usize>, k: usize, e: Scalar, depth: u32) -> i64 {
+        local first = &self.at(*of.get(0)).value
+        local o = first.operands.get(k)
+        local same = true
+        for i in 1..of.length() {
+            if !self.sameScalar(o, self.at(*of.get(i)).value.operands.get(k)) { same = false }
+        }
+        if same && (o.kind != OK_CONSTANT || o.constant.kind == CK_INT || o.constant.kind == CK_FLOAT) {
+            if w == nil {
+                if o.kind != OK_CONSTANT {
+                    if o.place.localId as usize >= self.locals || self.u.isTaken(o.place.localId) { return -1 }
+                    for i in 0..of.length() { self.keep(o.place.localId, *of.get(i)) }
+                }
+                self.splats += 1
+                return 0
+            }
+            local v = Rvalue()
+            v.kind = RK_UNARY
+            v.op = sym(V_SPLAT)
+            v.typeName = sym(vectorOf(e).asStr())
+            v.operands.push(o.kind == OK_CONSTANT ? o.clone() : copyOf(o.place.localId))
+            local id = w.temp(vectorOf(e).asStr())
+            w.set(id, v)
+            return id as i64
+        }
+        if o.kind != OK_CONSTANT && o.place.projections.length() > 0 { return self.load(w, of, k, e) }
+        local up = Vec<usize>()
+        for i in 0..of.length() {
+            local d = self.defOf(self.at(*of.get(i)).value.operands.get(k), *of.get(i))
+            if d < 0 { return -1 }
+            up.push(d as usize)
+            if w == nil { self.gone.push(d as usize) }
+        }
+        return depth == DEEP ? -1 : self.tree(w, &up, e, depth + 1)
+    }
+
+    fn load(self, w: *Writer, of: *Vec<usize>, k: usize, e: Scalar) -> i64 {
+        local p = &self.at(*of.get(0)).value.operands.get(k).place
+        if w != nil { return w.hold(vectorOf(e).asStr(), placeOperand(OK_COPY, self.wide(w, p, *of.get(0), e))) as i64 }
+        local base = self.spot(p, *of.get(0))
+        for i in 0..of.length() {
+            local o = self.at(*of.get(i)).value.operands.get(k)
+            if o.kind == OK_CONSTANT { return -1 }
+            local r = self.spot(&o.place, *of.get(i))
+            if !sameBase(&base, &r) || r.off != base.off + i as u64 * e.bits as u64 / 8 { return -1 }
+            self.keepPlace(&o.place, &r, *of.get(i))
+            self.loads.push(*of.get(i))
+        }
+        return 0
+    }
+
+    /// The vector that starts at place `p`, which statement `si` names.
+    fn wide(self, w: *Writer, p: *Place, si: usize, e: Scalar) -> Place {
+        local spot = self.spot(p, si)
+        local range: Range = self.m.rangeOf(p)
+        range.size = VEC_BYTES
+        local at = w.address(p.clone(), endType(self.b, p).asStr())
+        local v = vectorOf(e)
+        local pointer = w.cast(at, format("*{}", &v).asStr())
+        self.made.push(Wide { pointer: pointer, spot: spot, range: range })
+        return deref(pointer, v.asStr())
+    }
+
+    /// The vector of the values of the statements `of`; see `operand`.
+    fn tree(self, w: *Writer, of: *Vec<usize>, e: Scalar, depth: u32) -> i64 {
+        local v = &self.at(*of.get(0)).value
+        if w == nil {
+            for i in 0..of.length() {
+                local x = &self.at(*of.get(i)).value
+                if x.kind != v.kind || x.checked || (x.kind != RK_USE && x.kind != RK_BINARY) { return -1 }
+                if x.kind == RK_BINARY && (!x.op.equals(&v.op) || !self.lanesOf(x, e)) { return -1 }
+            }
+        }
+        if v.kind == RK_USE { return self.operand(w, of, 0, e, depth) }
+        local x = self.operand(w, of, 0, e, depth)
+        if x < 0 { return -1 }
+        local op = v.op.asStr()
+        if op == "<<" || op == ">>" {
+            local k = v.operands.get(1)
+            if w == nil {
+                for i in 0..of.length() {
+                    if !self.sameScalar(k, self.at(*of.get(i)).value.operands.get(1)) { return -1 }
+                }
+                self.work += 1
+                return 0
+            }
+            return w.binary(vectorOf(e).asStr(), x as u32, op, k.clone()) as i64
+        }
+        local y = self.operand(w, of, 1, e, depth)
+        if y < 0 { return -1 }
+        if w == nil {
+            self.work += 1
+            return 0
+        }
+        return w.binary(vectorOf(e).asStr(), x as u32, op, copyOf(y as u32)) as i64
+    }
+
+    /// Whether the target does binary `v` on lanes of `e`.
+    fn lanesOf(self, v: *Rvalue, e: Scalar) -> bool {
+        local op = v.op.asStr()
+        local float = e.kind == KIND_FLOAT
+        if op == "<<" || op == ">>" {
+            local k = v.operands.get(1)
+            return !float && k.kind == OK_CONSTANT && k.constant.kind == CK_INT && k.constant.intBits < e.bits as u64 &&
+                (self.neon || (e.bits != 8 && !(op == ">>" && e.signed && e.bits == 64)))
+        }
+        return op == "+" || op == "-" || (op == "*" && mulLanes(e, self.neon)) || (float && op == "/") ||
+            (!float && (op == "&" || op == "|" || op == "^"))
+    }
+
+    /// Whether statement `si` leaves place `p`, named by statement `j`, as it is.
+    fn spares(self, si: usize, p: *Place, j: usize) -> bool { return self.apart(&self.at(si).place, si, p, j) }
+
+    /// Whether statement `si` reads nothing of place `p`, which statement `j` writes.
+    fn ignores(self, si: usize, p: *Place, j: usize) -> bool {
+        local s = self.at(si)
+        if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE { return s.value.kind == RK_ADDRESS_OF && !self.inner(&s.value.place) }
+        for k in 0..s.value.operands.length() {
+            local o = s.value.operands.get(k)
+            if o.kind != OK_CONSTANT && (self.inner(&o.place) || !self.apart(&o.place, si, p, j)) { return false }
+        }
+        return !self.inner(&s.place)
+    }
+
+    /// Whether the address of `p` is itself read from memory.
+    fn inner(self, p: *Place) -> bool {
+        for i in 1..p.projections.length() {
+            local pr = p.projections.get(i)
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && self.cx.lay.kind(p.projections.get(i - 1).typeName.asStr()) != K_ARRAY) { return true }
+        }
+        return false
+    }
+
+    /// Whether the group and its tree may move to `last`.
+    fn movable(self, last: usize) -> bool {
+        for i in 0..self.kept.length() {
+            local k = self.kept.get(i)
+            if k.id as usize >= self.locals || self.u.isTaken(k.id) { return false }
+            for si in k.at + 1..last + 1 {
+                if self.at(si).place.localId == k.id && self.at(si).place.isLocal() { return false }
+            }
+        }
+        for i in 0..self.loads.length() {
+            local at = *self.loads.get(i)
+            local v = &self.at(at).value
+            for k in 0..v.operands.length() {
+                local o = v.operands.get(k)
+                if o.kind == OK_CONSTANT || o.place.projections.length() == 0 { continue }
+                // The stores of the lanes stay behind it.
+                for si in at + 1..last + 1 {
+                    if !self.lanes.contains(&si) && !self.spares(si, &o.place, at) { return false }
+                }
+            }
+        }
+        for i in 0..self.lanes.length() {
+            local at = *self.lanes.get(i)
+            local p = &self.at(at).place
+            for si in at + 1..last + 1 {
+                if !self.spares(si, p, at) || !self.ignores(si, p, at) { return false }
+            }
+        }
+        return true
+    }
+
+    /// The element type of the store `s`, `bits` 0 when it is none for a vector.
+    fn stored(self, s: *Statement) -> Scalar {
+        local none = Scalar { kind: KIND_INT, bits: 0, signed: false }
+        if s.place.projections.length() == 0 { return none }
+        local ty = endType(self.b, &s.place)
+        local k = self.cx.lay.kind(ty.asStr())
+        if k != K_INT && k != K_FLOAT { return none }
+        local e: Scalar = self.cx.lay.scalar(ty.asStr())
+        return (e.kind == KIND_INT || e.kind == KIND_FLOAT) && e.bits >= 8 && e.bits <= 64 ? e : none
+    }
+
+    /// Whether statement `si` builds a struct whose first two fields have one type, from scalars that are no part of
+    /// it: `_3 = V4 { .0 = _4, .1 = _5, .. }`. `types` gets the types of the fields.
+    fn builds(self, si: usize, types: *Vec<Sym>) -> bool {
+        local v = &self.at(si).value
+        if v.kind != RK_AGGREGATE || v.operands.length() < 2 { return false }
+        local given = Vec<bool>()
+        if !fieldTypesOf(self.cx, v.typeName.asStr(), types) || !fieldsGiven(v, types.length(), &given) ||
+            v.operands.length() != types.length() || !types.get(0).equals(types.get(1)) {
+            return false
+        }
+        for k in 0..v.operands.length() {
+            local o = v.operands.get(k)
+            local kind = self.cx.lay.kind(types.get(k).asStr())
+            if (kind != K_INT && kind != K_FLOAT) || (o.kind != OK_CONSTANT && (!o.place.isLocal() || self.u.isTaken(o.place.localId))) { return false }
+        }
+        return true
+    }
+
+    /// Takes the fields of the struct statement `si` builds as stores of their own when that gives a vector.
+    fn takeFields(self, si: usize) -> bool {
+        local types = Vec<Sym>()
+        if !self.builds(si, &types) { return false }
+        local whole = self.b.blocks.get(self.blk).statements.clone()
+        local s = self.at(si).clone()
+        local out = Vec<Statement>()
+        for i in 0..whole.length() {
+            if i != si {
+                out.push(whole.get(i).clone())
+                continue
+            }
+            for k in 0..types.length() {
+                local one = Statement()
+                local pr = Projection()
+                pr.kind = PK_FIELD
+                pr.field = s.value.fields.length() > 0 ? *s.value.fields.get(k) : k as u32
+                pr.typeName = types.get(pr.field as usize).clone()
+                one.place = s.place.clone()
+                one.place.projections.push(pr)
+                one.value = use_(types.get(pr.field as usize).asStr(), s.value.operands.get(k).clone())
+                one.span = s.span
+                one.scope = s.scope
+                out.push(one)
+            }
+        }
+        self.b.blocks.get(self.blk).statements = out
+        self.enter()
+        for k in 0..types.length() {
+            if self.take(si + k) { return true }
+        }
+        self.b.blocks.get(self.blk).statements = whole
+        self.enter()
+        return false
+    }
+
+    /// Makes a vector store of the group whose lowest place is that of statement `si`; false when there is none.
+    fn take(self, si: usize) -> bool {
+        local e = self.stored(self.at(si))
+        if e.bits == 0 { return false }
+        local base = self.spot(&self.at(si).place, si)
+        if !base.ok { return false }
+        self.lanes = Vec<usize>()
+        self.loads = Vec<usize>()
+        self.kept = Vec<Kept>()
+        self.gone = Vec<usize>()
+        self.work = 0
+        self.splats = 0
+        self.lanes.push(si)
+        local last = si
+        local low: usize = si > REACH ? si - REACH : 0
+        local high: usize = si + REACH < self.count() ? si + REACH : self.count()
+        for lane in 1..(VEC_BYTES * 8 / e.bits as u64) as usize {
+            local found = false
+            for j in low..high {
+                if j == si { continue }
+                local x = self.stored(self.at(j))
+                if x.bits != e.bits || x.kind != e.kind || x.signed != e.signed { continue }
+                local r = self.spot(&self.at(j).place, j)
+                if !sameBase(&base, &r) || r.off != base.off + lane as u64 * e.bits as u64 / 8 { continue }
+                self.lanes.push(j)
+                if j > last { last = j }
+                found = true
+                break
+            }
+            if !found { return false }
+        }
+        for i in 0..self.lanes.length() {
+            local at = *self.lanes.get(i)
+            local r = self.spot(&self.at(at).place, at)
+            self.keepPlace(&self.at(at).place, &r, at)
+        }
+        // A copy or a fill is as good with pairs of registers.
+        if self.tree(nil, &self.lanes, e, 0) < 0 || self.work == 0 { return false }
+        // Every operation, load and store is one for all lanes; `loads` has an entry per lane.
+        local n = self.lanes.length()
+        if (self.work as usize + self.loads.length() / n + 1) * (n - 1) <= self.splats as usize || !self.movable(last) { return false }
+        self.write(e, last)
+        return true
+    }
+
+    /// Writes the vector statements after statement `last` and removes the scalar ones.
+    fn write(self, e: Scalar, last: usize) {
+        local w = Writer(self.b, self.at(last).clone())
+        local scratch = w.block() as usize
+        local v = self.tree(&w, &self.lanes, e, 0) as u32
+        local to = self.wide(&w, &self.at(*self.lanes.get(0)).place, *self.lanes.get(0), e)
+        w.push(to, use_(vectorOf(e).asStr(), copyOf(v)))
+        local out = Vec<Statement>()
+        for i in 0..self.count() {
+            if !self.lanes.contains(&i) && !self.gone.contains(&i) { out.push(self.at(i).clone()) }
+            if i != last { continue }
+            local made = self.b.blocks.get(scratch)
+            for k in 0..made.statements.length() { out.push(made.statements.get(k).clone()) }
+        }
+        self.b.blocks.truncate(scratch)
+        self.b.blocks.get(self.blk).statements = out
+    }
+}
+
+/// `slp`.
+export fn slp(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 { return false }
+    local some = false
+    for bi in 0..b.blocks.length() {
+        local n: usize = 0
+        for si in 0..b.blocks.get(bi).statements.length() {
+            local s = b.blocks.get(bi).statements.get(si)
+            if s.place.projections.length() > 0 { n += 1 }
+            if s.value.kind == RK_AGGREGATE { n += 2 }
+        }
+        if n >= 2 { some = true }
+    }
+    if !some { return false }
+    local u = countUses(b)
+    local f: Facts = computeFacts(b)
+    local m = Memory(cx, b, &f)
+    m.resolveAll()
+    local s = Slp(cx, b, &u, &m)
+    local changed = false
+    for bi in 0..b.blocks.length() {
+        s.blk = bi
+        s.enter()
+        local rounds: usize = 0
+        local si: usize = 0
+        while si < s.count() {
+            if rounds < ROUNDS && (s.take(si) || s.takeFields(si)) {
+                changed = true
+                rounds += 1
+                s.enter()
+                // Fewer statements now: look again at those that moved here.
+                si = si > REACH ? si - REACH : 0
+                continue
+            }
+            si += 1
+        }
+    }
+    return changed
+}
