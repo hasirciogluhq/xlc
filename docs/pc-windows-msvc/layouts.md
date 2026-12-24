@@ -1,0 +1,110 @@
+# Layouts and numbers of the pc-windows-msvc target
+
+What the code of the target is written from, each with its source. All values are little-endian. A
+number not listed here or in docs/codegen.md and docs/linker.md MUST be read from its source and added
+before code uses it.
+
+## 1. Unwind data, x86-64
+
+Source: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64
+
+- RUNTIME_FUNCTION: begin, end, UNWIND_INFO; three u32 RVAs, 4-aligned, sorted by begin.
+- UNWIND_INFO, 4-aligned:
+
+| Byte | Field |
+|---|---|
+| 0 | version (bits 0-2, 1), flags (bits 3-7) |
+| 1 | size of the prolog |
+| 2 | count of code slots |
+| 3 | frame register (bits 0-3), its offset / 16 (bits 4-7) |
+| 4 | the slots, u16 each, padded to an even count |
+| then | EHANDLER or UHANDLER: RVA of the handler, then its data. CHAININFO: a RUNTIME_FUNCTION |
+
+- Flags: EHANDLER 1 (called to find a handler), UHANDLER 2 (called in an unwind), CHAININFO 4.
+- A slot: prolog offset (byte 0), operation (bits 8-11), info (bits 12-15).
+
+| Operation | Number | Slots | Meaning |
+|---|---|---|---|
+| PUSH_NONVOL | 0 | 1 | `push` of register info |
+| ALLOC_LARGE | 1 | 2 or 3 | info 0: size / 8 in a u16; info 1: size in a u32 |
+| ALLOC_SMALL | 2 | 1 | info * 8 + 8 bytes |
+| SET_FPREG | 3 | 1 | frame register = rsp + offset |
+| SAVE_NONVOL | 4 | 2 | register info at offset / 8 |
+| SAVE_XMM128 | 8 | 2 | xmm info at offset / 16 |
+
+- The handler: `EXCEPTION_DISPOSITION f(EXCEPTION_RECORD *, u64 EstablisherFrame, CONTEXT *,
+  DISPATCHER_CONTEXT *)`.
+- DISPATCHER_CONTEXT begins: ControlPc, ImageBase, FunctionEntry, EstablisherFrame, TargetIp,
+  ContextRecord, LanguageHandler, HandlerData; 8 bytes each.
+
+## 2. Unwind data, arm64
+
+Source: https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
+
+- The header word of a record: function length / 4 (bits 0-17), version (18-19), X (20), E (21), epilog
+  count (22-26), code words (27-31). With both counts 0 a second word holds them: epilog count (0-15),
+  code words (16-23).
+- X = 1: after the codes come the RVA of the handler and its data.
+
+## 3. C scope tables
+
+Source: https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/SystemServices/struct.SCOPE_TABLE_AMD64_0.html
+
+- The handler data of `__C_specific_handler`: a u32 count, then per scope BeginAddress, EndAddress,
+  HandlerAddress, JumpTarget, u32 RVAs each.
+- JumpTarget 0: `__finally`, HandlerAddress is its function. Else `__except`: HandlerAddress is the filter
+  function, or 1 for a filter that always takes the exception.
+
+`RtlUnwindEx(TargetFrame, TargetIp, ExceptionRecord, ReturnValue, ContextRecord, HistoryTable)` runs the
+UHANDLERs up to TargetFrame and goes on at TargetIp with ReturnValue in the result register
+(https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex).
+
+## 4. Objects
+
+Source: LLVM, llvm/include/llvm/BinaryFormat/COFF.h. The PE specification names neither.
+
+- `@feat.00`, an absolute symbol whose value is a set of bits: SAFESEH 0x1, `/GS` 0x100, `/sdl` 0x200,
+  `/guard:cf` 0x800, `/guard:ehcont` 0x4000, `/kernel` 0x40000000.
+- `/bigobj` header, 56 bytes: u16 0, u16 0xffff, u16 version (2 or more), u16 machine, u32 time stamp,
+  the UUID c7 a1 ba d1 ee ba a9 4b af 20 fa f6 6a a4 dc b8, four unused u32, u32 section count, u32
+  file offset of the symbols, u32 symbol count.
+
+## 5. Images
+
+Source: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+
+- Subsystem: NATIVE 1, WINDOWS_GUI 2, WINDOWS_CUI 3, EFI_APPLICATION 10.
+- DllCharacteristics: HIGH_ENTROPY_VA 0x20, DYNAMIC_BASE 0x40, FORCE_INTEGRITY 0x80, NX_COMPAT 0x100,
+  NO_SEH 0x400, WDM_DRIVER 0x2000, GUARD_CF 0x4000, TERMINAL_SERVER_AWARE 0x8000.
+- Section flags of drivers: MEM_DISCARDABLE 0x02000000, MEM_NOT_PAGED 0x08000000.
+- CheckSum, at byte 64 of the optional header in PE32 and PE32+: the loader checks it for every driver,
+  every DLL loaded at boot and every DLL of a critical process. It is what CheckSumMappedFile gives
+  (https://learn.microsoft.com/en-us/windows/win32/api/imagehlp/nf-imagehlp-checksummappedfile): the sum
+  of the file's u16 words with the field taken as 0, each carry out of bit 15 added back, plus the file's
+  length as a u32.
+
+## 6. Drivers
+
+- The entry gets the DRIVER_OBJECT and the registry path (a UNICODE_STRING) and returns an NTSTATUS.
+- A kernel stack is about three pages
+  (https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-the-kernel-stack).
+- x64: SSE registers are free to use; x87 and MMX are not available; AVX state MUST be saved with
+  KeSaveExtendedProcessorState, and never in an interrupt service routine
+  (https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-floating-point-or-mmx-in-a-wdm-driver).
+- Memory integrity (HVCI): no section both writable and executable, section alignment a multiple of
+  0x1000, no import address table in an executable section, no code made at run time.
+
+## 7. Where the libraries lie
+
+`<arch>` is the last directory; its case differs between packages (`ARM64`, `arm64`).
+
+| Libraries | xwin splat | Installed kits | NuGet package |
+|---|---|---|---|
+| CRT | `crt/lib/<arch>` | `VC/Tools/MSVC/<ver>/lib/<arch>` | none |
+| um | `sdk/lib/um/<arch>` | `Windows Kits/10/Lib/<ver>/um/<arch>` | Microsoft.Windows.SDK.CPP.*: `c/um/<arch>` |
+| ucrt | `sdk/lib/ucrt/<arch>` | `Windows Kits/10/Lib/<ver>/ucrt/<arch>` | the same: `c/ucrt/<arch>` |
+| km | none | `Windows Kits/10/Lib/<ver>/km/<arch>` | Microsoft.Windows.WDK.*: `c/Lib/<ver>/km/<arch>` |
+
+- xwin names the architectures x86_64, aarch64 and x86; with `--preserve-ms-arch-notation` x64, arm64
+  and x86 (https://github.com/Jake-Shadle/xwin).
+- The NuGet paths are those of version 10.0.26100.6584. Every package needs its license accepted.

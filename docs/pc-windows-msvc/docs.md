@@ -14,7 +14,7 @@ Sources:
 - Kernel-mode drivers: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/
 
 Before code for an area is written, its numbers, layouts and error behavior MUST be read from
-these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothing is guessed.
+these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Nothing is guessed.
 
 ## 1. Hosts and reproducibility
 

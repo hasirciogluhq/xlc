@@ -65,8 +65,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 12. The Windows MSVC targets
 
-- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: the file layouts written down, sysroot and
-  CRT modes, drivers, SEH `try` and panics, image and object parity, own import tables, security features,
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: sysroot and CRT modes, drivers, SEH `try` and panics, image and object parity, own import tables, security features,
   the PDB comparison, i686, C++ exceptions. Built beside steps 8 to 11.
 
 ## On hold
