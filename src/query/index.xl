@@ -1,0 +1,264 @@
+// The editor queries (docs/query.md): what a name in a source file is, and what can be written at a
+// place in it. The program is loaded as for a build, but only the function around the cursor is
+// lowered, and nothing is reported: the source is often in the middle of an edit.
+//
+// The lowering answers, not a second analysis: a `Probe` (src/lower/state.xl) stops at each
+// statement and expression around the cursor, where the scopes hold what is visible, and the
+// answer of the innermost one is kept.
+from "std" import String, Vec, format
+from "std/io" import print
+from "../lang/ast/ast" import XSpan, XD_FN, XD_CLASS, XD_IMPL
+from "../lang/parser/parser" import CParseResult
+from "../lower/builder" import HirBuilder
+from "../lower/function" import lowerFunctionDecl
+from "../lower/state" import Lowerer, Probe, ScopeEntry
+from "../lower/roles" import checkRegistrations
+from "../sema/sema" import Sema
+from "../sema/item" import SDecl
+from "../sema/types" import T_STRUCT, T_CLASS
+from "../sema/subst" import TypeEnv
+from "../sema/resolve" import resolve
+from "../sema/module_scope" import entityByQName
+from "../session/session" import Session
+from "../util/source" import SourceFile
+from "./query" import Query
+from "./locate" import Word, siteOf, functionAround, Around, SITE_NONE
+from "./symbol" import describeStatic, describeExpr, describeEntry, describeBare
+from "./complete" import HOLE, completeStatic, completeExpr
+from "./text" import offsetOf, wordAt, covers, sizeOfSpan, nameIn, spanOfRange
+
+/// `--query symbol|complete --at LINE:COLUMN` on the file `root`: prints the rows. False when the
+/// file cannot be read. The caller added the module roots and imports to `session`.
+export fn runQuery(session: *Session, root: str, complete: bool, line: u32, column: u32) -> bool {
+    local rows = Vec<String>()
+    session.diag.beginQuiet()
+    local ok = answer(session, root, complete, line, column, &rows)
+    session.diag.endQuiet()
+    for row in rows { print("{}\n", row.asStr()) }
+    return ok
+}
+
+/// The rows of a query, appended to `rows`. What the program reports is the caller's to silence.
+export fn answer(session: *Session, root: str, complete: bool, line: u32, column: u32, rows: *Vec<String>) -> bool {
+    local comp = session.comp
+    if complete && comp.fileExists(root) {
+        local text = withHole(session, root, line, column)
+        if text.length() == 0 { return true }
+        comp.addOverlay(root, text)
+    }
+    if !session.loadRoot(root) { return false }
+    local m = comp.root
+    comp.peers.indexKeys()
+    // The registered functions (`unwind`) come first, as in a build: a `try` needs one.
+    local builder = HirBuilder()
+    for i in 0..comp.order.length() {
+        local other = *comp.order.get(i)
+        if other == m || !other.hasRegistered() { continue }
+        local ol = new Lowerer(&other.sema, &builder, other.isLibrary)
+        ol.buildModuleScope()
+        checkRegistrations(ol)
+    }
+    local l = new Lowerer(&m.sema, &builder, false)
+    l.buildModuleScope()
+    checkRegistrations(l)
+
+    local state = Query(comp, l, complete)
+    local q = &state
+    local f = q.file(m.file)
+    local word = wordAt(f, offsetOf(f, line, column))
+    if word.0 == word.1 { return true }
+    local at = spanOfRange(f, m.file, word.0, word.1)
+    q.word.file = m.file
+    q.word.line = at.line
+    q.word.column = at.column
+    q.word.endColumn = at.endColumn
+    q.word.text = String(f.text.asStr()[word.0..word.1])
+    q.site = siteOf(q.s, &q.word)
+    if !(complete ? completeStatic(q) : describeStatic(q)) {
+        local around = functionAround(q.s, &q.word)
+        if around.decl >= 0 { lowerAround(q, around) }
+        // Outside a function, or in code the lowering did not reach: the names of the module.
+        if q.rows.length() == 0 { atNode(q) }
+        if q.rows.length() == 0 && !complete && q.site.kind == SITE_NONE { describeBare(q) }
+    }
+    for row in q.rows { rows.push(row.clone()) }
+    return true
+}
+
+fn atNode(q: *Query) {
+    q.busy = true
+    if q.complete { completeExpr(q) } else { describeExpr(q) }
+    q.busy = false
+}
+
+/// `Probe.onNode`: answers at each node that holds the word, unless a smaller one has answered.
+fn onNode(ctx: *void, at: XSpan) {
+    local q = ctx as *Query
+    if q.busy || q.final || !q.word.inside(at) { return }
+    local size = sizeOfSpan(at)
+    if q.size >= 0 && size > q.size { return }
+    local before = q.rows.clone()
+    q.rows.clear()
+    atNode(q)
+    if q.rows.length() == 0 { q.rows = before } else { q.size = size }
+}
+
+/// `Probe.onLocal`: gives the entry the place of its name, and answers when that is the word.
+fn onLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local q = ctx as *Query
+    if region.line == 0 {
+        // A capture has the place of the variable it captures.
+        for i in 0..q.bound.length() {
+            local old = *q.bound.get(q.bound.length() - 1 - i)
+            if (*old).name.equals((*e).name.asStr()) {
+                (*e).span = (*old).span
+                break
+            }
+        }
+        return
+    }
+    (*e).span = nameIn(q.file(region.file), region, (*e).name.asStr())
+    q.bound.push(e)
+    if q.complete || q.busy || q.final || (*e).span.line != q.word.line || (*e).span.column != q.word.column ||
+            (*e).span.file != q.word.file { return }
+    q.rows.clear()
+    describeEntry(q, e, -1)
+    q.final = true
+}
+
+/// Binds the type parameters of `d` in `env`, each to an opaque type of its own name.
+fn bindParams(s: *Sema, d: *SDecl, env: *TypeEnv) {
+    for i in 0..(*d).genericCount {
+        local name = s.text(*s.types.strs.get((*d).genericFirst + i))
+        local segs = Vec<String>()
+        segs.push(String(name))
+        env.put(name, s.types.makeAggregate(T_STRUCT, segs, Vec<i32>()))
+    }
+}
+
+/// Lowers the function around the word with the probe on. A generic one is lowered with its type
+/// parameters as opaque types: a method of `Vec<T>` is one of the instance `Vec<T>`.
+fn lowerAround(q: *Query, around: Around) {
+    local s = q.s
+    local l = q.l
+    local probe = new Probe(q as *void, onNode, onLocal)
+    local itemDecl = s.declOfItem(around.item)
+    local owner: SDecl = *s.declAt(itemDecl as usize)
+    local fn_: SDecl = *s.declAt(around.decl as usize)
+    local env = new TypeEnv()
+    bindParams(s, &owner, env)
+    if around.decl != itemDecl { bindParams(s, &fn_, env) }
+    if env.names.length() > 0 { s.cx().instEnv = env as *void }
+    l.scopes.probe = probe
+    local name = String(s.text(fn_.name))
+    if owner.kind == XD_FN {
+        lowerFunctionDecl(l, around.item, around.decl, s.qualify(name.asStr()).asStr(), name.asStr(), "")
+    } else if owner.kind == XD_CLASS || owner.kind == XD_IMPL {
+        local target = owner.implTarget
+        if owner.kind == XD_CLASS {
+            local segs = Vec<String>()
+            segs.push(String(s.text(owner.name)))
+            local args = Vec<i32>()
+            for i in 0..env.names.length() {
+                if i < owner.genericCount as usize { args.push(*env.tys.get(i)) }
+            }
+            target = s.types.makeNamed(segs)
+            if args.length() > 0 {
+                local first = s.types.pushCopies(&args)
+                (*s.types.at(target)).argsFirst = first
+                (*s.types.at(target)).argsCount = args.length() as u32
+            }
+        }
+        local self_ = resolve(s, target)
+        if self_ >= 0 {
+            local cls = s.types.pathOf(s.types.get(self_))
+            local key = format("{}.{}", &cls, &name)
+            lowerFunctionDecl(l, around.item, around.decl, key.asStr(), key.asStr(), cls.asStr())
+        }
+    }
+    l.scopes.probe = nil
+    s.cx().instEnv = nil
+}
+
+// ---- completion: the hole ---------------------------------------------------------------------
+
+/// The text of `root` with `HOLE` in place of the word at the cursor, and after it what makes the
+/// unfinished code around it parse: the variant with the fewest syntax errors. "" when the hole is
+/// not in the code (a comment).
+fn withHole(session: *Session, root: str, line: u32, column: u32) -> String {
+    local comp = session.comp
+    local path = String(root)
+    local file = comp.readSource(&path)
+    local at = offsetOf(comp.sources.file(file), line, column)
+    local word = wordAt(comp.sources.file(file), at)
+    local text = comp.sources.file(file).text.clone()
+    local lineEnd = word.1
+    while lineEnd < text.length() && text.at(lineEnd) != b'\n' { lineEnd++ }
+    local close = closers(comp.sources.file(file), line, word.0, false)
+    // What follows the hole, and whether the rest of its line stays.
+    local tails = Vec<String>()
+    tails.push(String(""))
+    tails.push(String(" { }"))
+    tails.push(String(": 0"))
+    tails.push(close.clone())
+    tails.push(format("{}{}", &close, " { }"))
+    // The head of a statement whose body follows, and a block that is open since this line.
+    tails.push(format("{}{}", &close, " {"))
+    tails.push(closers(comp.sources.file(file), line, word.0, true))
+    local best = String("")
+    local bestErrors: u32 = 0
+    for k in 0..tails.length() {
+        local rest = k < 3 ? word.1 : lineEnd
+        local trial = format("{}{}{}{}", text.asStr()[0..word.0], HOLE, tails.get(k).asStr(),
+            text.asStr()[rest..text.length()])
+        local r = comp.parseText(root, trial.asStr())
+        if !hasHole(&r) || (best.length() > 0 && r.errCount >= bestErrors) { continue }
+        best = trial
+        bestErrors = r.errCount
+        if bestErrors == 0 { break }
+    }
+    return best
+}
+
+/// Whether the text of a node of `r` is the hole.
+fn hasHole(r: *CParseResult) -> bool {
+    local n = (*r).byteCount as usize
+    if n < HOLE.len { return false }
+    for i in 0..n - HOLE.len + 1 {
+        local same = true
+        for k in 0..HOLE.len {
+            if (*r).bytes[i + k] != HOLE[k] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    return false
+}
+
+/// The closing brackets of the `(` and `[` that `line` has open at the offset `end`; of the `{` too
+/// with `blocks`.
+fn closers(f: *SourceFile, line: u32, end: usize, blocks: bool) -> String {
+    local open = String()
+    local quote: u8 = 0
+    local i = offsetOf(f, line, 1)
+    while i < end {
+        local c = f.text.at(i)
+        if quote != 0 {
+            if c == b'\\' { i++ } else if c == quote { quote = 0 }
+        } else if c == b'"' || c == b'\'' {
+            quote = c
+        } else if c == b'(' || c == b'[' {
+            open.push(c == b'(' ? b')' : b']')
+        } else if blocks && c == b'{' {
+            open.push(b'}')
+        } else if (c == b')' || c == b']' || (blocks && c == b'}')) && open.length() > 0 {
+            open = open.slice(0, open.length() - 1)
+        }
+        i++
+    }
+    local out = String()
+    for k in 0..open.length() { out.push(open.at(open.length() - 1 - k)) }
+    return out
+}

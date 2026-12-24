@@ -1,0 +1,340 @@
+// `--query symbol`: what the word under the cursor names, one row per target (an overloaded name
+// whose call does not decide has several).
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XExpr, XSpan, XE_NAME, XD_IMPORT, XD_ENUM, XD_DEFINE_MACRO
+from "../sema/sema" import Sema
+from "../sema/types" import T_STR, T_SLICE, T_ARRAY, T_STRUCT, T_CLASS
+from "../sema/const_eval" import configValue
+from "../sema/module_scope" import lookupEntity, exportedEntity
+from "../session/compilation" import Module
+from "../lower/state" import Lowerer, ScopeEntry, SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_NAMESPACE, SE_EXTERNAL,
+    SE_TYPE
+from "../lower/typing" import exprType, resolveBase, findField, fieldTypeOf, chooseOverload, chooseDecl, argSpecs,
+    entryOwner, aggregateTypeOf
+from "../lower/call" import typeHeadName
+from "../lower/interface" import interfaceOf, findIfaceMethod
+from "../lower/methods" import findMethod, methodsNamed
+from "../lower/inherent" import inherentFunction, inherentTarget
+from "../util/source" import Span, spanNone
+from "./query" import Query
+from "./locate" import SITE_EXPR, SITE_INIT, SITE_TYPE, SITE_IMPORT_NAME, SITE_MODULE, SITE_DECL, SITE_IMPL,
+    SITE_PARAM, SITE_FIELD, SITE_MEMBER, functionAround, Around
+from "./text" import nameIn, offsetOf, shortType
+
+const NOWHERE: XSpan = XSpan { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
+
+/// The loaded module with key `key`, nil when there is none.
+export fn moduleOf(q: *Query, key: str) -> *Module {
+    for i in 0..q.comp.order.length() {
+        local m = *q.comp.order.get(i)
+        if m.key.equals(key) { return m }
+    }
+    return nil
+}
+
+/// Answers for the sites that need no function body. False for the others.
+export fn describeStatic(q: *Query) -> bool {
+    local s = q.s
+    local i = q.site.index
+    local k = q.site.kind
+    if k == SITE_DECL {
+        // A method: a function whose item is another declaration.
+        local around = functionAround(s, &q.word)
+        q.declRow(s, i, around.decl == i && s.declOfItem(around.item) != i, "")
+    } else if k == SITE_IMPL {
+        local d = s.declAt(i as usize)
+        describePath(q, s.text(*s.types.strs.get((*d).ifacePathFirst)), "")
+    } else if k == SITE_PARAM {
+        local p = s.params.get(i as usize)
+        if (*p).isSelf != 0 { describeSelf(q) } else { q.partRow("variable", s, q.word.text.asStr(), (*p).span, "") }
+    } else if k == SITE_FIELD {
+        q.partRow("field", s, q.word.text.asStr(), (*s.fields.get(i as usize)).span, "")
+    } else if k == SITE_MEMBER {
+        q.partRow("enumMember", s, q.word.text.asStr(), (*s.members.get(i as usize)).span, "")
+    } else if k == SITE_MODULE {
+        local spec = s.text((*s.declAt(i as usize)).module)
+        q.moduleRow(spec, q.comp.targetOf(spec, s.moduleKey.asStr()))
+    } else if k == SITE_IMPORT_NAME {
+        local d = s.declAt(q.site.parent as usize)
+        local from_ = q.comp.targetOf(s.text((*d).module), s.moduleKey.asStr())
+        if from_ != nil { describeExport(q, &from_.sema, s.text((*s.importNames.get(i as usize)).name)) }
+    } else if k == SITE_TYPE {
+        local t = s.flat.typeAt(i)
+        local first = s.flat.strOf(s.flat.pathSeg((*t).pathFirst))
+        local second = (*t).pathCount > 1 ? s.flat.strOf(s.flat.pathSeg((*t).pathFirst + 1)) : ""
+        describePath(q, first, q.word.starts((*t).span) ? "" : second)
+    } else {
+        return false
+    }
+    return true
+}
+
+/// The word as `a`, or as `b` of the namespace `a`.
+fn describePath(q: *Query, a: str, b: str) {
+    local e = q.l.lookupName(a)
+    if e == nil {
+        describeTypeParam(q, a)
+        return
+    }
+    if b.len > 0 {
+        if (*e).kind != SE_NAMESPACE { return }
+        e = q.l.namespaceMember(e, b, spanNone(), false)
+    }
+    describeEntry(q, e, -1)
+}
+
+/// The type parameter `name` of a declaration around the word.
+fn describeTypeParam(q: *Query, name: str) {
+    local s = q.s
+    for i in 0..s.decls.length() {
+        local d = s.decls.get(i)
+        if !q.word.inside((*d).span) { continue }
+        for k in 0..(*d).genericCount {
+            if s.text(*s.types.strs.get((*d).genericFirst + k)) != name { continue }
+            q.row("typeParameter", name, name, "", s, "", nameIn(q.file((*d).span.file), (*d).span, name))
+            return
+        }
+    }
+}
+
+/// What module `m` exports under `name`.
+export fn describeExport(q: *Query, m: *Sema, name: str) {
+    for i in 0..m.exportNames.length() {
+        if !m.exportNames.get(i).equals(name) { continue }
+        if *m.exportNs.get(i) {
+            q.moduleRow(name, moduleOf(q, m.exportKeys.get(i).asStr()))
+            return
+        }
+        local ref = exportedEntity(m, m.moduleKey.asStr(), name)
+        if ref.sym >= 0 { describeEntry(q, q.l.importedEntry(ref, name, spanNone()), -1) }
+        return
+    }
+}
+
+/// The receiver `self` of the method around the word.
+fn describeSelf(q: *Query) {
+    local s = q.s
+    local around = functionAround(s, &q.word)
+    if around.decl < 0 { return }
+    local d = s.declAt(around.decl as usize)
+    local at = spanNone()
+    if (*d).paramsCount > 0 {
+        local p = s.paramAt((*d).paramsFirst as usize)
+        if s.text((*p).name) == "self" { at = nameIn(q.file((*p).span.file), (*p).span, "self") }
+    }
+    local e = q.l.lookupName("self")
+    local t = e == nil ? String() : shortType(q.s.types.text((*e).ty).asStr())
+    q.row("variable", "self", t.length() > 0 ? format("self: {}", &t).asStr() : "self", t.asStr(), s, "", at)
+}
+
+/// The rows of a scope entry. `call` is the call it is the callee of, -1 for none: it picks one of
+/// the overloads.
+export fn describeEntry(q: *Query, e: *ScopeEntry, call: i32) {
+    local l = q.l
+    local k = (*e).kind
+    if k == SE_NAMESPACE {
+        q.moduleRow((*e).name.asStr(), moduleOf(q, (*e).moduleName.asStr()))
+        return
+    }
+    if k == SE_EXTERNAL { return }
+    if k == SE_LOCAL || (k == SE_GLOBAL && (*e).item < 0) {
+        if (*e).name.equals("self") {
+            describeSelf(q)
+            return
+        }
+        local t = (*e).ty < 0 ? String() : shortType(l.s.types.text((*e).ty).asStr())
+        local text = t.length() == 0 ? (*e).name.clone() : format("{}: {}", &(*e).name, &t)
+        q.row(k == SE_LOCAL ? "variable" : "constant", (*e).name.asStr(), text.asStr(), t.asStr(), l.s, "", (*e).span)
+        return
+    }
+    if (*e).item < 0 {
+        q.row("enum", (*e).name.asStr(), (*e).name.asStr(), "", nil, "", spanNone())
+        return
+    }
+    local owner = entryOwner(l, e)
+    if k == SE_FUNCTION {
+        if call >= 0 && (*e).overloads.length() > 1 {
+            local c = chooseOverload(l, e, argSpecs(l, l.s.exprAt(call)), nil)
+            local d = c.decl >= 0 ? c.decl : c.item >= 0 ? owner.declOfItem(c.item) : -1
+            if d >= 0 {
+                q.declRow(owner, d, false, "")
+                return
+            }
+        }
+        for i in 0..(*e).overloads.length() {
+            q.declRow(owner, owner.declOfItem(*(*e).overloads.get(i)), false, "")
+            if q.complete { return }
+        }
+        return
+    }
+    local d = owner.declOfItem((*e).item)
+    if d >= 0 { q.declRow(owner, d, false, "") }
+}
+
+/// The row of member `name` of the enum `e` names. False when it names none.
+fn describeMember(q: *Query, e: *ScopeEntry, name: str) -> bool {
+    if e == nil || (*e).kind != SE_TYPE || (*e).item < 0 { return false }
+    local owner = entryOwner(q.l, e)
+    local at = enumDecl(owner, owner.declOfItem((*e).item))
+    if at < 0 { return false }
+    local d = owner.declAt(at as usize)
+    for i in 0..(*d).membersCount {
+        local m = owner.memberAt(((*d).membersFirst + i) as usize)
+        if owner.text((*m).name) != name { continue }
+        q.partRow("enumMember", owner, name, (*m).span, "")
+        return true
+    }
+    return false
+}
+
+/// The declaration that lists the members of the enum `d` of `owner`: itself, or the tag enum
+/// `E$Tag` of a payload enum. -1 when `d` is no enum.
+export fn enumDecl(owner: *Sema, d: i32) -> i32 {
+    if d < 0 { return -1 }
+    local decl = owner.declAt(d as usize)
+    if (*decl).kind == XD_ENUM { return d }
+    if (*decl).variantsCount == 0 { return -1 }
+    local name = owner.text((*decl).name)
+    local cut: usize = 0
+    while cut < name.len && name[cut] != b'<' { cut++ }
+    local sym = owner.find(format("{}$Tag", name[0..cut]).asStr())
+    return sym < 0 ? -1 : owner.declOfItem(owner.itemOf(sym))
+}
+
+/// Answers for a word in an expression, with the scopes of `q.l` as they are at that place.
+export fn describeExpr(q: *Query) {
+    local l = q.l
+    if q.site.kind == SITE_INIT {
+        local agg = aggregateTypeOf(l, l.s.exprAt(q.site.parent))
+        describeField(q, resolveBase(l, agg), q.word.text.asStr())
+        return
+    }
+    if q.site.kind != SITE_EXPR { return }
+    local idx = q.site.index
+    local name = q.word.text.asStr()
+    if (*l.s.exprAt(idx)).kind == XE_NAME {
+        local e = l.lookupName(name)
+        if e != nil {
+            describeEntry(q, e, q.site.parent)
+        } else if configValue(l.s, name) >= 0 {
+            q.row("constant", name, name, l.s.types.text(exprType(l, idx)).asStr(), nil, "", spanNone())
+        }
+        return
+    }
+    local base = (*l.s.exprAt(idx)).lhs
+    local chain = l.chainEntry(base)
+    if chain != nil && (*chain).kind == SE_NAMESPACE {
+        describeEntry(q, l.namespaceMember(chain, name, spanNone(), false), q.site.parent)
+        return
+    }
+    local head = typeHeadName(l, base)
+    if head.len > 0 && describeMember(q, l.lookupName(head), name) { return }
+    local t = exprType(l, base)
+    if t < 0 { return }
+    describeValueMember(q, t, name)
+}
+
+/// The field `name` of the struct or class `t`. False when it has none.
+fn describeField(q: *Query, t: i32, name: str) -> bool {
+    if t < 0 { return false }
+    local hit = findField(q.l, t, name)
+    if hit.pos < 0 { return false }
+    q.partRow("field", hit.owner, name, (*hit.owner.fieldAt(hit.field)).span,
+        q.s.types.text(fieldTypeOf(q.l, t, name)).asStr())
+    return true
+}
+
+/// The member `name` of a value of type `t`: a method when it is called and there is one, else a
+/// field.
+fn describeValueMember(q: *Query, t: i32, name: str) {
+    local l = q.l
+    local call = q.site.parent
+    local base = resolveBase(l, t)
+    if base < 0 { return }
+    local kind = l.s.types.get(base).kind
+    if kind == T_STR || kind == T_SLICE || kind == T_ARRAY {
+        if name == "len" || name == "ptr" {
+            local ft = l.s.types.text(exprType(l, q.site.index))
+            q.row("field", name, format("{}: {}", name, shortType(ft.asStr())).asStr(), ft.asStr(), nil, "", spanNone())
+        }
+        return
+    }
+    local iface = interfaceOf(l, t)
+    if iface >= 0 {
+        local m = findIfaceMethod(l, iface, name)
+        if m.decl >= 0 { q.declRow(m.owner, m.decl, true, "") }
+        return
+    }
+    if call < 0 && describeField(q, base, name) { return }
+    local m = findMethod(l.s, base, name)
+    local before = q.rows.length()
+    if (*m).found && !(*m).viaInterface { methodRows(q, m.owner, methodsNamed(m.owner, m.cdecl, name)) }
+    local own = inherentFunction(l, t, name)
+    if own != nil {
+        local owner = entryOwner(l, own)
+        local d = -1
+        if call >= 0 && q.rows.length() == before { d = inherentTarget(l, l.s.exprAt(call), t, own).decl }
+        if d >= 0 && (*own).overloads.length() > 1 {
+            q.declRow(owner, d, true, "")
+        } else {
+            for i in 0..(*own).overloads.length() {
+                q.declRow(owner, owner.declOfItem(*(*own).overloads.get(i)), true, "")
+            }
+        }
+    }
+    // An inherent method wins over one of an interface impl (lower/call.xl `lowerCall`).
+    if q.rows.length() == before && (*m).found { methodRows(q, m.owner, methodsNamed(m.owner, m.cdecl, name)) }
+    if q.rows.length() == before && call >= 0 { describeField(q, base, name) }
+}
+
+/// The rows of the methods `decls` of `owner`: the one the call around the word picks, else all.
+fn methodRows(q: *Query, owner: *Sema, decls: Vec<i32>) {
+    local call = q.site.parent
+    if call >= 0 && decls.length() > 1 {
+        local at = chooseDecl(q.l, owner, &decls, argSpecs(q.l, q.s.exprAt(call)))
+        if at >= 0 {
+            q.declRow(owner, *decls.get(at as usize), true, "")
+            return
+        }
+    }
+    for i in 0..decls.length() { q.declRow(owner, *decls.get(i), true, "") }
+}
+
+/// The word outside every node: a name in the head of a declaration (`class B : Base`), or a macro
+/// call, which the parser has expanded.
+export fn describeBare(q: *Query) {
+    local s = q.s
+    local name = q.word.text.asStr()
+    local f = q.file(q.word.file)
+    local at = offsetOf(f, q.word.line, q.word.column)
+    // A type parameter where it is declared: `first` in `fn swap<first>()`.
+    describeTypeParam(q, name)
+    if q.rows.length() > 0 { return }
+    for i in 0..s.decls.length() {
+        local d = s.decls.get(i)
+        if !q.word.inside((*d).span) { continue }
+        // The alias of `import "m" as name`.
+        if (*d).kind == XD_IMPORT && s.text((*d).alias) == name {
+            describePath(q, name, "")
+            return
+        }
+        if (*d).nameSpan.line == 0 { continue }
+        local lo = offsetOf(f, (*d).nameSpan.endLine, (*d).nameSpan.endColumn)
+        if at < lo { continue }
+        local head = true
+        for k in lo..at {
+            if f.text.at(k) == b'{' || f.text.at(k) == b'/' { head = false }
+        }
+        if !head { continue }
+        local e = q.l.lookupName(name)
+        if e != nil && (*e).kind == SE_TYPE { describeEntry(q, e, -1) }
+        return
+    }
+    local after = offsetOf(f, q.word.line, q.word.endColumn)
+    if after >= f.text.length() || f.text.at(after) != b'!' { return }
+    local ref = lookupEntity(s, name)
+    if ref.sym < 0 { return }
+    local owner = ref.owner != nil ? ref.owner : s
+    local d = owner.declOfItem(owner.itemOf(ref.sym))
+    if d >= 0 && (*owner.declAt(d as usize)).kind == XD_DEFINE_MACRO { q.declRow(owner, d, false, "") }
+}
