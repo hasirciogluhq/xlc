@@ -373,12 +373,16 @@ const sysroot = single(`${X64}/sysroot`, async (env) => {
     ["kits/Windows Kits/10/Lib/10.0.9600.0/um/x64/probe.lib", "not a library"],
     ["kits/Windows Kits/10/Lib/10.0.26100.0/um/x64/PROBE.lib", good],
     ["empty/readme", ""],
-    // The SDK's directory holds hundreds of files, so the library is not among the first names read.
-    ...Array.from({ length: 1500 }, (_, i): [string, string] => [`splat/sdk/lib/um/x86_64/other${i}.lib`, ""]),
+    // The SDK's directory holds hundreds of files. The order they are read in is the file system's, so eight
+    // libraries are asked for: not all of them can be among the first names.
+    ...Array.from({ length: 1500 }, (_, i): [string, string] => [`many/sdk/lib/um/x86_64/other${i}.lib`, ""]),
+    ...Array.from({ length: 8 }, (_, i): [string, Uint8Array] => [`many/sdk/lib/um/x86_64/Probe${i}.Lib`, good]),
   ];
   for (const [path, bytes] of files) await Bun.write(join(dir, path), bytes);
-  const link = (root: string, target: string) =>
-    env.build([env.src("exit.xl"), "--sysroot", join(dir, root), "--link-arg", "-lprobe", "--target", target, "-o", join(dir, "p.exe")], { env: { LIB: dir } });
+  const link = (root: string, target: string, libs = ["probe"]) =>
+    env.build([env.src("exit.xl"), "--sysroot", join(dir, root), ...libs.flatMap((l) => ["--link-arg", `-l${l}`]), "--target", target, "-o", join(dir, "p.exe")], { env: { LIB: dir } });
+  const many = await link("many", X64, Array.from({ length: 8 }, (_, i) => `probe${i}`));
+  if (many.code !== 0) return bad("a directory of 1508 files", many.output);
   for (const root of ["splat", "kits"]) {
     const b = await link(root, X64);
     if (b.code !== 0) return bad(`--sysroot ${root}`, b.output);
