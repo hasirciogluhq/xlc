@@ -607,7 +607,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
   its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then; a
   driver that is unloaded later runs no `@fini`. A `syscall`, a `--cpu` with AVX and a frame over
-  12288 bytes (`KERNEL_STACK`) are errors.
+  12288 bytes (`KERNEL_STACK`) are errors. A driver is built without `--import std`: the roles of xl-std
+  allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
   rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the

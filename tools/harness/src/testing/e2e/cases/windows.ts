@@ -431,6 +431,7 @@ function driver(target: string): E2eCase {
     const refused: [string, string[], string][] = [
       ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
       ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
+      ["win_api.xl", ["--target", target], "a driver cannot import"],
       ["win_driver.xl", ["--target", X86], "builds for Windows on x86_64 and aarch64"],
       ["entry_args.xl", ["--target", target], "error[E0752]"],
     ];

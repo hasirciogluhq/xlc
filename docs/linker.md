@@ -326,7 +326,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - A driver (`--emit=driver`, x86-64 and arm64): the entry is `GsDriverEntry`, nothing is imported but what
   the program names, with the extension it gives (`@library("ntoskrnl.exe")`; `.dll` is added to a name
   without one), and a sysroot gives its `km` libraries only. Subsystem NATIVE, OS version 10.0, no
-  TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`).
+  TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`). An import
+  of a common user-mode library (`isUserMode`) is an error: Windows would not load the driver.
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
