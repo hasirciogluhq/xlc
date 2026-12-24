@@ -1,15 +1,15 @@
 # Bare metal
 
 How to write a program with no OS under it: a kernel, a boot stub, firmware. The complete example
-is test/e2e/bare/x86_64.xl, a kernel that QEMU boots.
+for each CPU is a kernel that QEMU boots: test/e2e/bare/x86_64.xl and aarch64.xl.
 
 ## Targets
 
-- The OS word `none` names a target without an OS: `x86_64-unknown-none`. The sources see
-  `os == "none"`.
+- The OS word `none` names a target without an OS: `x86_64-unknown-none`, `aarch64-unknown-none`.
+  The sources see `os == "none"`.
 - The output is a static ELF image. There is no system call (`syscall` is E0714), no C library and
   no shared library.
-- **Supported now:** x86_64. Any other CPU is E0714.
+- **Supported now:** x86_64 and aarch64. Any other CPU is E0714.
 
 ```
 xlc kernel.xl --target x86_64-unknown-none -o kernel
@@ -37,7 +37,8 @@ A form with no meaning is E0800.
   section, any other global in a writable one. A name that starts with `.bss` is a section of zero
   bytes the file does not hold. ELF only.
 - `in(sym) name`: an `__builtin_asm` operand that is the address of a function or a global. It
-  stands where an address stands: `call {0}`, `lea rax, [rip + {0}]`, `mov eax, {0}`.
+  stands where an address stands. x86: `call {0}`, `lea rax, [rip + {0}]`, `mov eax, {0}`. arm64:
+  `b {0}`, `bl {0}`, `adrp x0, {0}`, `add x0, x0, :lo12:{0}`.
 - A global whose address or layout the hardware reads needs `@repr(c)` or `@packed` on its type,
   since the default layout orders the fields, and `@align(N)` on the type for its alignment.
 
@@ -50,6 +51,23 @@ These forms also work on an OS target of the same CPU.
   returns, string moves.
 - `.code32` and `.code64` switch the mode for the rest of one template. Each `__builtin_asm` starts
   in the mode of the target, so a 32-bit boot stub writes `.code32` in each one.
+
+## The arm64 assembler
+
+- The system instructions are listed at the top of src/codegen/arm64/isel/system.xl: `mrs` and
+  `msr` of the named registers or of any register as `S3_0_C1_C0_0`, `eret`, `hvc`, `smc`, the
+  barriers, the cache, TLB and address operations, and pairs of q registers.
+- `.balign N` in a `@naked` function pads with `nop`. An exception vector table is one `@naked
+  @align(2048)` function with a `.balign 128` between its entries.
+
+## The arm64 CPU
+
+- The atomic builtins use the instructions of ARMv8.1 (LSE). A Cortex-A53 or Cortex-A72 does not
+  have them; a Cortex-A55, Cortex-A76 or later does.
+- A copy of a value may access memory at an address that is not a multiple of the access size. The
+  CPU refuses that while the MMU is off, since all memory is then device memory. Turn the MMU on
+  before copying arrays or structs of bytes.
+- Floats trap until CPACR_EL1.FPEN allows them.
 
 ## Device memory
 
@@ -69,7 +87,8 @@ handler that uses no float therefore saves the general registers only.
   order of the inputs, then the code and the read-only data. The ELF headers are not loaded.
 - The writable segment follows on a new page. A global without a value is in `.bss`.
 - A section named `.note...` also gets a PT_NOTE header.
-- `--link-arg -Wl,--image-base=ADDR` sets the image base. The default is 0x400000 on x86_64.
+- `--link-arg -Wl,--image-base=ADDR` sets the image base. The default is 0x400000 on x86_64 and
+  aarch64.
 - `--link-arg -Wl,-Tdata=ADDR` sets where the writable segment runs. It is then loaded behind the
   first segment (`p_paddr`), and the start code copies it.
 - The linker defines `_etext`, `__data_start`, `__data_load`, `_edata`, `__bss_start` and `_end`.
@@ -82,9 +101,16 @@ address, in 32-bit protected mode with paging off
 (https://xenbits.xen.org/docs/unstable/misc/pvh.html). The example holds the note, the switch to
 long mode, an interrupt table and a timer.
 
+## Booting arm64 in QEMU
+
+`qemu-system-aarch64 -M virt -cpu cortex-a76 -kernel` loads an ELF image and enters it at EL1 with
+the MMU off. RAM starts at 0x40000000, and QEMU puts the device tree there, so the example is linked
+at 0x40080000. It turns the MMU on, takes interrupts through the GICv2 and ends with a PSCI call.
+
 ## Tests
 
-- test/unit/x86_asm_system.test.xl: the bytes of the system instructions.
+- test/unit/x86_asm_system.test.xl, arm64_asm_system.test.xl: the encoding of the system
+  instructions.
 - test/unit/diag/machine_attrs.xl, bare_entry.xl: the refused forms.
 - test/e2e/bare: the kernels, run by tools/harness/src/testing/e2e/cases/bare.ts at -O0 and -O3.
   Without QEMU they are built and not run.

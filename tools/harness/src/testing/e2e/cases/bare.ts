@@ -28,6 +28,15 @@ const KERNELS: Kernel[] = [
     code: 33,
     last: "bye",
   },
+  {
+    name: "aarch64",
+    target: "aarch64-unknown-none",
+    flags: ["--link-arg", "-Wl,--image-base=0x40080000"],
+    // The kernel ends the machine with PSCI, which has no exit code: only its last line tells.
+    qemu: ["qemu-system-aarch64", "-M", "virt", "-cpu", "cortex-a76", "-kernel"],
+    code: 0,
+    last: "bye",
+  },
 ];
 
 function kernelCase(k: Kernel, level: string): E2eCase {

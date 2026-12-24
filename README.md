@@ -20,7 +20,7 @@ code: the code generators of every CPU (`src/codegen/`), the object writers and 
 | `x86_64-pc-windows-msvc` | Windows | COFF | built and run |
 | `i686-unknown-linux-gnu`, `i686-unknown` | Linux | ELF32 | built and run (static) |
 | `i686-pc-windows-msvc` | Windows | COFF | built and run |
-| `x86_64-unknown-none` | none: a kernel or firmware ([docs/bare-metal.md](docs/bare-metal.md)) | ELF64 | built and run (QEMU) |
+| `x86_64-unknown-none`, `aarch64-unknown-none` | none: a kernel or firmware ([docs/bare-metal.md](docs/bare-metal.md)) | ELF64 | built and run (QEMU) |
 
 A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU;
 `x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
