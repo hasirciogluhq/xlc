@@ -348,8 +348,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   ordinal, under another name or PRIVATE, resources, `/safeseh` and control flow guard tables,
   anonymous objects.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
-  debug directory in `.rdata` names without a directory. An object with records xlc does not write
-  (a C compiler's) gives its public names only.
+  debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
+  well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left
+  out, a type not known becomes "no type", and an object whose CodeView is damaged gives its public
+  names only.
 - The function table (`.pdata`) is sorted by address: the system searches it by halves.
 - The same inputs give the same bytes.
 
@@ -374,7 +376,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   on hand-made objects the directives (`/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`,
   `/INCLUDE`) and the TLS and load configuration directories, a SECREL into `.tls`,
   `__ImageBase` and an absolute `__guard_flags` without a base relocation.
-- test/unit/link_pdb.test.xl: CodeView through the COFF writer into the PDB, read back.
+- test/unit/link_pdb.test.xl: CodeView through the COFF writer into the PDB, read back; hand-made
+  records of a C++ compiler; a damaged section.
 - test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
   RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME), an undefined call,
   imports of a library (aarch64 and i386), and a dynamic program (PT_PHDR, PT_INTERP, DT_NEEDED

@@ -3,10 +3,10 @@
 // @spec https://llvm.org/docs/PDB/index.html (the MSF container and each stream)
 // @spec https://github.com/microsoft/microsoft-pdb
 //
-// A module per object. Its types and ids go into two tables for the whole program, equal records
-// once, and the indices in its symbols follow. The records known here are the ones xlc writes: an
-// object with others (the C runtime's, a C compiler's) keeps its module and its public names and
-// loses the rest.
+// A module per object, of any compiler. Its types and ids go into two tables for the whole program,
+// equal records once, and the indices in its symbols follow (cvrecords.xl knows where a record has
+// one). A symbol not known is left out and a type not known becomes "no type"; an object whose
+// sections are damaged keeps its module and its public names only.
 //
 // Streams: 1 the PDB information, 2 the types (TPI), 3 the debug information (DBI), 4 the ids
 // (IPI), then the named `/names` (the paths) and `/LinkInfo` (empty), the hashes of 2 and 4, the
@@ -17,9 +17,9 @@ from "std/str" import fromParts
 from "../util/algo/sort" import sortBy
 from "../util/strindex" import StrIndex
 from "../util/cvdefs" import CV_SIGNATURE, CV_FIRST_TYPE, CV_SYMBOLS, CV_LINES, CV_STRINGS, CV_FILES, CV_INLINEES,
-    S_END, S_FRAMEPROC, S_BLOCK32, S_UDT, S_GDATA32, S_PUB32, S_GPROC32, S_PROCREF, S_COMPILE3, S_LOCAL, S_CONSTANT,
-    S_DEFRANGE_REGISTER, S_DEFRANGE_REGISTER_REL, S_INLINESITE, S_INLINESITE_END, LF_POINTER, LF_PROCEDURE, LF_ARGLIST, LF_FIELDLIST,
-    LF_INDEX, LF_ENUMERATE, LF_ARRAY, LF_STRUCTURE, LF_UNION, LF_ENUM, LF_MEMBER, LF_FUNC_ID, CV_FORWARD
+    S_END, S_UDT, S_COBOLUDT, S_GDATA32, S_LDATA32, S_GTHREAD32, S_LTHREAD32, S_PUB32, S_GPROC32, S_LPROC32, S_LPROC32_DPC,
+    S_GPROC32_ID, S_LPROC32_ID, S_PROCREF, S_LPROCREF, S_CONSTANT, S_FILESTATIC, S_PROC_ID_END
+from "cvrecords" import CvRef, typeRefs, symbolRefs, isIdLeaf, opensScope, endsScope, isIdProcedure, symbolName, nameHash, typeHash
 from "bytes" import u8At, le16, le32, cstrAt, sliceAt, put16, put32, patch16, patch32, fill, alignTo
 
 const BLOCK: usize = 4096
@@ -156,74 +156,25 @@ class TypeTable {
 
 const TYPE_BUCKETS: u32 = 0x3ffff
 
-/// The hash of names in a PDB (hashStringV1).
-fn nameHash(s: str) -> u32 {
-    local h: u32 = 0
-    local i: usize = 0
-    while i + 4 <= s.len {
-        h ^= le32(s, i)
-        i += 4
-    }
-    if s.len - i >= 2 {
-        h ^= le16(s, i)
-        i += 2
-    }
-    if i < s.len { h ^= u8At(s, i) }
-    h |= 0x20202020
-    h ^= h >> 11
-    return h ^ (h >> 16)
-}
-
-/// CRC-32 with a zero start and no final inversion (hashBufferV8).
-fn crcHash(s: str) -> u32 {
-    local h: u32 = 0
-    for i in 0..s.len {
-        h ^= s.ptr[i] as u32
-        for _ in 0..8 { h = (h & 1) != 0 ? (h >> 1) ^ 0xedb88320 : h >> 1 }
-    }
-    return h
-}
-
-/// A full structure, union or enum hashes by its name, so a debugger finds it from the name or from
-/// its forward record; every other record by its bytes.
-fn typeHash(record: str) -> u32 {
-    local leaf = le16(record, 2)
-    if (leaf == LF_STRUCTURE || leaf == LF_UNION || leaf == LF_ENUM) && (le16(record, 6) & CV_FORWARD) == 0 {
-        local at: usize = leaf == LF_ENUM ? 16 : 12
-        if leaf == LF_STRUCTURE { at = 20 }
-        if leaf != LF_ENUM { at += numericSize(record, at) }
-        return nameHash(cstrAt(record, at))
-    }
-    return crcHash(record)
-}
-
-/// The bytes of the number at `at` of a type record; 0 for a leaf not known.
-fn numericSize(b: str, at: usize) -> usize {
-    local v = le16(b, at)
-    if v < 0x8000 { return 2 }
-    return v == 0x8000 ? 3 : v == 0x8001 || v == 0x8002 ? 4 : v == 0x8003 || v == 0x8004 ? 6
-         : v == 0x8009 || v == 0x800a ? 10 : 0
-}
-
 /// Where the indices of one object's records went: types and ids share the object's numbers.
 class IndexMap {
     to: Vec<u32>
-    ok: bool
 
     fn init(self) {
         self.to = Vec<u32>()
-        self.ok = true
     }
 
-    /// Replaces the index at `at` of `out`. One that is not of a record before it is an error.
+    /// Replaces the index at `at` of `out`: by "no type" when no record before it has that index.
     fn patch(self, out: *String, at: usize) {
+        if at + 4 > out.length() { return }
         local old = le32(out.asStr(), at)
         if old < CV_FIRST_TYPE { return }
-        if (old - CV_FIRST_TYPE) as usize >= self.to.length() {
-            self.ok = false
-            return
-        }
-        patch32(out, at, *self.to.get((old - CV_FIRST_TYPE) as usize))
+        local i = (old - CV_FIRST_TYPE) as usize
+        patch32(out, at, i < self.to.length() ? *self.to.get(i) : 0)
+    }
+
+    fn patchAll(self, out: *String, refs: *Vec<CvRef>) {
+        for i in 0..refs.length() { self.patch(out, refs.get(i).at as usize) }
     }
 }
 
@@ -368,10 +319,9 @@ export class PdbWriter {
     fn module(self, i: usize) {
         self.infos.push(ModuleInfo())
         local m = self.modules.get(i)
-        if m.symbols.length() == 0 || !known(m) { return }
+        if m.symbols.length() == 0 || !whole(m) { return }
         local map = IndexMap()
         self.mergeTypes(m.types.asStr(), &map)
-        if !map.ok { return }
         local info = self.infos.get(i)
         local symbols = String()
         put32(&symbols, CV_SIGNATURE)
@@ -387,7 +337,7 @@ export class PdbWriter {
                 local part = String(sliceAt(b, at + 8, size))
                 at += 8 + ((size + 3) & ~(3 as usize))
                 if kind == CV_SYMBOLS {
-                    self.moduleSymbols(i as u32, part.asStr(), &map, &symbols, &open)
+                    self.moduleSymbols(i as u32, part.asStr(), &map, strings, &symbols, &open)
                     continue
                 }
                 if kind == CV_FILES {
@@ -399,10 +349,13 @@ export class PdbWriter {
                         e += (6 + u8At(part.asStr(), e + 4) as usize + 3) & ~(3 as usize)
                     }
                 } else if kind == CV_INLINEES {
+                    // The function, its file and its line; with a signature of 1 a list of more files.
+                    local more = le32(part.asStr(), 0) == 1
                     local e: usize = 4
                     while e + 12 <= part.length() {
                         map.patch(&part, e)
                         e += 12
+                        if more { e += 4 + le32(part.asStr(), e) as usize * 4 }
                     }
                 } else if kind != CV_LINES {
                     continue
@@ -422,88 +375,87 @@ export class PdbWriter {
     }
 
     /// Copies the symbol records in `b` to `out`, with the indices of the program and the links
-    /// between a scope and its end. The globals and the names of types go to the global table.
-    fn moduleSymbols(self, module: u32, b: str, map: *IndexMap, out: *String, open: *Vec<u32>) {
+    /// between a scope and its end. What a debugger looks up by name goes to the global table: a
+    /// function by a reference, a global, and a type or a constant that is not in a function.
+    fn moduleSymbols(self, module: u32, b: str, map: *IndexMap, strings: str, out: *String, open: *Vec<u32>) {
+        local refs = Vec<CvRef>()
         local at: usize = 0
         while at + 4 <= b.len {
             local size = le16(b, at) as usize + 2
             local kind = le16(b, at + 2)
             local r = String(sliceAt(b, at, size))
             at += size
-            if kind == S_GDATA32 || kind == S_UDT {
-                map.patch(&r, 4)
-                self.addGlobal(&r, cstrAt(r.asStr(), kind == S_UDT ? 8 : 14))
+            if !symbolRefs(r.asStr(), &refs) { continue }
+            map.patchAll(&r, &refs)
+            alignTo(&r, 4)              // an object packs them, a PDB does not
+            patch16(&r, 0, r.length() as u32 - 2)
+            // An object names the id of a function, a PDB its type, and the end follows.
+            if isIdProcedure(kind) {
+                patch32(&r, 28, self.functionType(le32(r.asStr(), 28)))
+                kind = kind == S_GPROC32_ID ? S_GPROC32 : kind == S_LPROC32_ID ? S_LPROC32 : S_LPROC32_DPC
+            } else if kind == S_PROC_ID_END {
+                kind = S_END
+            }
+            patch16(&r, 2, kind)
+            if kind == S_FILESTATIC { patch32(&r, 8, self.names.add(cstrAt(strings, le32(r.asStr(), 8) as usize))) }
+            local outside = open.length() == 0
+            if kind == S_GDATA32 || kind == S_GTHREAD32 || (outside && (kind == S_UDT || kind == S_COBOLUDT || kind == S_CONSTANT)) {
+                self.addGlobal(&r)
                 continue
             }
+            if outside && (kind == S_LDATA32 || kind == S_LTHREAD32) { self.addGlobal(&r) }
             local start = out.length() as u32
-            if kind == S_LOCAL || kind == S_CONSTANT { map.patch(&r, 4) }
-            if kind == S_GPROC32 {
-                map.patch(&r, 28)
-                local name = cstrAt(r.asStr(), 39)
+            if kind == S_GPROC32 || kind == S_LPROC32 {
                 local ref = String()
-                put16(&ref, 0)          // the length and the kind, set below
-                put16(&ref, S_PROCREF)
+                put16(&ref, 0)          // the length, set below
+                put16(&ref, kind == S_GPROC32 ? S_PROCREF : S_LPROCREF)
                 put32(&ref, 0)
                 put32(&ref, start)
                 put16(&ref, module + 1)
-                ref.append(name)
+                ref.append(symbolName(r.asStr()))
                 ref.push(0)
                 alignTo(&ref, 4)
                 patch16(&ref, 0, ref.length() as u32 - 2)
-                self.addGlobal(&ref, name)
+                self.addGlobal(&ref)
             }
-            if kind == S_INLINESITE { map.patch(&r, 12) }
-            if kind == S_GPROC32 || kind == S_BLOCK32 || kind == S_INLINESITE {
-                if open.length() > 0 { patch32(&r, 4, *open.get(open.length() - 1)) }
+            if opensScope(kind) {
+                if !outside { patch32(&r, 4, *open.get(open.length() - 1)) }
                 open.push(start)
-            }
-            if (kind == S_END || kind == S_INLINESITE_END) && open.length() > 0 {
+            } else if endsScope(kind) && !outside {
                 patch32(out, open.pop() as usize + 8, start)
             }
             out.append(&r)
         }
     }
 
+    /// The type in the record of the function `id`.
+    fn functionType(self, id: u32) -> u32 {
+        if id < CV_FIRST_TYPE { return 0 }
+        return le32(self.ids.records.asStr(), *self.ids.starts.get((id - CV_FIRST_TYPE) as usize) as usize + 8)
+    }
+
     /// Adds a whole record to the global symbols, once.
-    fn addGlobal(self, r: *String, name: str) {
+    fn addGlobal(self, r: *String) {
         if self.globalSeen.find(r.asStr()) >= 0 { return }
         local at = self.records.length() as u32
         self.globalSeen.put(r.asStr(), at)
         self.records.append(r)
-        self.globals.push(Named(at, name))
+        self.globals.push(Named(at, symbolName(r.asStr())))
     }
 
     fn mergeTypes(self, b: str, map: *IndexMap) {
+        local refs = Vec<CvRef>()
         local at: usize = 4
         while at + 4 <= b.len {
             local size = le16(b, at) as usize + 2
-            local leaf = le16(b, at + 2)
             local r = String(sliceAt(b, at, size))
             at += size
-            if leaf == LF_POINTER {
-                map.patch(&r, 4)
-            } else if leaf == LF_ARRAY || leaf == LF_FUNC_ID {
-                map.patch(&r, 4)
-                map.patch(&r, 8)
-            } else if leaf == LF_STRUCTURE {
-                map.patch(&r, 8)
-                map.patch(&r, 12)
-                map.patch(&r, 16)
-            } else if leaf == LF_UNION {
-                map.patch(&r, 8)
-            } else if leaf == LF_ENUM {
-                map.patch(&r, 8)
-                map.patch(&r, 12)
-            } else if leaf == LF_PROCEDURE {
-                map.patch(&r, 4)
-                map.patch(&r, 12)
-            } else if leaf == LF_ARGLIST {
-                for k in 0..le32(r.asStr(), 4) as usize { map.patch(&r, 8 + k * 4) }
-            } else {
-                fieldIndices(&r, map)
+            if !typeRefs(r.asStr(), &refs) {
+                map.to.push(0)
+                continue
             }
-            if !map.ok { return }
-            map.to.push(leaf == LF_FUNC_ID ? self.ids.add(&r) : self.types.add(&r))
+            map.patchAll(&r, &refs)
+            map.to.push(isIdLeaf(le16(r.asStr(), 2)) ? self.ids.add(&r) : self.types.add(&r))
         }
     }
 
@@ -667,18 +619,10 @@ fn subsection(m: *PdbModule, kind: u32) -> str {
     return ""
 }
 
-/// Whether every record of `m` is one this file knows, whole and in its section.
-fn known(m: *PdbModule) -> bool {
+/// Whether the sections of `m` have the format, and every record ends in its section.
+fn whole(m: *PdbModule) -> bool {
     local t = m.types.asStr()
-    if t.len > 0 {
-        if le32(t, 0) != CV_SIGNATURE { return false }
-        local at: usize = 4
-        while at < t.len {
-            local size = le16(t, at) as usize + 2
-            if size < 4 || at + size > t.len || !knownLeaf(sliceAt(t, at, size)) { return false }
-            at += size
-        }
-    }
+    if t.len > 0 && (le32(t, 0) != CV_SIGNATURE || !wholeRecords(t[4..t.len])) { return false }
     for k in 0..m.symbols.length() {
         local b = m.symbols.get(k).asStr()
         if le32(b, 0) != CV_SIGNATURE { return false }
@@ -686,61 +630,25 @@ fn known(m: *PdbModule) -> bool {
         while at < b.len {
             local size = le32(b, at + 4) as usize
             if at + 8 + size > b.len { return false }
-            if le32(b, at) == CV_SYMBOLS && !knownSymbols(sliceAt(b, at + 8, size)) { return false }
+            if le32(b, at) == CV_SYMBOLS && !wholeRecords(sliceAt(b, at + 8, size)) { return false }
             at += 8 + ((size + 3) & ~(3 as usize))
         }
     }
     return true
 }
 
-fn knownLeaf(r: str) -> bool {
-    local leaf = le16(r, 2)
-    if leaf == LF_FIELDLIST {
-        local at: usize = 4
-        while at < r.len {
-            local n = memberSize(r, at)
-            if n == 0 { return false }
-            at += n
-        }
-        return true
-    }
-    return leaf == LF_POINTER || leaf == LF_PROCEDURE || leaf == LF_ARGLIST || leaf == LF_ARRAY || leaf == LF_STRUCTURE ||
-        leaf == LF_UNION || leaf == LF_ENUM || leaf == LF_FUNC_ID
-}
-
-fn knownSymbols(b: str) -> bool {
+/// A record is at least its length and its kind; one that opens a scope or is a function has the
+/// fields the writer sets.
+fn wholeRecords(b: str) -> bool {
     local at: usize = 0
     while at < b.len {
         local size = le16(b, at) as usize + 2
         local kind = le16(b, at + 2)
-        if size < 4 || at + size > b.len { return false }
-        if kind != S_GPROC32 && kind != S_END && kind != S_FRAMEPROC && kind != S_BLOCK32 && kind != S_LOCAL && kind != S_UDT &&
-            kind != S_CONSTANT && kind != S_GDATA32 && kind != S_COMPILE3 && kind != S_INLINESITE && kind != S_INLINESITE_END &&
-            (kind < S_DEFRANGE_REGISTER || kind > S_DEFRANGE_REGISTER_REL) {
-            return false
-        }
+        local least: usize = isIdProcedure(kind) ? 32 : opensScope(kind) || kind == S_FILESTATIC ? 12 : 4
+        if size < least || at + size > b.len { return false }
         at += size
     }
     return true
-}
-
-/// The bytes of the member at `at` of a field list with its padding; 0 for one not known.
-fn memberSize(b: str, at: usize) -> usize {
-    local kind = le16(b, at)
-    if kind == LF_INDEX { return 8 }
-    local value: usize = kind == LF_MEMBER ? 8 : 4
-    if kind != LF_MEMBER && kind != LF_ENUMERATE { return 0 }
-    local number = numericSize(b, at + value)
-    if number == 0 { return 0 }
-    return (value + number + cstrAt(b, at + value + number).len + 1 + 3) & ~(3 as usize)
-}
-
-fn fieldIndices(r: *String, map: *IndexMap) {
-    local at: usize = 4
-    while at < r.length() {
-        if le16(r.asStr(), at) != LF_ENUMERATE { map.patch(r, at + 4) }
-        at += memberSize(r.asStr(), at)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
