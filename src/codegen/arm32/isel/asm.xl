@@ -10,18 +10,23 @@
 // and a clobbered register takes no `reg` operand; fp, sp and pc cannot be operands or clobbers. Any other r4-r11 or sp
 // write is the template's own care. A 64-bit operand passes its low word; a 64-bit output gets a zero high word.
 // Instructions: nop yield wfe wfi sev, dmb dsb (sy, ish) isb, bx blx (register), mov (register
-// or immediate), movw movt, add sub (register or modified immediate), and orr eor (register),
-// cmp (register or modified immediate), ldr str ldrb strb with [rn] or [rn, #imm], push pop with
+// or immediate), movw movt, add adds sub subs and orr eor bic, cmp tst (register or modified
+// immediate), lsl lsr (immediate), ldr str ldrb strb with [rn] or [rn, #imm], push pop with
 // a register list, vldr vstr of a d register, svc, bkpt, udf, and b with a condition (beq bne
 // bcs/bhs bcc/blo bmi bpl bvs bvc bhi bls bge blt bgt ble) to a numeric local label: `N:` defines
-// it, `Nf` names the next definition, `Nb` the latest one.
+// it, `Nf` names the next definition, `Nb` the latest one. The instructions of system.xl come on top.
+// `in(sym) name` takes no register: `{k}` is the address of the function or global in `b {k}`, `bl {k}`
+// and `ldr rD, ={k}`. A `@naked` function is its templates alone (genNaked).
 // @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
 from "std" import String, Vec, format
-from "std/str" import fromParts
-from "../../../mir/model" import Terminator, Operand, AsmOperand, AO_IN, AO_OUT, AO_INOUT
+from "std/str" import fromParts, startsWith
+from "../../../mir/model" import Terminator, Operand, AsmOperand, AO_IN, AO_OUT, AO_INOUT, AO_SYM, TK_CALL, TK_GOTO,
+    CL_BUILTIN, BI_ASM
+from "../../target" import CORTEX_NONE
+from "system" import specialWord, maskWord, multiWord, floatMultiWord
 from "../../common/mirinfo" import operandType
-from "../encode" import R0, R1, R3, R11, R12, AL, OP_ADD, OP_SUB, OP_AND, OP_ORR, OP_EOR, OP_MOV, OP_CMP, dpReg, dpImm,
-    modImm, movReg, movw, movt, loadConst, load, store, push, pop, bx, blx, svc, udf
+from "../encode" import R0, R1, R3, R11, R12, AL, LSL, LSR, OP_ADD, OP_SUB, OP_AND, OP_ORR, OP_EOR, OP_BIC, OP_MOV, OP_CMP,
+    OP_TST, dpReg, dpImm, dpShiftImm, modImm, movReg, movw, movt, loadConst, load, store, push, pop, bx, blx, svc, udf
 from "expr" import genOperand
 from "../encode/vfp" import vpush, vpop
 from "gen" import Gen
@@ -176,6 +181,90 @@ fn splitOperands(s: str) -> Vec<String> {
     return out
 }
 
+/// The symbol id of the operand written `@k` (an `in(sym)` operand of `ops`), -1 when `t` is none.
+fn symbolRef(g: *Gen, ops: *Vec<AsmOperand>, t: str) -> i32 {
+    if t.len < 2 || t[0] != b'@' { return -1 }
+    local k: i32 = number(t, 1)
+    if k < 0 || k as usize >= ops.length() || ops.get(k as usize).kind != AO_SYM { return -1 }
+    local key: str = ops.get(k as usize).reg.asStr()
+    if startsWith(key, "fn:") {
+        local fi = g.findFunction(key[3..key.len])
+        return fi < 0 ? -1 : g.syms.id(g.fnSymbol(fi as u32)) as i32
+    }
+    if !startsWith(key, "global:") { return -1 }
+    local gi = g.findGlobal(key[7..key.len])
+    return gi < 0 ? -1 : g.syms.id(g.globSymbol(gi as u32)) as i32
+}
+
+/// `{s16-s31}` or `{d8-d15}`: the first and the last register.
+fn parseFloatList(t: str, dbl: *bool, first: *u32, last: *u32) -> bool {
+    if t.len < 4 || t[0] != b'{' || t[t.len - 1] != b'}' { return false }
+    local inner = trim(t[1..t.len - 1])
+    local dash: usize = inner.len
+    for i in 0..inner.len {
+        if inner[i] == b'-' { dash = i }
+    }
+    local lo = trim(inner[0..dash])
+    local hi = dash < inner.len ? trim(inner[dash + 1..inner.len]) : lo
+    if lo.len < 2 || hi.len < 2 || lo[0] != hi[0] || (lo[0] != b's' && lo[0] != b'd') { return false }
+    local a = number(lo, 1)
+    local b = number(hi, 1)
+    *dbl = lo[0] == b'd'
+    *first = a as u32
+    *last = b as u32
+    return a >= 0 && b >= 0
+}
+
+const LINE_NONE: i32 = 0     // not an instruction of `systemLine`
+const LINE_DONE: i32 = 1
+const LINE_BAD: i32 = -1
+
+/// Assembles the instruction `mn` when it is one of system.xl or a form with a symbol.
+fn systemLine(g: *Gen, syms: *Vec<AsmOperand>, mn: str, ops: *Vec<String>) -> i32 {
+    local n = ops.length()
+    local o0: str = n > 0 ? ops.get(0).asStr() : ""
+    local o1: str = n > 1 ? ops.get(1).asStr() : ""
+    if (mn == "b" || mn == "bl") && n == 1 && symbolRef(g, syms, o0) >= 0 {
+        if mn == "b" { g.jumpSym(symbolRef(g, syms, o0) as u32) } else { g.callSym(symbolRef(g, syms, o0) as u32) }
+        return LINE_DONE
+    }
+    local w: u32 = 0
+    if mn == "ldr" && n == 2 && startsWith(o1, "=") {
+        local r = parseReg(o0)
+        local s = symbolRef(g, syms, o1[1..o1.len])
+        if r.n < 0 || r.cls != 0 || r.n == 13 || r.n == 15 || s < 0 { return LINE_BAD }
+        g.symAddr(r.n as u32, s as u32, false)
+        return LINE_DONE
+    }
+    if mn == "mrs" || mn == "msr" {
+        local r = parseReg(mn == "mrs" ? o0 : o1)
+        if n != 2 || r.n < 0 || r.cls != 0 || g.target.cortexM() == CORTEX_NONE { return LINE_BAD }
+        w = specialWord(mn == "mrs", mn == "mrs" ? o1 : o0, r.n as u32)
+    } else if mn == "cpsie" || mn == "cpsid" {
+        w = n == 1 ? maskWord(mn, o0) : 0
+    } else if startsWith(mn, "ldm") || startsWith(mn, "stm") || mn == "vldmia" || mn == "vstmdb" {
+        local back: bool = o0.len > 0 && o0[o0.len - 1] == b'!'
+        local r = parseReg(back ? o0[0..o0.len - 1] : o0)
+        if n != 2 || r.n < 0 || r.cls != 0 { return LINE_BAD }
+        if mn[0] == b'v' {
+            local dbl = false
+            local first: u32 = 0
+            local last: u32 = 0
+            if !back || !parseFloatList(o1, &dbl, &first, &last) { return LINE_BAD }
+            w = floatMultiWord(mn == "vldmia", r.n as u32, dbl, first, last)
+        } else {
+            local list: u32 = 0
+            if !parseList(o1, &list) { return LINE_BAD }
+            w = multiWord(mn, r.n as u32, back, list)
+        }
+    } else {
+        return LINE_NONE
+    }
+    if w == 0 { return LINE_BAD }
+    g.code.push(w)
+    return LINE_DONE
+}
+
 fn badLine(g: *Gen, line: str) -> bool {
     g.fail(format("an arm32 `asm` instruction outside the supported subset: `{}`", trim(line)).asStr())
     return false
@@ -236,8 +325,9 @@ fn labelRef(g: *Gen, lab: *AsmLabels, t: str) -> i64 {
     return *lab.fwd.get(k as usize)
 }
 
-/// Assembles one line of the template; false (reported) when it is outside the subset.
-fn assembleLine(g: *Gen, lab: *AsmLabels, raw: str) -> bool {
+/// Assembles one line of the template; false (reported) when it is outside the subset. `syms` holds the
+/// operands a `@k` names.
+fn assembleLine(g: *Gen, lab: *AsmLabels, syms: *Vec<AsmOperand>, raw: str) -> bool {
     local line = trim(raw)
     if line.len == 0 { return true }
     if line.ptr[line.len - 1] == b':' {
@@ -262,6 +352,8 @@ fn assembleLine(g: *Gen, lab: *AsmLabels, raw: str) -> bool {
     local ops = splitOperands(sp < line.len ? fromParts(&line.ptr[sp + 1], line.len - sp - 1) : "")
     local n = ops.length()
     local code = &g.code
+    local own = systemLine(g, syms, op, &ops)
+    if own != LINE_NONE { return own == LINE_DONE || badLine(g, line) }
     if n == 0 {
         if op == "nop" { code.push(0xe320f000) }
         else if op == "yield" { code.push(0xe320f001) }
@@ -322,17 +414,18 @@ fn assembleLine(g: *Gen, lab: *AsmLabels, raw: str) -> bool {
             return true
         }
         if rd.n < 0 || rd.cls != 0 { return badLine(g, line) }
-        if op == "cmp" {
+        if op == "cmp" || op == "tst" {
+            local test: u32 = op == "cmp" ? OP_CMP : OP_TST
             local rc: Reg = parseReg(b)
             if rc.n >= 0 && rc.cls == 0 {
-                dpReg(code, AL, OP_CMP, true, 0, rd.n as u32, rc.n as u32)
+                dpReg(code, AL, test, true, 0, rd.n as u32, rc.n as u32)
                 return true
             }
             local iv: i64 = 0
             if !parseImm(b, &iv) || iv < 0 || iv > 0xffffffff { return badLine(g, line) }
             local ienc: u32 = modImm(iv as u32)
             if ienc == 0xffffffff { return badLine(g, line) }
-            dpImm(code, AL, OP_CMP, true, 0, rd.n as u32, ienc)
+            dpImm(code, AL, test, true, 0, rd.n as u32, ienc)
             return true
         }
         if op == "ldr" || op == "str" || op == "ldrb" || op == "strb" {
@@ -363,21 +456,26 @@ fn assembleLine(g: *Gen, lab: *AsmLabels, raw: str) -> bool {
     if n == 3 {
         local rn: Reg = parseReg(ops.get(1).asStr())
         if rd.n < 0 || rd.cls != 0 || rn.n < 0 || rn.cls != 0 { return badLine(g, line) }
-        local dp: u32 = op == "add" ? OP_ADD : op == "sub" ? OP_SUB : op == "and" ? OP_AND : op == "orr" ? OP_ORR
-            : op == "eor" ? OP_EOR : 99
+        local v: i64 = 0
+        if op == "lsl" || op == "lsr" {
+            // `lsr #0` is written `lsr #32` in the word.
+            if !parseImm(ops.get(2).asStr(), &v) || v < 1 || v > 31 { return badLine(g, line) }
+            dpShiftImm(code, OP_MOV, false, rd.n as u32, 0, rn.n as u32, op == "lsl" ? LSL : LSR, v as u32)
+            return true
+        }
+        local flags: bool = op == "adds" || op == "subs"
+        local dp: u32 = op == "add" || op == "adds" ? OP_ADD : op == "sub" || op == "subs" ? OP_SUB : op == "and" ? OP_AND
+            : op == "orr" ? OP_ORR : op == "eor" ? OP_EOR : op == "bic" ? OP_BIC : 99
         if dp == 99 { return badLine(g, line) }
         local rm: Reg = parseReg(ops.get(2).asStr())
         if rm.n >= 0 && rm.cls == 0 {
-            dpReg(code, AL, dp, false, rd.n as u32, rn.n as u32, rm.n as u32)
+            dpReg(code, AL, dp, flags, rd.n as u32, rn.n as u32, rm.n as u32)
             return true
         }
-        local v: i64 = 0
-        if (dp != OP_ADD && dp != OP_SUB) || !parseImm(ops.get(2).asStr(), &v) || v < 0 || v > 0xffffffff {
-            return badLine(g, line)
-        }
+        if !parseImm(ops.get(2).asStr(), &v) || v < 0 || v > 0xffffffff { return badLine(g, line) }
         local enc: u32 = modImm(v as u32)
         if enc == 0xffffffff { return badLine(g, line) }
-        dpImm(code, AL, dp, false, rd.n as u32, rn.n as u32, enc)
+        dpImm(code, AL, dp, flags, rd.n as u32, rn.n as u32, enc)
         return true
     }
     return badLine(g, line)
@@ -405,6 +503,11 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     local used: u32 = 0
     for i in 0..n {
         addrs.push(0)
+        if ops.get(i).kind == AO_SYM {
+            regs.push(SYM_REG)
+            slots.push(0)
+            continue
+        }
         local r: i32 = namedReg(ops.get(i))
         if r == 11 || r == 13 || r == 15 {
             g.fail("an arm32 `asm` operand in fp, sp or pc")
@@ -459,6 +562,7 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     // together.
     for i in 0..n {
         local kind = ops.get(i).kind
+        if kind == AO_SYM { continue }
         genOperand(g, t.args.get(i))
         local s: i32 = g.tempSlot(4, 4)
         store(&g.code, R0, R11, s, 4)
@@ -478,9 +582,69 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     if keep != 0 { push(&g.code, keep) }
     if dLo <= dHi { vpush(&g.code, dLo, dHi - dLo + 1) }
     for i in 0..n {
-        if ops.get(i).kind != AO_OUT { load(&g.code, *regs.get(i), R11, *slots.get(i), 4, false) }
+        if ops.get(i).kind == AO_IN || ops.get(i).kind == AO_INOUT {
+            load(&g.code, *regs.get(i), R11, *slots.get(i), 4, false)
+        }
     }
-    // The template with `{k}` replaced by the register of operand k.
+    if !template(g, t, &regs) { return }
+    // Outputs leave their registers first, then go to their places through the addresses that
+    // wait in their slots.
+    for k in 0..n {
+        if isOut(ops.get(k).kind) {
+            slots.set(k, g.tempSlot(4, 4))
+            store(&g.code, *regs.get(k), R11, *slots.get(k), 4)
+        }
+    }
+    if dLo <= dHi { vpop(&g.code, dLo, dHi - dLo + 1) }
+    if keep != 0 { pop(&g.code, keep) }
+    for k in 0..n {
+        if !isOut(ops.get(k).kind) { continue }
+        local pty = pointee(g, t.args.get(k))
+        load(&g.code, R0, R11, *slots.get(k), 4, false)
+        loadConst(&g.code, R1, 0)
+        load(&g.code, R3, R11, *addrs.get(k), 4, false)
+        g.storeValue(pty.asStr(), R3, 0)
+    }
+    g.tempTop = top
+}
+
+/// True for an operand the template writes.
+fn isOut(kind: u8) -> bool {
+    return kind == AO_OUT || kind == AO_INOUT
+}
+
+/// Generates the body of a `@naked` function: the templates of its `__builtin_asm` calls in order and
+/// nothing else, then `udf` where the last one falls through.
+export fn genNaked(g: *Gen) {
+    local at: usize = 0
+    for step in 0..g.body.blocks.length() {
+        local t: *Terminator = &g.body.blocks.get(at).terminator
+        if t.kind == TK_CALL && t.callee.kind == CL_BUILTIN && t.callee.builtin == BI_ASM {
+            local regs = Vec<u32>()
+            for i in 0..t.callee.asmOperands.length() {
+                if t.callee.asmOperands.get(i).kind != AO_SYM {
+                    g.fail("a `@naked` function whose `asm` has a register operand; it takes `in(sym)` only")
+                    return
+                }
+                regs.push(SYM_REG)
+            }
+            if !template(g, t, &regs) { return }
+        } else if t.kind != TK_GOTO {
+            break
+        }
+        if t.targets.length() == 0 { break }
+        at = *t.targets.get(0) as usize
+    }
+    udf(&g.code, 0)
+}
+
+/// The register of an operand that takes none (AO_SYM); 255 stands for one not chosen yet.
+const SYM_REG: u32 = 254
+
+/// Assembles the template of `t` with its operands in `regs`: `{k}` becomes the register of operand k, or
+/// `@k` for a symbol (symbolRef). False (reported) on an error.
+fn template(g: *Gen, t: *Terminator, regs: *Vec<u32>) -> bool {
+    local n: usize = regs.length()
     local tpl: str = t.callee.name.asStr()
     local text = String()
     local i: usize = 0
@@ -494,7 +658,8 @@ export fn genAsm(g: *Gen, t: *Terminator) {
                 j += 1
             }
             if j < tpl.len && tpl.ptr[j] == b'}' && k < n {
-                text.append(format("r{}", *regs.get(k)).asStr())
+                local symbol: bool = *regs.get(k) == SYM_REG
+                text.append(format("{}{}", symbol ? "@" : "r", symbol ? k as u32 : *regs.get(k)).asStr())
                 i = j + 1
                 continue
             }
@@ -507,33 +672,15 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     local start: usize = 0
     for p in 0..s.len + 1 {
         if p == s.len || s.ptr[p] == b'\n' {
-            if !assembleLine(g, &lab, fromParts(&s.ptr[start], p - start)) { return }
+            if !assembleLine(g, &lab, &t.callee.asmOperands, fromParts(&s.ptr[start], p - start)) { return false }
             start = p + 1
         }
     }
     for k in 0..LOCAL_LABELS {
         if *lab.fwd.get(k) >= 0 {
             g.fail(format("an arm32 `asm` branch to `{}f` with no label `{}:` after it", k, k).asStr())
-            return
+            return false
         }
     }
-    // Outputs leave their registers first, then go to their places through the addresses that
-    // wait in their slots.
-    for k in 0..n {
-        if ops.get(k).kind != AO_IN {
-            slots.set(k, g.tempSlot(4, 4))
-            store(&g.code, *regs.get(k), R11, *slots.get(k), 4)
-        }
-    }
-    if dLo <= dHi { vpop(&g.code, dLo, dHi - dLo + 1) }
-    if keep != 0 { pop(&g.code, keep) }
-    for k in 0..n {
-        if ops.get(k).kind == AO_IN { continue }
-        local pty = pointee(g, t.args.get(k))
-        load(&g.code, R0, R11, *slots.get(k), 4, false)
-        loadConst(&g.code, R1, 0)
-        load(&g.code, R3, R11, *addrs.get(k), 4, false)
-        g.storeValue(pty.asStr(), R3, 0)
-    }
-    g.tempTop = top
+    return true
 }

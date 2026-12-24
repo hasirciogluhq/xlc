@@ -15,16 +15,23 @@
 // A local label is `N:` (N decimal); `Nf` and `Nb` name the next and the previous definition of N.
 // Jumps and calls take a label (rel32 fields, resolved at the end of the template) or a register
 // or memory operand.
+// A symbol, an `in(sym)` operand, is `@k` in the text the assembler reads (expandTemplate): the
+// operand of `jmp` and `call`, an address in brackets (`[rip + @k]` in 64-bit mode, `[@k]` or
+// `[reg + @k]` in 32-bit mode), or an immediate (32-bit mode; 64-bit mode in `mov r64, @k` only),
+// with an optional `+ N` or `- N`. It leaves a relocation (`AsmRef`), so it is the last field of
+// its instruction.
+// `.code32` and `.code64` change the mode for the lines after them: the way of a boot stub from
+// 32-bit protected mode to long mode. The text starts in the mode of the target.
 //
 // Instructions: mov movzx movsx lea add or adc sbb and sub xor cmp test inc dec neg not mul imul
 // div idiv shl shr sar sal rol ror push pop call jmp jcc setcc cmovcc ret nop pause syscall int
 // int3 ud2 hlt cpuid xgetbv rdtsc mfence lfence sfence leave cld xchg xadd cmpxchg cmpxchg8b
-// cmpxchg16b, and the prefixes `lock` and `rep movsb` / `rep stosb`.
+// cmpxchg16b, the system instructions of system.xl, and the prefixes `lock` and `rep` (before a
+// string instruction).
 // ah..bh are encoded as the byte registers 4..7 of an instruction with no REX prefix: one that
 // also names r8..r15, spl..dil, a 64-bit register or an r8..r15 address register is refused, as
 // the manuals say. spl..dil exist only in 64-bit mode.
-// Not yet: shld/shrd, string moves other than rep movsb/stosb, SSE, x87, 16-bit addressing,
-// symbols.
+// Not yet: shld/shrd, SSE, x87, 16-bit code and addressing, far jumps other than `retf`.
 //
 // @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 // @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
@@ -35,17 +42,45 @@ from "../encode" import Mem, NOREG, RIP, movRR, movRI, movRM, movMR, movMI, movz
     imul1R, divR, idivR, imulRR, imulRRI, shiftCl, shiftI, push, pop, pushI, pushM, popM, callRel,
     jmpRel, jccRel, callR, jmpR, callM, jmpM, ret, retN, leave, nop, int3, ud2, pause, syscall, intN,
     cpuid, xgetbv, rdtsc, mfence, lfence, sfence, hlt, lock, xchgMR, xchgRR, xaddMR, cmpxchgMR,
-    cmpxchg8b, cmpxchg16b, repMovsb, repStosb, cld, setcc, cmov, encM
+    cmpxchg8b, cmpxchg16b, cld, setcc, cmov, encM, patch32, read32
+from "system" import plainOpcode, repOpcode, putOpcode, memoryOp, selectorOp, portOp, segmentReg, controlReg,
+    movControl, movSegment, movSegmentMem, stackSegment
 
 const OP_NONE: i32 = 0
 const OP_REG: i32 = 1
 const OP_IMM: i32 = 2
 const OP_MEM: i32 = 3
 const OP_LABEL: i32 = 4
+const OP_SYM: i32 = 5     // the address of a symbol as a branch target
+const OP_SEG: i32 = 6     // `reg` a segment register
+const OP_CR: i32 = 7      // `reg` a control register
+const OP_DR: i32 = 8      // `reg` a debug register
+
+/// The register number that stands for a symbol operand in the `regs` of expandTemplate.
+export const SYM_REG: u32 = 254
+
+/// A field of the assembled code that holds the address of symbol operand `operand`: at byte `at`,
+/// of kind REF_*. The addend is in the field.
+@repr(c)
+export struct AsmRef {
+    at: u32
+    operand: u32
+    kind: u32
+}
+
+export const REF_BRANCH: u32 = 0   // rel32 of a call or a jump
+export const REF_PC32: u32 = 1     // disp32 of `[rip + sym]`
+export const REF_ABS32: u32 = 2    // the 4-byte address
+export const REF_ABS64: u32 = 3    // the 8-byte address
+
+/// Stands in the field of a symbol while the instruction is encoded: too wide for a byte.
+const MARK: u32 = 0x5a5a5a5a
 
 /// One parsed operand. `size` is the register's width, or the size word of a memory operand
 /// (0 when none was written). `seg` is the segment prefix byte of a memory operand (0 when none).
+/// `sym` is the symbol operand whose address the immediate or the displacement is added to, or -1.
 struct Opnd {
+    sym: i32
     kind: i32
     reg: i32
     size: i32
@@ -67,9 +102,11 @@ class Ctx {
     fxField: Vec<usize>
     fxNum: Vec<i32>
     fxFwd: Vec<bool>
+    refs: *Vec<AsmRef>
 
     fn init(self) {
         self.x64 = false
+        self.refs = nil
         self.defNum = Vec<i32>()
         self.defPos = Vec<usize>()
         self.fxField = Vec<usize>()
@@ -298,8 +335,8 @@ export fn registerName(n: u32, size: u32, x64: bool) -> String {
 /// Writes the template `tpl` to `out` with each placeholder replaced by a register name: `{k}`
 /// names the register of operand k (`regs[k]`) at its own width (`sizes[k]`), `{k:l}`, `{k:x}`,
 /// `{k:e}` and `{k:r}` (64-bit mode only) at 8, 16, 32 and 64 bits. A `{` that starts no
-/// placeholder of an operand is copied. False with the reason in `err` for an unknown modifier
-/// or a width the register has no name for.
+/// placeholder of an operand is copied. A symbol operand (`regs[k]` is SYM_REG) becomes `@k`.
+/// False with the reason in `err` for an unknown modifier or a width the register has no name for.
 export fn expandTemplate(tpl: str, regs: *Vec<u32>, sizes: *Vec<u32>, x64: bool, out: *String,
         err: *String) -> bool {
     local n: usize = regs.length()
@@ -318,6 +355,11 @@ export fn expandTemplate(tpl: str, regs: *Vec<u32>, sizes: *Vec<u32>, x64: bool,
             if j + 2 < tpl.len && tpl.ptr[j] == b':' && tpl.ptr[j + 2] == b'}' {
                 mod = tpl.ptr[j + 1]
                 j += 2
+            }
+            if j < tpl.len && tpl.ptr[j] == b'}' && k < n && mod == 0 && *regs.get(k) == SYM_REG {
+                out.append(format("@{}", k).asStr())
+                i = j + 1
+                continue
             }
             if j < tpl.len && tpl.ptr[j] == b'}' && k < n {
                 size = *sizes.get(k)
@@ -399,6 +441,10 @@ fn parseBracket(cx: *Ctx, s: str, o: *Opnd) -> bool {
                     if sign < 0 { return false }
                     rip = true
                     base = -2
+                } else if term.ptr[0] == b'@' {
+                    if sign < 0 || o.sym >= 0 { return false }
+                    o.sym = digits(part(term, 1, term.len - 1)) as i32
+                    if o.sym < 0 { return false }
                 } else {
                     local v: i64 = 0
                     if !parseNum(term, &v) { return false }
@@ -439,7 +485,29 @@ fn parseOpnd(cx: *Ctx, t: str, o: *Opnd) -> bool {
     o.seg = 0
     o.label = -1
     o.fwd = false
+    o.sym = -1
     if s.len == 0 { return false }
+    if s.ptr[0] == b'@' {
+        // `@k`, `@k + N`, `@k - N`
+        local end: usize = 1
+        while end < s.len && isDigit(s.ptr[end]) { end += 1 }
+        o.sym = digits(part(s, 1, end - 1)) as i32
+        o.kind = OP_SYM
+        o.imm = 0
+        local more = trim(part(s, end, s.len - end))
+        if more.len == 0 { return o.sym >= 0 }
+        local v: i64 = 0
+        if o.sym < 0 || (more.ptr[0] != b'+' && more.ptr[0] != b'-') || !parseNum(part(more, 1, more.len - 1), &v) {
+            return false
+        }
+        o.imm = more.ptr[0] == b'-' ? -v : v
+        return true
+    }
+    if segmentReg(s) >= 0 || controlReg(s, false) >= 0 || controlReg(s, true) >= 0 {
+        o.kind = segmentReg(s) >= 0 ? OP_SEG : controlReg(s, false) >= 0 ? OP_CR : OP_DR
+        o.reg = o.kind == OP_SEG ? segmentReg(s) : controlReg(s, o.kind == OP_DR)
+        return true
+    }
     // Local label reference: digits then `f` or `b`.
     if s.len >= 2 && (s.ptr[s.len - 1] == b'f' || s.ptr[s.len - 1] == b'b') {
         local n = digits(part(s, 0, s.len - 1))
@@ -602,6 +670,111 @@ fn zeroOp(c: *Vec<u8>, op: str) -> bool {
     return true
 }
 
+/// The instructions of system.xl: 1 assembled, 0 none of them, -1 after an error report.
+fn systemOp(c: *Vec<u8>, cx: *Ctx, text: str, op: str, a: *Opnd, b: *Opnd, n: usize) -> i32 {
+    if n == 0 {
+        local code = plainOpcode(op, cx.x64)
+        if code == 0 { return 0 }
+        putOpcode(c, code)
+        return 1
+    }
+    if n == 1 && a.kind == OP_MEM {
+        local at = c.length()
+        segPrefix(c, a)
+        if memoryOp(c, op, cx.x64, a.m) { return 1 }
+        c.truncate(at)
+        return 0
+    }
+    if n == 1 && a.kind == OP_REG && a.size == 2 && !a.hi { return selectorOp(c, op, a.reg as u32) ? 1 : 0 }
+    if n == 1 && a.kind == OP_SEG && (op == "push" || op == "pop") {
+        if stackSegment(c, op == "pop", a.reg as u32, cx.x64) { return 1 }
+        fail(cx, text, "this mode has no push or pop of the segment register")
+        return -1
+    }
+    if n != 2 { return 0 }
+    if op == "in" || op == "out" {
+        local value = op == "in" ? a : b
+        local port = op == "in" ? b : a
+        local dx = port.kind == OP_REG && port.reg == 2 && port.size == 2
+        if value.kind != OP_REG || value.reg != 0 || value.size > 4 || value.hi ||
+                !(dx || (port.kind == OP_IMM && port.imm >= 0 && port.imm < 256)) {
+            fail(cx, text, "in and out take al, ax or eax, and dx or a port from 0 to 255")
+            return -1
+        }
+        portOp(c, op == "out", value.size as u32, dx ? -1 : port.imm as i32)
+        return 1
+    }
+    if op != "mov" { return 0 }
+    local load = a.kind == OP_SEG || a.kind == OP_CR || a.kind == OP_DR
+    local s = load ? a : b
+    local o = load ? b : a
+    if s.kind == OP_SEG && o.kind == OP_MEM && (o.size == 0 || o.size == 2) {
+        segPrefix(c, o)
+        movSegmentMem(c, load, s.reg as u32, o.m)
+        return 1
+    }
+    if s.kind == OP_SEG && o.kind == OP_REG && o.size != 1 && !(load && s.reg == 1) {
+        movSegment(c, load, s.reg as u32, o.reg as u32)
+        return 1
+    }
+    if (s.kind == OP_CR || s.kind == OP_DR) && o.kind == OP_REG && o.size == (cx.x64 ? 8 : 4) &&
+            (cx.x64 || s.reg < 8) {
+        movControl(c, s.kind == OP_DR, load, s.reg as u32, o.reg as u32)
+        return 1
+    }
+    if s.kind == OP_SEG || s.kind == OP_CR || s.kind == OP_DR {
+        fail(cx, text, "a control or debug register moves to or from a register of the address size, a segment register a 16-bit value")
+        return -1
+    }
+    return 0
+}
+
+/// `instruction` for operands that may name a symbol: the field of the symbol is encoded as MARK,
+/// then takes the addend and leaves an `AsmRef`.
+fn withSymbol(c: *Vec<u8>, cx: *Ctx, text: str, op: str, ops: *Vec<Opnd>, n: usize) -> bool {
+    local o: *Opnd = nil
+    for i in 0..n {
+        if ops.get(i).sym < 0 { continue }
+        if o != nil { return fail(cx, text, "more than one symbol") }
+        o = ops.get(i)
+    }
+    if o == nil { return instruction(c, cx, text, op, ops, n) }
+    if cx.refs == nil { return fail(cx, text, "no symbol can be named here") }
+    if o.kind == OP_SYM && (op == "jmp" || op == "call") && n == 1 {
+        local field = op == "call" ? callRel(c) : jmpRel(c)
+        patch32(c, field, o.imm as u32)
+        cx.refs.push(AsmRef { at: field, operand: o.sym as u32, kind: REF_BRANCH })
+        return true
+    }
+    local addend: i64 = o.kind == OP_MEM ? o.m.disp as i64 : o.imm
+    local kind = REF_ABS32
+    local width: usize = 4
+    if o.kind == OP_MEM {
+        if o.m.base == RIP && cx.x64 { kind = REF_PC32 }
+        else if cx.x64 { return fail(cx, text, "64-bit code names a symbol in memory as [rip + {k}]") }
+        o.m.disp = MARK as i32
+    } else {
+        if cx.x64 {
+            if op != "mov" || ops.get(0).kind != OP_REG || ops.get(0).size != 8 {
+                return fail(cx, text, "64-bit code takes the address of a symbol with lea r64, [rip + {k}] or mov r64, {k}")
+            }
+            kind = REF_ABS64
+            width = 8
+        } else if ops.get(0).kind == OP_REG && ops.get(0).size != 4 {
+            return fail(cx, text, "the address of a symbol has 32 bits")
+        }
+        o.kind = OP_IMM
+        o.imm = width == 8 ? 0x5a5a5a5a5a5a5a5a : MARK as i64
+    }
+    if !instruction(c, cx, text, op, ops, n) { return false }
+    local at = c.length() - width
+    if read32(c, at as u32) != MARK { return fail(cx, text, "a symbol goes with no immediate after it") }
+    patch32(c, at as u32, addend as u32)
+    if width == 8 { patch32(c, at as u32 + 4, (addend >> 32) as u32) }
+    cx.refs.push(AsmRef { at: at as u32, operand: o.sym as u32, kind: kind })
+    return true
+}
+
 /// Assembles one instruction (not a label). False after an error report.
 fn instruction(c: *Vec<u8>, cx: *Ctx, text: str, op: str, ops: *Vec<Opnd>, n: usize) -> bool {
     // `ops` holds three operands (the missing ones are OP_NONE); `n` is the count written.
@@ -633,6 +806,9 @@ fn instruction(c: *Vec<u8>, cx: *Ctx, text: str, op: str, ops: *Vec<Opnd>, n: us
     if hasHi && rex {
         return fail(cx, text, "ah, ch, dh and bh cannot be encoded with a REX prefix (r8..r15, spl..dil or a 64-bit register)")
     }
+
+    local system = systemOp(c, cx, text, op, a, b, n)
+    if system != 0 { return system > 0 }
 
     // Labels: jumps and calls to a local label leave a rel32 field to patch.
     if op == "jmp" || op == "call" || (op.len >= 2 && op.ptr[0] == b'j' && ccOf(part(op, 1, op.len - 1)) >= 0) {
@@ -989,31 +1165,31 @@ fn statement(c: *Vec<u8>, cx: *Ctx, text: str) -> bool {
         return statement(c, cx, rest)
     }
     if op == "rep" {
-        if rest == "movsb" {
-            repMovsb(c)
-            return true
-        }
-        if rest == "stosb" {
-            repStosb(c)
-            return true
-        }
-        return fail(cx, s, "rep takes movsb or stosb")
+        local code = repOpcode(rest, cx.x64)
+        if code == 0 { return fail(cx, s, "rep takes movs, stos, lods, ins or outs with a width letter") }
+        c.push(0xf3)
+        putOpcode(c, code)
+        return true
+    }
+    if s == ".code32" || s == ".code64" {
+        cx.x64 = s == ".code64"
+        return true
     }
     local ops = Vec<Opnd>()
     local parts = splitOperands(rest)
     if parts.length() > 3 { return fail(cx, s, "more than three operands") }
     for i in 0..3 {
-        ops.push(Opnd { kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
+        ops.push(Opnd { sym: -1, kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
             m: Mem { base: NOREG, index: NOREG, scale: 1, disp: 0 }, label: -1, fwd: false })
     }
     for i in 0..parts.length() {
-        local o = Opnd { kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
+        local o = Opnd { sym: -1, kind: OP_NONE, reg: -1, size: 0, hi: false, seg: 0, imm: 0,
             m: Mem { base: NOREG, index: NOREG, scale: 1, disp: 0 }, label: -1, fwd: false }
         local p: *String = parts.get(i)
         if !parseOpnd(cx, p.asStr(), &o) { return fail(cx, s, "an operand the assembler does not know") }
         *ops.get(i) = o
     }
-    return instruction(c, cx, s, op, &ops, parts.length())
+    return withSymbol(c, cx, s, op, &ops, parts.length())
 }
 
 /// Writes the rel32 field of every label reference: forward references take the next definition
@@ -1045,10 +1221,16 @@ fn resolve(c: *Vec<u8>, cx: *Ctx) -> bool {
 
 /// Assembles the Intel-syntax template `text` into `code` (appended). `x64` selects the 64-bit
 /// mode. False with the reasons in `err` (one `error:` line each) when a line is outside the
-/// subset or a label is undefined.
+/// subset or a label is undefined, or when it names a symbol.
 export fn assemble(code: *Vec<u8>, text: str, x64: bool, err: *String) -> bool {
+    return assembleRefs(code, text, x64, nil, err)
+}
+
+/// `assemble` of a text that may name symbols: each leaves its field in `refs`.
+export fn assembleRefs(code: *Vec<u8>, text: str, x64: bool, refs: *Vec<AsmRef>, err: *String) -> bool {
     local cx = Ctx()
     cx.x64 = x64
+    cx.refs = refs
     cx.err = err
     local start: usize = 0
     local ok = true

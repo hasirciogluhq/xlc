@@ -279,10 +279,10 @@ src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:519:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
-src/mir/model.xl:417:    /// @invariant `declareCount` is never below the number of statements of the body whose
-src/mir/model.xl:418:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
-src/mir/model.xl:419:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
-src/mir/model.xl:420:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
+src/mir/model.xl:418:    /// @invariant `declareCount` is never below the number of statements of the body whose
+src/mir/model.xl:419:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
+src/mir/model.xl:420:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
+src/mir/model.xl:421:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
 src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
 src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
 src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
@@ -291,14 +291,15 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (48)
+### @spec (52)
 
 ```
-src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
-src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/asm.xl:20:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
+src/codegen/arm32/isel/index.xl:15:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/system.xl:12:// @spec https://developer.arm.com/documentation/ddi0403/latest (ARMv7-M, B5.2)
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, LDAXR, STLXR, DMB)
 src/codegen/arm64/encode/index.xl:470:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
-src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/asm.xl:29:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 src/codegen/arm64/isel/call.xl:26:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
@@ -307,22 +308,25 @@ src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentati
 src/codegen/arm64/isel/index.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest
 src/codegen/arm64/isel/regs.xl:26:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/system.xl:15:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/system.xl:16:// @spec https://developer.arm.com/documentation/ddi0601/latest (system registers)
 src/codegen/arm64/isel/winunwind.xl:18:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
 src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
-src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+src/codegen/x86/asm/index.xl:36:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
+src/codegen/x86/asm/index.xl:37:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+src/codegen/x86/asm/system.xl:15:// @spec https://www.felixcloutier.com/x86/ (one page for each instruction)
 src/codegen/x86/encode/vex.xl:3:// @spec Intel SDM vol. 2, 2.3 (the VEX prefix)
 src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
 src/codegen/x86_64/isel/winunwind.xl:21:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
-src/link/elf.xl:34:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
-src/link/elf.xl:583:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+src/link/elf.xl:39:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+src/link/elf.xl:601:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
 src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:37:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
@@ -377,5 +381,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 209 tag lines.
+Total: 213 tag lines.
 <!-- END COLLECTED TAGS -->

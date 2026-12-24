@@ -1,0 +1,160 @@
+// A kernel for x86-64 without an OS, a boot loader or a line of C (docs/bare-metal.md). QEMU loads it
+// through the PVH note and enters `start` in 32-bit protected mode; `start` maps the first GiB, turns
+// long mode on and calls `kernelMain`. The kernel talks on COM1, runs the `@init` hooks, takes a
+// breakpoint and three timer interrupts, and ends the machine through the isa-debug-exit device
+// (exit code 33 = 16 * 2 + 1). A failed check ends it with another code.
+//
+//   xlc x86_64.xl --target x86_64-unknown-none -o kernel
+//   qemu-system-x86_64 -kernel kernel -display none -serial stdio -no-reboot
+//       -device isa-debug-exit,iobase=0xf4,iosize=4
+
+/// The ELF note that names the 32-bit entry of a PVH kernel (XEN_ELFNOTE_PHYS32_ENTRY, 18).
+/// Packed, as a note is aligned to 4 and the pointer in it is not.
+/// @spec https://xenbits.xen.org/docs/unstable/misc/pvh.html
+@packed struct PvhNote {
+    nameSize: u32
+    descSize: u32
+    kind: u32
+    name: [u8; 4]
+    entry: fn() -> void
+}
+
+@section(".note.pvh") const pvhNote: PvhNote = PvhNote { nameSize: 4, descSize: 8, kind: 18, name: [b'X', b'e', b'n', 0], entry: start }
+
+@align(4096) struct Page { entries: [u64; 512] }
+@repr(c) struct Gate { low: u16, selector: u16, flags: u16, middle: u16, high: u32, zero: u32 }
+@align(16) struct Stack { bytes: [u8; 16384] }
+
+global pml4: Page
+global pdpt: Page
+global directory: Page
+global stack: Stack
+global idt: [Gate; 256]
+global ticks: u32 = 0
+global breakpoints: u32 = 0
+global hooked: u32 = 7
+
+// null, 64-bit code (0x08), data (0x10)
+const gdt: [u64; 3] = [0, 0x00af9a000000ffff, 0x00cf92000000ffff]
+
+declare fn _xl_initAll()
+
+@entry @naked fn start() {
+    __builtin_asm(".code32\ncli\ncld\nmov esp, {0}\nadd esp, 16384", in(sym) stack)
+    // The first entry of the two upper tables, then 512 pages of 2 MiB.
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pml4, in(sym) pdpt)
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pdpt, in(sym) directory)
+    __builtin_asm(".code32\nmov edi, {0}\nmov eax, 0x83\nmov ecx, 512\n1:\nmov [edi], eax\nadd eax, 0x200000\nadd edi, 8\nsub ecx, 1\njnz 1b",
+                  in(sym) directory)
+    // CR4.PAE and the SSE bits, EFER.LME, then CR0.PG (and CR0.MP).
+    __builtin_asm(".code32\nmov eax, {0}\nmov cr3, eax\nmov eax, cr4\nor eax, 0x620\nmov cr4, eax", in(sym) pml4)
+    __builtin_asm(".code32\nmov ecx, 0xc0000080\nrdmsr\nor eax, 0x100\nwrmsr")
+    __builtin_asm(".code32\nmov eax, cr0\nor eax, 0x80000002\nmov cr0, eax")
+    __builtin_asm(".code32\nsub esp, 8\nmov word ptr [esp], 23\nmov eax, {0}\nmov [esp + 2], eax\nlgdt [esp]", in(sym) gdt)
+    __builtin_asm(".code32\nmov eax, {0}\npush 8\npush eax\nretf", in(sym) start64)
+}
+
+@naked fn start64() {
+    __builtin_asm("mov eax, 16\nmov ds, eax\nmov es, eax\nmov ss, eax\nlea rsp, [rip + {0}]\nadd rsp, 16384\nxor ebp, ebp", in(sym) stack)
+    __builtin_asm("call {0}\n1:\nhlt\njmp 1b", in(sym) kernelMain)
+}
+
+fn outb(port: u16, value: u8) {
+    __builtin_asm("out dx, al", in("rdx") port as u64, in("rax") value as u64)
+}
+
+fn inb(port: u16) -> u8 {
+    local v: u64 = 0
+    __builtin_asm("in al, dx", in("rdx") port as u64, inout("rax") v)
+    return v as u8
+}
+
+fn put(c: u8) {
+    while (inb(0x3fd) & 0x20) == 0 { }
+    outb(0x3f8, c)
+}
+
+fn print(s: str) {
+    for c in s { put(c) }
+}
+
+fn printNumber(n: u64) {
+    if n >= 10 { printNumber(n / 10) }
+    put(b'0' + (n % 10) as u8)
+}
+
+/// Ends the machine: QEMU exits with `code * 2 + 1`.
+fn exit(code: u8) {
+    outb(0xf4, code)
+    while true { __builtin_asm("cli\nhlt") }
+}
+
+@init fn hook() { hooked *= 6 }
+
+// The interrupt entries keep what a call may change around the handler.
+@naked @align(16) fn breakpointEntry() {
+    __builtin_asm("push rax\npush rcx\npush rdx\npush rsi\npush rdi\npush r8\npush r9\npush r10\npush r11\ncld\ncall {0}", in(sym) onBreakpoint)
+    __builtin_asm("pop r11\npop r10\npop r9\npop r8\npop rdi\npop rsi\npop rdx\npop rcx\npop rax\niretq")
+}
+
+@naked @align(16) fn timerEntry() {
+    __builtin_asm("push rax\npush rcx\npush rdx\npush rsi\npush rdi\npush r8\npush r9\npush r10\npush r11\ncld\ncall {0}", in(sym) onTimer)
+    __builtin_asm("pop r11\npop r10\npop r9\npop r8\npop rdi\npop rsi\npop rdx\npop rcx\npop rax\niretq")
+}
+
+fn onBreakpoint() { breakpoints += 1 }
+
+fn onTimer() {
+    __builtin_atomicAdd(&ticks, 1, MemoryOrder.relaxed)
+    outb(0x20, 0x20)
+}
+
+fn setGate(vector: usize, handler: fn() -> void) {
+    local at = handler as u64
+    idt[vector] = Gate { low: (at & 0xffff) as u16, selector: 8, flags: 0x8e00, middle: ((at >> 16) & 0xffff) as u16,
+                         high: (at >> 32) as u32, zero: 0 }
+}
+
+fn interruptsUp() {
+    setGate(3, breakpointEntry)
+    setGate(32, timerEntry)
+    local table: [u16; 5] = [4095, 0, 0, 0, 0]
+    local at = &idt[0] as u64
+    for i in 0..4 { table[i + 1] = ((at >> (i as u64 * 16)) & 0xffff) as u16 }
+    local pointer: *u16 = &table[0]
+    __builtin_asm("lidt [{0}]", in(reg) pointer)
+    // The 8259 pair: vectors 32..47, only IRQ 0 let through. Then the PIT at about 1 kHz.
+    outb(0x20, 0x11)
+    outb(0xa0, 0x11)
+    outb(0x21, 32)
+    outb(0xa1, 40)
+    outb(0x21, 4)
+    outb(0xa1, 2)
+    outb(0x21, 1)
+    outb(0xa1, 1)
+    outb(0x21, 0xfe)
+    outb(0xa1, 0xff)
+    outb(0x43, 0x34)
+    outb(0x40, 0xa9)
+    outb(0x40, 0x04)
+}
+
+fn kernelMain() {
+    print("xlang kernel, x86-64\n")
+    _xl_initAll()
+    if hooked != 42 { exit(1) }
+    interruptsUp()
+    __builtin_asm("int3")
+    if breakpoints != 1 { exit(2) }
+    print("breakpoint taken\n")
+    __builtin_asm("sti")
+    while __builtin_atomicLoad(&ticks, MemoryOrder.relaxed) < 3 { __builtin_asm("hlt") }
+    __builtin_asm("cli")
+    print("timer ticks: ")
+    printNumber(3)
+    // SSE is on (cr4.OSFXSR): a program may use floats where it saves their registers itself.
+    local half: f64 = hooked as f64 * 0.5
+    if half as i32 != 21 { exit(3) }
+    print("\nbye\n")
+    exit(16)
+}

@@ -5,7 +5,8 @@
 //      host, macos), and a debugger reads their debug information (debug);
 //   3. it writes an object file for every target, and links and reads back PE, ELF and Mach-O
 //      programs and libraries of every target, running them where the host can: natively, under
-//      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker);
+//      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker), and
+//      kernels in QEMU (bare);
 //   4. `-o -` streams every output to stdout; 5. `--dump-layout` prints the layouts (objects).
 // Each named check prints one line, `ok   [e2e/NAME]`, `FAIL [e2e/NAME] WHY` or
 // `skip [e2e/NAME] WHY`. Cases run in parallel; a sequence that must keep its order is one case.
@@ -13,6 +14,7 @@ import type { Xlc } from "../../lib/cmd";
 import { remove, tempDir } from "../../lib/fs";
 import { log } from "../../lib/output";
 import type { Outcome, Suite } from "../types";
+import { bareCases } from "./cases/bare";
 import { binaryCases } from "./cases/binary";
 import { debugCases } from "./cases/debug";
 import { cAbiCases, headerCases, linuxCrtCases, stdArgsCases } from "./cases/host";
@@ -47,6 +49,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...objectCases(env),
     ...windowsCases(env),
     ...winSyscallCases(),
+    ...bareCases(),
     ...hostSharedCases(env),
     ...macDylibCases(env),
     ...(await dockerSharedCases(env)),

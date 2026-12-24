@@ -237,7 +237,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    DLLs and the static MSVC runtime of Windows x64, i686 and arm64, linked and read back on every
    host and run on Windows, where an output another process still holds is replaced once it is
    let go (windows.ts); shared libraries (shared.ts, macos.ts); Linux programs
-   and shared libraries of every CPU, run in Docker containers (linux-docker.ts).
+   and shared libraries of every CPU, run in Docker containers (linux-docker.ts); kernels for a
+   target without an OS, run in QEMU's system emulators (bare.ts).
 4. `-o -` writes to stdout; `--dump-layout` prints the layouts (objects.ts).
 
 A check that needs a tool the host lacks (clang, clang-cl, lld-link, llvm-dlltool,
