@@ -97,6 +97,10 @@ struct Point {
   using module, which is parsed and analyzed again. Errors in it point into the added text.
 - An attribute that names no attribute function is left to the rest of the compiler. On a
   field it is only described; that is how a derive is configured per field.
+- An attribute that nothing reads (`@inlin`) is W0777. The other attributes of a declaration that
+  uses an attribute function or `@derive`, and those of its fields, are described to that function
+  and are not checked. A new builtin attribute MUST be added to `BUILTIN` in
+  src/interp/attribute.xl.
 
 ### The description
 
