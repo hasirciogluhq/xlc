@@ -48,7 +48,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 - Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
 - The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
   repository), with the first release that has them.
-- `--verify`: clauses of a `declare fn` read as assumptions, and a model of `f32` and `f64`.
+- `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
 - Refinement types (`type Index = usize where it < N`), if at all.
 
 ### 10. The other systems and CPUs
