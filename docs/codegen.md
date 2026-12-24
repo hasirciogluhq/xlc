@@ -94,9 +94,10 @@ relies on, each with its source. Keep it current with every codegen change.
 - **arm32/encode/** The A32 (ARM state) encoders: index.xl integer, memory, branches, ldrex/strex;
   vfp.xl the VFPv3 arithmetic, compare, conversions and core<->VFP moves; thumb.xl rewrites one
   A32 word into one 32-bit T32 word (see "T32" under "arm32 selector").
-- **arm32/isel/** The arm32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux only): gen.xl
-  state and value model, conv.xl the convention, expr.xl, call.xl, stmt.xl, func.xl, data.xl
-  (data, boot, runtime routines), asm.xl `__builtin_asm`, index.xl `select`.
+- **arm32/isel/** The arm32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux; ARMv7-M
+  without an OS, docs/bare-metal.md): gen.xl state and value model, conv.xl the convention,
+  expr.xl, call.xl, stmt.xl, func.xl, data.xl (data, boot, runtime routines), asm.xl
+  `__builtin_asm`, system.xl its instructions for firmware, index.xl `select`.
 - **native/** The driver: target -> selector -> writer -> file. Rejects targets without a backend
   with E0714.
 - **header.xl** The C header writer (`--emit=header`).
@@ -128,8 +129,8 @@ relies on, each with its source. Keep it current with every codegen change.
   - Windows on Arm: `aarch64-pc-windows-msvc`, short `aarch64-windows` (the OS is found by
     name). COFF, see "Windows arm64".
   - FreeBSD: `aarch64-unknown-freebsd`. Not supported.
-  - Bare metal: `x86_64-unknown-none`, `aarch64-unknown-none`, `armv7a-none-eabi`. x86_64 and
-    aarch64 so far; the others are E0714 (docs/bare-metal.md).
+  - Bare metal: `x86_64-unknown-none`, `aarch64-unknown-none`, `thumbv7m-none-eabi`,
+    `thumbv7em-none-eabi`, `thumbv7em-none-eabihf`. `armv7a-none-eabi` is E0714 (docs/bare-metal.md).
   - Rust target list for reference: https://doc.rust-lang.org/nightly/rustc/platform-support.html
 - **Supported now:** aarch64 on macos (Mach-O), linux (ELF) and windows (COFF), arm (32-bit) on linux (ELF32),
   x86-64 on macos, linux, windows (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
@@ -143,7 +144,7 @@ relies on, each with its source. Keep it current with every codegen change.
   own `_start`, static link without a C library. The sources see `os == "linux"`;
   `Target.generic` records that it was not named. Rationale: the only OS xlc can target without a
   C library and with a stable syscall ABI is Linux, so "unknown" picks the one that works.
-- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux only. Code is for armv7-a
+- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux and bare metal. Code is for armv7-a
   with VFPv3-D16 and the hard-float ABI: T32 (Thumb-2) when the triple starts with `thumb`, A32
   (ARM state) otherwise.
 

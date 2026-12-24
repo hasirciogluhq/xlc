@@ -5,8 +5,9 @@ import { bad, type E2eCase, ok, single } from "../check";
 import { runProgram } from "../env";
 
 interface Kernel {
-  /** The program, test/e2e/bare/NAME.xl. */
+  /** The name of the case; the program is test/e2e/bare/NAME.xl without a `source`. */
   name: string;
+  source?: string;
   target: string;
   /** Extra arguments of xlc. */
   flags: string[];
@@ -17,6 +18,9 @@ interface Kernel {
   /** What the kernel prints last. */
   last: string;
 }
+
+/** A microcontroller: the program at `flash`, its data in the RAM at 0x20000000. */
+const flashAndRam = (flash: string): string[] => ["--link-arg", `-Wl,--image-base=${flash}`, "--link-arg", "-Wl,-Tdata=0x20000000"];
 
 const KERNELS: Kernel[] = [
   {
@@ -37,13 +41,51 @@ const KERNELS: Kernel[] = [
     code: 0,
     last: "bye",
   },
+  {
+    name: "stm32f405",
+    source: "cortex_m",
+    target: "thumbv7em-none-eabihf",
+    flags: ['-Dboard="stm32f405"', ...flashAndRam("0x08000000")],
+    qemu: ["qemu-system-arm", "-M", "netduinoplus2", "-semihosting", "-kernel"],
+    code: 0,
+    last: "bye",
+  },
+  {
+    name: "cortex-m3",
+    source: "cortex_m",
+    target: "thumbv7m-none-eabi",
+    flags: ['-Dboard="mps2"', ...flashAndRam("0")],
+    qemu: ["qemu-system-arm", "-M", "mps2-an385", "-semihosting", "-kernel"],
+    code: 0,
+    last: "bye",
+  },
 ];
+
+/** What a Cortex-M cannot run: the target, the `form` of cortex_m_refused.xl and a part of the message. */
+const REFUSED: [string, string, string][] = [
+  ["thumbv7em-none-eabihf", "atomic64", "a 64-bit atomic on a Cortex-M"],
+  ["thumbv7em-none-eabihf", "double", "an `f64` operation on a Cortex-M"],
+  ["thumbv7em-none-eabi", "single", "a float on a Cortex-M without an FPU"],
+  ["thumbv7m-none-eabi", "single", "a float on a Cortex-M without an FPU"],
+  ["thumbv7m-none-eabi", "syscall", "`syscall` on a target without an OS"],
+];
+
+const refusedCase = (): E2eCase =>
+  single("bare/cortex-m-refused", async (env) => {
+    const dir = await env.dir("bare-cortex-m-refused");
+    for (const [target, form, message] of REFUSED) {
+      const b = await env.build([env.src("bare", "cortex_m_refused.xl"), "--target", target, `-Dform="${form}"`, "-o", join(dir, form)]);
+      if (b.code === 0) return bad(`${form} for ${target}: built, want an error`, b.output);
+      if (!b.output.includes("E0714") || !b.output.includes(message)) return bad(`${form} for ${target}: another error`, b.output);
+    }
+    return ok();
+  });
 
 function kernelCase(k: Kernel, level: string): E2eCase {
   return single(`bare/${k.name}${level}`, async (env) => {
     const dir = await env.dir(`bare-${k.name}${level}`);
     const image = join(dir, "kernel");
-    const b = await env.build([env.src("bare", `${k.name}.xl`), "--target", k.target, ...k.flags, level, "-o", image]);
+    const b = await env.build([env.src("bare", `${k.source ?? k.name}.xl`), "--target", k.target, ...k.flags, level, "-o", image]);
     if (b.code !== 0) return bad("build", b.output);
     if (!env.has(k.qemu[0]!)) return { kind: "skip", why: `built, not run: no ${k.qemu[0]}` };
     const r = await runProgram([...k.qemu, image, "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"], {
@@ -54,4 +96,4 @@ function kernelCase(k: Kernel, level: string): E2eCase {
   });
 }
 
-export const bareCases = (): E2eCase[] => KERNELS.flatMap((k) => [kernelCase(k, "-O0"), kernelCase(k, "-O3")]);
+export const bareCases = (): E2eCase[] => [...KERNELS.flatMap((k) => [kernelCase(k, "-O0"), kernelCase(k, "-O3")]), refusedCase()];

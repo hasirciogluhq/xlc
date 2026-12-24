@@ -1,0 +1,229 @@
+// Firmware for a Cortex-M microcontroller without an OS, a vendor library or a line of C
+// (docs/bare-metal.md), for two boards of QEMU: `stm32f405` (an ST STM32F405 with a Cortex-M4F, the machine
+// netduinoplus2) and `mps2` (Arm's MPS2 with a Cortex-M3, mps2-an385). The CPU takes the stack pointer
+// and `reset` from the vector table. `reset` copies `.data` out of the flash and clears `.bss`; the
+// program talks on a UART, runs the `@init` hooks, takes an `svc`, then runs two tasks that the SysTick
+// timer switches between. It prints `bye` only when every check passed.
+//
+//   xlc cortex_m.xl --target thumbv7em-none-eabihf '-Dboard="stm32f405"' \
+//       --link-arg -Wl,--image-base=0x08000000 --link-arg -Wl,-Tdata=0x20000000 -o firmware
+//   qemu-system-arm -M netduinoplus2 -semihosting -kernel firmware -display none -serial stdio
+//
+// @spec https://developer.arm.com/documentation/ddi0403/latest (ARMv7-M: B1.5 exceptions, B3 system registers)
+// @spec https://www.st.com/resource/en/reference_manual/dm00031020.pdf (STM32F405: 7 RCC, 8 GPIO, 30 USART)
+// @spec https://developer.arm.com/documentation/100966/latest (MPS2: the CMSDK UART)
+
+const SYSTICK: usize = 0xe000e010      // control, reload, current value
+const ICSR: usize = 0xe000ed04
+const SHPR3: usize = 0xe000ed20
+const CPACR: usize = 0xe000ed88
+
+@repr(c) struct Vectors {
+    stack: usize
+    handlers: [fn(); 15]
+}
+
+@section(".vectors") const vectors: Vectors = Vectors {
+    stack: 0x20020000,       // the end of the first 128 KiB of RAM
+    // reset, NMI, HardFault, MemManage, BusFault, UsageFault, 4 reserved, SVCall, DebugMonitor, reserved,
+    // PendSV, SysTick
+    handlers: [reset, fault, fault, fault, fault, fault, fault, fault, fault, fault, onSvc, fault, fault, onPendSv, onSysTick]
+}
+
+@align(8) struct Stack { words: [u32; 512] }
+
+global stacks: [Stack; 2]
+global saved: [usize; 2]               // the stack pointer of each task that does not run
+global counts: [u32; 2]
+global running: u32 = 0
+global switches: u32 = 0
+global calls: u32 = 0
+global hooked: u32 = 7                 // in `.data`: 7 only when `reset` copied it
+
+declare fn _xl_initAll()
+declare global __data_load: u8
+declare global __data_start: u8
+declare global _edata: u8
+declare global __bss_start: u8
+declare global _end: u8
+
+@entry @naked fn reset() {
+    __builtin_asm("ldr r0, ={0}\nldr r1, ={1}\nldr r2, ={2}\n1:\ncmp r1, r2\nbcs 2f\nldrb r3, [r0]\nstrb r3, [r1]\nadd r0, r0, #1\nadd r1, r1, #1\nb 1b\n2:",
+                  in(sym) __data_load, in(sym) __data_start, in(sym) _edata)
+    __builtin_asm("ldr r1, ={0}\nldr r2, ={1}\nmov r3, #0\n1:\ncmp r1, r2\nbcs 2f\nstrb r3, [r1]\nadd r1, r1, #1\nb 1b\n2:\nbl {2}",
+                  in(sym) __bss_start, in(sym) _end, in(sym) firmwareMain)
+}
+
+fn read(at: usize) -> u32 { return __builtin_atomicLoad(at as *u32, MemoryOrder.relaxed) }
+
+fn write(at: usize, v: u32) { __builtin_atomicStore(at as *u32, v, MemoryOrder.relaxed) }
+
+#if board == "stm32f405"
+const USART1: usize = 0x40011000
+const RCC: usize = 0x40023800
+const GPIOA: usize = 0x40020000
+
+fn uartUp() {
+    // The clocks of GPIOA and USART1, PA9 as alternate function 7 (the transmit pin), 115200 baud from
+    // the 16 MHz clock the chip starts on, then the transmitter.
+    write(RCC + 0x30, read(RCC + 0x30) | 1)
+    write(RCC + 0x44, read(RCC + 0x44) | (1 << 4))
+    write(GPIOA, (read(GPIOA) & ~(3 << 18)) | (2 << 18))
+    write(GPIOA + 0x24, (read(GPIOA + 0x24) & ~(15 << 4)) | (7 << 4))
+    write(USART1 + 8, 139)
+    write(USART1 + 12, (1 << 13) | (1 << 3))
+}
+
+fn put(c: u8) {
+    while (read(USART1) & 0x80) == 0 { }
+    write(USART1 + 4, c as u32)
+}
+#else
+const UART0: usize = 0x40004000
+
+fn uartUp() {
+    write(UART0 + 16, 16)
+    write(UART0 + 8, 1)
+}
+
+fn put(c: u8) {
+    while (read(UART0 + 4) & 1) != 0 { }
+    write(UART0, c as u32)
+}
+#endif
+
+fn print(s: str) {
+    for c in s { put(c) }
+}
+
+/// Ends the emulator with `code`: the semihosting call SYS_EXIT_EXTENDED.
+fn exit(code: u32) {
+    local block: [u32; 2] = [0x20026, code]
+    local at = &block as usize
+    while true { __builtin_asm("bkpt #0xab", in("r0") 0x20 as u32, in("r1") at) }
+}
+
+fn check(ok: bool, what: str) {
+    if ok { return }
+    print("FAILED: ")
+    print(what)
+    print("\n")
+    exit(1)
+}
+
+@init fn hook() { hooked *= 6 }
+
+// The CPU saves r0-r3, r12, lr, pc and the flags itself and returns when the address it left in lr goes
+// to pc, so a handler is an ordinary function.
+fn fault() {
+    print("a fault\n")
+    exit(2)
+}
+
+fn onSvc() { __builtin_atomicAdd(&calls, 1, MemoryOrder.relaxed) }
+
+fn onSysTick() { write(ICSR, 1 << 28) }
+
+/// Switches the tasks: puts the registers the CPU did not save on the stack of the task that ran, and
+/// takes those of the other one from its stack.
+@naked fn onPendSv() {
+#if board == "stm32f405"
+    // Bit 4 of lr is clear when the task used the FPU.
+    __builtin_asm("mrs r0, psp\ntst lr, #0x10\nbne 1f\nvstmdb r0!, {s16-s31}\n1:\nstmdb r0!, {r4-r11, lr}\nbl {0}\nldmia r0!, {r4-r11, lr}\ntst lr, #0x10\nbne 1f\nvldmia r0!, {s16-s31}\n1:\nmsr psp, r0\nisb\nbx lr",
+                  in(sym) nextTask)
+#else
+    __builtin_asm("mrs r0, psp\nstmdb r0!, {r4-r11, lr}\nbl {0}\nldmia r0!, {r4-r11, lr}\nmsr psp, r0\nisb\nbx lr", in(sym) nextTask)
+#endif
+}
+
+fn nextTask(sp: usize) -> usize {
+    saved[running] = sp
+    running ^= 1
+    switches += 1
+    return saved[running]
+}
+
+/// Lays out the stack of a task that has not run as `onPendSv` leaves one: r4-r11 and lr, then what the
+/// CPU takes back.
+fn prepare(task: u32, entry: usize) {
+    local top: usize = &stacks[task] as usize + 2048
+    write(top - 4, 0x01000000)                  // xPSR: the Thumb state
+    write(top - 8, entry as u32 & ~1)
+    write(top - 68 + 32, 0xfffffffd)            // lr: back to a task, on its own stack, without FPU state
+    saved[task] = top - 68
+}
+
+fn count(task: u32) {
+    __builtin_atomicAdd(&counts[task], 1, MemoryOrder.relaxed)
+}
+
+fn seen(at: *u32) -> u32 { return __builtin_atomicLoad(at, MemoryOrder.relaxed) }
+
+fn second() {
+    local x: u32 = 1
+    while true {
+        count(1)
+        x = x * 1664525 + 1013904223
+        if x == 0 { print("") }
+    }
+}
+
+fn first() {
+#if board == "stm32f405"
+    // A float that lives across the switches.
+    local sum: f32 = 0.0
+    while seen(&switches) < 6 || seen(&counts[1]) < 10 {
+        count(0)
+        sum = sum < 1000.0 ? sum + 0.5 : 0.5
+    }
+    check(sum > 0.0 && sum <= 1000.0, "a float across the switches")
+#else
+    while seen(&switches) < 6 || seen(&counts[1]) < 10 { count(0) }
+#endif
+    __builtin_asm("cpsid i")
+    check(seen(&counts[0]) > 0, "the first task")
+    print("two tasks ran\nbye\n")
+    exit(0)
+}
+
+fn tasksUp() {
+    prepare(1, second as usize)
+    write(SHPR3, read(SHPR3) | 0x00ff0000)      // PendSV waits for every other handler
+    write(SYSTICK + 4, 15999)
+    write(SYSTICK + 8, 0)
+    // The first task goes on from here on its own stack; the handlers keep the main one.
+    local top: usize = &stacks[0] as usize + 2048
+    write(SYSTICK, 7)
+    __builtin_asm("msr psp, {0}\nmov r0, #2\nmsr control, r0\nisb\ncpsie i\nb {1}", in("r1") top, in(sym) first)
+}
+
+fn arithmetic(a: u32, b: u32, wide: u64) {
+    check(a / b == 142 && a % b == 6, "u32 division")
+    check(-(a as i32) / (b as i32) == -142 && -(a as i32) % (b as i32) == -6, "i32 division")
+    check(wide / 1000003 == 1234567 && wide % 1000003 == 89, "u64 division")
+    check((wide << 9) >> 13 == wide >> 4, "u64 shifts")
+    local text: str = a == 1000 ? "thousand" : "other"
+    check(text == "thousand", "str ==")
+#if board == "stm32f405"
+    local half: f32 = a as f32 * 0.5
+    check(half as i32 == 500, "a float")
+#endif
+}
+
+fn firmwareMain() {
+    __builtin_asm("cpsid i")
+#if board == "stm32f405"
+    write(CPACR, read(CPACR) | (15 << 20))
+    __builtin_asm("dsb\nisb")
+#endif
+    uartUp()
+    print("xlang firmware, Cortex-M\n")
+    _xl_initAll()
+    check(hooked == 42, "`.data` and the @init hook")
+    check(switches == 0 && counts[1] == 0, "`.bss`")
+    arithmetic(1000, 7, 1234567 * 1000003 + 89)
+    __builtin_asm("cpsie i\nsvc #0\ncpsid i")
+    check(calls == 1, "the svc")
+    print("svc taken\n")
+    tasksUp()
+}

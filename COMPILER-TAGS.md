@@ -290,11 +290,12 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (51)
+### @spec (52)
 
 ```
-src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
-src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/asm.xl:20:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
+src/codegen/arm32/isel/index.xl:15:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/system.xl:12:// @spec https://developer.arm.com/documentation/ddi0403/latest (ARMv7-M, B5.2)
 src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
 src/codegen/arm64/encode/index.xl:470:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
 src/codegen/arm64/isel/asm.xl:29:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
@@ -380,5 +381,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 212 tag lines.
+Total: 213 tag lines.
 <!-- END COLLECTED TAGS -->

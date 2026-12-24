@@ -1,15 +1,20 @@
 # Bare metal
 
 How to write a program with no OS under it: a kernel, a boot stub, firmware. The complete example
-for each CPU is a kernel that QEMU boots: test/e2e/bare/x86_64.xl and aarch64.xl.
+for each CPU is a program that QEMU boots: test/e2e/bare/x86_64.xl, aarch64.xl and cortex_m.xl.
 
 ## Targets
 
-- The OS word `none` names a target without an OS: `x86_64-unknown-none`, `aarch64-unknown-none`.
-  The sources see `os == "none"`.
+- The OS word `none` names a target without an OS: `x86_64-unknown-none`, `aarch64-unknown-none`,
+  and for a Cortex-M microcontroller (STM32 and others) one of these:
+  - `thumbv7m-none-eabi`: Cortex-M3.
+  - `thumbv7em-none-eabi`: Cortex-M4 or M7, without the FPU.
+  - `thumbv7em-none-eabihf`: Cortex-M4F or M7, with the FPU.
+- The sources see `os == "none"`.
 - The output is a static ELF image. There is no system call (`syscall` is E0714), no C library and
   no shared library.
-- **Supported now:** x86_64 and aarch64. Any other CPU is E0714.
+- **Supported now:** x86_64, aarch64, thumbv7m and thumbv7em. i686 and the 32-bit Cortex-A are E0714.
+  A Cortex-M0, M23 or M33 (`thumbv6m`, `thumbv8m`) is an unknown target.
 
 ```
 xlc kernel.xl --target x86_64-unknown-none -o kernel
@@ -38,7 +43,7 @@ A form with no meaning is E0800.
   bytes the file does not hold. ELF only.
 - `in(sym) name`: an `__builtin_asm` operand that is the address of a function or a global. It
   stands where an address stands. x86: `call {0}`, `lea rax, [rip + {0}]`, `mov eax, {0}`. arm64:
-  `b {0}`, `bl {0}`, `adrp x0, {0}`, `add x0, x0, :lo12:{0}`.
+  `b {0}`, `bl {0}`, `adrp x0, {0}`, `add x0, x0, :lo12:{0}`. arm: `b {0}`, `bl {0}`, `ldr r0, ={0}`.
 - A global whose address or layout the hardware reads needs `@repr(c)` or `@packed` on its type,
   since the default layout orders the fields, and `@align(N)` on the type for its alignment.
 
@@ -69,6 +74,24 @@ These forms also work on an OS target of the same CPU.
   before copying arrays or structs of bytes.
 - Floats trap until CPACR_EL1.FPEN allows them.
 
+## Cortex-M
+
+- The CPU reads the initial stack pointer and the address of the reset handler from the start of the
+  flash. That table is a `const` with `@section(".vectors")`: an `@repr(c)` struct of a `usize` and
+  an array of `fn()`. The `@entry` function is the reset handler, so `reset` is its second word.
+- The reset handler copies `.data` from `__data_load` and clears `.bss`, then calls the program.
+- An exception or interrupt handler is an ordinary `fn()`. The CPU saves the registers a call may
+  change, and the return of the function ends the exception. Only a task switch needs `@naked`.
+- The image goes in the flash and the data in the RAM. For an STM32:
+  `--link-arg -Wl,--image-base=0x08000000 --link-arg -Wl,-Tdata=0x20000000`.
+  `objcopy -O binary` makes the file a flash tool writes.
+- The system instructions are listed at the top of src/codegen/arm32/isel/system.xl: `mrs` and `msr`
+  of the special registers, `cpsie`, `cpsid`, and the multiple loads and stores.
+- Floats need `thumbv7em-none-eabihf` and are `f32` only. An `f64` operation, any float on the other
+  two targets, and a conversion between a float and a 64-bit integer are E0714. The FPU is off until
+  the program sets CPACR.
+- A 64-bit atomic is E0714: the CPU has no exclusive access of 8 bytes.
+
 ## Device memory
 
 Read and write a device register with `__builtin_atomicLoad` and `__builtin_atomicStore` and
@@ -88,7 +111,7 @@ handler that uses no float therefore saves the general registers only.
 - The writable segment follows on a new page. A global without a value is in `.bss`.
 - A section named `.note...` also gets a PT_NOTE header.
 - `--link-arg -Wl,--image-base=ADDR` sets the image base. The default is 0x400000 on x86_64 and
-  aarch64.
+  aarch64, 0x10000 on arm.
 - `--link-arg -Wl,-Tdata=ADDR` sets where the writable segment runs. It is then loaded behind the
   first segment (`p_paddr`), and the start code copies it.
 - The linker defines `_etext`, `__data_start`, `__data_load`, `_edata`, `__bss_start` and `_end`.
@@ -107,10 +130,18 @@ long mode, an interrupt table and a timer.
 the MMU off. RAM starts at 0x40000000, and QEMU puts the device tree there, so the example is linked
 at 0x40080000. It turns the MMU on, takes interrupts through the GICv2 and ends with a PSCI call.
 
+## Running Cortex-M in QEMU
+
+`qemu-system-arm -M netduinoplus2 -semihosting -kernel` runs the image of an STM32F405, and
+`-M mps2-an385` one for a Cortex-M3 with its flash at 0. The example is one source for both boards. It
+prints on the UART, takes an `svc`, switches two tasks with SysTick and PendSV, and ends with a
+semihosting call. It has not run on a physical board.
+
 ## Tests
 
-- test/unit/x86_asm_system.test.xl, arm64_asm_system.test.xl: the encoding of the system
-  instructions.
+- test/unit/x86_asm_system.test.xl, arm64_asm_system.test.xl, arm32_asm_system.test.xl: the encoding
+  of the system instructions.
+- test/e2e/bare/cortex_m_refused.xl: what a Cortex-M cannot run.
 - test/unit/diag/machine_attrs.xl, bare_entry.xl: the refused forms.
 - test/e2e/bare: the kernels, run by tools/harness/src/testing/e2e/cases/bare.ts at -O0 and -O3.
   Without QEMU they are built and not run.
