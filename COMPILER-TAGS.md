@@ -138,7 +138,7 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (105)
+### @grammar (106)
 
 ```
 src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
@@ -190,40 +190,41 @@ src/lang/parser/items.xl:427:/// @grammar `+ - * / % & | ^ << >> == != < <= > >=
 src/lang/parser/items.xl:428:/// @grammar `fn <<T>(params)`, `fn <<>(params)`: the name `<` and its type parameters
 src/lang/parser/items.xl:583:/// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
 src/lang/parser/items.xl:584:/// @grammar `unsafe fn name(params) -> R { body }`: `unsafe` directly before `fn`
-src/lang/parser/items.xl:620:/// @grammar `fn name = fnType`
-src/lang/parser/items.xl:646:/// @grammar `global name: T = expr`
-src/lang/parser/items.xl:670:/// @grammar `const name: T = expr`
-src/lang/parser/items.xl:697:/// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
-src/lang/parser/items.xl:724:/// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
-src/lang/parser/items.xl:777:/// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
-src/lang/parser/items.xl:778:/// @grammar `invariant cond` as a class member: tested on the return of each method but `drop`
-src/lang/parser/items.xl:861:/// @grammar `[virtual|override] [unsafe] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
-src/lang/parser/items.xl:900:/// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
-src/lang/parser/items.xl:953:/// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
-src/lang/parser/items.xl:1069:/// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
-src/lang/parser/items.xl:1398:/// @grammar `type Name = T`, `type Name<T, U> = T`
-src/lang/parser/items.xl:1429:/// @grammar `define name = value` (a constant, also for the compiler's `-D`)
-src/lang/parser/items.xl:1430:/// @grammar `macro name(a: expr, b: type, rest: expr...) { body }`, used as `name!(...)`; the
-src/lang/parser/items.xl:1431:/// @grammar kinds are `expr`, `type`, `ident`, `block`, `items`, and only the last takes `...`
-src/lang/parser/items.xl:1432:/// @grammar in a macro body: `rest...`, `for x in rest... { }`, `for x, i in rest... { }`
-src/lang/parser/items.xl:1535:/// @grammar `name`, `name as alias`, separated by `,` while the line continues
-src/lang/parser/items.xl:1574:/// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
-src/lang/parser/items.xl:1575:/// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
-src/lang/parser/items.xl:1638:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
-src/lang/parser/items.xl:1639:/// @grammar `export { a, b as c } from "m"`
-src/lang/parser/items.xl:1717:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
-src/lang/parser/parser.xl:483:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
-src/lang/parser/parser.xl:521:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
-src/lang/parser/parser.xl:548:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
-src/lang/parser/parser.xl:560:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
-src/lang/parser/parser.xl:584:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
-src/lang/parser/parser.xl:714:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
-src/lang/parser/parser.xl:725:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
-src/lang/parser/parser.xl:726:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
-src/lang/parser/parser.xl:727:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
-src/lang/parser/parser.xl:728:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
-src/lang/parser/parser.xl:729:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
-src/lang/parser/parser.xl:730:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
+src/lang/parser/items.xl:613:/// @grammar `fn name = fnType`
+src/lang/parser/items.xl:639:/// @grammar `global name: T = expr`
+src/lang/parser/items.xl:663:/// @grammar `const name: T = expr`
+src/lang/parser/items.xl:690:/// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
+src/lang/parser/items.xl:717:/// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
+src/lang/parser/items.xl:763:/// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
+src/lang/parser/items.xl:764:/// @grammar `invariant cond` as a class member: tested on the return of each method but `drop`
+src/lang/parser/items.xl:840:/// @grammar `[virtual|override] [unsafe] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
+src/lang/parser/items.xl:879:/// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
+src/lang/parser/items.xl:934:/// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
+src/lang/parser/items.xl:1052:/// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
+src/lang/parser/items.xl:1381:/// @grammar `type Name = T`, `type Name<T, U> = T`
+src/lang/parser/items.xl:1410:/// @grammar `define name = value` (a constant, also for the compiler's `-D`)
+src/lang/parser/items.xl:1411:/// @grammar `macro name(a: expr, b: type, rest: expr...) { body }`, used as `name!(...)`; the
+src/lang/parser/items.xl:1412:/// @grammar kinds are `expr`, `type`, `ident`, `block`, `items`, and only the last takes `...`
+src/lang/parser/items.xl:1413:/// @grammar in a macro body: `rest...`, `for x in rest... { }`, `for x, i in rest... { }`
+src/lang/parser/items.xl:1516:/// @grammar `name`, `name as alias`, separated by `,` while the line continues
+src/lang/parser/items.xl:1555:/// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
+src/lang/parser/items.xl:1556:/// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
+src/lang/parser/items.xl:1619:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
+src/lang/parser/items.xl:1620:/// @grammar `export { a, b as c } from "m"`
+src/lang/parser/items.xl:1698:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
+src/lang/parser/parser.xl:492:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
+src/lang/parser/parser.xl:530:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
+src/lang/parser/parser.xl:557:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
+src/lang/parser/parser.xl:569:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
+src/lang/parser/parser.xl:570:    /// @grammar `<T: Iface, U: A + B<T>>`: the interfaces each type argument must implement
+src/lang/parser/parser.xl:619:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
+src/lang/parser/parser.xl:749:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
+src/lang/parser/parser.xl:760:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
+src/lang/parser/parser.xl:761:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
+src/lang/parser/parser.xl:762:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
+src/lang/parser/parser.xl:763:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
+src/lang/parser/parser.xl:764:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
+src/lang/parser/parser.xl:765:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
 src/lang/parser/stmt.xl:58:/// @grammar `{ stmt; stmt }`
 src/lang/parser/stmt.xl:135:/// @grammar `@attribute` applied to a statement, before any statement form
 src/lang/parser/stmt.xl:153:/// @grammar `label: while ...`, `label: do ... while ...`, `label: for ...`
@@ -269,10 +270,10 @@ src/lang/parser/expr.xl:726:/// @invariant a parameter type may be omitted only 
 src/lang/parser/expr.xl:727:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
 src/lang/parser/expr.xl:991:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
 src/lang/parser/expr.xl:992:/// @invariant be a struct literal
-src/lang/parser/parser.xl:585:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
-src/lang/parser/parser.xl:586:    /// @invariant cast, so `castType` is cleared here and restored on exit
-src/lang/parser/parser.xl:731:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
-src/lang/parser/parser.xl:732:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
+src/lang/parser/parser.xl:620:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
+src/lang/parser/parser.xl:621:    /// @invariant cast, so `castType` is cleared here and restored on exit
+src/lang/parser/parser.xl:766:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
+src/lang/parser/parser.xl:767:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
 src/lang/parser/stmt.xl:426:/// @invariant `noStruct` and `forHeader` are put back on every return path, including the
 src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms; the `for` header is not a struct context
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
@@ -377,5 +378,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 209 tag lines.
+Total: 210 tag lines.
 <!-- END COLLECTED TAGS -->
