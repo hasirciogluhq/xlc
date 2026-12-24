@@ -28,6 +28,11 @@
 //   `.symtab` with the global definitions, section headers.
 // With `debug` the `.debug_*` sections of the inputs are kept too: joined by name after the loaded
 // contents, at address 0, relocated as the others.
+// With `bare` it writes the image of a program without an OS (docs/bare-metal.md). The headers are not
+// loaded: the first segment starts at the image base with the read-only sections `@section` names (a
+// boot header, a vector table), in the order of the inputs, then the code and the other read-only
+// data; the hook tables, `.data.rel.ro` and `.got` are read-only there, as nothing relocates the image.
+// The writable segment follows, or runs at `dataBase` and is loaded behind the first one (p_paddr).
 // Not done: TLS sections (refused), a dynamically linked program, section garbage collection,
 // string merging (merged string sections are kept whole), Arm veneers (a branch out of range, or
 // a Thumb tail call to an Arm stub, is an error).
@@ -39,6 +44,11 @@ from "archive" import ArEntry, readArchive, isArchive
 from "symbols" import definedSymbols
 from "reloc" import RelocSite, apply, usesGot, implicitAddend, EM_386, EM_ARM, EM_X86_64, EM_AARCH64
 
+/// No address given.
+export const NO_ADDRESS: u64 = 0xffffffffffffffff
+
+const SHT_NOTE: u32 = 7
+const PT_NOTE: u32 = 4
 const SHT_PROGBITS: u32 = 1
 const SHT_SYMTAB: u32 = 2
 const SHT_STRTAB: u32 = 3
@@ -228,6 +238,11 @@ export class ElfLinker {
     gotTargets: Vec<u64>
     gotOut: i64
     error: String
+    // An image without an OS (`bare`, set before the first file): the address it starts at and the
+    // address of its writable segment, NO_ADDRESS for the default (behind the first segment).
+    bare: bool
+    imageBase: u64
+    dataBase: u64
     // A shared library (`shared`, set before `link`): ET_DYN at 0, every reference bound inside
     // the library (-Bsymbolic), the visible definitions exported, a RELATIVE relocation per
     // absolute pointer and GOT slot, `initName`/`finiName` as DT_INIT/DT_FINI.
@@ -293,6 +308,9 @@ export class ElfLinker {
     verneedOut: i64
 
     fn init(self) {
+        self.bare = false
+        self.imageBase = NO_ADDRESS
+        self.dataBase = NO_ADDRESS
         self.vnaSo = Vec<u32>()
         self.vnaName = Vec<String>()
         self.vnSo = Vec<u32>()
@@ -813,6 +831,10 @@ export class ElfLinker {
                 self.arch.page = 0x10000
                 self.arch.base = 0x10000
             }
+            if self.bare {
+                self.arch.page = 0x1000
+                if self.imageBase != NO_ADDRESS { self.arch.base = self.imageBase }
+            }
         } else if machine != self.arch.machine || wide != self.arch.wide {
             return self.fail(format("{}: machine {} differs from the other objects ({})", name, machine, self.arch.machine))
         }
@@ -825,7 +847,10 @@ export class ElfLinker {
         return true
     }
 
-    fn outSection(self, name: String, stype: u32, flags: u64) -> u32 {
+    fn outSection(self, name: String, stype: u32, given: u64) -> u32 {
+        local flags = given
+        local n: str = name.asStr()
+        if self.bare && (n == ".data.rel.ro" || n == ".got" || n == "xl_hooks" || n == "xl_trace") { flags &= ~SHF_WRITE }
         for i in 0..self.outs.length() {
             if self.outs.get(i).name.equals(&name) {
                 local o: *OutSec = self.outs.get(i)
@@ -878,7 +903,7 @@ export class ElfLinker {
             local flags: u64 = self.shFlags(f, i)
             if *dropped.get(i) || ((flags & SHF_ALLOC) == 0 && !(debug && isDebugName(self.secName(f, i)))) { continue }
             if ty != SHT_PROGBITS && ty != SHT_NOBITS && ty != SHT_INIT_ARRAY && ty != SHT_FINI_ARRAY &&
-                    ty != SHT_PREINIT_ARRAY && ty != SHT_ARM_EXIDX && ty != 7 {   // 7: SHT_NOTE
+                    ty != SHT_PREINIT_ARRAY && ty != SHT_ARM_EXIDX && ty != SHT_NOTE {
                 continue
             }
             if (flags & SHF_TLS) != 0 {
@@ -886,7 +911,8 @@ export class ElfLinker {
             }
             local on = outName(self.secName(f, i))
             local stype: u32 = ty == SHT_NOBITS ? SHT_NOBITS : ty == SHT_ARM_EXIDX ? SHT_ARM_EXIDX
-                : ty == SHT_INIT_ARRAY || ty == SHT_FINI_ARRAY || ty == SHT_PREINIT_ARRAY ? ty : SHT_PROGBITS
+                : ty == SHT_INIT_ARRAY || ty == SHT_FINI_ARRAY || ty == SHT_PREINIT_ARRAY ? ty
+                : ty == SHT_NOTE && self.bare ? SHT_NOTE : SHT_PROGBITS
             local out: u32 = self.outSection(on, stype, flags)
             local id: i64 = self.isFile.length() as i64
             self.isFile.push(f as u32)
@@ -1016,6 +1042,7 @@ export class ElfLinker {
             "__rel_iplt_start"]
         for s in fixed { if name == *s { return true } }
         if name == "__rel_iplt_end" { return true }
+        if self.bare && (name == "__data_start" || name == "__data_load") { return true }
         local cut: usize = name.len >= 8 && sliceAt(name, 0, 8) == "__start_" ? 8
             : name.len >= 7 && sliceAt(name, 0, 7) == "__stop_" ? 7 : 0
         if cut == 0 { return false }
@@ -1032,10 +1059,20 @@ export class ElfLinker {
         return (s.flags & SHF_WRITE) == 0
     }
 
-    /// The loaded output sections in file order: code, read-only, read-write data, the GOT, NOBITS.
+    /// True for a read-only section of an image without an OS that a program named (`@section`): it goes
+    /// before the code.
+    fn leads(self, o: *OutSec) -> bool {
+        local n = o.name.asStr()
+        local usual: [str; 7] = [".rodata", ".data.rel.ro", ".got", "xl_hooks", "xl_trace", ".ARM.exidx", ".eh_frame"]
+        for s in usual { if n == *s { return false } }
+        return self.bare && (o.flags & (SHF_WRITE | SHF_EXECINSTR)) == 0
+    }
+
+    /// The loaded output sections in file order: code, read-only, read-write data, the GOT, NOBITS;
+    /// before them the sections that `leads`.
     fn order(self) -> Vec<u32> {
         local v = Vec<u32>()
-        for pass in 0..4 {
+        for pass in -1..4 {
             for i in 0..self.outs.length() {
                 local s: *OutSec = self.outs.get(i)
                 if (s.flags & SHF_ALLOC) == 0 { continue }
@@ -1043,7 +1080,8 @@ export class ElfLinker {
                 local w: bool = (s.flags & SHF_WRITE) != 0
                 local nob: bool = s.stype == SHT_NOBITS
                 local p: i32 = x && !w ? 0 : !w ? 1 : !nob ? 2 : 3
-                if i as i64 == self.gotOut { p = 2 }
+                if i as i64 == self.gotOut && !self.bare { p = 2 }
+                if self.leads(s) { p = -1 }
                 if p == pass { v.push(i as u32) }
             }
         }
@@ -1537,8 +1575,17 @@ export class ElfLinker {
         local phnum: u64 = (exidx >= 0 ? 4 : 3) + (self.shared || self.dynExe() ? 1 : 0) + (self.dynExe() ? 2 : 0) +
             (self.ehHdrOut >= 0 ? 1 : 0)
         local page: u64 = self.arch.page
-        local addr: u64 = self.arch.base + ehsize + phnum * phent
-        local off: u64 = ehsize + phnum * phent
+        local notes = Vec<u32>()       // the note sections of an image without an OS
+        for i in 0..self.outs.length() {
+            if self.bare && self.outs.get(i).stype == SHT_NOTE { notes.push(i as u32) }
+        }
+        phnum += notes.length() as u64
+        // The first segment: the headers and what follows them, or, in an image without an OS, what
+        // follows them alone, at the image base.
+        local rxOff: u64 = self.bare ? alignUp(ehsize + phnum * phent, page) + self.arch.base % page : 0
+        local addr: u64 = self.arch.base + (self.bare ? 0 : ehsize + phnum * phent)
+        local off: u64 = self.bare ? rxOff : ehsize + phnum * phent
+        local loadAt: u64 = NO_ADDRESS  // the load address of the writable segment (NO_ADDRESS: as it runs)
         local order = self.order()
         local rwStart: u64 = 0
         local rwOff: u64 = 0
@@ -1551,7 +1598,13 @@ export class ElfLinker {
                 rxEnd = off
                 // The read-write segment starts on a new page, at the same offset in the page as
                 // its file offset.
-                addr = alignUp(addr, page) + (off % page)
+                if self.dataBase != NO_ADDRESS {
+                    loadAt = alignUp(addr, 16)
+                    addr = self.dataBase
+                    off = alignUp(off, page) + addr % page
+                } else {
+                    addr = alignUp(addr, page) + (off % page)
+                }
                 rwStart = addr
                 rwOff = off
             }
@@ -1559,7 +1612,7 @@ export class ElfLinker {
             if o.stype != SHT_NOBITS { off = alignUp(off, o.align) }
             // Keep offset and address congruent within the segment.
             if o.stype != SHT_NOBITS && inRw { off = rwOff + (addr - rwStart) }
-            if o.stype != SHT_NOBITS && !inRw { off = addr - self.arch.base }
+            if o.stype != SHT_NOBITS && !inRw { off = addr - self.arch.base + rxOff }
             o.addr = addr
             o.off = off
             local size: u64 = 0
@@ -1595,7 +1648,13 @@ export class ElfLinker {
         }
         if !inRw {
             rxEnd = off
-            addr = alignUp(addr, page) + (off % page)
+            if self.dataBase != NO_ADDRESS {
+                loadAt = alignUp(addr, 16)
+                addr = self.dataBase
+                off = alignUp(off, page) + addr % page
+            } else {
+                addr = alignUp(addr, page) + (off % page)
+            }
             rwStart = addr
             rwOff = off
         }
@@ -1620,9 +1679,13 @@ export class ElfLinker {
         self.setLinker("__executable_start", self.arch.base)
         // The image's handle for `__cxa_atexit` (crtbegin.o defines it where it is linked).
         self.setLinker("__dso_handle", self.arch.base)
-        self.setLinker("_etext", self.arch.base + rxEnd)
-        self.setLinker("etext", self.arch.base + rxEnd)
-        self.setLinker("__etext", self.arch.base + rxEnd)
+        self.setLinker("_etext", self.arch.base + rxEnd - rxOff)
+        self.setLinker("etext", self.arch.base + rxEnd - rxOff)
+        self.setLinker("__etext", self.arch.base + rxEnd - rxOff)
+        if self.bare {
+            self.setLinker("__data_start", rwStart)
+            self.setLinker("__data_load", loadAt != NO_ADDRESS ? loadAt : rwStart)
+        }
         local dataEnd: u64 = rwStart + (fileEnd - rwOff)
         self.setLinker("_edata", dataEnd)
         self.setLinker("edata", dataEnd)
@@ -1736,8 +1799,12 @@ export class ElfLinker {
             self.writePhdr(&head, PT_INTERP, 4, io.off, io.addr, io.size, io.size, 1)
         }
         local rxSize: u64 = rxEnd
-        self.writePhdr(&head, 1, 5, 0, self.arch.base, rxSize, rxSize, page)
-        self.writePhdr(&head, 1, 6, rwOff, rwStart, fileEnd - rwOff, addr - rwStart, page)
+        self.writePhdr(&head, 1, 5, rxOff, self.arch.base, rxSize - rxOff, rxSize - rxOff, page)
+        self.writeLoad(&head, 1, 6, rwOff, rwStart, loadAt != NO_ADDRESS ? loadAt : rwStart, fileEnd - rwOff, addr - rwStart, page)
+        for oi in notes {
+            local n: *OutSec = self.outs.get(*oi as usize)
+            self.writePhdr(&head, PT_NOTE, 4, n.off, n.addr, n.size, n.size, n.align)
+        }
         if self.shared || self.dynExe() {
             local d: *OutSec = self.outs.get(self.dynamicOut as usize)
             self.writePhdr(&head, PT_DYNAMIC, 6, d.off, d.addr, d.size, d.size, w)
@@ -2067,12 +2134,18 @@ export class ElfLinker {
     }
 
     fn writePhdr(self, out: *String, ptype: u32, flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) {
+        self.writeLoad(out, ptype, flags, off, vaddr, vaddr, filesz, memsz, align)
+    }
+
+    /// A program header of a segment that runs at `vaddr` and is loaded at `paddr`.
+    fn writeLoad(self, out: *String, ptype: u32, flags: u32, off: u64, vaddr: u64, paddr: u64, filesz: u64, memsz: u64,
+            align: u64) {
         if self.arch.wide {
             put32(out, ptype)
             put32(out, flags)
             put64(out, off)
             put64(out, vaddr)
-            put64(out, vaddr)
+            put64(out, paddr)
             put64(out, filesz)
             put64(out, memsz)
             put64(out, align)
@@ -2080,7 +2153,7 @@ export class ElfLinker {
             put32(out, ptype)
             put32(out, off as u32)
             put32(out, vaddr as u32)
-            put32(out, vaddr as u32)
+            put32(out, paddr as u32)
             put32(out, filesz as u32)
             put32(out, memsz as u32)
             put32(out, flags)

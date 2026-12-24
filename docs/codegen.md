@@ -128,7 +128,8 @@ relies on, each with its source. Keep it current with every codegen change.
   - Windows on Arm: `aarch64-pc-windows-msvc`, short `aarch64-windows` (the OS is found by
     name). COFF, see "Windows arm64".
   - FreeBSD: `aarch64-unknown-freebsd`. Not supported.
-  - Bare metal: `aarch64-unknown-none`, `armv7a-none-eabi`. Rejected (no OS, no entry contract).
+  - Bare metal: `x86_64-unknown-none`, `aarch64-unknown-none`, `armv7a-none-eabi`. x86_64 only so
+    far; the others are E0714 (docs/bare-metal.md).
   - Rust target list for reference: https://doc.rust-lang.org/nightly/rustc/platform-support.html
 - **Supported now:** aarch64 on macos (Mach-O), linux (ELF) and windows (COFF), arm (32-bit) on linux (ELF32),
   x86-64 on macos, linux, windows (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,

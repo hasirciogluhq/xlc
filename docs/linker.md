@@ -9,7 +9,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - `--link-arg` takes `-LDIR` (a library directory), `-lNAME` (a library, searched as an
   `@library` one), `-Wl,-rpath,DIR` (a run path; not Windows), `/libpath:DIR` or `-libpath:DIR`
   (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
-  text stub, an import library). Any other option is an error naming it (`parseLinkArgs`); on
+  text stub, an import library). `-Wl,--image-base=ADDR` and `-Wl,-Tdata=ADDR` place the image of
+  a target without an OS (docs/bare-metal.md). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
 - `--crt` links the C library (and its startup) of the target: see "Dynamic programs" (Linux),
   the Mach-O libraries and the PE C runtime below.

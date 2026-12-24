@@ -19,14 +19,20 @@
 // care; the clobbers "memory" and "cc" change nothing, and any other name is an error.
 // The arguments are evaluated before the template, in order (an out operand's argument is the
 // address of its place, which waits in a frame slot), so the template cannot disturb them.
+// `in(sym) name` takes no register: `{k}` is the address of the function or global, for `call {k}`,
+// `lea rax, [rip + {k}]` and the other forms of the assembler, each with a relocation.
+// A `@naked` function is its templates alone (genNaked).
 from "std" import String, Vec, format
-from "std/str" import fromParts
-from "../../../mir/model" import Terminator, Operand, AsmOperand, AO_IN, AO_OUT, AO_INOUT
+from "std/str" import fromParts, startsWith
+from "../../../mir/model" import Terminator, Operand, AsmOperand, AO_IN, AO_OUT, AO_INOUT, AO_SYM, TK_CALL, TK_GOTO,
+    CL_BUILTIN, BI_ASM
 from "../../common/mirinfo" import operandType
+from "../../obj" import R_ABS32, R_ABS64, R_X86_CALL32, R_X86_PC32
 from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RBP, RBX, R8, R9, R10, R11, R12, R13, R14, R15, mem,
-    movRM, movMR, movRR
+    movRM, movMR, movRR, ud2
 from "peephole" import Bytes
-from "../../x86/asm" import assemble, operandRegister, clobberRegister, expandTemplate
+from "../../x86/asm" import AsmRef, REF_BRANCH, REF_PC32, REF_ABS32, SYM_REG, assembleRefs, operandRegister,
+    clobberRegister, expandTemplate
 from "gen" import Gen
 from "expr" import genOperand
 from "../../common/types" import Scalar, KIND_BOOL, KIND_INT
@@ -64,6 +70,11 @@ export fn genAsm(g: *Gen, t: *Terminator) {
         local name: str = unquote(ops.get(i).reg.asStr())
         local r: i32 = -1
         local size: i32 = 8
+        if ops.get(i).kind == AO_SYM {
+            regs.push(SYM_REG)
+            sizes.push(8)
+            continue
+        }
         if name != "reg" && name.len > 0 {
             if !operandRegister(name, true, &r, &size) {
                 g.fail(format("an x86_64 `asm` operand in `{}`, which is not a general register", name).asStr())
@@ -114,6 +125,7 @@ export fn genAsm(g: *Gen, t: *Terminator) {
         local kind = ops.get(i).kind
         slots.push(0)
         addrs.push(0)
+        if kind == AO_SYM { continue }
         genOperand(g, t.args.get(i))
         if kind == AO_IN {
             slots.set(i, g.tempSlot(8, 8))
@@ -138,24 +150,14 @@ export fn genAsm(g: *Gen, t: *Terminator) {
         }
     }
     for i in 0..n {
-        if ops.get(i).kind != AO_OUT {
+        if ops.get(i).kind == AO_IN || ops.get(i).kind == AO_INOUT {
             movRM(&g.code, 8, *regs.get(i), mem(RBP, *slots.get(i)))
         }
     }
-    local text = String()
-    local err = String()
-    if !expandTemplate(t.callee.name.asStr(), &regs, &sizes, true, &text, &err) {
-        g.fail(format("__builtin_asm: {}", err.asStr()).asStr())
-        return
-    }
-    local lo = g.code.length() as u32
-    if !assemble(&g.code, text.asStr(), true, &err) {
-        g.fail(format("__builtin_asm: {}", err.asStr()).asStr())
-    }
-    g.opaque.push(Bytes { lo: lo, hi: g.code.length() as u32 })
+    if !template(g, t, &regs, &sizes) { return }
     // Outputs leave their registers first (an output may be in a register restored below).
     for i in 0..n {
-        if ops.get(i).kind == AO_IN { continue }
+        if !isOut(ops.get(i).kind) { continue }
         slots.set(i, g.tempSlot(8, 8))
         movMR(&g.code, 8, mem(RBP, *slots.get(i)), *regs.get(i))
     }
@@ -165,7 +167,7 @@ export fn genAsm(g: *Gen, t: *Terminator) {
     // Each output goes to its place through the address that waits in its slot: the low bits up
     // to the narrower of the operand and the place, extended by the place's type.
     for i in 0..n {
-        if ops.get(i).kind == AO_IN { continue }
+        if !isOut(ops.get(i).kind) { continue }
         local sc: Scalar = g.scalar(pointee(g, t.args.get(i)).asStr())
         local width: u32 = sc.kind == KIND_BOOL ? 1 : sc.bits < 8 ? 8 : sc.bits / 8
         local low: u32 = *sizes.get(i) < width ? *sizes.get(i) : width
@@ -174,6 +176,76 @@ export fn genAsm(g: *Gen, t: *Terminator) {
         movMR(&g.code, width, mem(RCX, 0), RAX)
     }
     g.tempTop = top
+}
+
+/// Assembles the template of `t` with its operands in `regs`; a symbol operand's field gets a
+/// relocation. False (reported) on an error.
+fn template(g: *Gen, t: *Terminator, regs: *Vec<u32>, sizes: *Vec<u32>) -> bool {
+    local text = String()
+    local err = String()
+    local refs = Vec<AsmRef>()
+    local lo = g.code.length() as u32
+    if !expandTemplate(t.callee.name.asStr(), regs, sizes, true, &text, &err) ||
+            !assembleRefs(&g.code, text.asStr(), true, &refs, &err) {
+        g.fail(format("__builtin_asm: {}", err.asStr()).asStr())
+        return false
+    }
+    g.opaque.push(Bytes { lo: lo, hi: g.code.length() as u32 })
+    for i in 0..refs.length() {
+        local r: *AsmRef = refs.get(i)
+        local key: str = r.operand as usize < regs.length() ? t.callee.asmOperands.get(r.operand as usize).reg.asStr() : ""
+        local id = asmSymbol(g, key)
+        if id < 0 {
+            g.fail("an `asm` template with an unknown symbol")
+            return false
+        }
+        g.relAt(r.at, id as u32, r.kind == REF_BRANCH ? R_X86_CALL32 : r.kind == REF_PC32 ? R_X86_PC32
+            : r.kind == REF_ABS32 ? R_ABS32 : R_ABS64)
+    }
+    return true
+}
+
+/// The symbol of the AO_SYM operand `key` (`fn:NAME` or `global:NAME`), -1 when it is none.
+fn asmSymbol(g: *Gen, key: str) -> i32 {
+    if startsWith(key, "fn:") {
+        local fi = g.findFunction(key[3..key.len])
+        return fi < 0 ? -1 : g.syms.id(g.fnSymbol(fi as u32)) as i32
+    }
+    if !startsWith(key, "global:") { return -1 }
+    local gi = g.findGlobal(key[7..key.len])
+    return gi < 0 ? -1 : g.syms.id(g.globSymbol(gi as u32)) as i32
+}
+
+/// Generates the body of a `@naked` function: the templates of its `__builtin_asm` calls in order and
+/// nothing else, then `ud2` where the last one falls through.
+export fn genNaked(g: *Gen) {
+    local at: usize = 0
+    for step in 0..g.body.blocks.length() {
+        local t: *Terminator = &g.body.blocks.get(at).terminator
+        if t.kind == TK_CALL && t.callee.kind == CL_BUILTIN && t.callee.builtin == BI_ASM {
+            local regs = Vec<u32>()
+            local sizes = Vec<u32>()
+            for i in 0..t.callee.asmOperands.length() {
+                if t.callee.asmOperands.get(i).kind != AO_SYM {
+                    g.fail("a `@naked` function whose `asm` has a register operand; it takes `in(sym)` only")
+                    return
+                }
+                regs.push(SYM_REG)
+                sizes.push(8)
+            }
+            if !template(g, t, &regs, &sizes) { return }
+        } else if t.kind != TK_GOTO {
+            break
+        }
+        if t.targets.length() == 0 { break }
+        at = *t.targets.get(0) as usize
+    }
+    ud2(&g.code)
+}
+
+/// True for an operand the template writes.
+fn isOut(kind: u8) -> bool {
+    return kind == AO_OUT || kind == AO_INOUT
 }
 
 /// The type an `out` or `inout` operand's address points at.
