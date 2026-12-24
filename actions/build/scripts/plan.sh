@@ -26,7 +26,7 @@ host_arch="$(host_arch)"
 if [ -n "$IN_XLC_PATH" ]; then
   xlc_version=path
 else
-  xlc_version="$(resolve_release hasirciogluhq/xlc "$IN_XLC_VERSION")"
+  xlc_version="$(resolve_release hasirciogluhq/xlc "$IN_XLC_VERSION" "$host_os-$host_arch")"
 fi
 if [ "$IN_STD" != true ]; then
   std_version=none
