@@ -21,9 +21,10 @@ The Windows MSVC targets of xlc: `x86_64-pc-windows-msvc`, `aarch64-pc-windows-m
 
 - docs.md: the target contract. What is the same as MSVC, what xlc has today, and what is
   missing, per area, and the decisions taken.
+- layouts.md: the file layouts, numbers and directories the code is written from, with their sources.
 
 ## Related
 
 - docs/codegen.md: "Windows arm64", "x86-64 and i686" (the code generators as they are).
 - docs/linker.md: "PE executables and DLLs" (the PE linker as it is).
-- docs/plan.md: the plan of the repository. This target is in its backlog.
+- docs/plan.md: the plan of the repository. This target is its step 12.
