@@ -312,12 +312,12 @@ src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymb
 src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/native/debug.xl:48:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
 src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
 src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
 src/codegen/x86/encode/vex.xl:3:// @spec Intel SDM vol. 2, 2.3 (the VEX prefix)
 src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/x86_64/isel/index.xl:14:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/winunwind.xl:21:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
 src/link/elf.xl:34:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
@@ -343,13 +343,12 @@ src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)
 ```
 
-### @todo (4)
+### @todo (3)
 
 ```
 src/codegen/arm64/isel/winunwind.xl:20:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
 src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
 src/codegen/common/layout.xl:16:// @todo the rules above.
-src/codegen/native/debug.xl:49:/// @todo Unwind codes for the callee-saved registers, once SEH must restore them.
 ```
 
 ### @cost (20)
@@ -377,5 +376,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 209 tag lines.
+Total: 208 tag lines.
 <!-- END COLLECTED TAGS -->
