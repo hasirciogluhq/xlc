@@ -45,7 +45,6 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   thiscall function of its own (callbacks such as a WndProc).
 - Missing:
   - The language forms for the i686 conventions (xlang repository first).
-  - The unwind codes of the xmm6-15 saves, with the other x86-64 unwind data.
   - `vectorcall`, if a library needs it.
 
 ## 3. Objects (COFF)
@@ -93,13 +92,15 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   - Stack probes call `__chkstk` with MSVC's register contract (x86-64 rax = size; arm64
     x15 = size / 16).
 - Today:
-  - arm64: `.xdata` and `.pdata` for every generated function. x86-64 and i686: none.
+  - arm64: `.xdata` and `.pdata` for every generated function, none for the boot stubs. x86-64:
+    both for every function that is not a leaf, the boot stubs included, with the saved registers
+    (docs/codegen.md, "Unwind data, x86-64"). i686 has no such tables.
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
-  - x86-64 unwind data for every function, the thunks and the boot stubs.
+  - arm64 unwind data for the boot stubs.
   - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
     unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
     through a new `register` role (section 12; xlang repository).

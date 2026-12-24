@@ -48,6 +48,37 @@ function winCabi(target: string): E2eCase {
   });
 }
 
+/** The x86-64 unwind records: win_unwind.xl walks its own frames with the system's unwinder. */
+const winUnwind = single(`${X64}/win_unwind`, async (env) => {
+  const dir = await env.dir("win-unwind");
+  const bin = join(dir, "win_unwind.exe");
+  const b = await env.build([env.src("win_unwind.xl"), "-O3", "--target", X64, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  if (env.has("llvm-readobj")) {
+    // Every record decodes, and those of frames that save registers name them.
+    const uw = (await exec("inspect", ["llvm-readobj", "--unwind", bin])).output;
+    const complaints = uw.split("\n").filter((l) => /warning|error/i.test(l));
+    if (complaints.length > 0) return bad("unreadable unwind data", head(complaints.join("\n"), 3));
+    if (!/SAVE_NONVOL reg=RBX/.test(uw) || !/SAVE_XMM128 reg=XMM6/.test(uw)) return bad("no save codes in the unwind data", head(uw, 20));
+  }
+  if (env.os !== "windows") return ok(" (linked; run skipped: needs Windows)");
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
+/** An exception raised under xlang frames and caught by a C `__try` above them (win_seh.xl, win_seh.c). */
+const winSeh = single(`${X64}/win_seh`, async (env) => {
+  const dir = await env.dir("win-seh");
+  const c = await exec("peer", ["clang-cl", `--target=${X64}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("win_seh.c")], { cwd: dir });
+  if (c.code !== 0) return bad("C peer", c.output);
+  const bin = join(dir, "win_seh.exe");
+  const b = await env.build([env.src("win_seh.xl"), join(dir, "peer.obj"), "-O3", "--allow", "W0301", "--target", X64, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  if (env.os !== "windows") return ok(" (linked; run skipped: needs Windows)");
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
 /** Section 3c: the arm64 programs; they run on Windows on Arm. */
 function arm64Program([name, code]: [string, number]): E2eCase {
   return single(`aarch64-windows/${name}`, async (env) => {
@@ -339,6 +370,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   for (const [target, machine] of x86Rows) {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
+  cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);
@@ -428,7 +460,7 @@ function sharedX86(target: string): E2eCase {
     if (target === X64) {
       if (!/syscall$/m.test(await objdump(["-d"], dll))) return bad("no syscall stub for libRawClose");
       const entry = await entryHead(dll);
-      if (!/push\s*rdi/.test(entry) || !/push\s*rsi/.test(entry)) return bad("the DLL entry does not save rdi and rsi (callee-saved on Win64)");
+      if (!/mov\s.*\[rbp - 0x8\], rdi/.test(entry) || !/mov\s.*\[rbp - 0x10\], rsi/.test(entry)) return bad("the DLL entry does not save rdi and rsi (callee-saved on Win64)");
     }
     if (target === X86 && exports.includes("Name: libRawClose")) return bad("the i686 DLL exports libRawClose, which has no syscall on WOW64");
     return ok(" (linked; run skipped: needs Windows)");

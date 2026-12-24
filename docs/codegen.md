@@ -586,8 +586,17 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
   boot", Exports), and its import library is written next to it.
-- Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, from its prolog on,
-  all with one `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
+- Unwind data, x86-64 (x86_64/isel/winunwind.xl): a `.pdata` entry (begin, end, record; three ADDR32NB
+  words) per function, from its prolog on, and an UNWIND_INFO in `.xdata`; functions with equal records
+  share one. Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64.
+  - The saved registers lie directly under rbp (func.xl `placeWinSaves`), because a save's offset is
+    unsigned from the frame base and the base is at most 240 bytes under rbp. The establisher frame a
+    handler gets is therefore rbp - 16 * FrameOffset, not rbp.
+  - Codes, by falling prolog offset: SAVE_XMM128 and SAVE_NONVOL at the end of the prolog, SET_FPREG and
+    ALLOC of the base at 4 (after `mov rbp, rsp`), PUSH_NONVOL rbp at 1.
+  - The boot stubs and hooks have records too. The runtime routines, `xl$chkstk` and the import thunks
+    push nothing and move no rsp: leaves, with no record.
+  - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl.
 - Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
   scope per epilog, a tail call's included, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:

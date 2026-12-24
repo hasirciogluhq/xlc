@@ -1,0 +1,149 @@
+// Windows x64 unwind data: a `.pdata` entry (RUNTIME_FUNCTION) per function and boot stub, and the
+// `.xdata` record (UNWIND_INFO) of its frame, so SEH, C++ exceptions, debuggers and ETW walk through
+// xlang frames and give every callee-saved register its value back.
+//
+// The prolog of func.xl, and what its record says:
+//   push rbp                 at 1          UWOP_PUSH_NONVOL rbp
+//   mov rbp, rsp             at 4          UWOP_ALLOC n, UWOP_SET_FPREG n
+//   the frame, its probe                   nothing: rbp gives the frame from here on
+//   mov [rbp - k], reg ...   at the end    UWOP_SAVE_NONVOL, UWOP_SAVE_XMM128
+// The offsets of the saves are unsigned and count from the frame base, rbp - n, while the registers are
+// stored under rbp. So n (a multiple of 16, at most 240) reaches down to the lowest of them, and func.xl
+// puts the saves right under rbp. In the machine code rsp is rbp when rbp is set; the pair SET_FPREG n and
+// ALLOC n at one offset says the same: rsp = rbp - n, and n more. A saved register keeps its value in the
+// prolog, so all saves may take effect at its end.
+//
+// The epilog (`leaveFrame`) restores by `mov` and ends in `leave; ret`: up to `leave` the frame stands and
+// is read as in the body, and the unwinder knows `ret`, and `pop rbp; ret` of the boot stubs, by their bytes.
+// A function that moves rsp nowhere (the runtime routines, `xl$chkstk`, the import thunks, the code before
+// the prolog) is a leaf and has no entry.
+//
+// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
+// "struct UNWIND_CODE", "struct RUNTIME_FUNCTION")
+from "std" import String, Vec
+from "../../obj" import SEC_XDATA, SEC_PDATA, R_RVA32
+from "../../common/positions" import FnPositions, SavedReg
+from "../../../util/strindex" import StrIndex
+from "../../x86/encode" import RCX, RDX, RSP, RBP, RSI, RDI
+from "gen" import Gen, BootFrame
+from "func" import DWARF_XMM
+
+const UWOP_PUSH_NONVOL: u32 = 0
+const UWOP_ALLOC_LARGE: u32 = 1
+const UWOP_ALLOC_SMALL: u32 = 2
+const UWOP_SET_FPREG: u32 = 3
+const UWOP_SAVE_NONVOL: u32 = 4
+const UWOP_SAVE_XMM128: u32 = 8
+
+/// The machine number of the general register with DWARF number `d` (func.xl `dwarfReg`).
+fn machineReg(d: u32) -> u32 {
+    return d == 1 ? RDX : d == 2 ? RCX : d == 4 ? RSI : d == 5 ? RDI : d == 6 ? RBP : d == 7 ? RSP : d
+}
+
+/// One unwind code slot: the operation takes effect at byte `at` of the prolog.
+fn code(at: u32, op: u32, info: u32) -> u32 {
+    return at | (op << 8) | (info << 12)
+}
+
+/// The UNWIND_INFO, in words, of a frame whose prolog of `prolog` bytes begins with `push rbp; mov rbp, rsp`
+/// and stores the registers `regs` (DWARF numbers) under rbp. Empty when the codes cannot say it: a save
+/// more than 240 bytes under rbp, or a prolog over 255 bytes.
+export fn unwindInfo(prolog: u32, regs: *Vec<SavedReg>) -> Vec<u32> {
+    local out = Vec<u32>()
+    local base: u32 = 0
+    for i in 0..regs.length() {
+        local under = (-regs.get(i).at) as u32
+        if under > base { base = under }
+    }
+    base = (base + 15) & ~(15 as u32)
+    if base > 240 || prolog > 255 { return out }
+    local slots = Vec<u32>()
+    for i in 0..regs.length() {
+        local r: SavedReg = *regs.get(regs.length() - 1 - i)
+        local off = (base as i32 + r.at) as u32
+        local xmm = r.reg >= DWARF_XMM
+        slots.push(xmm ? code(prolog, UWOP_SAVE_XMM128, r.reg - DWARF_XMM) : code(prolog, UWOP_SAVE_NONVOL, machineReg(r.reg)))
+        slots.push(off / (xmm ? 16 : 8))
+    }
+    slots.push(code(4, UWOP_SET_FPREG, 0))
+    if base > 128 {
+        slots.push(code(4, UWOP_ALLOC_LARGE, 0))
+        slots.push(base / 8)
+    } else if base > 0 {
+        slots.push(code(4, UWOP_ALLOC_SMALL, base / 8 - 1))
+    }
+    slots.push(code(1, UWOP_PUSH_NONVOL, RBP))
+    // Version 1, no handler; the frame register and its offset in units of 16 bytes.
+    out.push(1 | (prolog << 8) | (slots.length() as u32 << 16) | (RBP << 24) | ((base / 16) << 28))
+    if slots.length() % 2 != 0 { slots.push(0) }
+    for i in 0..slots.length() / 2 { out.push(*slots.get(2 * i) | (*slots.get(2 * i + 1) << 16)) }
+    return out
+}
+
+/// The `.xdata` and `.pdata` under construction; equal records are stored once.
+class Tables {
+    g: *Gen
+    xdata: u32
+    pdata: u32
+    record: u32         ///< the symbol at the start of `.xdata`
+    known: StrIndex     ///< the bytes of a record -> its offset
+
+    fn init(self, g: *Gen) {
+        self.g = g
+        self.xdata = g.o.addSection(SEC_XDATA, 2)
+        self.pdata = g.o.addSection(SEC_PDATA, 2)
+        self.record = g.o.addLocal("xl$xdata", self.xdata, 0)
+        self.known = StrIndex()
+    }
+
+    fn place(self, info: *Vec<u32>) -> u32 {
+        local o = self.g.o
+        local key = String()
+        for i in 0..info.length() {
+            for k in 0..4 { key.push(((*info.get(i) >> ((k * 8) as u32)) & 0xff) as u8) }
+        }
+        local have = self.known.find(key.asStr())
+        if have >= 0 { return have as u32 }
+        local at = o.size(self.xdata) as u32
+        for i in 0..info.length() { o.addWord(self.xdata, *info.get(i)) }
+        self.known.put(key.asStr(), at)
+        return at
+    }
+
+    /// The entry of the code from byte `from` to byte `to` after symbol `sym` of the object.
+    fn add(self, sym: u32, from0: u32, to: u32, info: *Vec<u32>) {
+        if info.length() == 0 { return }
+        local o = self.g.o
+        local at = o.size(self.pdata) as u32
+        local record = self.place(info)
+        o.addWord(self.pdata, from0)
+        o.addWord(self.pdata, to)
+        o.addWord(self.pdata, record)
+        o.addReloc(self.pdata, at, sym, R_RVA32)
+        o.addReloc(self.pdata, at + 4, sym, R_RVA32)
+        o.addReloc(self.pdata, at + 8, self.record, R_RVA32)
+    }
+}
+
+/// Writes `.xdata` and `.pdata` once the symbols are flushed (`mapped` is the object symbol of each Gen
+/// symbol).
+export fn emitWinUnwind(g: *Gen, mapped: *Vec<u32>) {
+    if g.pos.fns.length() == 0 && g.boots.length() == 0 { return }
+    local t = Tables(g)
+    for i in 0..g.pos.fns.length() {
+        local f: *FnPositions = g.pos.fns.get(i)
+        if f.size == 0 { continue }
+        local regs = Vec<SavedReg>()
+        for k in 0..f.regCount { regs.push(*g.pos.regs.get((f.regFirst + k) as usize)) }
+        // The code before `push rbp`, of one byte, runs in no frame (common/early.xl): a leaf.
+        local start = f.marks.pushed - 1
+        local info = unwindInfo(f.marks.saved - start, &regs)
+        if info.length() == 0 { g.fail("internal error: a frame the Windows unwind codes cannot describe") }
+        t.add(*mapped.get(g.syms.id(g.fnSymbol(f.fnIndex)) as usize), start, f.size, &info)
+    }
+    for i in 0..g.boots.length() {
+        local b: *BootFrame = g.boots.get(i)
+        local info = unwindInfo(b.prolog, &b.regs)
+        t.add(*mapped.get(b.sym as usize), 0, b.size, &info)
+    }
+}

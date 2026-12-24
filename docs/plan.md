@@ -63,16 +63,14 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 - One full CI run on every host; what fails is fixed until it is green.
 
+### 12. The Windows MSVC targets
+
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: the file layouts written down, sysroot and
+  CRT modes, drivers, SEH `try` and panics, image and object parity, own import tables, security features,
+  the PDB comparison, i686, C++ exceptions. Built beside steps 8 to 11.
+
 ## On hold
 
 Each starts only when the user says so.
 
 - A debugger test on Windows arm64: it needs a released xlc for that host.
-
-## Backlog
-
-Not scheduled.
-
-- The Windows MSVC targets: every "Missing" of docs/pc-windows-msvc/docs.md. The order: the file layouts
-  written down first, sysroot and CRT modes, x86-64 unwind data, SEH `try` and panics, image and object
-  parity, own import tables, security features, drivers, the PDB comparison, i686, C++ exceptions.
