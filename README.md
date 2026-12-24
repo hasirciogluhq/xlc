@@ -293,7 +293,8 @@ fn isqrt(n: u32) -> u32
 
 It proves that no `panic` is called, no integer overflows, and no memory is used wrongly, in each
 `@proof fn` and each function whose `ensures` can be proved on its own. A failure is an error with the
-values that cause it. `--unwind N` limits loops without an `invariant`, `--solver-conflicts N` the
+values that cause it. Floats are proved as the CPU computes them, rounding included, and a `declare fn`
+by the clauses it is given. `--unwind N` limits loops without an `invariant`, `--solver-conflicts N` the
 solver, and `--emit=smt2` writes what it cannot decide for an SMT solver.
 
 ## Inline tests
