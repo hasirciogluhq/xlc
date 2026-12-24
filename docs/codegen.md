@@ -510,8 +510,8 @@ u32      0
   "Dynamic programs"); the C library's crt1 `_start` replaces ours.
 - Windows: a program and a DLL are linked by the PE linker (src/link/pe.xl), which writes the
   import tables, the export directory and a DLL's import library itself, and reads static and
-  import libraries, for x86-64, i686 and arm64; `--crt` links the static MSVC CRT ("Windows
-  arm64", `--crt`).
+  import libraries, for x86-64, i686 and arm64; `--crt` links the MSVC CRT, static or dynamic
+  ("Windows arm64", `--crt`).
 - Docker runs the results here: `docker run --rm --platform linux/arm64 -v DIR:/w busybox /w/prog`
   (`linux/arm/v7` for arm32).
   OrbStack quirk: the first exec of a bind-mounted file inside `sh -c` may say "not found"; run
@@ -606,9 +606,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
   rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the
-  static MSVC CRT: libcmt, libvcruntime, libucrt and kernel32, then every `/DEFAULTLIB` library
-  their objects name, found in the `/libpath:` and `-L` directories and LIB (docs/linker.md,
-  PE/COFF). The CRT's `mainCRTStartup` (libcmt exe_main.obj) is the entry: it initializes the
+  MSVC CRT, `static` or `dynamic`, then every `/DEFAULTLIB` library its objects name, found in
+  the `/libpath:` and `-L` directories and the sysroot or LIB (docs/linker.md, PE/COFF). The
+  CRT's `mainCRTStartup` (exe_main.obj of libcmt or msvcrt) is the entry: it initializes the
   CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
   so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`

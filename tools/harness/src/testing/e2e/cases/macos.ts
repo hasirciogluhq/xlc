@@ -91,7 +91,7 @@ function crtCxx(cpu: string): E2eCase {
         const c = await exec("peer", ["clang++", "-arch", cpu, "-O1", "-c", env.src("crt_cxx.cpp"), "-o", obj]);
         if (c.code !== 0) return bad("build", c.output);
         const bin = join(dir, "crt_cxx");
-        const b = await env.build([env.src("crt_cxx.xl"), obj, "--crt", "--allow", "W0301", "--target", `${cpu}-apple-darwin`, "-o", bin]);
+        const b = await env.build([env.src("crt_cxx.xl"), obj, "--crt=dynamic", "--allow", "W0301", "--target", `${cpu}-apple-darwin`, "-o", bin]);
         if (b.code !== 0) return bad("build", b.output);
         const r = await runProgram(["arch", `-${cpu}`, bin]);
         return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);

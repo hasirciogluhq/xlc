@@ -42,7 +42,7 @@ const threads = single("threads", async (env) => {
 const crtLinux = single("crt/linux", async (env) => {
   const dir = await env.dir("crt-linux");
   const bin = join(dir, "crt-exit");
-  const b = await env.build([env.src("exit.xl"), "--crt", "-o", bin]);
+  const b = await env.build([env.src("exit.xl"), "--crt=dynamic", "-o", bin]);
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([bin]);
   return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
@@ -54,7 +54,7 @@ const crtCxxLinux = single("crt_cxx/linux", async (env) => {
   const c = await exec("peer", ["c++", "-O1", "-c", env.src("crt_cxx.cpp"), "-o", obj]);
   if (c.code !== 0) return bad("build", c.output);
   const bin = join(dir, "crt_cxx");
-  const b = await env.build([env.src("crt_cxx.xl"), obj, "--crt", "--allow", "W0301", "--link-arg", "-lstdc++", "-o", bin]);
+  const b = await env.build([env.src("crt_cxx.xl"), obj, "--crt=dynamic", "--allow", "W0301", "--link-arg", "-lstdc++", "-o", bin]);
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([bin]);
   return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);

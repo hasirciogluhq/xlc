@@ -302,25 +302,32 @@ async function crtLib(env: E2eEnv, dir: string, msdir: string): Promise<string> 
 }
 
 /**
- * --crt: the static MSVC C runtime, linked by xlc's own PE linker. The image's entry is the
- * CRT's mainCRTStartup (libcmt), which calls the object's C `main`; the object defines no
- * mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42 through the CRT's
- * `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
+ * --crt=static and --crt=dynamic: the MSVC C runtime, linked by xlc's own PE linker. The image's
+ * entry is the CRT's mainCRTStartup (libcmt or msvcrt), which calls the object's C `main`; the
+ * object defines no mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42
+ * through the CRT's `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
  */
-function crt(target: string, dir: string, msdir: string): E2eCase {
-  return single(`${target}/crt`, async (env) => {
+function crt(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
+  return single(`${target}/crt-${mode}`, async (env) => {
     const lib = await crtLib(env, dir, msdir);
     if (!lib) return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
-    const work = await env.dir(`crt-${target}`);
+    const work = await env.dir(`crt-${mode}-${target}`);
     const bin = join(work, `crt-${target}.exe`);
-    const b = await env.build([env.src("exit.xl"), "--crt", "--target", target, "-o", bin], { env: { LIB: lib } });
+    // An xwin splat is a sysroot; LIB must not be needed then.
+    const splat = Bun.env.XLC_WIN_CRT;
+    const where = splat ? ["--sysroot", splat] : [];
+    const b = await env.build([env.src("exit.xl"), `--crt=${mode}`, ...where, "--target", target, "-o", bin], { env: { LIB: splat ? "" : lib } });
     if (b.code !== 0) return bad("build", b.output);
-    // The object has no mainCRTStartup under --crt, so a link that succeeds took libcmt's.
-    // Without the CRT the image imports only ExitProcess; the CRT imports much more of kernel32.
+    // The object has no mainCRTStartup under --crt, so a link that succeeds took the CRT's.
+    // Without the CRT the image imports only ExitProcess; the static CRT imports much more of
+    // kernel32, and the dynamic one its own DLLs.
     if (env.has("llvm-readobj")) {
       const imports = await readobj(["--coff-imports"], bin);
-      if (imports.split("\n").filter((l) => l.includes("Symbol:")).length < 10) {
+      if (mode === "static" && imports.split("\n").filter((l) => l.includes("Symbol:")).length < 10) {
         return bad("the image does not import what the C runtime needs", head(imports, 20));
+      }
+      if (/api-ms-win-crt|ucrtbase/i.test(imports) !== (mode === "dynamic")) {
+        return bad(`the image imports the wrong C runtime for ${mode}`, head(imports, 20));
       }
     }
     if (!runsHere(env, target)) return ok(` (linked; run skipped: needs ${target.startsWith("aarch64-") ? "Windows on Arm" : "Windows"})`);
@@ -350,6 +357,40 @@ function winSyscallArgs(target: string, machine: string): E2eCase {
   });
 }
 
+/**
+ * --sysroot finds a library in both layouts, in names of any case, in the newest version, and for the
+ * target's CPU only; without the library directories of the CPU it is an error, and LIB is not read.
+ */
+const sysroot = single(`${X64}/sysroot`, async (env) => {
+  const dir = await env.dir("win-sysroot");
+  const lib = join(dir, "probe.lib");
+  const made = await env.build([env.src("two_libs_a.xl"), "--emit=static", "--target", X64, "-o", lib]);
+  if (made.code !== 0) return bad("library", made.output);
+  const good = await Bun.file(lib).bytes();
+  // The older version holds a file no linker reads, so taking it fails.
+  const files: [string, Uint8Array | string][] = [
+    ["splat/sdk/lib/um/x86_64/Probe.Lib", good],
+    ["kits/Windows Kits/10/Lib/10.0.9600.0/um/x64/probe.lib", "not a library"],
+    ["kits/Windows Kits/10/Lib/10.0.26100.0/um/x64/PROBE.lib", good],
+    ["empty/readme", ""],
+  ];
+  for (const [path, bytes] of files) await Bun.write(join(dir, path), bytes);
+  const link = (root: string, target: string) =>
+    env.build([env.src("exit.xl"), "--sysroot", join(dir, root), "--link-arg", "-lprobe", "--target", target, "-o", join(dir, "p.exe")], { env: { LIB: dir } });
+  for (const root of ["splat", "kits"]) {
+    const b = await link(root, X64);
+    if (b.code !== 0) return bad(`--sysroot ${root}`, b.output);
+  }
+  for (const [root, target] of [
+    ["empty", X64],
+    ["splat", ARM64],
+  ] as const) {
+    const b = await link(root, target);
+    if (b.code === 0 || !b.output.includes("has no Windows libraries")) return bad(`--sysroot ${root} for ${target} is not refused`, b.output);
+  }
+  return ok();
+});
+
 /** Sections 3c and 3c-x86. */
 export function windowsCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
@@ -376,7 +417,10 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   if (env.os === "windows") cases.push(heldOutput);
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
-  cases.push(crt(X64, "x86_64", "x64"), crt(ARM64, "aarch64", "arm64"), crt(X86, "x86", "x86"));
+  cases.push(sysroot);
+  for (const mode of ["static", "dynamic"] as const) {
+    cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
+  }
   return cases;
 }
 

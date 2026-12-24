@@ -11,8 +11,10 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
   (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
   text stub, an import library). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
-- `--crt` links the C library (and its startup) of the target: see "Dynamic programs" (Linux),
-  the Mach-O libraries and the PE C runtime below.
+- `--crt MODE` (`none`, the default, `static` or `dynamic`) links the C library (and its startup) of the
+  target: see "Dynamic programs" (Linux), the Mach-O libraries and the PE C runtime below. `static` is
+  for Windows only. Below, "with `--crt`" means a mode other than `none`.
+- `--sysroot DIR` (Windows only) names the tree of Microsoft's libraries (driver/win_sysroot.xl).
 
 ## Files
 
@@ -246,8 +248,13 @@ for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables i
 import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
 
 - Libraries: a `-l` library is `NAME.lib` (`.lib` added when the name has no extension),
-  searched in the `/libpath:` and `-L` directories, then LIB, the name's case ignored.
-- `--crt` (a program): libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib, then every
+  searched in the `/libpath:` and `-L` directories, then the sysroot or, without `--sysroot`, LIB;
+  the name's case ignored.
+- `--sysroot DIR`: an xwin splat, or a copy of Visual Studio's `VC` and of `Windows Kits`
+  (docs/pc-windows-msvc/layouts.md, section 7). Directory names match without case and the newest
+  version is taken. A tree without libraries for the target's CPU is an error.
+- `--crt` (a program): `static` links libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib
+  (cl.exe /MT), `dynamic` msvcrt.lib, vcruntime.lib, ucrt.lib and kernel32.lib (/MD); then every
   library a `/DEFAULTLIB` directive of a read object names and no `/NODEFAULTLIB` excludes,
   until no member read names another; searched as `-l` libraries. The entry is the CRT's
   `mainCRTStartup` (`_mainCRTStartup` on i686). Without `--crt` the directives name nothing to
