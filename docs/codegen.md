@@ -603,6 +603,11 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
   registers of a frame suspended in a call with stack arguments are read from shifted slots (sp
   is lowered around that `bl`; the walk itself is right); the boot stubs have no records.
+- `--emit=driver` (x86-64 and arm64; data.xl `emitWinDriver`): the object defines `GsDriverEntry`, which
+  runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
+  its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then; a
+  driver that is unloaded later runs no `@fini`. A `syscall`, a `--cpu` with AVX and a frame over
+  12288 bytes (`KERNEL_STACK`) are errors.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
   rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the

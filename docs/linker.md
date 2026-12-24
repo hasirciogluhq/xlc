@@ -323,6 +323,12 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   SECREL_LOW12A, SECREL_HIGH12A, SECREL_LOW12L. A SECREL is relative to its output section
   (`.tls` for a thread-local). Every absolute address gets a base relocation (DIR64, or HIGHLOW
   for i386), one block per page, except the address of an absolute symbol.
+- A driver (`--emit=driver`, x86-64 and arm64): the entry is `GsDriverEntry`, nothing is imported but what
+  the program names, with the extension it gives (`@library("ntoskrnl.exe")`; `.dll` is added to a name
+  without one), and a sysroot gives its `km` libraries only. Subsystem NATIVE, OS version 10.0, no
+  TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`).
+- `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
+  `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
   (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
   probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no

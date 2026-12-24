@@ -391,6 +391,51 @@ const sysroot = single(`${X64}/sysroot`, async (env) => {
   return ok();
 });
 
+/**
+ * --emit=driver: win_driver.xl as a `.sys`, read back field by field. It is not loaded here: Windows takes
+ * a driver only with test signing on (docs/pc-windows-msvc/docs.md, section 11). What a driver may not do
+ * is refused.
+ */
+function driver(target: string): E2eCase {
+  return single(`${target}/driver`, async (env) => {
+    const dir = await env.dir(`driver-${target}`);
+    const sys = join(dir, "win_driver.sys");
+    const b = await env.build([env.src("win_driver.xl"), "--emit=driver", "-O3", "--target", target, "-o", sys]);
+    if (b.code !== 0) return bad("build", b.output);
+    const image = new DataView((await Bun.file(sys).bytes()).buffer);
+    const optional = image.getUint32(0x3c, true) + 24;
+    // CheckSumMappedFile: the u16 words without the field, the carries added back, plus the size.
+    let sum = 0;
+    for (let i = 0; i < image.byteLength; i += 2) {
+      if (i !== optional + 64 && i !== optional + 66) sum += image.getUint16(i, true);
+    }
+    while (sum > 0xffff) sum = (sum & 0xffff) + (sum >>> 16);
+    const want = sum + image.byteLength;
+    if (image.getUint32(optional + 64, true) !== want) return bad(`CheckSum ${image.getUint32(optional + 64, true)}, want ${want}`);
+    if (image.getUint16(optional + 68, true) !== 1) return bad("the subsystem is not NATIVE");
+    if (image.getUint16(optional + 70, true) !== 0x160) return bad("wrong DllCharacteristics");
+    const sections = image.getUint16(optional - 18, true);
+    const table = optional + image.getUint16(optional - 4, true);
+    for (let i = 0; i < sections; i++) {
+      const flags = image.getUint32(table + i * 40 + 36, true);
+      if ((flags & 0x20000000) !== 0 && flags >>> 31 === 1) return bad("a section both writable and executable");
+    }
+    const imports = await readobj(["--coff-imports"], sys);
+    if (!/Name: ntoskrnl\.exe/.test(imports) || /kernel32/i.test(imports)) return bad("wrong imports", head(imports, 20));
+    const refused: [string, string[], string][] = [
+      ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
+      ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
+      ["win_driver.xl", ["--target", X86], "builds for Windows on x86_64 and aarch64"],
+      ["entry_args.xl", ["--target", target], "error[E0752]"],
+    ];
+    for (const [source, args, message] of refused) {
+      const r = await env.build([env.src(source), "--emit=driver", ...args, "-o", join(dir, "no.sys")]);
+      if (r.code === 0 || !r.output.includes(message)) return bad(`${source} ${args.join(" ")} is not refused with ${message}`, r.output);
+    }
+    return ok();
+  });
+}
+
 /** Sections 3c and 3c-x86. */
 export function windowsCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
@@ -417,7 +462,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   if (env.os === "windows") cases.push(heldOutput);
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
-  cases.push(sysroot);
+  cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
   }

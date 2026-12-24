@@ -71,8 +71,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   library of a DLL.
 - Missing:
   - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
-  - Subsystems: WINDOWS (GUI, `WinMain`), NATIVE (drivers), EFI_APPLICATION MAY follow.
-  - The header CheckSum (required for drivers, written by link.exe `/RELEASE`).
+  - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
+  - The header CheckSum of programs and DLLs (link.exe `/RELEASE`); drivers have it.
   - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
   - A debug directory: CODEVIEW (RSDS: GUID, age, PDB path) and REPRO.
   - Stack options: reserve and commit as link.exe writes (1 MiB / 4 KiB) once every frame is
@@ -188,7 +188,16 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     on every host; `xl` MAY wrap a signing tool.
   - The kernel stdlib (allocation with ExAllocatePool2, panic as KeBugCheckEx or a status, no
     threads of its own) is xl-std's work; xlc only provides the target and the roles.
-- Today: none.
+- Today: `--emit=driver` for x86-64 and arm64 with the entry, the image fields, the CheckSum,
+  `--integrity-check` and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
+  Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
+- Missing:
+  - A load on Windows itself (section 11).
+  - `--kernel` for objects (`@feat.00`), and `/GS`: the entry sets no security cookie yet.
+  - `INIT` and `PAGE` as sections of their own: such code of a C object goes into `.text`, which is
+    right but stays in memory. The language has no form that places a function in a section.
+  - `@fini` when a loaded driver is unloaded.
+  - i686.
 
 ## 11. How "the same as MSVC" is checked
 
