@@ -373,6 +373,8 @@ const sysroot = single(`${X64}/sysroot`, async (env) => {
     ["kits/Windows Kits/10/Lib/10.0.9600.0/um/x64/probe.lib", "not a library"],
     ["kits/Windows Kits/10/Lib/10.0.26100.0/um/x64/PROBE.lib", good],
     ["empty/readme", ""],
+    // The SDK's directory holds hundreds of files, so the library is not among the first names read.
+    ...Array.from({ length: 1500 }, (_, i): [string, string] => [`splat/sdk/lib/um/x86_64/other${i}.lib`, ""]),
   ];
   for (const [path, bytes] of files) await Bun.write(join(dir, path), bytes);
   const link = (root: string, target: string) =>
