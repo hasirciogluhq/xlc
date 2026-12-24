@@ -71,6 +71,8 @@ vVERSION" (a push with the run's token starts no run of its own). `pin-xlc` chan
 to a newer version: releases are ordered as semver orders them, so v1.1.0-rc.3 is newer than
 v1.0.0, and v1.0.0 is newer than v1.0.0-rc.3. Every commit thus names the compiler it was
 tested with, and the newest release builds the tree from the commit after its release on.
+While CI builds no macOS archives (`macos-off` in ci.yml) the `pin` job is off, so the pin stays
+on a release a Mac can run.
 
 The version may also be `latest`: the newest published release, release candidates included,
 found when the harness runs. The harness reads the `v*` tags of the xlc repository with
