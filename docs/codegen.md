@@ -87,6 +87,9 @@ relies on, each with its source. Keep it current with every codegen change.
     describes (`Positions.exits`). The function is missing from a backtrace taken in the callee.
   - test/unit/tail_calls.test.xl.
 - **arm64/encode/** The A64 instruction encoders (index.xl integer and memory, float.xl, atomic.xl).
+- **arm64 baseline**: ARMv8.0, so code runs on a Cortex-A53 or A72. An atomic is a loop of
+  `ldaxr`/`stlxr`. Apple targets, and a `--cpu` that has them (`hasLse` in target/index.xl), use the
+  ARMv8.1 instructions (`casal`, `ldaddal`, `swpal`).
 - **arm64/isel/** The A64 instruction selector over MIR (frames, operands, rvalues, statements,
   terminators, calls, conventions, data, boot). The OS shows in `syscall` (call.xl), the boot
   code (data.xl), the C convention's stack arguments (conv.xl) and the Windows unwind data

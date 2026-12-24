@@ -52,6 +52,16 @@ stlrh w0, [x1]
 swpal x2, x3, [x1]
 ldaddal w2, w3, [x1]
 casal x2, x3, [x1]
+ldaxr x0, [x1]
+ldaxr w0, [x1]
+ldaxrh w0, [x1]
+ldaxrb w0, [x1]
+stlxr w17, x16, [x1]
+stlxr w17, w2, [x1]
+stlxrh w17, w2, [x1]
+stlxrb w17, w2, [x1]
+cmp w3, w4, uxtb
+cmp w3, w4, uxth
 dmb ish
 adr x9, 1f
 1:
