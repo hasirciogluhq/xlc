@@ -432,6 +432,21 @@ relies on, each with its source. Keep it current with every codegen change.
   `name`. A program object names none; a program linked with a library object exports that
   library's functions and writes no import library.
 
+## Unwind table
+
+- Each object has a (function, landing pad or 0) pair of addresses per function of its code, so a
+  panic can run the cleanups of the functions it unwinds. `__builtin_unwindPads()` is the start of
+  the pairs of the image and `__builtin_unwindPadCount()` their number.
+- A program may be many objects (`--incremental`, `--unit`, linked xlc objects), and the unwinder is
+  in one of them. So the pairs are in a section of their own that the linker joins: `xl_pads` (ELF),
+  `__DATA,__xl_pads` (Mach-O), `.rdata$xlpdm` (COFF). The bounds come from the linker as for the hook
+  table; on COFF from a pair of zeros in `.rdata$xlpda` and one in `.rdata$xlpdz` of each object that
+  reads the table (native/pads.xl, native/bounds.xl). The count is the size between the bounds
+  divided by that of a pair.
+- A program made of one xlc object has no table when nothing in it reads the bounds.
+- A generic instance in two objects has two pairs with one function address, that of the copy the
+  linker kept: the first. A reader takes the first pair of an address.
+
 ## Backtrace table
 
 - With `--backtrace=on` (the default), at every level and without `-g`, each object has a block that
