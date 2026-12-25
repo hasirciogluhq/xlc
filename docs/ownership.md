@@ -27,6 +27,8 @@ struct User { name: String
 - A part MUST NOT be moved out of its owner (E0720). Take its address, or `clone()` it.
 - A `case` that binds a droppable value of a local or a parameter moves the whole local, on that path
   only. A later use of it is E0780. `switch *p` and `switch x.f` lend the payload and move nothing.
+- A `return`, `break` or `continue` out of a `try` leaves it before the cleanups around it run: their
+  panic does not come back to its `catch`.
 - `x.f = v` and `a[i] = v` compute `v`, drop the old value, then store. The place is evaluated once.
 - `[v; N]` copies one value, so `v` MUST NOT need drop (E0721). Write each element, or declare the
   local without a value and assign the elements.
