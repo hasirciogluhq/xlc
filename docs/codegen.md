@@ -601,7 +601,18 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
     ALLOC of the base at 4 (after `mov rbp, rsp`), PUSH_NONVOL rbp at 1.
   - The boot stubs and hooks have records too. The runtime routines, `xl$chkstk` and the import thunks
     push nothing and move no rsp: leaves, with no record.
-  - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl.
+  - With a registered `personality` (x86_64/isel/seh.xl) a function with a `try` or a landing pad has a
+    record of its own, `xl$xdata$N`, with EHANDLER and UHANDLER, that function as the handler and the data
+    it reads: the way from the establisher frame to rbp, the pad, and per `try` its state word, id, message
+    buffer and landing address. The header of seh.xl has the layout. No snapshot and no pad table is made.
+    - A `try` is one store of its id in its state word, and leaving it one store of 0. The prolog clears
+      the state words.
+    - The landing pad is a function of its own with its own entry, called by the handler with the
+      establisher frame, in the xlang convention. It shares no block with the body.
+    - RtlUnwindEx gives the callee-saved registers back, so a `try` saves no xmm register for it.
+    - Without a registration the mechanism of the other targets is used ("try" below).
+  - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl,
+    test/e2e/win_seh_try.xl.
 - Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
   scope per epilog, a tail call's included, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:
@@ -695,7 +706,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   call stays in memory, as no xmm register is callee-saved in SysV. On Windows xmm6-xmm15 are
   callee-saved in both conventions: they hold any float local, the prolog saves the used ones as 16
   bytes (`movups`), a function with a `try` saves all of them because a caught panic skips the
-  epilogs below it, and xmm2-xmm4 hold the locals that cross no call. The registers no local has
+  epilogs below it (not with a `personality`, "Unwind data, x86-64"), and xmm2-xmm4 hold the locals that cross no call. The registers no local has
   keep a left side that waits (gen.xl `holdXmm`); xmm0 and xmm1 are scratch. x86_64/isel/float.xl
   computes an operation in the register of its destination, a right side that is a register, a slot
   or a simple place in place, and a compare as one `ucomis` before the branch (`==` and `!=` test the

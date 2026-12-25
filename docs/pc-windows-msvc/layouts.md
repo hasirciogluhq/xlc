@@ -35,7 +35,9 @@ Source: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64
 - The handler: `EXCEPTION_DISPOSITION f(EXCEPTION_RECORD *, u64 EstablisherFrame, CONTEXT *,
   DISPATCHER_CONTEXT *)`.
 - DISPATCHER_CONTEXT begins: ControlPc, ImageBase, FunctionEntry, EstablisherFrame, TargetIp,
-  ContextRecord, LanguageHandler, HandlerData; 8 bytes each.
+  ContextRecord, LanguageHandler, HandlerData, HistoryTable; 8 bytes each. Then ScopeIndex, u32.
+- Flags of the EXCEPTION_RECORD in an unwind (winnt.h): UNWINDING 0x2, EXIT_UNWIND 0x4,
+  TARGET_UNWIND 0x20, COLLIDED_UNWIND 0x40.
 
 ## 2. Unwind data, arm64
 

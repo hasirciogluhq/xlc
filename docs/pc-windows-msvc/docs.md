@@ -98,12 +98,15 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
+  - x86-64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
+    (docs/codegen.md, "Unwind data, x86-64"). A foreign exception runs the cleanups of xlang frames
+    and is not caught by `catch`. xl-std registers none, so its programs keep the snapshot.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
   - arm64 unwind data for the boot stubs.
-  - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
-    unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
-    through a new `register` role (section 12; xlang repository).
+  - SEH-based `try` on arm64, and the role `personality` there.
+  - The `personality` of xl-std and its raise with `RaiseException` (xl-std repository), and the role
+    in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
   - C++ exception interop (required, section 12): catching a C++ exception by type and
     raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs
@@ -224,7 +227,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - The SEH seam is a role `register(personality)`, added to the language docs and the closed role list in
   the xlang repository first. Its function has the signature of an EXCEPTION_ROUTINE; the compiler names
   it in the unwind data of every frame with a `try` or a `defer` and knows nothing else of it. A raise
-  goes through the `panic` and `unwind` roles. The snapshot and the (function, pad) table go away on
+  goes through the `panic` role; `unwind` is not needed beside it. The snapshot and the (function, pad) table go away on
   Windows; other systems keep them.
 - Options: `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`); `--subsystem=console|windows|native` (default `console`, `native` for a driver);
   `--emit=driver`; `--kernel`; `--gs=on|off`; `--guard=cf|off`; `--cet=on|off`; `--safeseh=on|off`
