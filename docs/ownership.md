@@ -35,6 +35,9 @@ struct User { name: String
 
 - `local a: [T; N]` without a value, and a field that a literal or `init` does not name, hold zero
   bytes. They are owned and dropped like any other value, so a `drop` method MUST accept zero bytes.
+- W0779 reports a field whose class has an `init` when the `init` of the object does not name it. It is
+  silent when that class's own `init()` stores only zeros, when `self` is handed on, and for a field
+  whose type is a type parameter.
 
 ## Temporaries
 
