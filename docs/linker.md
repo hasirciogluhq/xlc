@@ -351,7 +351,14 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left
   out, a type not known becomes "no type", and an object whose CodeView is damaged gives its public
-  names only.
+  names only. The types come from `.debug$T` (link/pdbtypes.xl), or
+  - `cl /Yc` and `/Yu`: the first ones from the `.debug$P` of the object of the precompiled header,
+    which must be linked too.
+  - `cl /Zi`: from the PDB the object names, at its path or under its name next to the object or the
+    library. Without that PDB, or when its GUID is another one, the object keeps its functions and
+    lines and has no types; this is not reported.
+  The last module, `* Linker *`, lists the sections and the input sections in each. It has no
+  S_ENVBLOCK: a directory and a command line would make equal inputs give other bytes.
 - The function table (`.pdata`) is sorted by address: the system searches it by halves.
 - The same inputs give the same bytes.
 
@@ -377,7 +384,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   `/INCLUDE`) and the TLS and load configuration directories, a SECREL into `.tls`,
   `__ImageBase` and an absolute `__guard_flags` without a base relocation.
 - test/unit/link_pdb.test.xl: CodeView through the COFF writer into the PDB, read back; hand-made
-  records of a C++ compiler; a damaged section.
+  records of a C++ compiler, types in a PDB and in a precompiled header; a damaged section. The e2e
+  case debug_cpp (Windows x64) has cdb show the types of objects of cl.exe.
 - test/unit/link_elf.test.xl: an aarch64 shared library (ET_DYN, PT_DYNAMIC, the exports, the
   RELATIVE entries of a pointer and a GOT slot, DT_INIT, DT_FINI, DT_SONAME), an undefined call,
   imports of a library (aarch64 and i386), and a dynamic program (PT_PHDR, PT_INTERP, DT_NEEDED

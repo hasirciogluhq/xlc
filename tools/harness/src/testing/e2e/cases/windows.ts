@@ -253,7 +253,7 @@ interface MsvcLibs {
 
 const winPath = (p: string): string => p.replace(/\//g, "\\");
 
-async function findMsvc(env: E2eEnv): Promise<MsvcLibs> {
+export async function findMsvc(env: E2eEnv): Promise<MsvcLibs> {
   if (env.os !== "windows") return {};
   const pf86 = "C:/Program Files (x86)";
   const libs: MsvcLibs = {};
