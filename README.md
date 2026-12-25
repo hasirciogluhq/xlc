@@ -172,6 +172,11 @@ Diagnostics: `E0770` parameter type unknown, `E0771` wrong parameter count for t
 A value that needs drop (a class with a `drop` method, or a struct, tuple, array or payload enum
 that holds one) has one owner, which drops it once: [docs/ownership.md](docs/ownership.md).
 
+## Patterns
+
+A `case` takes constants, `str`, ranges (`0..10`, `b'a'..=b'z'`) and variants whose payload holds
+patterns again (`case E.B(Option.Some(x))`): [docs/patterns.md](docs/patterns.md).
+
 ## Methods of structs and iterators
 
 `impl T { fn name(self: *T, ...) }` also holds the methods of a struct (not only operators). Each

@@ -10,7 +10,7 @@
 // a `switch` moves the payload out of an owned subject (`lowerSumSwitch`).
 from "std" import String, Vec, format
 from "../hir/abi" import XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_LOCAL_REF, E_FIELD, E_INDEX, E_DEREF
-from "../lang/ast/ast" import XExpr, XStmt, XSpan, XE_CALL, XE_FIELD, XE_NAME
+from "../lang/ast/ast" import XExpr, XStmt, XSpan, XE_FIELD
 from "./stmt" import switchChain
 from "../sema/sema" import Sema, SY_STRUCT
 from "../sema/item" import SDecl, SSumVariant
@@ -22,7 +22,8 @@ from "./function" import lowerExprAs, lowerExprWant, lowerBlockInto, hiddenLocal
     emitDefers, warnRegisteredShadow
 from "./control" import endsInJump
 from "./own" import needsDrop, flagOf, registerDrop, moveOut, takeSelect, rootLocalOf, flushCalls
-from "./call" import typeHeadName
+from "./pattern" import Pattern, P_ANY, P_VARIANT, Coverage, PlaceStep, Subject, readPattern, patternTest, bindsName,
+    placeAt
 
 /// A payload enum: the module that owns it and its declaration.
 export struct Sum {
@@ -89,7 +90,7 @@ export fn sumOfType(l: *Lowerer, t: i32) -> Sum {
 }
 
 /// The name of the enum without the instance arguments: `Result<i32, E>` -> `Result`.
-fn baseOf(sum: Sum) -> str {
+export fn baseOf(sum: Sum) -> str {
     local name = sum.owner.text((*sum.decl).name)
     for i in 0..name.len as usize {
         if name[i] == b'<' { return name[0..i] }
@@ -130,7 +131,7 @@ export fn payloadType(l: *Lowerer, sum: Sum, v: *SSumVariant, i: u32) -> i32 {
 }
 
 /// Index of the variant `name`, or -1.
-fn variantIndex(sum: Sum, name: str) -> i32 {
+export fn variantIndex(sum: Sum, name: str) -> i32 {
     for i in 0..(*sum.decl).variantsCount as usize {
         local v = sum.owner.variants.get(((*sum.decl).variantsFirst + i as u32) as usize)
         if sum.owner.text((*v).name) == name { return i as i32 }
@@ -256,7 +257,7 @@ export fn tagIs(l: *Lowerer, sum: Sum, subject: u32, selfName: str, variant: i32
 }
 
 /// The `Shape$Tag == variant` test over the enum value `base` (an expression).
-fn tagOf(l: *Lowerer, sum: Sum, base: i32, variant: i32) -> i32 {
+export fn tagOf(l: *Lowerer, sum: Sum, base: i32, variant: i32) -> i32 {
     local tagName = tagTypeName(l, sum)
     local tag = l.b.field(base, "tag", tagName, false, 0)
     return l.b.binary("==", tag, l.b.intConst(variant as u64, tagName), "bool")
@@ -267,14 +268,8 @@ export fn payloadRead(l: *Lowerer, sum: Sum, subject: u32, selfName: str, varian
     return payloadOf(l, sum, l.b.localRef(subject, selfName), variant, index)
 }
 
-/// The switched value: the hidden local `subject`, or `*subject` when it holds a place's address.
-fn subjectOf(l: *Lowerer, subject: u32, selfName: str, viaPointer: bool) -> i32 {
-    if !viaPointer { return l.b.localRef(subject, selfName) }
-    return l.b.deref(l.b.localRef(subject, l.keep(format("*{}", selfName).asStr())), selfName)
-}
-
 /// The place `base.data.<Variant>._<index>` of the enum value `base` (an expression).
-fn payloadOf(l: *Lowerer, sum: Sum, base: i32, variant: i32, index: u32) -> i32 {
+export fn payloadOf(l: *Lowerer, sum: Sum, base: i32, variant: i32, index: u32) -> i32 {
     local v = sum.owner.variants.get(((*sum.decl).variantsFirst + variant as u32) as usize)
     local vname = sum.owner.text((*v).name)
     local data = l.b.field(base, "data", dataTypeName(l, sum), false, 1)
@@ -283,9 +278,70 @@ fn payloadOf(l: *Lowerer, sum: Sum, base: i32, variant: i32, index: u32) -> i32 
         typeNameOf(l, payloadType(l, sum, v, index)), false, index)
 }
 
-/// `switch` on a payload enum: a case names variants, `case E.A(x, y) { }`
-/// binds the payload, `case E.A, E.B { }` matches without binding. Without a `default` every
-/// variant must be covered (E0750).
+/// True when a name of the pattern binds a value that needs drop.
+fn bindsDroppable(l: *Lowerer, p: *Pattern) -> bool {
+    if (*p).kind == P_ANY { return (*p).text.length() > 0 && needsDrop(l, (*p).ty) }
+    for part in (*p).parts { if bindsDroppable(l, *part) { return true } }
+    return false
+}
+
+/// The locals of the names in the payload of the variant pattern `p`, the value at `steps`,
+/// appended to `binds`. With `takes` the arm owns the payload: each value of it that needs drop,
+/// named or not, gets a local with its own flag; a variant inside it is taken apart the same way.
+/// A subject behind a pointer lends the values instead, and `lentDrop` collects those views.
+fn bindPattern(l: *Lowerer, p: *Pattern, of: Subject, steps: *Vec<PlaceStep>, takes: bool, binds: *Vec<i32>,
+        lentDrop: *Vec<*ScopeEntry>) {
+    for partRef, i in (*p).parts {
+        local part = *partRef
+        steps.push(PlaceStep { sum: (*p).sum, variant: (*p).variant, index: i as u32 })
+        if (*part).kind == P_VARIANT {
+            bindPattern(l, part, of, steps, takes, binds, lentDrop)
+        } else if (*part).kind == P_ANY {
+            bindValue(l, part, of, steps, takes, binds, lentDrop)
+        }
+        steps.pop()
+    }
+}
+
+fn bindValue(l: *Lowerer, p: *Pattern, of: Subject, steps: *Vec<PlaceStep>, takes: bool, binds: *Vec<i32>,
+        lentDrop: *Vec<*ScopeEntry>) {
+    local name = l.keep((*p).text.asStr())
+    local pty = (*p).ty
+    local owned = takes && needsDrop(l, pty)
+    // `_` binds nothing, unless the arm took a droppable value it must still drop.
+    if name.len == 0 && !owned { return }
+    local read = placeAt(l, of, steps)
+    if of.viaPointer {
+        // A lent binding names the payload inside the place: a hidden pointer to it, read through
+        // like a closure's capture.
+        local refName = typeNameOf(l, l.s.types.makePointer(pty))
+        local ref = addLocal(l, format("{}$view", name).asStr(), refName)
+        binds.push(l.b.localStmt(ref, "", refName, l.b.addrOf(read, refName)))
+        warnRegisteredShadow(l, name, (*l.s.exprAt((*p).expr)).span)
+        local entry = new ScopeEntry()
+        (*entry).kind = SE_LOCAL
+        (*entry).name = String(name)
+        (*entry).ty = pty
+        (*entry).localId = ref
+        (*entry).viaPointer = true
+        (*entry).lent = true
+        l.scopes.declare(entry)
+        l.lentLocals.push(ref)
+        if needsDrop(l, pty) { lentDrop.push(entry) }
+        return
+    }
+    local id = name.len == 0 ? hiddenLocal(l, "payload", typeNameOf(l, pty)) : addLocal(l, name, typeNameOf(l, pty))
+    binds.push(l.b.localStmt(id, name, typeNameOf(l, pty), read))
+    if name.len > 0 {
+        warnRegisteredShadow(l, name, (*l.s.exprAt((*p).expr)).span)
+        bindLocal(l, name, id, pty)
+    }
+    if owned { registerDrop(l, id, pty, true, binds) }
+}
+
+/// `switch` on a payload enum: a case names variants, `case E.A(x, y) { }` binds the payload, a
+/// value of it may be a pattern again, and `case E.A, E.B(0) { }` matches without binding. The
+/// patterns are pattern.xl's. Without a `default` every value must be covered (E0750).
 ///
 /// Who owns the payload: an owned value (a local with a drop flag, or a temporary, which the
 /// switch holds under a flag of its own) gives it to an arm that binds a droppable value. That
@@ -336,7 +392,10 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
     local bodies = Vec<Vec<i32>>()
     local defaultBody = Vec<i32>()
     local hasDefault = false
-    local covered = Vec<i32>()
+    local covered = Coverage()
+    local unread = false // a `case` was in error
+    local of = Subject { id: subject, typeName: selfName, viaPointer: place }
+    local steps = Vec<PlaceStep>()
     for i in 0..(*st).casesCount as usize {
         local c = l.s.flat.caseAt(((*st).casesFirst + i as u32) as i32)
         if (*c).isDefault != 0 {
@@ -355,112 +414,26 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
         local lentDrop = Vec<*ScopeEntry>() // the lent bindings of a payload that needs drop
         for j in 0..(*c).valuesCount as usize {
             local vi = l.s.refAt("expr", ((*c).valuesFirst + j as u32) as i32)
-            local value = l.s.exprAt(vi)
-            local isCall = (*value).kind == XE_CALL
-            local patIdx = isCall ? (*value).lhs : vi
-            local pat = l.s.exprAt(patIdx)
-            local named = Sum { owner: l.s, decl: nil as *SDecl }
-            if (*pat).kind == XE_FIELD {
-                local head = typeHeadName(l, (*pat).lhs)
-                if head.len != 0 {
-                    l.sumWant = selfTy
-                    named = sumNamed(l, head)
-                }
-            }
-            if named.decl == nil as *SDecl {
-                l.err("E0749", (*value).span,
-                    format("`case` of a `{}` switch must name one of its variants", ename).asStr(),
-                    format("write `{}.Variant` or `{}.Variant(names...)`", ename, ename).asStr())
+            local p = readPattern(l, vi, selfTy, false)
+            if p == nil {
+                unread = true
                 continue
             }
-            local member = l.s.exprTextAt(patIdx)
-            if baseOf(named) != ename {
-                l.err("E0757", (*value).span,
-                    format("`case {}.{}` names a variant of `{}`, but the value is a `{}`",
-                        baseOf(named), member, baseOf(named), ename).asStr(),
-                    format("write `{}.{}`", ename, member).asStr())
-                continue
-            }
-            local variant = variantIndex(sum, member)
-            if variant < 0 {
-                l.err("E0706", (*pat).span, format("enum `{}` has no member `{}`", ename, member).asStr(),
-                    "unknown member")
-                continue
-            }
-            local dup = false
-            for k in 0..covered.length() {
-                if *covered.get(k) == variant { dup = true }
-            }
-            if dup {
-                l.err("E0709", (*value).span, "duplicate `case` variant",
-                    "this variant is already handled by an earlier `case`")
-            } else {
-                covered.push(variant)
-            }
-            local test = tagOf(l, sum, subjectOf(l, subject, selfName, place), variant)
+            covered.add(l, p)
+            local test = patternTest(l, p, of, &steps)
             cond = cond < 0 ? test : l.b.binary("||", cond, test, "bool")
-            if !isCall { continue }
-            local v = sum.owner.variants.get(((*sum.decl).variantsFirst + variant as u32) as usize)
-            local allNames = true
-            for a in 0..(*value).argsCount as usize {
-                if (*l.s.exprAt(l.s.refAt("expr", ((*value).argsFirst + a as u32) as i32))).kind != XE_NAME {
-                    allNames = false
-                }
-            }
-            if (*c).valuesCount != 1 || (*value).argsCount != (*v).payloadCount || !allNames {
-                l.err("E0749", (*value).span,
-                    format("pattern `{}.{}(...)` needs one name per payload value ({}), alone in its `case`",
-                        ename, member, (*v).payloadCount).asStr(),
-                    "write `case E.A(x, y) { }`; use `_` to ignore a value")
+            if !bindsName(p) { continue }
+            if (*c).valuesCount != 1 {
+                l.err("E0749", (*l.s.exprAt(vi)).span, "a pattern that binds a name stands alone in its `case`",
+                    "write one `case` for each, or `_` for a value that is not used")
                 continue
             }
             // An arm that binds a droppable value takes the whole payload from its owner.
-            local takes = false
-            for a in 0..(*v).payloadCount as usize {
-                local name = l.s.exprTextAt(l.s.refAt("expr", ((*value).argsFirst + a as u32) as i32))
-                if ownerFlag >= 0 && name != "_" && needsDrop(l, payloadType(l, sum, v, a as u32)) {
-                    takes = true
-                }
-            }
+            local takes = ownerFlag >= 0 && bindsDroppable(l, p)
             if takes {
                 binds.push(l.b.assign(l.b.localRef(ownerFlag as u32, "bool"), l.b.boolConst(false, "bool")))
             }
-            for a in 0..(*v).payloadCount as usize {
-                local nameIdx = l.s.refAt("expr", ((*value).argsFirst + a as u32) as i32)
-                local name = l.s.exprTextAt(nameIdx)
-                local pty = payloadType(l, sum, v, a as u32)
-                local owned = takes && needsDrop(l, pty)
-                // `_` binds nothing, unless the arm took a droppable value it must still drop.
-                if name == "_" && !owned { continue }
-                local read = payloadOf(l, sum, subjectOf(l, subject, selfName, place), variant, a as u32)
-                if place {
-                    // A lent binding names the payload inside the place: a hidden pointer to it,
-                    // read through like a closure's capture.
-                    local refName = typeNameOf(l, l.s.types.makePointer(pty))
-                    local ref = addLocal(l, format("{}$view", name).asStr(), refName)
-                    binds.push(l.b.localStmt(ref, "", refName, l.b.addrOf(read, refName)))
-                    warnRegisteredShadow(l, name, (*l.s.exprAt(nameIdx)).span)
-                    local entry = new ScopeEntry()
-                    (*entry).kind = SE_LOCAL
-                    (*entry).name = String(name)
-                    (*entry).ty = pty
-                    (*entry).localId = ref
-                    (*entry).viaPointer = true
-                    (*entry).lent = true
-                    l.scopes.declare(entry)
-                    l.lentLocals.push(ref)
-                    if needsDrop(l, pty) { lentDrop.push(entry) }
-                    continue
-                }
-                local id = name == "_" ? hiddenLocal(l, "payload", typeNameOf(l, pty))
-                    : addLocal(l, name, typeNameOf(l, pty))
-                binds.push(l.b.localStmt(id, name == "_" ? "" : name, typeNameOf(l, pty), read))
-                if name != "_" {
-                    warnRegisteredShadow(l, name, (*l.s.exprAt(nameIdx)).span)
-                    bindLocal(l, name, id, pty)
-                }
-                if owned { registerDrop(l, id, pty, true, &binds) }
-            }
+            bindPattern(l, p, of, &steps, takes, &binds, &lentDrop)
         }
         // Assigning or moving the place in the arm drops the payload its bindings view: a later
         // use of one is E0780 (Lowerer.staleUse, own.xl markStale).
@@ -498,25 +471,16 @@ export fn lowerSumSwitch(l: *Lowerer, st: *XStmt, sum: Sum, selfTy: i32) -> i32 
         bodies.push(all)
     }
     l.scopes.pop()
-    local variantCount = (*sum.decl).variantsCount as usize
-    if !hasDefault && covered.length() < variantCount {
-        local missing = String("")
-        for k in 0..variantCount {
-            local seen = false
-            for m in 0..covered.length() {
-                if *covered.get(m) == k as i32 { seen = true }
-            }
-            if seen { continue }
-            local v = sum.owner.variants.get(((*sum.decl).variantsFirst + k as u32) as usize)
-            if missing.length() > 0 { missing.append(", ") }
-            missing.append(format("`{}.{}`", ename, sum.owner.text((*v).name)).asStr())
-        }
-        l.err("E0750", (*st).span, format("`switch` on `{}` does not cover {}", ename, missing.asStr()).asStr(),
+    // A `case` in error is no reason to report the values it was meant for.
+    local all = !hasDefault && !unread && covered.covers(l, selfTy)
+    if !hasDefault && !unread && !all {
+        l.err("E0750", (*st).span,
+            format("`switch` on `{}` does not cover {}", ename, covered.missing(l, sum, selfTy).asStr()).asStr(),
             "add a `case` for each missing variant, or a `default`")
     }
     local chain = Vec<i32>()
-    if !hasDefault && covered.length() == variantCount && conds.length() > 0 {
-        // Every variant is covered: the last arm is the `else` of the chain.
+    if all && conds.length() > 0 {
+        // Every value is covered: the last arm is the `else` of the chain.
         local lastBody = (*bodies.get(bodies.length() - 1)).clone()
         defaultBody.push(l.b.blockStmt(lastBody))
         conds.pop()
