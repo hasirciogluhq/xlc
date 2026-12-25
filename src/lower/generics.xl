@@ -6,8 +6,12 @@
 // binds (a second binding must be the same type), pointers, slices, arrays and tuples recurse,
 // `Name<A, B>` matches an instance of the same generic and recurses into its arguments, and any
 // other parameter takes an argument that is the same type or converts to it.
+//
+// A closure argument comes after the others: its parameter types are read from the `fn(...)` type
+// of its parameter, or from the constraint of its type parameter (`F: fn(*T) -> U`), with what the
+// other arguments bound, and its result then binds what is left (`U`).
 from "std" import String, Vec, format
-from "../lang/ast/ast" import XExpr, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_STRING_LITERAL, XD_CLASS
+from "../lang/ast/ast" import XExpr, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_STRING_LITERAL, XE_CLOSURE, XD_CLASS
 from "../sema/sema" import Sema, EntityRef
 from "../sema/module_scope" import entityByQName
 from "../sema/subst" import TypeEnv, substituteType
@@ -19,6 +23,7 @@ from "../sema/conversion" import implicitConversion, C_OK, C_WARN
 from "./state" import Lowerer, ScopeEntry
 from "./typing" import exprType
 from "./bounds" import checkBounds, unmetBound
+from "./closure" import ClosureContext, closureFor, needsContext, reportNoContext, signatureOf
 
 /// True when `name` is one of the generic parameters `names`.
 fn isParam(names: *Vec<String>, name: str) -> bool {
@@ -68,14 +73,6 @@ fn mentions(l: *Lowerer, t: i32, names: *Vec<String>) -> bool {
         if mentions(l, (r.paramsFirst + i as u32) as i32, names) { return true }
     }
     return false
-}
-
-/// True when the written type `t` names a type parameter of the instance being lowered (the
-/// names bound by `l.s.cx().instEnv`); false outside an instance.
-export fn mentionsInstanceParam(l: *Lowerer, t: i32) -> bool {
-    if l.s.cx().instEnv == nil { return false }
-    local env = l.s.cx().instEnv as *TypeEnv
-    return mentions(l, t, &env.names)
 }
 
 /// Binds the parameters in `names` by matching the parameter type `pat` against `actual`.
@@ -300,6 +297,170 @@ export fn genericTakes(l: *Lowerer, owner: *Sema, item: i32, t: i32) -> bool {
     return false
 }
 
+/// The `sym` of the EntityRef for a call whose arguments gave no instance and were reported.
+export const REPORTED: i32 = -2
+
+/// The names of the type parameters of the generic declaration `item` of `owner`.
+fn paramNames(owner: *Sema, item: i32) -> Vec<String> {
+    local out = Vec<String>()
+    local gp = owner.genericParamsOf(item)
+    for i in 0..gp.1 { out.push(String(owner.text(*owner.types.strs.get(gp.0 + i)))) }
+    return out
+}
+
+/// The parameter types of `d` as written, `self` excluded, in the arena of its module `owner`.
+fn writtenParams(owner: *Sema, d: *SDecl) -> Vec<i32> {
+    local out = Vec<i32>()
+    for i in 0..d.paramsCount {
+        local p = owner.paramAt((d.paramsFirst + i) as usize)
+        if p.isSelf == 0 { out.push(p.ty) }
+    }
+    return out
+}
+
+/// The argument expressions of call `e`.
+fn argsOf(l: *Lowerer, e: *XExpr) -> Vec<i32> {
+    local out = Vec<i32>()
+    for i in 0..e.argsCount { out.push(l.s.refAt("expr", (e.argsFirst + i) as i32)) }
+    return out
+}
+
+/// The binding of a generic declaration's type parameters to the arguments of one call.
+class Inference {
+    owner: *Sema            ///< the module of the declaration
+    decl: SDecl
+    names: *Vec<String>     ///< its type parameters
+    env: *TypeEnv           ///< what is bound so far, in the calling module's arena
+
+    fn init(self, owner: *Sema, decl: SDecl, names: *Vec<String>, env: *TypeEnv) {
+        self.owner = owner
+        self.decl = decl
+        self.names = names
+        self.env = env
+    }
+}
+
+/// The type `t` of the owner's arena in this module's.
+fn here(l: *Lowerer, owner: *Sema, t: i32) -> i32 { return owner == l.s ? t : l.s.types.adopt(owner.types, t) }
+
+/// The written type `t` (owner's arena) with the bound type parameters in place, in this
+/// module's arena; -1 while it names an unbound one. It is resolved by the declaring module,
+/// which knows the names in it.
+fn known(l: *Lowerer, inf: *Inference, t: i32) -> i32 {
+    local open = Vec<String>()
+    local env = TypeEnv()
+    for i in 0..inf.names.length() {
+        local name = (*inf.names.get(i)).asStr()
+        local bound = inf.env.get(name)
+        if bound < 0 {
+            open.push(String(name))
+        } else {
+            env.put(name, inf.owner == l.s ? bound : inf.owner.types.adopt(l.s.types, bound))
+        }
+    }
+    if mentions(l, here(l, inf.owner, t), &open) { return -1 }
+    local r = resolve(inf.owner, substituteType(inf.owner, t, &env))
+    return r < 0 ? -1 : here(l, inf.owner, r)
+}
+
+/// The type parameter the written type `t` (owner's arena) is, "" when it is another type.
+fn paramNamed(l: *Lowerer, inf: *Inference, t: i32) -> str {
+    local p = inf.owner.types.get(t)
+    if p.kind != T_NAMED || p.pathCount != 1 || p.argsCount != 0 { return "" }
+    local name = inf.owner.text(*inf.owner.types.strs.get(p.pathFirst))
+    return isParam(inf.names, name) ? name : ""
+}
+
+/// The `fn(...)` constraint of the type parameter `name` (owner's arena), -1 when it has none.
+fn callConstraint(inf: *Inference, name: str) -> i32 {
+    local o = inf.owner
+    for i in 0..inf.decl.boundsCount {
+        if o.text(*o.types.strs.get((inf.decl.boundNamesFirst + i) as usize)) != name { continue }
+        local b = (inf.decl.boundsFirst + i) as i32
+        if o.types.get(b).kind == T_FN_PTR { return b }
+    }
+    return -1
+}
+
+/// Binds what the `fn(...)` constraints say about the type parameters bound so far: `U` of
+/// `F: fn(*T) -> U` once `F` is a function or a closure. A wrong signature is left to the check of
+/// the constraints (bounds.xl).
+fn bindFromConstraints(l: *Lowerer, inf: *Inference) {
+    for i in 0..inf.names.length() {
+        local name = (*inf.names.get(i)).asStr()
+        local bound = inf.env.get(name)
+        local want = bound < 0 ? -1 : callConstraint(inf, name)
+        if want < 0 { continue }
+        local sig = signatureOf(l.s, bound)
+        local w = inf.owner.types.get(want)
+        if sig == nil || sig.params.length() != w.paramsCount as usize { continue }
+        for k in 0..w.paramsCount {
+            unify(l, here(l, inf.owner, (w.paramsFirst + k) as i32), *sig.params.get(k as usize), inf.names, inf.env)
+        }
+        if w.ret >= 0 { unify(l, here(l, inf.owner, w.ret), sig.ret, inf.names, inf.env) }
+    }
+}
+
+/// The type of the argument expression `a` of the parameter written as `pat` (owner's arena),
+/// when that is a `fn(...)` type or a type parameter constrained by one: a closure is made with
+/// what is known of it, and the name of a generic or overloaded function takes the whole type.
+/// -1 when nothing decides it, REPORTED after an error.
+fn callableArg(l: *Lowerer, inf: *Inference, a: i32, pat: i32) -> i32 {
+    local isClosure = (*l.s.exprAt(a)).kind == XE_CLOSURE
+    local pointer = inf.owner.types.get(pat).kind == T_FN_PTR
+    local want = pointer ? pat : callConstraint(inf, paramNamed(l, inf, pat))
+    if want < 0 {
+        if isClosure && needsContext(l, a) {
+            reportNoContext(l, a, -1)
+            return REPORTED
+        }
+        return preType(l, a)
+    }
+    if !isClosure { return known(l, inf, want) }
+    local w = inf.owner.types.get(want)
+    local ctx = new ClosureContext(inf.owner.types.text(want))
+    for i in 0..w.paramsCount { ctx.params.push(known(l, inf, (w.paramsFirst + i) as i32)) }
+    ctx.ret = w.ret < 0 ? l.s.types.makeVoid() : known(l, inf, w.ret)
+    ctx.pointer = pointer
+    local t = closureFor(l, a, ctx)
+    return t < 0 ? REPORTED : t
+}
+
+/// Binds the type parameters of `inf` from the arguments of a call: `pats` are the parameter types
+/// as written (owner's arena), `args` the argument expressions. False when an argument does not
+/// fit its parameter; `reported` is set when an error said why.
+fn inferArgs(l: *Lowerer, inf: *Inference, pats: *Vec<i32>, args: *Vec<i32>, reported: *bool) -> bool {
+    local fits = true
+    local later = Vec<usize>()
+    for i in 0..args.length() {
+        local a = *args.get(i)
+        // A parameter whose type names no type parameter binds nothing: the argument converts to
+        // it like any other call's (`4` to a `usize`), or that conversion is the error.
+        if !mentions(l, here(l, inf.owner, *pats.get(i)), inf.names) { continue }
+        local t = (*l.s.exprAt(a)).kind == XE_CLOSURE ? -1 : preType(l, a)
+        if t < 0 {
+            later.push(i)
+        } else if !unify(l, here(l, inf.owner, *pats.get(i)), t, inf.names, inf.env) {
+            fits = false
+        }
+    }
+    bindFromConstraints(l, inf)
+    for k in 0..later.length() {
+        local i = *later.get(k)
+        local t = callableArg(l, inf, *args.get(i), *pats.get(i))
+        if t == REPORTED {
+            *reported = true
+            return false
+        }
+        if t < 0 || !unify(l, here(l, inf.owner, *pats.get(i)), t, inf.names, inf.env) {
+            fits = false
+            continue
+        }
+        bindFromConstraints(l, inf)
+    }
+    return fits
+}
+
 /// The type arguments, in this module's arena, that arguments of the types `actual` (a literal
 /// as its default type) bind the generic declaration `item` of `owner` with. Empty when the
 /// count differs or an argument does not fit; also when a type parameter stays unbound, whose
@@ -390,18 +551,27 @@ export fn genericInstanceOf(l: *Lowerer, e: *XExpr, entry: *ScopeEntry, item: i3
             targs.push(resolve(l.s, l.s.types.astType(written)))
         }
     } else {
-        local actual = Vec<i32>()
-        for i in 0..(*e).argsCount as usize {
-            actual.push(preType(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)))
-        }
-        local unbound = String("")
-        targs = bindArgs(l, owner, item, &actual, &unbound)
-        if unbound.length() > 0 {
-            l.err("E0724", (*e).span, format("cannot infer `{}`", unbound.asStr()).asStr(),
-                format("write the type arguments: `{}<...>(...)`", local_).asStr())
+        local d: SDecl = *owner.declOf(item)
+        local pats = writtenParams(owner, &d)
+        if pats.length() != (*e).argsCount as usize { return none }
+        local names = paramNames(owner, item)
+        local env = TypeEnv()
+        local inf = Inference(owner, d, &names, &env)
+        local args = argsOf(l, e)
+        local reported = false
+        if !inferArgs(l, &inf, &pats, &args, &reported) {
+            if reported { none.sym = REPORTED }
             return none
         }
-        if targs.length() == 0 { return none }
+        for i in 0..names.length() {
+            local bound = env.get((*names.get(i)).asStr())
+            if bound < 0 {
+                l.err("E0724", (*e).span, format("cannot infer `{}`", (*names.get(i)).asStr()).asStr(),
+                    format("write the type arguments: `{}<...>(...)`", local_).asStr())
+                return none
+            }
+            targs.push(bound)
+        }
     }
     local gref: EntityRef = EntityRef { }
     gref.owner = owner
@@ -470,18 +640,23 @@ export fn inherentInstanceOf(l: *Lowerer, e: *XExpr, entry: *ScopeEntry, recvTy:
     local callee = l.s.exprAt((*e).lhs)
     local written = (*callee).genericArgsCount as usize
     if written > names.length() { return none }
-    for i in 1..pats.length() {
-        local actual = preType(l, l.s.refAt("expr", ((*e).argsFirst + (i - 1) as u32) as i32))
-        // A method's own type parameters may be written (`.map<U>(..)`); they follow the impl's.
-        // An argument with no type of its own (an overloaded or generic function name) binds
-        // nothing; it is lowered against the parameter type the other arguments decide.
-        if actual < 0 { continue }
-        unify(l, *pats.get(i), actual, &names, &env)
-    }
+    // A method's own type parameters may be written (`.map<U>(..)`); they follow the impl's.
     local own = names.length() - written
     for i in 0..written {
         local t = l.s.flat.ref(l.s.flat.r.typeRefs, (*callee).genericArgsFirst + i as u32)
         env.put((*names.get(own + i)).asStr(), resolve(l.s, l.s.types.astType(t)))
+    }
+    // An argument that does not fit is reported when it is lowered against the instance's
+    // parameter type; one with no type of its own (an overloaded function name) binds nothing.
+    local wants = Vec<i32>()
+    for i in 1..(*d).paramsCount { wants.push((*owner.paramAt(((*d).paramsFirst + i) as usize)).ty) }
+    local inf = Inference(owner, *d, &names, &env)
+    local args = argsOf(l, e)
+    local reported = false
+    inferArgs(l, &inf, &wants, &args, &reported)
+    if reported {
+        none.sym = REPORTED
+        return none
     }
     local targs = Vec<i32>()
     for i in 0..names.length() {
@@ -531,16 +706,12 @@ export fn genericMethodInstance(l: *Lowerer, e: *XExpr, owner: *Sema, decl: i32,
         }
     } else {
         local env = TypeEnv()
-        local k = 0 as u32
-        local ok = true
-        for i in 0..d.paramsCount as usize {
-            local p = owner.paramAt(d.paramsFirst as usize + i)
-            if (*p).isSelf != 0 { continue }
-            local pat = owner == l.s ? (*p).ty : l.s.types.adopt(owner.types, (*p).ty)
-            local actual = k < (*e).argsCount ? preType(l, l.s.refAt("expr", ((*e).argsFirst + k) as i32)) : -1
-            k++
-            if actual < 0 || !unify(l, pat, actual, &names, &env) { ok = false }
-        }
+        local pats = writtenParams(owner, &d)
+        local inf = Inference(owner, d, &names, &env)
+        local args = argsOf(l, e)
+        local reported = false
+        local ok = pats.length() == args.length() && inferArgs(l, &inf, &pats, &args, &reported)
+        if reported { return -1 }
         for i in 0..names.length() {
             local bound = ok ? env.get((*names.get(i)).asStr()) : -1
             if bound < 0 {
