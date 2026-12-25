@@ -47,5 +47,8 @@ struct User { name: String
 - `make().f`, `make()[i]` and `make().f.method()` read a part of a temporary. The temporary lives
   until the enclosing block ends, and is dropped there.
 - `for x in make()` keeps the array until the loop ends.
+- An operand of a call or a literal is owned until every operand is there. In `f(make(), g())` a panic of
+  `g` drops the value of `make()`, and a local that was moved in. The unfinished object of
+  a `new` leaks, with the fields of `new T { ... }` stored in it so far.
 
 The drop functions are built by `src/lower/own.xl` (`ensureGlue`).
