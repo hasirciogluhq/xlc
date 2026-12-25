@@ -1,5 +1,65 @@
 # Changelog
 
+## [1.0.0-rc.20](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.19...v1.0.0-rc.20) (2026-12-25)
+
+
+### Features
+
+* **asm:** rdseed, rdrand, .byte and the arm64 random number registers ([4248aa9](https://github.com/hasirciogluhq/xlc/commit/4248aa94bd5f97cdf05d936d881c403a6719dfaa))
+* **codegen:** try, defer and panics on Windows exception handling, arm64 ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **codegen:** try, defer and panics on Windows exception handling, x86-64 ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **lexer:** string literals of several lines and raw string literals ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **link:** the PDB holds the debug information of C and C++ objects ([980d4c9](https://github.com/hasirciogluhq/xlc/commit/980d4c9dedcb1111534dd8576d7f1755d97d130c))
+* **lower:** `fn(c)(...)`, function pointers of the C calling convention ([cfabc97](https://github.com/hasirciogluhq/xlc/commit/cfabc9734a3122fd0008ecd578e9228518152f3d))
+* **lower:** `static fn` of a type, and `super.init(...)` with arguments ([d29df31](https://github.com/hasirciogluhq/xlc/commit/d29df3113ab9b7734db75449b530adcb34ec1ba3))
+* **lower:** a switch with every member of an enum needs no return after it ([4f5f872](https://github.com/hasirciogluhq/xlc/commit/4f5f872b2f23a8b60c8cfc692cb019ed42dce1a5))
+* **lower:** ranges, `str` and nested variants in the patterns of a `case` ([3da82b9](https://github.com/hasirciogluhq/xlc/commit/3da82b9f8350b612d820088fd5c551a88ab0ae07))
+* **lower:** W0779 for a field that no `init` builds ([5714dc2](https://github.com/hasirciogluhq/xlc/commit/5714dc2bcdf35533d11f00ddcc221db1d5ce199a))
+* **parser:** a keyword can be an argument of an attribute ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **parser:** a line that starts with `.` continues the expression above it ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **sema:** a const initializer reads other consts and joins strings ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **session:** the builtin definition fpu tells whether the target has float registers ([749aee6](https://github.com/hasirciogluhq/xlc/commit/749aee6738213b5b2e66467f026b0643a337c555))
+
+
+### Bug Fixes
+
+* **analysis:** a parameter and a local copied into each other no longer hang the compiler ([d477ecd](https://github.com/hasirciogluhq/xlc/commit/d477ecd5e8fc5768601f753ce151003fea794603))
+* **analysis:** valid programs E0780 and E0756 refused by mistake compile ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **cli:** the cache of a cross build lands in its directory ([047eebd](https://github.com/hasirciogluhq/xlc/commit/047eebd80e0bf4550cbf2cb8900051e15c4da14c))
+* **codegen:** -O2 -g no longer stops at a call that is a jump ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **codegen:** a global is aligned as its type and its [@align](https://github.com/align)(N) say ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **codegen:** a panic runs the cleanups of functions in every object ([685a36e](https://github.com/hasirciogluhq/xlc/commit/685a36e65cc100923789f7eb85e197130a55eda5))
+* **codegen:** link.exe takes the objects of xlc: the function table is in code order ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **codegen:** run the right cleanups when a panic unwinds ([3f956ed](https://github.com/hasirciogluhq/xlc/commit/3f956edbbea42fede9db2ef01992c974f25560a6))
+* double drop in array literals, a compiler hang, and W0779 for unbuilt fields ([673f113](https://github.com/hasirciogluhq/xlc/commit/673f11371610cb1e3309b938d09eccc297d4b370))
+* **link:** crtbegin.o comes from a GCC for Linux only ([6542127](https://github.com/hasirciogluhq/xlc/commit/654212717063d881c5cbe2179cd6dac3567cd7dd))
+* **link:** the PDB names a link.exe version debuggers trust, no empty CodeView subsection ([679753e](https://github.com/hasirciogluhq/xlc/commit/679753e93d46ed56218748db61affcd12f1679af))
+* **lower:** `return` without a value in a function that returns one is E0764 ([80bda0e](https://github.com/hasirciogluhq/xlc/commit/80bda0e89ca0f8335bc348d4d69aa94e0cf65cc7))
+* **lower:** a `[@naked](https://github.com/naked)` function in a C function pointer is its own address ([1d11bdb](https://github.com/hasirciogluhq/xlc/commit/1d11bdb953ebd10c0255e03ce7602638a27e6c7a))
+* **lower:** a `case` that takes the payload moves the local it switches on ([da4901b](https://github.com/hasirciogluhq/xlc/commit/da4901b4af5188cc7b7fef5802466e5c94ae0846))
+* **lower:** a builtin operator on operands it has no meaning for is E0709 ([a6d7826](https://github.com/hasirciogluhq/xlc/commit/a6d7826c1f7e87b035ad90cb3263e687dcf26f74))
+* **lower:** a call of a closure behind a pointer or in a field has its type ([dac6733](https://github.com/hasirciogluhq/xlc/commit/dac6733bedfe7232d263d2e46f3d690908b5dbcc))
+* **lower:** a class inherits the impl methods of its base classes ([0a1930e](https://github.com/hasirciogluhq/xlc/commit/0a1930ecc7d15fcb504135799fde9e97a2350cc6))
+* **lower:** a function of the program does not replace an OS function of the same name ([b66fb0a](https://github.com/hasirciogluhq/xlc/commit/b66fb0adbde9976e842e1ab925afbcf1147b0c87))
+* **lower:** a generic function imported under another name is called ([6433c84](https://github.com/hasirciogluhq/xlc/commit/6433c84c221a18fb2481d1a6b35b593fb6589012))
+* **lower:** a landing pad drops no local that was never assigned ([7305b6c](https://github.com/hasirciogluhq/xlc/commit/7305b6c38a35c2bd6034517610bb3852d687493e))
+* **lower:** a local declared without a value drops what is stored through a pointer or a field ([377be9b](https://github.com/hasirciogluhq/xlc/commit/377be9b7de3c1d3d31c8c871f71e50c78f8a17d7))
+* **lower:** a local declared without a value drops what is stored through a pointer or a field ([e7dfee4](https://github.com/hasirciogluhq/xlc/commit/e7dfee47808b738e84cd0c2fd90e6d047e1f7e79))
+* **lower:** a mutable slice fits the read-only slice of an overload ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **lower:** a named value moved into an array literal is dropped once ([78057ce](https://github.com/hasirciogluhq/xlc/commit/78057ce4da63a0c76e4f878feefaa88b2dcb4419))
+* **lower:** a panic drops the finished operands of the unfinished expression ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **lower:** the value of an expression statement is dropped once ([a9c3477](https://github.com/hasirciogluhq/xlc/commit/a9c3477b9e5a462ed6c89e1f8449107df2ce8291))
+* **parser:** a line that starts with `&&` or `||` continues the expression ([25f79c2](https://github.com/hasirciogluhq/xlc/commit/25f79c21eadde49c5c60214537aeb4a53d7615ad))
+* **parser:** a statement with a closure keeps its value ([af82dbe](https://github.com/hasirciogluhq/xlc/commit/af82dbe3ef896b048a01b0127d75144506e760f3))
+* paths of cross builds, and crtbegin.o with mingw installed ([2cabfe4](https://github.com/hasirciogluhq/xlc/commit/2cabfe4a61e333a841334895143302970cd0648b))
+* **sema:** a `define` and an interface of a namespace import are used like imported names ([cd90220](https://github.com/hasirciogluhq/xlc/commit/cd902200382aefe3ab430106d1e563e3f943e201))
+* **sema:** an attribute function gets field types with their type arguments ([c96ca14](https://github.com/hasirciogluhq/xlc/commit/c96ca14514cc95593fb4338e9fe1777baf7bfd21))
+* **session:** a file named by a full and by a relative path is one module ([b7a77c1](https://github.com/hasirciogluhq/xlc/commit/b7a77c169d43fe5b8eb8dd3e3d63d14abb1d7daf))
+* **session:** an `index.xl` next to the root file is a module of its own ([fe0a29c](https://github.com/hasirciogluhq/xlc/commit/fe0a29cac660921d144a2c9214e00787970f8f80))
+* **session:** one module key per module, however the root file is named ([da07114](https://github.com/hasirciogluhq/xlc/commit/da071141edadc5d668ad2cb5c211997c48c2c477))
+* silent compiler bugs for rc.20 ([63a006a](https://github.com/hasirciogluhq/xlc/commit/63a006ad9e0ee07c1d2041cfeb3dc3f1b0e20fe1))
+* str ordering, nil interfaces, OS function names, generic import aliases, index.xl ([d9e9a1d](https://github.com/hasirciogluhq/xlc/commit/d9e9a1d5b52dae8399de6dbc480a158a72346c78))
+
 ## [1.0.0-rc.19](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.18...v1.0.0-rc.19) (2026-12-25)
 
 
