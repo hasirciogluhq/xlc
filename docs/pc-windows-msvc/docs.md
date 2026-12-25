@@ -130,7 +130,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Required: the target is not done without the PDB.
 - Today: xlc writes both (docs/linker.md), and the PDB holds the types and symbols of C and C++
   objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
-- Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the frame
+- Missing: link.exe takes the symbols of an xlc object but calls its debug information corrupt
+  (LNK4209) and drops the lines; the hash of each source file, S_OBJNAME and S_BUILDINFO in the
+  objects of xlc; the frame
   data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
   (section 11).
 
