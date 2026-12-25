@@ -1,0 +1,202 @@
+// Static functions: `static fn name(...)` of a class or of an `impl T { }` block, called on the type
+// (`T.name(args)`, `Box<i32>.of(1)`, `m.T.name(args)`) or used as a value (`T.name`).
+//
+// The parser makes each one the module-level function `T.name` (parser `typeFunctions`), generic
+// over the type parameters of `T` and then its own. Here `T.name` is rewritten as the name of that
+// function, so overloads, inference and closures work as for any other function. The type
+// arguments of the head bind the first type parameters: they are kept as types, not as written,
+// because the head may be a type parameter or an alias (`typeArgsOf`).
+//
+// A static function is looked up in the base classes too. A type has no static function and
+// method of one name (E0405, items.xl).
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XExpr, XE_NAME, XE_FIELD, XD_CLASS, XD_STRUCT, XD_ENUM, XD_TYPE_ALIAS
+from "../sema/sema" import Sema
+from "../sema/item" import SDecl
+from "../sema/module_scope" import entityByQName
+from "../sema/resolve" import resolve
+from "../sema/subst" import TypeEnv
+from "../sema/types" import T_POINTER
+from "../util/source" import Span
+from "./state" import Lowerer, ScopeEntry, SE_TYPE, SE_FUNCTION
+from "./call" import typeHeadName
+from "./generics" import typeArgsOf, instanceArgsOf, HEAD_ARGS
+from "./methods" import classLoc, baseLoc, findMethod, ClassLoc
+from "./inherent" import inherentFunction
+
+/// The type before the `.` of `T.name`.
+class Head {
+    qname: String   ///< the qualified name without type arguments, "" when it is no type
+    args: Vec<i32>  ///< its type arguments, in this module's arena; empty when none are known
+    at: ClassLoc    ///< its declaration
+
+    fn init(self, qname: String, args: Vec<i32>, at: ClassLoc) {
+        self.qname = qname
+        self.args = args
+        self.at = at
+    }
+}
+
+/// True when the function `d` of `s` is static: `T.name` without `self`.
+export fn isStaticFn(s: *Sema, d: *SDecl) -> bool {
+    if d.paramsCount > 0 && s.text((*s.paramAt(d.paramsFirst as usize)).name) == "self" { return false }
+    local name = s.text(d.name)
+    for i in 0..name.len as usize {
+        if name[i] == b'.' { return true }
+    }
+    return false
+}
+
+/// The type the expression `idx` names.
+fn headOf(l: *Lowerer, idx: i32) -> Head {
+    local nowhere = ClassLoc { owner: l.s, decl: -1 }
+    local name = typeHeadName(l, idx)
+    if name.len == 0 { return Head(String(""), Vec<i32>(), nowhere) }
+    local entry = l.lookupName(name)
+    local ty = -1
+    if entry == nil || entry.kind == SE_TYPE {
+        local env = l.s.cx().instEnv as *TypeEnv
+        if env != nil { ty = env.get(name) }
+    }
+    if ty < 0 {
+        if entry == nil || entry.kind != SE_TYPE || entry.item < 0 { return Head(String(""), Vec<i32>(), nowhere) }
+        local owner = entry.owner != nil ? entry.owner : l.s
+        local d = owner.declOfItem(entry.item)
+        if d < 0 { return Head(String(""), Vec<i32>(), nowhere) }
+        local kind = (*owner.declAt(d as usize)).kind
+        if kind == XD_CLASS || kind == XD_STRUCT || kind == XD_ENUM {
+            return Head(entry.qname.clone(), typeArgsOf(l, l.s.exprAt(idx)), ClassLoc { owner: owner, decl: d })
+        }
+        if kind != XD_TYPE_ALIAS || (*owner.declAt(d as usize)).genericCount > 0 {
+            return Head(String(""), Vec<i32>(), nowhere)
+        }
+        local path = Vec<String>()
+        path.push(String(name))
+        ty = l.s.types.makeNamed(path)
+    }
+    ty = resolve(l.s, ty)
+    if ty < 0 { return Head(String(""), Vec<i32>(), nowhere) }
+    local base = String("")
+    local args = instanceArgsOf(l, ty, &base)
+    local full = l.s.types.pathOf(l.s.types.get(ty))
+    local cut = 0 as usize
+    while cut < full.length() && full.asStr()[cut] != b'<' { cut++ }
+    return Head(String(full.asStr()[0..cut]), args, classLoc(l.s, ty))
+}
+
+/// The entry of the static function `name` of `head` or of its nearest base class that has one,
+/// nil when none does.
+fn staticEntry(l: *Lowerer, head: *Head, name: str) -> *ScopeEntry {
+    local qname = head.qname.clone()
+    local at = head.at
+    for depth in 0..32 {
+        local full = format("{}.{}", qname, name)
+        local ref = entityByQName(l.s, full.asStr())
+        if ref.sym >= 0 {
+            // The owner finds the function by its own name, `T.name`.
+            local owner = ref.owner != nil ? ref.owner : l.s
+            local span = Span { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
+            local entry = l.entryOf(ref, owner.text(ref.name), span)
+            if entry.kind == SE_FUNCTION && entry.overloads.length() > 0 &&
+               isStaticFn(owner, owner.declOf(*entry.overloads.get(0))) {
+                return entry
+            }
+        }
+        if at.decl < 0 { return nil }
+        at = baseLoc(at.owner, at.decl)
+        if at.decl < 0 { return nil }
+        // A base class is never generic: its declaration names no type arguments.
+        qname = at.owner.qualify(at.owner.text((*at.owner.declAt(at.decl as usize)).name))
+        head.args = Vec<i32>()
+    }
+    return nil
+}
+
+/// The member `idx` (`T.name`) rewritten as the name of the static function it names, -1 when it
+/// names none. One rewriting per function being lowered: the instances of a generic body give the
+/// head different types.
+export fn staticName(l: *Lowerer, idx: i32) -> i32 {
+    if idx < 0 || (*l.s.exprAt(idx)).kind != XE_FIELD { return -1 }
+    for i in 0..l.statics.length() / 2 {
+        if *l.statics.get(2 * i) == idx { return *l.statics.get(2 * i + 1) }
+    }
+    local name = l.s.exprTextAt(idx)
+    if name.len == 0 { return -1 }
+    local head = headOf(l, (*l.s.exprAt(idx)).lhs)
+    if head.qname.length() == 0 { return -1 }
+    local entry = staticEntry(l, &head, name)
+    if entry == nil { return -1 }
+    local key = entry.qname.clone()
+    if l.lookupName(key.asStr()) == nil { l.extraEntry(key.asStr(), entry) }
+    local out: XExpr = *l.s.exprAt(idx)
+    out.kind = XE_NAME
+    out.text = l.s.str(key.asStr())
+    out.lhs = -1
+    if head.args.length() > 0 {
+        // The arguments of the head, then the function's own.
+        local own = typeArgsOf(l, l.s.exprAt(idx))
+        out.genericArgsFirst = HEAD_ARGS + l.headArgs.length() as u32
+        out.genericArgsCount = (head.args.length() + own.length()) as u32
+        for t in head.args { l.headArgs.push(*t) }
+        for t in own { l.headArgs.push(*t) }
+    }
+    local rewritten = l.s.synthExpr(out)
+    l.statics.push(idx)
+    l.statics.push(rewritten)
+    return rewritten
+}
+
+/// The call `idx` of a static function (`T.name(args)`) rewritten as the call of its name, -1 for
+/// any other call.
+export fn staticCall(l: *Lowerer, idx: i32) -> i32 {
+    for i in 0..l.statics.length() / 2 {
+        if *l.statics.get(2 * i) == idx { return *l.statics.get(2 * i + 1) }
+    }
+    local callee = staticName(l, (*l.s.exprAt(idx)).lhs)
+    if callee < 0 { return -1 }
+    local call: XExpr = *l.s.exprAt(idx)
+    call.lhs = callee
+    local rewritten = l.s.synthExpr(call)
+    l.statics.push(idx)
+    l.statics.push(rewritten)
+    return rewritten
+}
+
+/// True after reporting E0706 for `idx` (`T.name`) when `T` is a class or a struct: it has no
+/// static function `name`.
+export fn staticMissing(l: *Lowerer, idx: i32) -> bool {
+    local head = headOf(l, (*l.s.exprAt(idx)).lhs)
+    if head.at.decl < 0 { return false }
+    local d = head.at.owner.declAt(head.at.decl as usize)
+    if d.kind != XD_CLASS && d.kind != XD_STRUCT { return false }
+    local name = l.s.exprTextAt(idx)
+    local cls = head.at.owner.text(d.name)
+    local path = Vec<String>()
+    path.push(head.qname.clone())
+    local ty = d.genericCount > 0 ? -1 : resolve(l.s, l.s.types.makeNamed(path))
+    if ty >= 0 && ((*findMethod(l.s, ty, name)).found || inherentFunction(l, ty, name) != nil) {
+        l.err("E0706", (*l.s.exprAt(idx)).span, format("`{}` is a method of `{}`, not a static function", name, cls).asStr(),
+            "call it on a value")
+    } else {
+        l.err("E0706", (*l.s.exprAt(idx)).span, format("`{}` has no static function `{}`", cls, name).asStr(),
+            "not declared in the type")
+    }
+    return true
+}
+
+/// True after reporting E0706 for a call `x.name(...)` on a value of type `recvTy` whose type has a
+/// static function `name`.
+export fn staticOnValue(l: *Lowerer, idx: i32, recvTy: i32, name: str) -> bool {
+    if recvTy < 0 { return false }
+    local base = l.s.types.get(recvTy).kind == T_POINTER ? l.s.types.get(recvTy).elem : recvTy
+    local at = classLoc(l.s, base)
+    if at.decl < 0 { return false }
+    local cls = at.owner.text((*at.owner.declAt(at.decl as usize)).name)
+    local cut = 0 as usize
+    while cut < cls.len as usize && cls[cut] != b'<' { cut++ }
+    local head = Head(at.owner.qualify(cls[0..cut]), Vec<i32>(), at)
+    if staticEntry(l, &head, name) == nil { return false }
+    l.err("E0706", (*l.s.exprAt(idx)).span, format("`{}` is a static function of `{}`", name, cls).asStr(),
+        format("call it on the type: `{}.{}(...)`", cls, name).asStr())
+    return true
+}

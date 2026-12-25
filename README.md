@@ -184,6 +184,10 @@ becomes the function `T.name`, and `value.name(...)` on a struct calls it: the a
 is passed when `self` is `*T`, the value when it is `T`. `impl<T> Box<T> { }` declares the type
 parameter; the parameters are written on the `impl`.
 
+A `static fn` of a class or an `impl T { }` has no `self` and is called on the type
+(`T.name(...)`), and `super.init(...)` starts an `init` with a base constructor that takes arguments:
+[docs/classes.md](docs/classes.md).
+
 `for x in value` over a struct or class uses two methods the compiler finds by name; it knows no
 library type, so a stdlib `Vec` is iterable by having them:
 
