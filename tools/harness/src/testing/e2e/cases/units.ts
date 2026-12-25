@@ -1,6 +1,6 @@
-// Units: `--emit=unit` of a module root, a program built with `--unit`, and `--previous`.
+// Units: `--emit=unit` of a module root, a program built with `--unit`, `--previous`, and one module under two names.
 import { cp } from "node:fs/promises";
-import { join } from "pathe";
+import { join, relative } from "pathe";
 import { readBytes, readText, write } from "../../../lib/fs";
 import { step } from "../../../lib/metrics";
 import { bad, type E2eCase, ok, single } from "../check";
@@ -53,4 +53,14 @@ const unitPrevious = single("unit-previous", async (env) => {
   return same ? ok() : bad("differs from a unit built without --previous");
 });
 
-export const unitCases = (): E2eCase[] => [unit, unitPrevious];
+/** A module imported by a relative path and through a module root, one named in full, one from the current directory. */
+const oneModule = single("one-module", async (env) => {
+  const exe = join(await env.dir("one-module"), `main${env.exe}`);
+  const root = relative(process.cwd(), env.src("onemod"));
+  const b = await env.build([env.src("one_module.xl"), "--module-root", `example.com/one=${root}`, "-o", exe]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([exe]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
+export const unitCases = (): E2eCase[] => [unit, unitPrevious, oneModule];

@@ -110,7 +110,7 @@ name: `struct P`, `class C`, `enum E`, `fn f`. Then, in declaration order:
 ```
 attr NAME ARGS     an attribute of the declaration (after the first line) or of the field above
 generic T          a type parameter
-field x i32        a field of a struct or class, the type as written
+field x i32        a field of a struct or class, the type as written (`Vec<String>`)
 member Red         a member of an enum
 value i32          a payload type of the member above
 method get         a method of a class

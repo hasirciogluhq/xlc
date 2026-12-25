@@ -224,4 +224,18 @@ const unwind = single("incremental/unwind", async (env) => {
   return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
 });
 
-export const incrementalCases = (): E2eCase[] => [modules, body, expansions, unwind];
+/** A build for another system keeps its cache in the directory of `--cache-dir`, with nothing beside it. */
+const cross = single("incremental/cross", async (env) => {
+  for (const target of ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]) {
+    const dir = await env.dir(`inccross-${target}`);
+    const cache = join(dir, "cache");
+    const b = await env.build([env.src("exit.xl"), "--incremental", "--cache-dir", cache, "--target", target, "-o", join(dir, "p")]);
+    if (b.code !== 0) return bad(`build for ${target}`, b.output);
+    const beside = (await readdir(dir)).filter((n) => n !== "cache" && n !== "p");
+    if (beside.length > 0) return bad(`${target}: files beside the cache`, beside.join("\n"));
+    if ((await objectsBelow(cache)).length === 0) return bad(`${target}: no object in the cache`);
+  }
+  return ok();
+});
+
+export const incrementalCases = (): E2eCase[] => [modules, body, expansions, unwind, cross];

@@ -1,7 +1,7 @@
 // Lowering of function bodies: parameters, locals, statements and the expression walk.
 from "std" import String, Vec, format
-from "../hir/abi" import XlcHirLocal, XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_SELECT, S_RETURN, S_BREAK,
-    S_CONTINUE, view
+from "../hir/abi" import XlcHirLocal, XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_SELECT, E_FIELD, E_INDEX, E_DEREF,
+    E_LOCAL_REF, E_GLOBAL_REF, S_RETURN, S_BREAK, S_CONTINUE, view
 from "../lang/ast/ast" import XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL, XE_STRING_LITERAL,
     XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE, XE_FIELD,
     XE_CAST, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW,
@@ -14,7 +14,7 @@ from "../sema/item" import SDecl, SItem, SParam
 from "../lang/ast/ast" import XStmt, XExpr, XU_NEG, XU_NOT, XU_DEREF, XU_ADDROF, XU_BITNOT,
     XB_ADD, XB_SUB, XB_MUL, XB_DIV, XB_MOD, XB_EQ, XB_NE, XB_LT, XB_LE, XB_GT, XB_GE,
     XB_AND, XB_OR, XB_BITAND, XB_BITOR, XB_BITXOR, XB_SHL, XB_SHR
-from "../sema/types" import T_NAMED, T_POINTER, T_INTERFACE, T_SLICE, T_ARRAY, T_STR, T_INT, T_BOOL, T_ENUM, T_TUPLE, T_NEVER,
+from "../sema/types" import T_NAMED, T_POINTER, T_INTERFACE, T_SLICE, T_ARRAY, T_STR, T_INT, T_BOOL, T_ENUM, T_TUPLE, T_NEVER, T_VOID,
     T_FLOAT, T_STRUCT
 from "../sema/int128" import I128
 from "./stmt" import switchChain
@@ -46,10 +46,12 @@ from "./operators" import operatorOf, binaryOperatorOf, comparable, hasOperators
 from "./typing" import isPlace, isScalarType, comparesWith, hasSideEffects, listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
     effectiveType, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
     fieldTypeOf, arrayLength
+from "./convention" import toConvention
+from "./operands" import checkBinaryOperands, checkUnaryOperand
 from "./diagnose" import markLentWrite, coerceChecked, checkCast, checkIndex, checkSlice, checkDeref, checkField,
     checkConstIndex, checkConstSlice, constFormValue, pushBlockConsts,
     checkStructLit, checkNoInit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkNotLent, checkEscape,
-    checkCValue, convertsToInterface, pointsToInterface, toInterfacePointer
+    convertsToInterface, pointsToInterface, toInterfacePointer
 from "../sema/conversion" import implicitConversion, commonBinaryType, C_OK, C_WARN, C_SIGNEDNESS
 from "./builtins" import lowerRawWrite, needsDropTest
 from "./propagate" import lowerPropagate
@@ -64,7 +66,7 @@ from "../sema/const_value" import ConstValue, CV_INT, CV_FLOAT, CV_BOOL, CV_STRI
 from "../sema/layout_calc" import layoutOfName
 from "./control" import lowerWhile, lowerCFor, lowerForRange, lowerSwitch, lowerDefer, lowerTry,
     endsInJump, lowerCaught, lowerCaughtWant, shortCircuit, reportJump, loopBody, jumpDepth
-from "./assign" import lowerAssign
+from "./assign" import lowerAssign, runsCode
 from "../util/phaselock" import exclusiveEnter, exclusiveLeave, jobYield
 
 /// The statement kinds of the flat AST (the `XS_*` constants of ast.xl, mirrored).
@@ -510,6 +512,13 @@ export fn lowerStmt(l: *Lowerer, idx: i32) -> i32 {
         return out
     }
 
+/// Whether the value of the expression statement `idx`, lowered as `value`, has an owner that drops
+/// it: a named place, or a part of any value.
+fn livesInPlace(l: *Lowerer, idx: i32, value: i32) -> bool {
+    local k = (*l.b.exprAt(value)).kind
+    return k == E_FIELD || k == E_INDEX || k == E_DEREF || k == E_LOCAL_REF && isPlace(l, idx) || k == E_GLOBAL_REF
+}
+
 fn lowerStmtBody(l: *Lowerer, idx: i32) -> i32 {
         local st = l.s.stmtAt(idx)
         if (*st).kind == XS_LOCAL {
@@ -524,17 +533,25 @@ fn lowerStmtBody(l: *Lowerer, idx: i32) -> i32 {
                l.s.exprTextAt((*se).lhs) == "__builtin_write" {
                 return lowerRawWrite(l, se)
             }
+            local before = l.emitted.length()
             local value = lowerExpr(l, (*st).expr)
             if value < 0 { return -1 }
             // An expression statement: the value is discarded; a droppable one is dropped at once.
+            // One that lives in a place (`x`, `h.f`, `*p`, `make().f`) is only read: its owner
+            // drops it. The `$ok` of a `?` is a local no name reaches, so it is moved out.
             local vt = exprType(l, (*st).expr)
-            if needsDrop(l, vt) {
-                local taken = takeSelect(l, value, vt)
+            if needsDrop(l, vt) && !livesInPlace(l, (*st).expr, value) {
+                local taken = moveOut(l, value, vt, false)
                 if taken < 0 { return -1 }
                 local tyName = typeNameOf(l, vt)
                 local tmp = hiddenLocal(l, "disc", tyName)
                 l.emitted.push(l.b.localStmt(tmp, "", tyName, taken))
                 return dropPlace(l, l.b.localRef(tmp, tyName), vt)
+            }
+            // `?` leaves statements in front of this one, everything else that acts runs code.
+            if l.emitted.length() == before && !runsCode(l, (*st).expr) {
+                l.s.diag.warning("W0778", l.s.span((*st).span), "the value of this statement is not used",
+                    "it changes nothing; end the line before with the operator if this continues it")
             }
             return l.b.exprStmt(value)
         }
@@ -558,6 +575,10 @@ fn lowerStmtBody(l: *Lowerer, idx: i32) -> i32 {
                 // Reported, and the return is still lowered: dropping it would add E0764.
                 checkEscape(l, (*st).expr, l.fnRetTy)
                 value = moveOut(l, lowerExprAs(l, (*st).expr, l.fnRetTy), l.fnRetTy, false)
+            } else if l.fnRetTy >= 0 && l.s.types.get(resolve(l.s, l.fnRetTy)).kind != T_VOID {
+                l.err("E0764", (*st).span,
+                    format("`return` without a value in a function that returns `{}`", typeNameOf(l, l.fnRetTy)).asStr(),
+                    "return a value")
             }
             value = lowerEnsures(l, value)
             // With defers pending, the value is computed first, into `$retN`, and then the
@@ -1030,6 +1051,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 if lhs < 0 { return -1 }
                 return addressOf(l, (*e).lhs, lhs, exprTypeName(l, idx))
             }
+            if lhs >= 0 && !checkUnaryOperand(l, (*e).unaryOp, (*e).lhs, (*e).span) { return -1 }
             // `-x` and `~x` have the type of `x` as it was lowered: the operand took the context
             // type, so `-(1 << 62)` in an i64 is an i64. The sema type of the whole expression is
             // the literal default i32, which cut the value to 32 bits.
@@ -1044,6 +1066,8 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             local to = resolve(l.s, l.s.types.astType((*e).typeIdx))
             if !checkCast(l, idx, exprType(l, (*e).lhs), to) { return -1 }
             local srcTy = exprType(l, (*e).lhs)
+            local adapted = toConvention(l, idx, value, srcTy, to)
+            if adapted != value { return adapted }
             if pointsToInterface(l, to) && convertsToInterface(l, srcTy, to) {
                 return toInterfacePointer(l, (*e).lhs, value, srcTy, to)
             }
@@ -1270,6 +1294,11 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             }
             local selTy = effectiveType(l, idx, want)
             if selTy < 0 { selTy = want }
+            // Function names of both conventions: each branch takes the one of the whole.
+            if l.s.types.sameSignature(selTy, want) { selTy = want }
+            thenValue = toConvention(l, thenIdx, thenValue, exprType(l, thenIdx), selTy)
+            elseValue = toConvention(l, elseIdx, elseValue, exprType(l, elseIdx), selTy)
+            if thenValue < 0 || elseValue < 0 { return -1 }
             return l.b.select(cond, thenValue, elseValue, typeNameOf(l, selTy))
         }
         if (*e).kind == XE_CALL {
@@ -1398,7 +1427,8 @@ fn branchAddress(l: *Lowerer, idx: i32, value: i32, ptrName: str) -> i32 {
 export fn coerceTo(l: *Lowerer, idx: i32, value: i32, want: i32) -> i32 {
         if want < 0 || value < 0 { return value }
         local vt = effectiveType(l, idx, want)
-        if vt < 0 || l.s.types.same(vt, want) { return value }
+        local v = toConvention(l, idx, value, vt, want)
+        if vt < 0 || v != value || l.s.types.same(vt, want) || l.s.types.sameSignature(vt, want) { return v }
         return coerceChecked(l, idx, value, vt, want)
     }
 
@@ -1479,6 +1509,7 @@ export fn lowerBinaryOf(l: *Lowerer, op: i32, lhsExpr: i32, rhsExpr: i32, want: 
                 "compare the elements, or the fields that tell the values apart")
             return -1
         }
+        if !isCmp && lhs >= 0 && rhs >= 0 && !checkBinaryOperands(l, op, lhsExpr, rhsExpr, lt, rt) { return -1 }
         if op == XB_SHL || op == XB_SHR {
             if !l.s.types.same(lt, rt) {
                 rhs = l.b.cast(rhs, typeNameOf(l, lt), false)
@@ -1584,8 +1615,8 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
                         if inst.sym < 0 { continue }
                         local io = inst.owner != nil ? inst.owner : l.s
                         local id = io.declOfItem(io.itemOf(inst.sym))
-                        local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id))
-                        if want < 0 || l.s.types.same(ft, want) {
+                        local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id), false)
+                        if want < 0 || l.s.types.sameSignature(ft, want) {
                             return l.b.funcRef(io.qualify(io.text(inst.name)).asStr(), typeNameOf(l, ft))
                         }
                     }
@@ -1600,7 +1631,7 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 local params = declParamsIn(l, entryOwner(l, entry), d)
                 local mangled = mangledParams(l.s, &params)
                 local key = overloadKey((*entry).qname.asStr(), &mangled)
-                return l.b.funcRef(key.asStr(), typeNameOf(l, want))
+                return l.b.funcRef(key.asStr(), typeNameOf(l, l.s.types.withConvention(want, false)))
             }
             // A generic function as a value: the instance of its written type arguments, else
             // of the `fn` type the context wants.
@@ -1616,13 +1647,12 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 }
                 local io = inst.owner != nil ? inst.owner : l.s
                 local id = io.declOfItem(io.itemOf(inst.sym))
-                local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id))
+                local ft = l.s.types.makeFnPtr(declParamsIn(l, io, id), declRetIn(l, io, id), false)
                 return l.b.funcRef(io.qualify(io.text(inst.name)).asStr(), typeNameOf(l, ft))
             }
             // A hook is started by the generated code, never taken as a value (E0727).
             local at = (*l.s.exprAt(idx)).span
             if decls.length() == 1 && hookUse(l, eo, *decls.get(0), name, at, false) { return -1 }
-            if !checkCValue(l, entry, at) { return -1 }
             return l.b.funcRef((*entry).qname.asStr(), tyName)
         }
         if isConfig || (*entry).kind == SE_CONSTANT {
