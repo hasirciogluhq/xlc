@@ -56,6 +56,8 @@ These forms also work on an OS target of the same CPU.
   returns, string moves.
 - `.code32` and `.code64` switch the mode for the rest of one template. Each `__builtin_asm` starts
   in the mode of the target, so a 32-bit boot stub writes `.code32` in each one.
+- `rdseed` and `rdrand` take a 16, 32 or 64-bit register and set CF when it holds a number.
+- `.byte 0x0f, 0xc7, 0xf8` puts bytes as they are: an instruction the assembler does not know.
 
 ## The arm64 assembler
 
@@ -64,6 +66,9 @@ These forms also work on an OS target of the same CPU.
   barriers, the cache, TLB and address operations, and pairs of q registers.
 - `.balign N` in a `@naked` function pads with `nop`. An exception vector table is one `@naked
   @align(2048)` function with a `.balign 128` between its entries.
+
+- `mrs x0, rndr` and `mrs x0, rndrrs` read a random number on a CPU with FEAT_RNG (ID_AA64ISAR0_EL1);
+  the Z flag is 1 when there is none yet.
 
 ## The arm64 CPU
 
@@ -89,7 +94,8 @@ These forms also work on an OS target of the same CPU.
   of the special registers, `cpsie`, `cpsid`, and the multiple loads and stores.
 - Floats need `thumbv7em-none-eabihf` and are `f32` only. An `f64` operation, any float on the other
   two targets, and a conversion between a float and a 64-bit integer are E0714. The FPU is off until
-  the program sets CPACR.
+  the program sets CPACR. The builtin definition `fpu` is false on the two targets without one, so
+  `#if fpu` guards code that saves float registers.
 - A 64-bit atomic is E0714: the CPU has no exclusive access of 8 bytes.
 
 ## Device memory
