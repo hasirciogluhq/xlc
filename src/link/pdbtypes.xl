@@ -1,0 +1,299 @@
+// The types and the ids of a PDB (pdb.xl): the records of every object in two tables, equal records
+// once, and for each object the new number of each of its records.
+// @spec https://llvm.org/docs/PDB/TpiStream.html
+//
+// An object has its records in `.debug$T`, or elsewhere:
+// - `cl /Zi` puts them into a PDB of its own. The object has one record, with the GUID and the path
+//   of that file, and its symbols use the numbers of that file.
+// - `cl /Yu` takes the first ones from the object of the precompiled header, which has them in
+//   `.debug$P`; a signature names it.
+from "std" import String, Vec
+from "../util/strindex" import StrIndex
+from "../util/cvdefs" import CV_SIGNATURE, CV_FIRST_TYPE, LF_TYPESERVER2, LF_PRECOMP, LF_ENDPRECOMP, LF_UDT_MOD_SRC_LINE
+from "cvrecords" import CvRef, typeRefs, isIdLeaf, wholeRecords, typeHash
+from "bytes" import le16, le32, cstrAt, sliceAt, put16, put32, patch32
+
+const TYPE_BUCKETS: u32 = 0x3ffff
+
+export class PdbModule {
+    name: String
+    path: String            ///< of its object, as the linker got it; an archive's member is `path(member)`
+    symbols: Vec<String>    ///< its `.debug$S` sections, relocated
+    types: String           ///< its `.debug$T` or `.debug$P`
+
+    fn init(self, name: str) {
+        self.name = String(name)
+        self.path = String()
+        self.symbols = Vec<String>()
+        self.types = String()
+    }
+}
+
+/// Types or ids: the records, each once.
+export class TypeTable {
+    records: String
+    starts: Vec<u32>
+    hashes: Vec<u32>
+    index: StrIndex
+
+    fn init(self) {
+        self.records = String()
+        self.starts = Vec<u32>()
+        self.hashes = Vec<u32>()
+        self.index = StrIndex()
+    }
+
+    /// The index of `record`, which starts with its length.
+    fn add(self, record: *String) -> u32 {
+        local text = record.asStr()
+        local have = self.index.find(text)
+        if have >= 0 { return CV_FIRST_TYPE + have as u32 }
+        local n = self.starts.length() as u32
+        self.index.put(text, n)
+        self.starts.push(self.records.length() as u32)
+        self.hashes.push(typeHash(text) % TYPE_BUCKETS)
+        self.records.append(record)
+        return CV_FIRST_TYPE + n
+    }
+
+    /// The stream of the table, whose hashes go into stream `hashStream`.
+    fn stream(self, hashStream: usize) -> String {
+        local n = self.starts.length() as u32
+        local out = String()
+        put32(&out, 20040203)
+        put32(&out, 56)
+        put32(&out, CV_FIRST_TYPE)
+        put32(&out, CV_FIRST_TYPE + n)
+        put32(&out, self.records.length() as u32)
+        put16(&out, hashStream as u32)
+        put16(&out, 0xffff)             // no second stream of hashes
+        put32(&out, 4)
+        put32(&out, TYPE_BUCKETS)
+        put32(&out, 0)                  // the hashes, the places, the (empty) adjustments
+        put32(&out, n * 4)
+        put32(&out, n * 4)
+        put32(&out, self.places().length() as u32)
+        put32(&out, n * 4 + self.places().length() as u32)
+        put32(&out, 0)
+        out.append(&self.records)
+        return out
+    }
+
+    /// The first record of every 8 KiB of records, so a reader finds one without reading all.
+    fn places(self) -> String {
+        local out = String()
+        local last: i64 = -1
+        for i in 0..self.starts.length() {
+            local part = (*self.starts.get(i) / 8192) as i64
+            if part == last { continue }
+            last = part
+            put32(&out, CV_FIRST_TYPE + i as u32)
+            put32(&out, *self.starts.get(i))
+        }
+        return out
+    }
+
+    fn hashStream(self) -> String {
+        local out = String()
+        for i in 0..self.hashes.length() { put32(&out, *self.hashes.get(i)) }
+        out.append(&self.places())
+        return out
+    }
+}
+
+/// Where the records of one object went. The types and the ids of an object share one row of
+/// numbers; in a PDB each has its own.
+export class IndexMap {
+    types: Vec<u32>
+    ids: Vec<u32>
+    apart: bool             // `ids` is in use
+    missing: u32            // so many numbers before the first of `types` have no record
+
+    fn init(self) {
+        self.types = Vec<u32>()
+        self.ids = Vec<u32>()
+        self.apart = false
+        self.missing = 0
+    }
+
+    fn put(self, isId: bool, to: u32) {
+        if isId && self.apart { self.ids.push(to) } else { self.types.push(to) }
+    }
+
+    /// Replaces the index at `at` of `out`: by "no type" when no record before it has that index.
+    fn patch(self, out: *String, at: usize, isId: bool) {
+        if at + 4 > out.length() { return }
+        local old = le32(out.asStr(), at)
+        if old < CV_FIRST_TYPE { return }
+        local list = isId && self.apart ? &self.ids : &self.types
+        local i = (old - CV_FIRST_TYPE) as usize
+        local first = self.missing as usize
+        patch32(out, at, i >= first && i - first < list.length() ? *list.get(i - first) : 0)
+    }
+
+    fn patchAll(self, out: *String, refs: *Vec<CvRef>) {
+        for i in 0..refs.length() { self.patch(out, refs.get(i).at as usize, refs.get(i).id) }
+    }
+}
+
+/// A PDB that has the types of objects.
+class TypeServer {
+    guid: String
+    map: IndexMap
+
+    fn init(self, guid: str) {
+        self.guid = String(guid)
+        self.map = IndexMap()
+    }
+}
+
+/// The `findPdb` of a program without such objects.
+export fn noPdb(path: str, object: str) -> String { return String() }
+
+export class TypeStore {
+    types: TypeTable
+    ids: TypeTable
+    maps: Vec<IndexMap>             // per module, made on demand
+    done: Vec<bool>
+    servers: Vec<TypeServer>
+    /// The bytes of the PDB that the object at the second path names by the first; empty for none.
+    findPdb: fn(str, str) -> String
+
+    fn init(self) {
+        self.types = TypeTable()
+        self.ids = TypeTable()
+        self.maps = Vec<IndexMap>()
+        self.done = Vec<bool>()
+        self.servers = Vec<TypeServer>()
+        self.findPdb = noPdb
+    }
+
+    /// The numbers of the records of module `i`, which go into the tables at the first call.
+    fn mapOf(self, modules: *Vec<PdbModule>, i: usize) -> *IndexMap {
+        while self.maps.length() < modules.length() {
+            self.maps.push(IndexMap())
+            self.done.push(false)
+        }
+        local map = self.maps.get(i)
+        local t = modules.get(i).types.asStr()
+        if t.len < 8 || !wholeTypes(t) { return map }
+        if le16(t, 6) == LF_TYPESERVER2 { return self.server(t, modules.get(i)) }
+        if *self.done.get(i) { return map }
+        self.done.set(i, true)
+        local at: usize = 4
+        if le16(t, 6) == LF_PRECOMP {
+            local count = le32(t, 12)
+            local header = precompiled(modules, le32(t, 16))
+            local first = header < 0 ? map : self.mapOf(modules, header as usize)
+            if count as usize <= first.types.length() {
+                for k in 0..count as usize { map.types.push(*first.types.get(k)) }
+            } else {
+                map.missing = count
+            }
+            at += le16(t, 4) as usize + 2
+        }
+        self.merge(t[at..t.len], map)
+        return map
+    }
+
+    fn merge(self, b: str, map: *IndexMap) {
+        local refs = Vec<CvRef>()
+        local at: usize = 0
+        while at + 4 <= b.len {
+            local size = le16(b, at) as usize + 2
+            local r = String(sliceAt(b, at, size))
+            at += size
+            local leaf = le16(r.asStr(), 2)
+            // The source line of a type in a PDB names the file by its place in that PDB.
+            if !typeRefs(r.asStr(), &refs) || leaf == LF_UDT_MOD_SRC_LINE {
+                map.put(isIdLeaf(leaf), 0)
+                continue
+            }
+            map.patchAll(&r, &refs)
+            map.put(isIdLeaf(leaf), isIdLeaf(leaf) ? self.ids.add(&r) : self.types.add(&r))
+        }
+    }
+
+    /// The records of the PDB that `t`, the types of `m`, names: none when it is not found or was
+    /// written again since.
+    fn server(self, t: str, m: *PdbModule) -> *IndexMap {
+        local guid = sliceAt(t, 8, 16)
+        for i in 0..self.servers.length() {
+            if self.servers.get(i).guid.asStr() == guid { return &self.servers.get(i).map }
+        }
+        self.servers.push(TypeServer(guid))
+        local map = &self.servers.get(self.servers.length() - 1).map
+        map.apart = true
+        local find = self.findPdb
+        local file = find(cstrAt(t, 28), m.path.asStr())
+        if sliceAt(msfStream(file.asStr(), 1).asStr(), 12, 16) != guid { return map }
+        for k in 0..2 {
+            local s = msfStream(file.asStr(), k == 0 ? 2 : 4)
+            local records = sliceAt(s.asStr(), le32(s.asStr(), 4) as usize, le32(s.asStr(), 16) as usize)
+            if s.length() > 0 && le32(s.asStr(), 8) == CV_FIRST_TYPE && wholeRecords(records) { self.merge(records, map) }
+        }
+        return map
+    }
+
+    /// The type in the record of the function `id`.
+    fn functionType(self, id: u32) -> u32 {
+        if id < CV_FIRST_TYPE { return 0 }
+        return le32(self.ids.records.asStr(), *self.ids.starts.get((id - CV_FIRST_TYPE) as usize) as usize + 8)
+    }
+}
+
+/// Whether the types of an object have the format, and every record ends in the section.
+export fn wholeTypes(t: str) -> bool {
+    return t.len == 0 || (t.len >= 4 && le32(t, 0) == CV_SIGNATURE && wholeRecords(t[4..t.len]))
+}
+
+/// The module whose types end a precompiled header with this signature, or -1.
+fn precompiled(modules: *Vec<PdbModule>, signature: u32) -> i64 {
+    for i in 0..modules.length() {
+        local t = modules.get(i).types.asStr()
+        if !wholeTypes(t) { continue }
+        local at: usize = 4
+        while at + 4 <= t.len {
+            if le16(t, at + 2) == LF_ENDPRECOMP && le32(t, at + 4) == signature { return i as i64 }
+            at += le16(t, at) as usize + 2
+        }
+    }
+    return -1
+}
+
+/// Stream `n` of the PDB `b`; empty when it has none or is not a PDB.
+export fn msfStream(b: str, n: usize) -> String {
+    local out = String()
+    if sliceAt(b, 0, 24) != "Microsoft C/C++ MSF 7.00" { return out }
+    local block = le32(b, 32) as usize
+    if block == 0 { return out }
+    local directory = blocksOf(b, b, le32(b, 52) as usize * block, le32(b, 44) as usize, block)
+    local d = directory.asStr()
+    local count = le32(d, 0) as usize
+    if n >= count { return out }
+    local at = 4 + count * 4
+    for i in 0..n { at += blockCount(le32(d, 4 + i * 4), block) * 4 }
+    if blockCount(le32(d, 4 + n * 4), block) == 0 { return out }
+    return blocksOf(b, d, at, le32(d, 4 + n * 4) as usize, block)
+}
+
+/// The blocks of a stream of `size` bytes; 0xffffffff is a stream that was deleted.
+fn blockCount(size: u32, block: usize) -> usize {
+    return size == 0xffffffff ? 0 : (size as usize + block - 1) / block
+}
+
+/// The `size` bytes in the blocks of `b` that the numbers at `at` of `list` name.
+fn blocksOf(b: str, list: str, at: usize, size: usize, block: usize) -> String {
+    local out = String()
+    local left: usize = size < b.len ? size : b.len
+    local next: usize = at
+    while left > 0 {
+        local part: usize = left < block ? left : block
+        local bytes = sliceAt(b, le32(list, next) as usize * block, part)
+        if bytes.len < part { return out }
+        out.append(bytes)
+        left -= part
+        next += 4
+    }
+    return out
+}

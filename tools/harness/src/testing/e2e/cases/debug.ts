@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "pathe";
 import { bad, type E2eCase, ok, single, skipCase, type Verdict } from "../check";
 import { type E2eEnv, exec, runProgram } from "../env";
+import { findMsvc } from "./windows";
 
 const WANT = [["debug_lines.xl:7", "inner"], ["counter.xl:10", "lib/counter::bump"]] as const;
 
@@ -106,6 +107,35 @@ const windowsVars = single("debug_vars/native", async (env) => {
   return ok();
 });
 
+/** The types of C++ objects of cl.exe: from a precompiled header, and from the PDB of `/Zi`. */
+const windowsCpp = single("debug_cpp/win_pdb", async (env) => {
+  const { vsLib } = await env.once("msvc", () => findMsvc(env));
+  const cl = `${vsLib}/../bin/Hostx64/x64/cl.exe`;
+  if (!vsLib || !existsSync(cl)) return { kind: "skip", why: "needs cl.exe" };
+  const dir = await env.dir("win-pdb");
+  const parts = [
+    ["HEADER", "-Z7", "-Ycwin_pdb.h", "-Fpwin_pdb.pch"],
+    ["USER", "-Z7", "-Yuwin_pdb.h", "-Fpwin_pdb.pch"],
+    ["SERVER", "-Zi", "-Fdtypes.pdb"],
+  ] as const;
+  for (const [part, ...flags] of parts) {
+    const c = await exec("peer", [cl, "-nologo", "-c", "-Od", "-GS-", "-Zl", `-D${part}`, ...flags, `-Fo${part}.obj`, env.src("win_pdb.cpp")], { cwd: dir });
+    if (c.code !== 0) return bad(`cl.exe ${part}`, c.output);
+  }
+  const bin = join(dir, "win_pdb.exe");
+  const objects = parts.map(([part]) => join(dir, `${part}.obj`));
+  const b = await env.build([env.src("win_pdb.xl"), ...objects, "-g", "--allow", "W0301", "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([bin]);
+  if (r.code !== 42) return bad(`exit ${r.code}, want 42`, r.output);
+  const commands = ["bu win_pdb!ovalArea", "g", "dt win_pdb!Square", "dt win_pdb!Circle", "dt win_pdb!Oval", "dv /t", "kn", "q"].join("; ");
+  const c = await exec("inspect", [CDB, "-y", dir, "-c", commands, bin]);
+  for (const want of [/\+0x004 inner\s+: Circle/, /\+0x000 radius\s+: Int4B/, /\+0x004 high\s+: Int4B/, /struct Oval o\b/, /win_pdb!ovalArea/]) {
+    if (!want.test(c.output)) return bad(`cdb does not show ${want}`, c.output);
+  }
+  return ok();
+});
+
 export function debugCases(env: E2eEnv): E2eCase[] {
   if (env.os === "macos") {
     if (!env.hasAll("lldb", "dwarfdump")) return [skipCase("debug_lines", "needs lldb and dwarfdump")];
@@ -115,6 +145,6 @@ export function debugCases(env: E2eEnv): E2eCase[] {
   if (env.os === "linux") {
     return env.has("gdb") ? [linuxLines("native"), linuxLines("incremental"), linuxVars] : [skipCase("debug_lines", "needs gdb")];
   }
-  if (env.os === "windows") return existsSync(CDB) ? [windowsLines, windowsVars] : [skipCase("debug_lines", "needs cdb")];
+  if (env.os === "windows") return existsSync(CDB) ? [windowsLines, windowsVars, ...(env.winArm ? [] : [windowsCpp])] : [skipCase("debug_lines", "needs cdb")];
   return [];
 }

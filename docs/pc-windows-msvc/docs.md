@@ -125,8 +125,13 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Contract: `-g1` and `-g2` write CodeView into the objects and a PDB next to the image that
   Visual Studio, WinDbg and cdb read.
 - Required: the target is not done without the PDB.
-- Today: xlc writes both (docs/linker.md); cdb reads them in the e2e tests on Windows x86-64. The
-  comparison with cl.exe (section 11) is left.
+- Today: xlc writes both (docs/linker.md), and the PDB holds the types and symbols of C and C++
+  objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
+- Missing: link.exe takes the symbols of an xlc object but calls its debug information corrupt
+  (LNK4209) and drops the lines; the hash of each source file, S_OBJNAME and S_BUILDINFO in the
+  objects of xlc; the frame
+  data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
+  (section 11).
 
 ## 8. C runtime
 

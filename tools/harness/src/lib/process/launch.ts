@@ -11,6 +11,21 @@ export interface Launched<Out extends Stdio> {
   finish(): Promise<ProcessResult>;
 }
 
+/**
+ * Bun.spawn, tried again for a second while the program is "busy" (ETXTBSY): a process started by another
+ * test at the moment this program was written holds it open for writing until its own exec.
+ */
+function start(argv: readonly string[], options: Parameters<typeof Bun.spawn>[1]): Bun.Subprocess {
+  for (let left = 100; ; left--) {
+    try {
+      return Bun.spawn([...argv], options);
+    } catch (e) {
+      if (left === 0 || (e as { code?: string }).code !== "ETXTBSY") throw e;
+      Bun.sleepSync(10);
+    }
+  }
+}
+
 export function launch<Out extends Stdio>(
   argv: readonly string[],
   opts: SpawnOptions,
@@ -19,7 +34,7 @@ export function launch<Out extends Stdio>(
 ): Launched<Out> {
   log.command(argv, opts.cwd);
   const clock = new Stopwatch();
-  const process = Bun.spawn([...argv], {
+  const process = start(argv, {
     cwd: opts.cwd,
     env: opts.env ? { ...Bun.env, ...opts.env } : undefined,
     stdin,
