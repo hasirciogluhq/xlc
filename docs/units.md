@@ -13,6 +13,9 @@ cache; xlc only writes and reads the files it is given.
   modules of NAME from the unit. A module of NAME the unit does not hold is read from DIR when
   `--module-root NAME=DIR` is given too; its relative imports reach the unit's copies, so no
   module is loaded twice. `--unit` may be repeated, one per module root.
+- With or without units, one file is one module: a relative import and an import through a module root that
+  name the same file give the same module, also when one path is full and the other starts in the current
+  directory. Symbolic links are not followed.
 - `--previous OLD.xlu` with `--emit=unit`: the object of a module whose fingerprint is the one
   OLD stores is copied from OLD instead of generated, and so is the result of a compile-time
   call whose modules are unchanged (see "Compile-time results") and what the attribute functions

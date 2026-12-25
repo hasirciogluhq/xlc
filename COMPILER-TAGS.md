@@ -295,7 +295,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (58)
+### @spec (59)
 
 ```
 src/codegen/arm32/isel/asm.xl:20:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -321,9 +321,10 @@ src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymb
 src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/x86/asm/index.xl:36:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
-src/codegen/x86/asm/index.xl:37:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
-src/codegen/x86/asm/system.xl:15:// @spec https://www.felixcloutier.com/x86/ (one page for each instruction)
+src/codegen/x86/asm/index.xl:37:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
+src/codegen/x86/asm/index.xl:38:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+src/codegen/x86/asm/system.xl:16:// @spec https://www.felixcloutier.com/x86/ (one page for each instruction)
+src/codegen/x86/asm/system.xl:91:/// @spec https://www.felixcloutier.com/x86/rdseed
 src/codegen/x86/encode/vex.xl:3:// @spec Intel SDM vol. 2, 2.3 (the VEX prefix)
 src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
@@ -390,5 +391,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 222 tag lines.
+Total: 223 tag lines.
 <!-- END COLLECTED TAGS -->

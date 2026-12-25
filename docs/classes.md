@@ -30,6 +30,31 @@ local p = Point.origin()
 - One name MUST NOT be both a static function and a method of a type (E0405).
 - A method of an inherent `impl` that is not static MUST take `self`.
 
+## Inherited impl methods
+
+```
+class Shape { sides: i32 }
+impl Shape { fn count(self: *Shape) -> i32 { return self.sides } }
+impl Show for Shape { fn show(self) -> str { return "shape" } }
+class Rect : Shape { }
+
+rect.count()           // the method of `impl Shape`
+local s: Show = rect   // the impl of `Show` for `Shape`
+```
+
+- A class inherits the methods of the `impl` blocks of its base classes, inherent and of an interface,
+  as it inherits the methods of their bodies. It also converts to the interfaces its base classes
+  implement and meets a constraint that names one.
+- The nearest class that has the name wins. In one class an inherent method wins over one of an interface
+  impl. A virtual method is always called through the vtable.
+- An `impl` of the class itself replaces the inherited one of the same interface. A method the interface
+  calls is not virtual: the interface value of a derived object uses the impl of the nearest class.
+- An inherited method that takes `self` by value gets the base part. When the derived class needs drop
+  this is E0781; write `self: *Shape`.
+- In overload choice an interface the class implements itself is closer than one only a base class
+  implements.
+- The signature of an `impl` method is resolved in the module that declares it, also when it is generic.
+
 ## Base constructors
 
 ```
