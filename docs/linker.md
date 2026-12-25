@@ -149,8 +149,8 @@ long-name members; the linkers read each member's own symbol table.
     crtend.o (crtendS.o) and crtn.o after everything (`addLast`). They are searched in the `-L`
     directories, the multiarch directory of the arch (`/usr/lib/x86_64-linux-gnu`, `i386-`,
     `aarch64-`, `arm-linux-gnueabihf`), `/usr/lib64` or `/usr/lib32`, `/usr/lib`, `/lib`, and
-    GCC's directory (`/usr/lib/gcc/<triple>/<version>`, or its `32` for i386, the greatest
-    version whose crtbegin.o has the machine), skipping an ELF file of another machine. The
+    GCC's directory (`/usr/lib/gcc/<triple>/<version>` of a Linux triple, or its `32` for i386, the
+    greatest version whose crtbegin.o has the machine), skipping an ELF file of another machine. The
     interpreter is the first of glibc's and musl's loaders for the arch that exists on the host.
     A Linux host is needed: the files are the host's.
 - Not done: thread-local sections (refused), string merging, section garbage collection,
