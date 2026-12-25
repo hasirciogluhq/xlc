@@ -44,7 +44,7 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   incremental build generates them, in the format-neutral form (src/codegen/obj/store.xl); the
   importer writes it in the target's object format.
 - `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
-  the module's object by (src/cli/incremental.xl `moduleHashes`). It covers the module's text,
+  the module's object by (src/cache/hashes.xl `moduleHashes`). It covers the module's text,
   the configuration, the compiler, and the signature hashes of what it imports and of the
   modules that register names, so a change to the body of a plain function leaves the
   fingerprints of the importers as they were (see "Fingerprints").
@@ -82,7 +82,7 @@ rapidhash of the compiler's executable, made once per process.
 
 ## Fingerprints
 
-Per module, src/cli/incremental.xl computes three hashes:
+Per module, src/cache/hashes.xl computes three hashes:
 - deep: the text and the deep hashes of the imports, everything the module depends on;
 - signature: the signature text (src/session/signature.xl) and the signature hashes of the
   imports. The signature text is the module text with the bodies of its plain functions cut out:
@@ -104,21 +104,29 @@ the same hashes.
 
 ## Object cache
 
-`--incremental` writes one object per module with code into the cache directory (`--cache-dir`,
-default `.xlc-cache` next to the output) as `<module>-<fingerprint>.o` (`.obj` for Windows) and
-reuses an object whose name is already there. A program that reads units does not use it: it goes
-into one object.
-- Each object is written as `<name>.tmp` and renamed into place, so a name in the cache always
-  holds a whole object. A build that stops part way (an error in a later module, a killed process)
-  leaves the objects it finished, and the next build reuses them. A leftover `*.tmp` is never read
-  and may be deleted.
+`--incremental` keeps one object per module with code in the cache directory (`--cache-dir`,
+default `.xlc-cache` next to the output) as `<module>-<fingerprint>-<sum>.o` (`.obj` for Windows).
+The sum is the hash of the bytes of the file, 16 hex digits. An object with the module's name and
+fingerprint is reused when its bytes have the sum its name says. A program that reads units does
+not use the cache: it goes into one object. src/cache owns the files; src/cli/incremental.xl asks
+it for each object and generates the missing ones.
+- A file that is cut short, changed or cannot be read is a miss: the object is generated again and
+  replaces it. A damaged entry never fails a build.
+- Several processes may use one cache directory. Each file is written under a scratch name of its
+  own, `<process id>-<time>-<n>.tmp`, and renamed into place, so a name in the cache always holds a
+  whole file. When two processes make the same object, both use it, whichever rename came first.
+- A build that stops part way (an error in a later module, a killed process) leaves the objects it
+  finished, and the next build reuses them. A leftover `*.tmp` is never read and may be deleted
+  when no build runs.
 - After a build whose objects are all in place, xlc writes the manifest
-  `<stem>-<hash of the output path>.objects`: the file names of the objects that build used, one
-  per line. A tool that keeps the cache between builds (the CI action in actions/build) deletes the
-  objects that no manifest of its latest builds names. xlc itself deletes no object from the cache.
+  `<stem>-<hash of the output path>.objects`: the file names of the objects that build took from
+  the cache or put there, one per line. A tool that keeps the cache between builds (the CI action
+  in actions/build) deletes the objects that no manifest of its latest builds names. xlc itself
+  reads no manifest and deletes no object from the cache.
 - Next to the manifest, `<stem>-<hash of the output path>.expansions` keeps what the attribute
-  functions and function macros of that build generated (see "Expansions"), after the build
-  configuration it holds for. A program without any has no such file.
+  functions and function macros of that build generated (see "Expansions"), after a line with the
+  hash of the build configuration and the FNV-1a sum of the entries, 16 hex digits each. A file
+  whose line does not match is not used. A program without any has no such file.
 
 ## Compile-time results
 

@@ -446,13 +446,15 @@ src/driver/      the linker driver (`link.xl`, one file per format): finds the l
                  the linkers
 src/link/        xlc's own linkers: ELF, Mach-O, PE/COFF, and the archive writer
 src/util/        source files, diagnostics, timing, progress, and the compiler's own fast tables
-                 (`strindex.xl`, `rapidhash.xl`)
+                 (`strindex.xl`, `rapidhash.xl`), paths (`path.xl`)
+src/cache/       the build cache on disk: the hashes of the modules, the objects and expansions a
+                 later build reuses (docs/units.md)
 src/session/     the compilation session: module loading, the multi-module lowering driver
 src/main.xl      the CLI entry
 src/cli.xl       command line parser and the run it drives
 src/cli/         the output step: `emit.xl` (the orchestration), `entry.xl` (entry-point rules),
-                 `program.xl` (prune, collector and link imports), `incremental.xl` (per-module
-                 objects and cache), `path.xl` (paths), `console.xl` (terminal color)
+                 `program.xl` (prune, collector and link imports), `incremental.xl` (one object
+                 per module, through src/cache), `console.xl` (terminal color)
 test/native/     the arm64 and x86 encoders and the x86 `__builtin_asm` assembler checked against the
                  system assembler
 test/e2e/        the binary on the host OS: starts, links only the OS, builds and runs programs

@@ -18,7 +18,7 @@ async function filesBelow(dir: string): Promise<string[]> {
   return all.filter((p): p is string => p !== null);
 }
 
-/** The manifest of an output (`<stem>-<hash>.objects`, src/cli/incremental.xl) ends in this. */
+/** The manifest of an output (`<stem>-<hash>.objects`, src/cache/store.xl) ends in this. */
 const MANIFEST = ".objects";
 
 /** What attribute functions and function macros generated for an output (`<stem>-<hash>.expansions`). */
@@ -106,15 +106,31 @@ const modules: E2eCase = {
     const first = await check("incremental/modules", async () => (await seq.build(2)) ?? (await seq.manifest(2)) ?? ok());
     if (!first.ok) return [first];
     // Unchanged: nothing is written again (the objects keep the old time stamp).
+    const cold = Buffer.from(await readBytes(seq.out));
+    const sameOutput = async (): Promise<boolean> => cold.equals(Buffer.from(await readBytes(seq.out)));
     const reuse = await check("incremental/reuse", async () => {
       await touchOld(cache);
       const v = await seq.build(2);
       if (v) return v;
-      return (await newer(cache)).length > 0 ? bad("an object was written again") : ok();
+      if ((await newer(cache)).length > 0) return bad("an object was written again");
+      return (await sameOutput()) ? ok() : bad("the program differs from the one of the empty cache");
+    });
+    // An object changed on disk is not linked: it is generated again under the same name.
+    const damaged = await check("incremental/damaged", async () => {
+      await touchOld(cache);
+      const lib = (await objectsBelow(cache)).find((f) => basename(f).startsWith("lib.counter-"))!;
+      const bytes = Buffer.from(await readBytes(lib));
+      await writeFile(lib, bytes.subarray(0, bytes.length >> 1));
+      await utimes(lib, OLD, OLD);
+      const v = (await seq.build(2)) ?? (await seq.manifest(2));
+      if (v) return v;
+      if ((await newer(cache)).length !== 1) return bad("want one object written again");
+      return (await sameOutput()) ? ok() : bad("the program differs from the one of the empty cache");
     });
     // The root changed: its object is new, the library's object is reused. The manifest names the
     // two objects of this build, not the root's old one.
     const rootChange = await check("incremental/root-change", async () => {
+      await touchOld(cache);
       await appendFile(seq.main, "// changed\n");
       const v = (await seq.build(3)) ?? (await seq.manifest(2));
       if (v) return v;
@@ -128,13 +144,13 @@ const modules: E2eCase = {
       await chmod(copy, 0o755);
       return (await seq.build(5, copy)) ?? ok();
     });
-    return [first, reuse, rootChange, other];
+    return [first, reuse, damaged, rootChange, other];
   },
 };
 
 /**
  * A change to a body writes the objects of its module and of the root again, not those of the
- * modules that import it; a change to a declaration writes them too (src/cli/incremental.xl).
+ * modules that import it; a change to a declaration writes them too (src/cache/hashes.xl).
  * The first build has no line of its own: a failure of it is reported as `incremental/body`.
  */
 const body: E2eCase = {
@@ -175,6 +191,18 @@ const body: E2eCase = {
 };
 
 /**
+ * Gives a file of expansions the sum of its changed entries: 16 hex digits after those of the
+ * configuration, FNV-1a with a separator round (docs/units.md "Object cache").
+ */
+function sumAgain(file: Buffer): void {
+  const HEAD = 33;
+  const step = (h: bigint, b: number): bigint => BigInt.asUintN(64, (h ^ BigInt(b)) * 1099511628211n);
+  let h = 14695981039346656037n;
+  for (const b of file.subarray(HEAD)) h = step(h, b);
+  file.write(step(h, 0xff).toString(16).padStart(16, "0"), 16, "latin1");
+}
+
+/**
  * What attribute functions and function macros generated is kept in the cache and taken by the next
  * build while the module of the function is the same: a kept text changed by hand shows in the
  * program. Once that module changes, the function runs again.
@@ -203,6 +231,7 @@ const expansions = single("incremental/expansions", async (env) => {
   const at = bytes.indexOf("i32 = 40");
   if (at < 0) return bad("the generated text is not in the file of expansions");
   bytes.write("i32 = 50", at, "latin1");
+  sumAgain(bytes);
   await writeFile(kept[0]!, bytes);
   await appendFile(main, "// changed\n");
   const taken = await exits(52);

@@ -124,8 +124,8 @@ There are two caches, both in the GitHub Actions cache of the repository.
 
 `cache: incremental` (default). xlc builds with `--incremental --cache-dir DIR`: one object per
 module, named by the hash of the module, of what it uses of its imports, of the flags and of the
-compiler (docs/units.md, "Object cache"). xlc writes each object as soon as it is compiled, whole
-or not at all. The cache is saved after every run that changed it, also when the build failed or
+compiler, and by the sum of its bytes (docs/units.md, "Object cache"). xlc writes each object as soon
+as it is compiled, whole or not at all, and compiles a damaged one again. The cache is saved after every run that changed it, also when the build failed or
 was cancelled. So if a build compiles 100 modules and fails on the 101st, the next run restores
 those 100 and compiles only what is left.
 
