@@ -1,0 +1,43 @@
+# Values that need drop
+
+A type **needs drop** when a value of it has work to do at the end of its life:
+
+- a class with a `drop` method, a base class that needs drop, or a field that needs drop;
+- a struct, a tuple or an array with a part that needs drop;
+- a payload enum with a payload that needs drop.
+
+```
+struct User { name: String
+    tags: [String; 2] }
+```
+
+## Owner
+
+- The owner is a local, a parameter, or the value the part belongs to. The owner drops the value
+  once, on every path out of its scope.
+- A struct or a tuple drops its parts newest first, and an array drops its last element first. A
+  struct has no `drop` of its own; use a class for that.
+- A global is never dropped, so its type MUST NOT need drop: E0758 for a payload enum, E0721 for
+  any other type.
+
+## Move
+
+- Using a local or a parameter as a value moves it: the new place owns the value, and the old one
+  drops nothing.
+- A part MUST NOT be moved out of its owner (E0720). Take its address, or `clone()` it.
+- `x.f = v` and `a[i] = v` compute `v`, drop the old value, then store. The place is evaluated once.
+- `[v; N]` copies one value, so `v` MUST NOT need drop (E0721). Write each element, or declare the
+  local without a value and assign the elements.
+
+## Values not given
+
+- `local a: [T; N]` without a value, and a field that a literal or `init` does not name, hold zero
+  bytes. They are owned and dropped like any other value, so a `drop` method MUST accept zero bytes.
+
+## Temporaries
+
+- `make().f`, `make()[i]` and `make().f.method()` read a part of a temporary. The temporary lives
+  until the enclosing block ends, and is dropped there.
+- `for x in make()` keeps the array until the loop ends.
+
+The drop functions are built by `src/lower/own.xl` (`ensureGlue`).
