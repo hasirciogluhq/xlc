@@ -15,13 +15,16 @@ from "../../../hir/abi" import XlcHirExpr, XlcHirFieldInit, XlcHirGlobal, view, 
     E_ARRAY_REPEAT, E_TUPLE_LIT, E_STRUCT_LIT, E_TO_INTERFACE, E_CAST
 from "../../x86/encode" import RAX, RCX, RDX, RSI, RDI, RSP, RBP, R8, R10, R11, mem, movRR, movRM, movMR,
     movRI, movqToXmm, movzxRM, aluRR, aluRI, aluMI, testRR, push, pop, ret, syscall, lea, sseOp, ucomis, cvtts2si,
-    callR, CC_NE, CC_E, CC_P, CC_BE, CC_AE, ALU_ADD, ALU_SUB, ALU_XOR, ALU_CMP, ALU_AND, ALU_OR, SSE_SUB, int3,
+    callR, CC_NE, CC_E, CC_P, CC_BE, CC_AE, CC_GE, ALU_ADD, ALU_SUB, ALU_XOR, ALU_CMP, ALU_AND, ALU_OR, SSE_SUB, int3,
     movsxRR
 from "../../obj" import SEC_HOOKS_START, SEC_HOOKS, SEC_HOOKS_ENTRY, SEC_HOOKS_END, HOOKS_START_ELF,
     HOOKS_END_ELF, HOOKS_START_MACHO, HOOKS_END_MACHO
+from "../../common/sections" import sectionName, globalSection
 from "../../common/types" import Scalar, KIND_BOOL, KIND_FLOAT, canonical
 from "../../common/layout" import K_STRUCT, K_TUPLE, K_ARRAY
-from "gen" import Gen, RT_F2L, RT_F2UL, RT_STREQ, RT_CHKSTK, RT_COUNT, rtName
+from "gen" import Gen, BootFrame, RT_F2L, RT_F2UL, RT_STREQ, RT_CHKSTK, RT_COUNT, rtName
+from "func" import dwarfReg
+from "../../common/positions" import SavedReg
 from "../../common/imports" import ImportFix, importFixups, hasImportFix
 
 /// The HIR expression `i` of a constant initializer.
@@ -150,6 +153,14 @@ export fn emitGlobals(g: *Gen) {
         local align: u64 = g.alignOf(ty)
         // A global the init hook writes into is writable data, `const` or not.
         local sec: u32 = gl.constant != 0 && !hasImportFix(&fixes, gi as u32) ? g.dconst : g.ddata
+        local own: str = sectionName(g.target, gl)
+        if own.len > 0 {
+            if !g.target.elf() {
+                g.fail("`@section` in an object that is not ELF")
+                return
+            }
+            sec = globalSection(g.o, gl, own, align)
+        }
         g.o.padTo(sec, align < 1 ? 1 : align)
         local at: u64 = g.o.size(sec)
         local gid: u32 = g.syms.id(g.globSymbol(gi as u32))
@@ -246,12 +257,48 @@ fn hasEntry(g: *Gen) -> bool {
     return false
 }
 
+/// Windows: the stub that began at symbol `id` ends here. Its unwind record (winunwind.xl) says that its
+/// prolog ended at byte `prolog` of the code, and with `saves` that rdi and rsi are at [rbp - 8] and
+/// [rbp - 16]. The record names the stub by a file-local symbol: a weak one may be another object's.
+fn endStub(g: *Gen, id: u32, prolog: u32, saves: bool) {
+    if g.target.os.asStr() != "windows" { return }
+    local start = *g.syms.offset.get(id as usize)
+    local own: u32 = g.syms.id(format("xl$boot${}", g.boots.length()).asStr())
+    g.syms.fileLocal.set(own as usize, true)
+    g.syms.define(own, g.text, start)
+    local regs = Vec<SavedReg>()
+    if saves {
+        regs.push(SavedReg { reg: dwarfReg(RDI), at: -8 })
+        regs.push(SavedReg { reg: dwarfReg(RSI), at: -16 })
+    }
+    g.boots.push(BootFrame(own, g.code.length() as u32 - start as u32, prolog - start as u32, regs))
+}
+
+/// The prolog of a stub the system calls under Win64, with a frame of `bytes`: rdi and rsi are callee-saved
+/// there and argument registers of xlang, so they are saved. Returns the end of the prolog, for `endStub`.
+fn beginWinStub(g: *Gen, bytes: i32) -> u32 {
+    push(&g.code, RBP)
+    movRR(&g.code, 8, RBP, RSP)
+    aluRI(&g.code, 8, ALU_SUB, RSP, bytes)
+    movMR(&g.code, 8, mem(RBP, -8), RDI)
+    movMR(&g.code, 8, mem(RBP, -16), RSI)
+    return g.code.length() as u32
+}
+
+/// The epilog of `beginWinStub`.
+fn leaveWinStub(g: *Gen) {
+    movRM8(g, RDI, RBP, -8)
+    movRM8(g, RSI, RBP, -16)
+    ret8(g)
+}
+
 /// A file-local boot hook: writes the import words `fixes` (common/imports.xl), then calls the
 /// functions named by `m.strings[first .. first + count]` (reversed when asked).
 fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool, fixes: *Vec<ImportFix>) -> u32 {
     local id: u32 = defineHere(g, name)
     push(&g.code, RBP)
     movRR(&g.code, 8, RBP, RSP)
+    local prolog = g.code.length() as u32
     for i in 0..fixes.length() {
         local f: *ImportFix = fixes.get(i)
         g.gotAddr(RAX, g.syms.id(g.globSymbol(f.target)))
@@ -266,6 +313,7 @@ fn emitHook(g: *Gen, name: str, first: u32, count: u32, reversed: bool, fixes: *
     }
     pop(&g.code, RBP)
     ret(&g.code)
+    endStub(g, id, prolog, false)
     g.syms.fileLocal.set(id as usize, true)
     return id
 }
@@ -339,6 +387,7 @@ fn emitWalker(g: *Gen, name: str, reversed: bool) {
     push(&g.code, RBP)
     movRR(&g.code, 8, RBP, RSP)
     aluRI(&g.code, 8, ALU_SUB, RSP, 16)
+    local prolog = g.code.length() as u32
     if own && reversed { g.callSym(g.syms.id("xl$finiHooks")) }
     g.symAddr(RAX, begin)
     movMR(&g.code, 8, mem(RBP, -8), RAX)
@@ -364,6 +413,7 @@ fn emitWalker(g: *Gen, name: str, reversed: bool) {
     movRR(&g.code, 8, RSP, RBP)
     pop(&g.code, RBP)
     ret(&g.code)
+    endStub(g, id, prolog, false)
     g.syms.weak.set(id as usize, !hasEntry(g))
     g.syms.hidden.set(id as usize, true)
 }
@@ -440,10 +490,11 @@ fn emitDylibInit(g: *Gen) {
 /// through the import library's thunk) with the entry's result. The 32 bytes above rsp are the
 /// shadow space of the calls; the result slot is rbp - 8, below them.
 fn emitWinStart(g: *Gen, fi: u32) {
-    defineHere(g, "mainCRTStartup")
+    local id: u32 = defineHere(g, "mainCRTStartup")
     push(&g.code, RBP)
     movRR(&g.code, 8, RBP, RSP)
     aluRI(&g.code, 8, ALU_SUB, RSP, 48)
+    local prolog = g.code.length() as u32
     g.callSym(g.syms.id("_xl_initAll"))
     local args: i32 = g.findFunction(view(g.m.argsFunction))
     if g.m.argsFunction.len > 0 && args >= 0 {
@@ -464,6 +515,7 @@ fn emitWinStart(g: *Gen, fi: u32) {
     movRM8(g, RCX, RBP, -8)
     g.callSym(g.syms.id("ExitProcess"))
     int3(&g.code)
+    endStub(g, id, prolog, false)
 }
 
 /// Windows under `--crt`: the C `int main(int argc, char **argv)` (Win64: argc in ecx, argv in
@@ -473,12 +525,8 @@ fn emitWinStart(g: *Gen, fi: u32) {
 /// are saved here. Frame: rdi and rsi at [rbp - 8] and [rbp - 16], argc, argv and the result at
 /// [rbp - 24], [rbp - 32] and [rbp - 40], the shadow space of the calls at [rsp].
 fn emitWinMain(g: *Gen, fi: u32) {
-    defineHere(g, "main")
-    push(&g.code, RBP)
-    movRR(&g.code, 8, RBP, RSP)
-    push(&g.code, RDI)
-    push(&g.code, RSI)
-    aluRI(&g.code, 8, ALU_SUB, RSP, 64)
+    local id: u32 = defineHere(g, "main")
+    local prolog = beginWinStub(g, 80)
     movsxRR(&g.code, 8, 4, RCX, RCX)
     movMR(&g.code, 8, mem(RBP, -24), RCX)
     movMR(&g.code, 8, mem(RBP, -32), RDX)
@@ -490,11 +538,33 @@ fn emitWinMain(g: *Gen, fi: u32) {
     movMR(&g.code, 8, mem(RBP, -40), RAX)
     g.callSym(g.syms.id("_xl_finiAll"))
     movRM8(g, RAX, RBP, -40)
-    lea(&g.code, 8, RSP, mem(RBP, -16))
-    pop(&g.code, RSI)
-    pop(&g.code, RDI)
-    pop(&g.code, RBP)
-    ret(&g.code)
+    leaveWinStub(g)
+    endStub(g, id, prolog, true)
+}
+
+/// The entry of a kernel-mode driver, `NTSTATUS GsDriverEntry(DRIVER_OBJECT *, UNICODE_STRING *)`: runs
+/// `_xl_initAll`, then the entry function with both pointers, whose result goes back to the system. When
+/// it is an error (negative) the system unloads the driver without a call, so `_xl_finiAll` runs here. The
+/// frame is that of `emitWinMain`. https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/writing-a-driverentry-routine
+fn emitWinDriver(g: *Gen, fi: u32) {
+    local id: u32 = defineHere(g, "GsDriverEntry")
+    local prolog = beginWinStub(g, 80)
+    local loaded: u32 = g.newLabel()
+    movMR(&g.code, 8, mem(RBP, -24), RCX)
+    movMR(&g.code, 8, mem(RBP, -32), RDX)
+    g.callSym(g.syms.id("_xl_initAll"))
+    movRM8(g, RDI, RBP, -24)
+    movRM8(g, RSI, RBP, -32)
+    g.callSym(g.syms.id(g.fnSymbol(fi)))
+    if view(g.m.functions[fi as usize].ret) == "void" { aluRR(&g.code, 4, ALU_XOR, RAX, RAX) }
+    movMR(&g.code, 8, mem(RBP, -40), RAX)
+    aluRI(&g.code, 4, ALU_CMP, RAX, 0)
+    g.branch(CC_GE, loaded)
+    g.callSym(g.syms.id("_xl_finiAll"))
+    g.bind(loaded)
+    movRM8(g, RAX, RBP, -40)
+    leaveWinStub(g)
+    endStub(g, id, prolog, true)
 }
 
 /// Windows: `_DllMainCRTStartup(HINSTANCE, DWORD reason, LPVOID)`, the DLL entry of a `-shared`
@@ -504,11 +574,7 @@ fn emitWinMain(g: *Gen, fi: u32) {
 /// are callee-saved; the hooks use them as xlang argument registers, so they are saved here.
 fn emitWinDll(g: *Gen) {
     local id: u32 = defineHere(g, "_DllMainCRTStartup")
-    push(&g.code, RBP)
-    movRR(&g.code, 8, RBP, RSP)
-    push(&g.code, RDI)
-    push(&g.code, RSI)
-    aluRI(&g.code, 8, ALU_SUB, RSP, 32)
+    local prolog = beginWinStub(g, 48)
     local notAttach: u32 = g.newLabel()
     local done: u32 = g.newLabel()
     aluRI(&g.code, 4, ALU_CMP, RDX, 1)
@@ -521,11 +587,8 @@ fn emitWinDll(g: *Gen) {
     g.callSym(g.syms.id("_xl_finiAll"))
     g.bind(done)
     movRI(&g.code, 8, RAX, 1)
-    lea(&g.code, 8, RSP, mem(RBP, -16))
-    pop(&g.code, RSI)
-    pop(&g.code, RDI)
-    pop(&g.code, RBP)
-    ret(&g.code)
+    leaveWinStub(g)
+    endStub(g, id, prolog, true)
     g.syms.weak.set(id as usize, true)
 }
 
@@ -565,9 +628,14 @@ export fn emitBoot(g: *Gen) {
         if f.isEntry == 0 || f.hasBody == 0 { continue }
         if windows {
             // Under `--crt` the C runtime's mainCRTStartup is the entry and calls `main`.
-            if g.target.crt { emitWinMain(g, fi as u32) } else { emitWinStart(g, fi as u32) }
+            if g.target.driver { emitWinDriver(g, fi as u32) }
+            else if g.target.crt { emitWinMain(g, fi as u32) }
+            else { emitWinStart(g, fi as u32) }
             return
         }
+        // Bare metal: the entry function itself is `_start` (gen.xl `fnSymbol`); it calls `_xl_initAll`
+        // when it wants the `@init` functions run.
+        if g.target.bare() { return }
         emitMain(g, fi as u32)
         if g.target.os.asStr() != "macos" { emitStart(g) }
         return

@@ -20,6 +20,8 @@ code: the code generators of every CPU (`src/codegen/`), the object writers and 
 | `x86_64-pc-windows-msvc` | Windows | COFF | built and run |
 | `i686-unknown-linux-gnu`, `i686-unknown` | Linux | ELF32 | built and run (static) |
 | `i686-pc-windows-msvc` | Windows | COFF | built and run |
+| `x86_64-unknown-none`, `aarch64-unknown-none` | none: a kernel or firmware ([docs/bare-metal.md](docs/bare-metal.md)) | ELF64 | built and run (QEMU) |
+| `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `thumbv7em-none-eabihf` | none: Cortex-M3, M4 and M7 (STM32) firmware | ELF32 | built and run (QEMU) |
 
 A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU;
 `x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
@@ -28,7 +30,7 @@ The facts behind each target and its known gaps are in
 [docs/codegen.md](docs/codegen.md).
 
 ```
-xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|shared]
+xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|shared|driver]
 ```
 
 | Task | Command |
@@ -36,8 +38,11 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Executable (default) | `xlc main.xl -o main` |
 | Object | `xlc main.xl --emit=obj` |
 | Static / shared library, C header | `xlc lib.xl --emit=static\|shared\|header` |
+| Windows kernel-mode driver | `xlc driver.xl --emit=driver --target x86_64-pc-windows-msvc -o driver.sys` |
+| Windows C runtime | `--crt=static\|dynamic --sysroot DIR` (an xwin splat or a copy of the kits) |
 | Type-check only | `xlc main.xl --check` |
 | Prove the `@proof` functions | `xlc main.xl --verify` |
+| Ask about a place, for editors | `xlc main.xl --query symbol\|complete --at LINE:COLUMN`, `--overlay PATH=FILE` for unsaved text ([docs/query.md](docs/query.md)) |
 | Optimization level | `-O0` (default: cleanups only, no register allocation), `-O1`, `-O2`, `-O3` |
 | Dumps | `--dump-ast`, `--dump-expanded`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
@@ -293,7 +298,8 @@ fn isqrt(n: u32) -> u32
 
 It proves that no `panic` is called, no integer overflows, and no memory is used wrongly, in each
 `@proof fn` and each function whose `ensures` can be proved on its own. A failure is an error with the
-values that cause it. `--unwind N` limits loops without an `invariant`, `--solver-conflicts N` the
+values that cause it. Floats are proved as the CPU computes them, rounding included, and a `declare fn`
+by the clauses it is given. `--unwind N` limits loops without an `invariant`, `--solver-conflicts N` the
 solver, and `--emit=smt2` writes what it cannot decide for an SMT solver.
 
 ## Inline tests

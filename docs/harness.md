@@ -71,6 +71,8 @@ vVERSION" (a push with the run's token starts no run of its own). `pin-xlc` chan
 to a newer version: releases are ordered as semver orders them, so v1.1.0-rc.3 is newer than
 v1.0.0, and v1.0.0 is newer than v1.0.0-rc.3. Every commit thus names the compiler it was
 tested with, and the newest release builds the tree from the commit after its release on.
+While CI builds no macOS archives (`macos-off` in ci.yml) the `pin` job is off, so the pin stays
+on a release a Mac can run.
 
 The version may also be `latest`: the newest published release, release candidates included,
 found when the harness runs. The harness reads the `v*` tags of the xlc repository with
@@ -237,7 +239,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    DLLs and the static MSVC runtime of Windows x64, i686 and arm64, linked and read back on every
    host and run on Windows, where an output another process still holds is replaced once it is
    let go (windows.ts); shared libraries (shared.ts, macos.ts); Linux programs
-   and shared libraries of every CPU, run in Docker containers (linux-docker.ts).
+   and shared libraries of every CPU, run in Docker containers (linux-docker.ts); kernels for a
+   target without an OS, run in QEMU's system emulators (bare.ts).
 4. `-o -` writes to stdout; `--dump-layout` prints the layouts (objects.ts).
 
 A check that needs a tool the host lacks (clang, clang-cl, lld-link, llvm-dlltool,

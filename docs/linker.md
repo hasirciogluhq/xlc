@@ -9,10 +9,13 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - `--link-arg` takes `-LDIR` (a library directory), `-lNAME` (a library, searched as an
   `@library` one), `-Wl,-rpath,DIR` (a run path; not Windows), `/libpath:DIR` or `-libpath:DIR`
   (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
-  text stub, an import library). Any other option is an error naming it (`parseLinkArgs`); on
+  text stub, an import library). `-Wl,--image-base=ADDR` and `-Wl,-Tdata=ADDR` place the image of
+  a target without an OS (docs/bare-metal.md). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
-- `--crt` links the C library (and its startup) of the target: see "Dynamic programs" (Linux),
-  the Mach-O libraries and the PE C runtime below.
+- `--crt MODE` (`none`, the default, `static` or `dynamic`) links the C library (and its startup) of the
+  target: see "Dynamic programs" (Linux), the Mach-O libraries and the PE C runtime below. `static` is
+  for Windows only. Below, "with `--crt`" means a mode other than `none`.
+- `--sysroot DIR` (Windows only) names the tree of Microsoft's libraries (driver/win_sysroot.xl).
 
 ## Files
 
@@ -246,8 +249,13 @@ for x86-64 (PE32+), i686 (PE32) and arm64 (PE32+). It writes the import tables i
 import library and no `llvm-dlltool` is needed, and it writes a DLL's own import library.
 
 - Libraries: a `-l` library is `NAME.lib` (`.lib` added when the name has no extension),
-  searched in the `/libpath:` and `-L` directories, then LIB, the name's case ignored.
-- `--crt` (a program): libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib, then every
+  searched in the `/libpath:` and `-L` directories, then the sysroot or, without `--sysroot`, LIB;
+  the name's case ignored.
+- `--sysroot DIR`: an xwin splat, or a copy of Visual Studio's `VC` and of `Windows Kits`
+  (docs/pc-windows-msvc/layouts.md, section 7). Directory names match without case and the newest
+  version is taken. A tree without libraries for the target's CPU is an error.
+- `--crt` (a program): `static` links libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib
+  (cl.exe /MT), `dynamic` msvcrt.lib, vcruntime.lib, ucrt.lib and kernel32.lib (/MD); then every
   library a `/DEFAULTLIB` directive of a read object names and no `/NODEFAULTLIB` excludes,
   until no member read names another; searched as `-l` libraries. The entry is the CRT's
   `mainCRTStartup` (`_mainCRTStartup` on i686). Without `--crt` the directives name nothing to
@@ -316,6 +324,13 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   SECREL_LOW12A, SECREL_HIGH12A, SECREL_LOW12L. A SECREL is relative to its output section
   (`.tls` for a thread-local). Every absolute address gets a base relocation (DIR64, or HIGHLOW
   for i386), one block per page, except the address of an absolute symbol.
+- A driver (`--emit=driver`, x86-64 and arm64): the entry is `GsDriverEntry`, nothing is imported but what
+  the program names, with the extension it gives (`@library("ntoskrnl.exe")`; `.dll` is added to a name
+  without one), and a sysroot gives its `km` libraries only. Subsystem NATIVE, OS version 10.0, no
+  TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`). An import
+  of a common user-mode library (`isUserMode`) is an error: Windows would not load the driver.
+- `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
+  `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
   (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
   probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no

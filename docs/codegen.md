@@ -87,6 +87,9 @@ relies on, each with its source. Keep it current with every codegen change.
     describes (`Positions.exits`). The function is missing from a backtrace taken in the callee.
   - test/unit/tail_calls.test.xl.
 - **arm64/encode/** The A64 instruction encoders (index.xl integer and memory, float.xl, atomic.xl).
+- **arm64 baseline**: ARMv8.0, so code runs on a Cortex-A53 or A72. An atomic is a loop of
+  `ldaxr`/`stlxr`. Apple targets, and a `--cpu` that has them (`hasLse` in target/index.xl), use the
+  ARMv8.1 instructions (`casal`, `ldaddal`, `swpal`).
 - **arm64/isel/** The A64 instruction selector over MIR (frames, operands, rvalues, statements,
   terminators, calls, conventions, data, boot). The OS shows in `syscall` (call.xl), the boot
   code (data.xl), the C convention's stack arguments (conv.xl) and the Windows unwind data
@@ -94,9 +97,10 @@ relies on, each with its source. Keep it current with every codegen change.
 - **arm32/encode/** The A32 (ARM state) encoders: index.xl integer, memory, branches, ldrex/strex;
   vfp.xl the VFPv3 arithmetic, compare, conversions and core<->VFP moves; thumb.xl rewrites one
   A32 word into one 32-bit T32 word (see "T32" under "arm32 selector").
-- **arm32/isel/** The arm32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux only): gen.xl
-  state and value model, conv.xl the convention, expr.xl, call.xl, stmt.xl, func.xl, data.xl
-  (data, boot, runtime routines), asm.xl `__builtin_asm`, index.xl `select`.
+- **arm32/isel/** The arm32 selector (armv7-a, VFPv3-D16, AAPCS32 hard-float, Linux; ARMv7-M
+  without an OS, docs/bare-metal.md): gen.xl state and value model, conv.xl the convention,
+  expr.xl, call.xl, stmt.xl, func.xl, data.xl (data, boot, runtime routines), asm.xl
+  `__builtin_asm`, system.xl its instructions for firmware, index.xl `select`.
 - **native/** The driver: target -> selector -> writer -> file. Rejects targets without a backend
   with E0714.
 - **header.xl** The C header writer (`--emit=header`).
@@ -128,7 +132,8 @@ relies on, each with its source. Keep it current with every codegen change.
   - Windows on Arm: `aarch64-pc-windows-msvc`, short `aarch64-windows` (the OS is found by
     name). COFF, see "Windows arm64".
   - FreeBSD: `aarch64-unknown-freebsd`. Not supported.
-  - Bare metal: `aarch64-unknown-none`, `armv7a-none-eabi`. Rejected (no OS, no entry contract).
+  - Bare metal: `x86_64-unknown-none`, `aarch64-unknown-none`, `thumbv7m-none-eabi`,
+    `thumbv7em-none-eabi`, `thumbv7em-none-eabihf`. `armv7a-none-eabi` is E0714 (docs/bare-metal.md).
   - Rust target list for reference: https://doc.rust-lang.org/nightly/rustc/platform-support.html
 - **Supported now:** aarch64 on macos (Mach-O), linux (ELF) and windows (COFF), arm (32-bit) on linux (ELF32),
   x86-64 on macos, linux, windows (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
@@ -142,7 +147,7 @@ relies on, each with its source. Keep it current with every codegen change.
   own `_start`, static link without a C library. The sources see `os == "linux"`;
   `Target.generic` records that it was not named. Rationale: the only OS xlc can target without a
   C library and with a stable syscall ABI is Linux, so "unknown" picks the one that works.
-- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux only. Code is for armv7-a
+- `arm` (armv7*, thumbv7*, armhf) parses, pointer width 32, linux and bare metal. Code is for armv7-a
   with VFPv3-D16 and the hard-float ABI: T32 (Thumb-2) when the triple starts with `thumb`, A32
   (ARM state) otherwise.
 
@@ -510,8 +515,8 @@ u32      0
   "Dynamic programs"); the C library's crt1 `_start` replaces ours.
 - Windows: a program and a DLL are linked by the PE linker (src/link/pe.xl), which writes the
   import tables, the export directory and a DLL's import library itself, and reads static and
-  import libraries, for x86-64, i686 and arm64; `--crt` links the static MSVC CRT ("Windows
-  arm64", `--crt`).
+  import libraries, for x86-64, i686 and arm64; `--crt` links the MSVC CRT, static or dynamic
+  ("Windows arm64", `--crt`).
 - Docker runs the results here: `docker run --rm --platform linux/arm64 -v DIR:/w busybox /w/prog`
   (`linux/arm/v7` for arm32).
   OrbStack quirk: the first exec of a bind-mounted file inside `sh -c` may say "not found"; run
@@ -586,20 +591,35 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
   boot", Exports), and its import library is written next to it.
-- Unwind data, x86-64 (native/debug.xl `addUnwind64`): a `.pdata` entry per function, from its prolog on,
-  all with one `.xdata` record, since every frame starts with `push rbp; mov rbp, rsp`.
+- Unwind data, x86-64 (x86_64/isel/winunwind.xl): a `.pdata` entry (begin, end, record; three ADDR32NB
+  words) per function, from its prolog on, and an UNWIND_INFO in `.xdata`; functions with equal records
+  share one. Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64.
+  - The saved registers lie directly under rbp (func.xl `placeWinSaves`), because a save's offset is
+    unsigned from the frame base and the base is at most 240 bytes under rbp. The establisher frame a
+    handler gets is therefore rbp - 16 * FrameOffset, not rbp.
+  - Codes, by falling prolog offset: SAVE_XMM128 and SAVE_NONVOL at the end of the prolog, SET_FPREG and
+    ALLOC of the base at 4 (after `mov rbp, rsp`), PUSH_NONVOL rbp at 1.
+  - The boot stubs and hooks have records too. The runtime routines, `xl$chkstk` and the import thunks
+    push nothing and move no rsp: leaves, with no record.
+  - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl.
 - Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
   scope per epilog, a tail call's included, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
   `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:
   https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
   registers of a frame suspended in a call with stack arguments are read from shifted slots (sp
   is lowered around that `bl`; the walk itself is right); the boot stubs have no records.
+- `--emit=driver` (x86-64 and arm64; data.xl `emitWinDriver`): the object defines `GsDriverEntry`, which
+  runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
+  its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then; a
+  driver that is unloaded later runs no `@fini`. A `syscall`, a `--cpu` with AVX and a frame over
+  12288 bytes (`KERNEL_STACK`) are errors. A driver is built without `--import std`: the roles of xl-std
+  allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
   rsi; i686: the cdecl `_main`; arm64: the AAPCS64 `main` it always has). The driver links the
-  static MSVC CRT: libcmt, libvcruntime, libucrt and kernel32, then every `/DEFAULTLIB` library
-  their objects name, found in the `/libpath:` and `-L` directories and LIB (docs/linker.md,
-  PE/COFF). The CRT's `mainCRTStartup` (libcmt exe_main.obj) is the entry: it initializes the
+  MSVC CRT, `static` or `dynamic`, then every `/DEFAULTLIB` library its objects name, found in
+  the `/libpath:` and `-L` directories and the sysroot or LIB (docs/linker.md, PE/COFF). The
+  CRT's `mainCRTStartup` (exe_main.obj of libcmt or msvcrt) is the entry: it initializes the
   CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
   so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`

@@ -14,7 +14,7 @@ Sources:
 - Kernel-mode drivers: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/
 
 Before code for an area is written, its numbers, layouts and error behavior MUST be read from
-these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothing is guessed.
+these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Nothing is guessed.
 
 ## 1. Hosts and reproducibility
 
@@ -22,8 +22,8 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   sources, options and sysroot give the same bytes on every host and with every `-j N`.
 - Today: true for objects, programs and DLLs. The linker writes the time stamp as a hash of the
   image (`/Brepro`).
-- Missing: the sysroot as one option (section 9); a test that builds the same program on the
-  macOS, Linux and Windows CI legs and compares the bytes.
+- Missing: a test that builds the same program on the macOS, Linux and Windows CI legs and compares
+  the bytes.
 
 ## 2. ABI
 
@@ -45,7 +45,6 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   thiscall function of its own (callbacks such as a WndProc).
 - Missing:
   - The language forms for the i686 conventions (xlang repository first).
-  - The unwind codes of the xmm6-15 saves, with the other x86-64 unwind data.
   - `vectorcall`, if a library needs it.
 
 ## 3. Objects (COFF)
@@ -72,8 +71,8 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   library of a DLL.
 - Missing:
   - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
-  - Subsystems: WINDOWS (GUI, `WinMain`), NATIVE (drivers), EFI_APPLICATION MAY follow.
-  - The header CheckSum (required for drivers, written by link.exe `/RELEASE`).
+  - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
+  - The header CheckSum of programs and DLLs (link.exe `/RELEASE`); drivers have it.
   - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
   - A debug directory: CODEVIEW (RSDS: GUID, age, PDB path) and REPRO.
   - Stack options: reserve and commit as link.exe writes (1 MiB / 4 KiB) once every frame is
@@ -93,13 +92,15 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   - Stack probes call `__chkstk` with MSVC's register contract (x86-64 rax = size; arm64
     x15 = size / 16).
 - Today:
-  - arm64: `.xdata` and `.pdata` for every generated function. x86-64 and i686: none.
+  - arm64: `.xdata` and `.pdata` for every generated function, none for the boot stubs. x86-64:
+    both for every function that is not a leaf, the boot stubs included, with the saved registers
+    (docs/codegen.md, "Unwind data, x86-64"). i686 has no such tables.
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
-  - x86-64 unwind data for every function, the thunks and the boot stubs.
+  - arm64 unwind data for the boot stubs.
   - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
     unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
     through a new `register` role (section 12; xlang repository).
@@ -137,7 +138,8 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     vcruntime140.dll and the api-ms-win-crt-* sets. Needs a sysroot.
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
-- Today: `--crt` is `static`, and only for programs.
+- Today: `none`, `static` and `dynamic`, only for programs.
+- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in a DLL.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 
@@ -162,8 +164,9 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     api-ms-win-crt-* sets, and for drivers ntoskrnl.exe, hal.dll, fltmgr.sys. With them a
     `none` or `ucrt` program, and a driver, links with no sysroot. The lists are generated from
     the DLLs themselves on the Windows CI runners (section 12).
-- Today: `-L`, `/libpath:` and `LIB`; the e2e harness reads XLC_WIN_CRT (an xwin splat). No
-  `--sysroot`, no own tables beyond the `@library` imports.
+- Today: the search order above with both layouts; the e2e harness reads XLC_WIN_CRT (an xwin
+  splat).
+- Missing: own tables beyond the `@library` imports.
 
 ## 10. Kernel-mode drivers
 
@@ -185,7 +188,16 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
     on every host; `xl` MAY wrap a signing tool.
   - The kernel stdlib (allocation with ExAllocatePool2, panic as KeBugCheckEx or a status, no
     threads of its own) is xl-std's work; xlc only provides the target and the roles.
-- Today: none.
+- Today: `--emit=driver` for x86-64 and arm64 with the entry, the image fields, the CheckSum,
+  `--integrity-check` and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
+  Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
+- Missing:
+  - A load on Windows itself (section 11).
+  - `--kernel` for objects (`@feat.00`), and `/GS`: the entry sets no security cookie yet.
+  - `INIT` and `PAGE` as sections of their own: such code of a C object goes into `.text`, which is
+    right but stays in memory. The language has no form that places a function in a section.
+  - `@fini` when a loaded driver is unloaded.
+  - i686.
 
 ## 11. How "the same as MSVC" is checked
 
@@ -211,8 +223,7 @@ these sources and recorded here or in docs/codegen.md and docs/linker.md. Nothin
   it in the unwind data of every frame with a `try` or a `defer` and knows nothing else of it. A raise
   goes through the `panic` and `unwind` roles. The snapshot and the (function, pad) table go away on
   Windows; other systems keep them.
-- Options: `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`; the current `--crt` is
-  removed); `--subsystem=console|windows|native` (default `console`, `native` for a driver);
+- Options: `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`); `--subsystem=console|windows|native` (default `console`, `native` for a driver);
   `--emit=driver`; `--kernel`; `--gs=on|off`; `--guard=cf|off`; `--cet=on|off`; `--safeseh=on|off`
   (i686); `--integrity-check`.
 - Every default is the default of cl.exe and link.exe, and follows MSVC when MSVC changes it.

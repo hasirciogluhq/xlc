@@ -95,9 +95,12 @@ fetch() {
 # The version (without `v`) a release spec names in REPO: latest (newest stable, else newest
 # pre-release), latest-stable, latest-rc, or a version with or without `v`. Only `vX.Y.Z[-...]`
 # tags count, and only once their checksums.txt is uploaded, so a release still being published
-# is passed over. The API does not list by date (rc.9 before rc.10): newest = published last.
+# is passed over. HOST (`<os>-<arch>`, optional) passes over a release with no archive for it. The
+# API does not list by date (rc.9 before rc.10): newest = published last.
+# Usage: resolve_release REPO SPEC [HOST]
 resolve_release() {
-  local repo="$1" spec="$2" filter list
+  local repo="$1" spec="$2" asset="" filter list
+  [ -z "${3:-}" ] || asset="_${3/-/_}."
   case "$spec" in
     latest) filter='(map(select(.prerelease | not)) | last) // (map(select(.prerelease)) | last) | .tag_name // empty' ;;
     latest-stable) filter='map(select(.prerelease | not)) | last | .tag_name // empty' ;;
@@ -109,7 +112,7 @@ resolve_release() {
   esac
   list="$(gh_api "repos/$repo/releases?per_page=50")" || die "cannot list the releases of $repo"
   local tag
-  tag="$(printf '%s' "$list" | jq -r "map(select((.draft | not) and (.tag_name | test(\"^v[0-9]\")) and any(.assets[]; .name == \"checksums.txt\"))) | sort_by(.published_at) | $filter")"
+  tag="$(printf '%s' "$list" | jq -r "map(select((.draft | not) and (.tag_name | test(\"^v[0-9]\")) and any(.assets[]; .name == \"checksums.txt\") and any(.assets[]; .name | contains(\"$asset\")))) | sort_by(.published_at) | $filter")"
   [ -n "$tag" ] || die "$repo has no release for \`$spec\`"
   printf '%s\n' "${tag#v}"
 }

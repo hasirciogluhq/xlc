@@ -31,6 +31,7 @@ from "../../../mir/model" import Body, Terminator, Statement, Operand, TK_GOTO, 
     TK_DROP, TK_TRY, TK_RETURN, TK_UNREACHABLE, TK_RESUME, CL_BUILTIN, CL_SYSCALL, CL_INTERFACE, BI_ASM, OK_CONSTANT, CK_INT,
     CK_BOOL, CK_NIL, OK_COPY, RK_USE, placeOf, placeOperand
 from "../../common/regalloc" import RegSet, RA_NONE, RA_INT, RA_FLOAT, allocate
+from "../../target" import KERNEL_STACK, kernelFrame
 from "../../common/varplaces" import Home, homeNone, homeFrame, homeReg, describeVars
 from "../../common/select" import Arm, SelectPlan, Sum, cheap, findSelects, sumOf
 from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, findSwitches, SS_EQUAL, SS_BELOW, SS_LABEL,
@@ -38,7 +39,7 @@ from "../../common/switch" import SwitchFind, SwitchPlan, SwitchStep, TabFix, fi
 from "../../common/layout" import K_INT
 from "../../x86/encode" import RAX, RCX, RDX, RBX, RSI, RDI, RSP, RBP, R8, R9, R10, R11, R12, R13, R14, R15, Mem, mem, movRR,
     movRM, movMR, movRI, movqMX, movqFromXmm, movqToXmm, movaps, movsMR, movupsMX, movupsXM, aluRI, aluRR, movsxRM, memIdx, lea, jmpR, leave, ret, push,
-    pop, imm32, patch32, fits32, ud2, cmov, ALU_SUB, ALU_ADD, ALU_CMP, CC_E, CC_A, CC_B, CC_L
+    pop, imm32, patch32, fits32, ud2, int3, cmov, ALU_SUB, ALU_ADD, ALU_CMP, CC_E, CC_A, CC_B, CC_L
 from "conv" import ArgLoc, Conv, AC_REGS, AC_STACK, PK_INT, PK_SSE, RC_REGS, RC_MEM, RC_PAIR, newConv, classify,
     resultClass, slotSize, sretReg, wordIsInt, winC, intArgReg
 from "gen" import Gen, Cold, PadRec, RT_CHKSTK
@@ -50,6 +51,7 @@ from "../../common/mirinfo" import analyzeBody, placeType
 from "../../common/early" import Early, findEarly, noEarly
 from "decode" import Ins, decode, bit, F_STOP, F_ANY, F_EXIT
 from "peephole" import FnStart, fnStart, peephole
+from "asm" import genNaked
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop, genTail, tailFits
 from "../../common/tail" import findTails
@@ -61,6 +63,14 @@ from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleReg
 /// free more often. r9 is always left to `hold`: a held value on the machine stack in a hot loop
 /// costs more than a local in a callee-saved register.
 const SCRATCH_LOCALS: [u32; 3] = [8, 6, 7]
+
+/// Windows: the saves lie right under rbp, before every other slot, where the unwind codes reach them
+/// (winunwind.xl): rdi and rsi of the C convention, the general registers, then the xmm registers, aligned.
+fn placeWinSaves(g: *Gen) {
+    if winC(g, g.cabi) { g.winSaves = g.tempSlot(16, 8) }
+    if g.saved.length() > 0 { g.savedAt = g.tempSlot((g.saved.length() * 8) as u64, 8) }
+    if g.xmmSaved.length() > 0 { g.xmmAt = g.tempSlot((g.xmmSaved.length() * 16) as u64, 16) }
+}
 
 /// The first callee-saved xmm register of Windows; the last is xmm15.
 const FIRST_XMM_SAVED: u32 = 6
@@ -861,12 +871,12 @@ fn genEarly(g: *Gen, from0: *FnStart) -> Early {
 
 /// The DWARF number of a general register (System V psABI for x86-64, figure 3.36): its order of
 /// the first eight is rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp.
-fn dwarfReg(r: u32) -> u32 {
+export fn dwarfReg(r: u32) -> u32 {
     return r == RCX ? 2 : r == RDX ? 1 : r == RSP ? 7 : r == RBP ? 6 : r == RSI ? 4 : r == RDI ? 5 : r
 }
 
 /// The DWARF number of xmm0; the others follow.
-const DWARF_XMM: u32 = 17
+export const DWARF_XMM: u32 = 17
 
 /// Generates function `fi`, which has a body.
 export fn genFunction(g: *Gen, fi: u32) {
@@ -878,6 +888,19 @@ export fn genFunction(g: *Gen, fi: u32) {
         return
     }
     g.body = g.mir.bodies.get(found as usize)
+    if f.minAlign > 1 {
+        g.o.alignTo(g.text, f.minAlign as u64)
+        while (g.code.length() as u32 & (f.minAlign - 1)) != 0 { int3(&g.code) }
+    }
+    if f.naked != 0 {
+        g.bind(fi)
+        g.fnStart = g.code.length() as u32
+        g.pos.beginBody(fi, g.body)
+        genNaked(g)
+        g.pos.end(g.here())
+        g.pads.push(PadRec { fnIndex: fi, pad: 0 })
+        return
+    }
     g.info = analyzeBody(g.body, &g.lay)
     g.frame = 0
     g.tempTop = 0
@@ -898,6 +921,11 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.byRef.push(i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi)
     }
     assignRegs(g)
+    local windows: bool = g.target.os.asStr() == "windows"
+    g.winSaves = 0
+    g.savedAt = 0
+    g.xmmAt = 0
+    if windows { placeWinSaves(g) }
     for i in 0..g.body.locals.length() {
         local ty: str = localType(g, i as u32)
         local ref: bool = *g.byRef.get(i)
@@ -911,9 +939,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.slot.push(g.tempSlot(size == 0 ? 8 : size, mem ? g.alignOf(ty) : 8))
     }
     g.sretSlot = resultClass(g, g.body.ret.asStr(), g.cabi) == RC_MEM ? g.tempSlot(8, 8) : 0
-    g.savedAt = g.saved.length() > 0 ? g.tempSlot((g.saved.length() * 8) as u64, 8) : 0
-    // Whole registers: the C convention of Windows keeps all 16 bytes.
-    g.xmmAt = g.xmmSaved.length() > 0 ? g.tempSlot((g.xmmSaved.length() * 16) as u64, 8) : 0
+    if !windows && g.saved.length() > 0 { g.savedAt = g.tempSlot((g.saved.length() * 8) as u64, 8) }
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
@@ -940,7 +966,6 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.pos.marks().pushed = g.here()
     movRR(&g.code, 8, RBP, RSP)
     g.pos.marks().framed = g.here()
-    local windows: bool = g.target.os.asStr() == "windows"
     if windows {
         // mov eax, imm32 (b8 imm32): the frame size, patched below; call xl$chkstk probes the
         // frame's pages; sub rsp, rax (48 29 c4).
@@ -960,11 +985,11 @@ export fn genFunction(g: *Gen, fi: u32) {
         for k in 0..4 { g.code.push(0) }
     }
     // Win64 C: rdi and rsi are callee-saved and the selector uses them, so they are saved.
-    g.winSaves = 0
-    if winC(g, g.cabi) {
-        g.winSaves = g.tempSlot(16, 8)
+    if g.winSaves != 0 {
         movMR(&g.code, 8, mem(RBP, g.winSaves), RDI)
         movMR(&g.code, 8, mem(RBP, g.winSaves + 8), RSI)
+        g.pos.savedReg(dwarfReg(RDI), g.winSaves)
+        g.pos.savedReg(dwarfReg(RSI), g.winSaves + 8)
     }
     for k in 0..g.saved.length() {
         movMR(&g.code, 8, mem(RBP, g.savedAt + (k * 8) as i32), *g.saved.get(k))
@@ -1013,6 +1038,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.fail("a frame of 16 MiB or more")
         return
     }
+    if g.target.driver && total > KERNEL_STACK { g.fail(kernelFrame(total).asStr()) }
     patch32(&g.code, g.prologAt, total)
     if g.padLabel != 0 {
         patch32(&g.code, padAt, (~total) + 1)

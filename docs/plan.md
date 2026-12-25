@@ -48,7 +48,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 - Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
 - The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
   repository), with the first release that has them.
-- `--verify`: clauses of a `declare fn` read as assumptions, and a model of `f32` and `f64`.
+- `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
 - Refinement types (`type Index = usize where it < N`), if at all.
 
 ### 10. The other systems and CPUs
@@ -63,16 +63,14 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 - One full CI run on every host; what fails is fixed until it is green.
 
+### 12. The Windows MSVC targets
+
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: SEH `try` and
+  panics, image and object parity, own import tables, security features, the PDB comparison, i686, C++
+  exceptions. Built beside steps 8 to 11.
+
 ## On hold
 
 Each starts only when the user says so.
 
 - A debugger test on Windows arm64: it needs a released xlc for that host.
-
-## Backlog
-
-Not scheduled.
-
-- The Windows MSVC targets: every "Missing" of docs/pc-windows-msvc/docs.md. The order: the file layouts
-  written down first, sysroot and CRT modes, x86-64 unwind data, SEH `try` and panics, image and object
-  parity, own import tables, security features, drivers, the PDB comparison, i686, C++ exceptions.

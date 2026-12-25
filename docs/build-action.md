@@ -106,7 +106,8 @@ Outputs `libmylib.a` (`mylib.lib` on Windows). `emit: shared` gives `libmylib.so
 | `token` | `github.token` | For the release lookups |
 
 `latest` is the newest stable release, else the newest pre-release; a release counts once its
-`checksums.txt` is uploaded. Every archive is checked against that file.
+`checksums.txt` is uploaded, and an xlc release only when it has an archive for the runner's OS
+and CPU. Every archive is checked against `checksums.txt`.
 
 ## Outputs
 

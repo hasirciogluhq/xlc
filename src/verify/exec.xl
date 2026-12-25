@@ -1,7 +1,7 @@
 // The symbolic executor of `xlc --verify`: runs the MIR of a proof and of everything it calls once,
 // for every input at the same time.
 //
-// A value is a term over bit vectors (term.xl), memory is that of store.xl, laid out by
+// A value is a term over bit vectors (term.xl; float.xl for the operators of floats), memory is that of store.xl, laid out by
 // src/codegen/common/layout.xl as the target lays it out. What must not happen on a path becomes a
 // `Check`: its condition is true for the inputs that make it happen, and the path goes on where it
 // did not. Checked are the calls of the registered `panic` (a failed `assert`, a failed contract
@@ -37,12 +37,14 @@ from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Opera
 from "../codegen/common/layout" import Layouts, K_VOID, K_NEVER, K_INT, K_FLOAT, K_STR, K_SLICE,
     K_ARRAY, K_TUPLE, K_STRUCT, K_INTERFACE, K_UNKNOWN
 from "../codegen/common/types" import KIND_INT, KIND_BOOL, KIND_PTR
-from "../interp/compile" import CtContext, FN_BODY, FN_DECLARED, FN_PANIC, FN_ALLOC, FN_FREE, FN_BROKEN
-from "term" import Terms, maskOf, signedOf, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_ITE, OP_ZEXT,
+from "../interp/compile" import CtContext, FN_BODY, FN_CLAUSES, FN_DECLARED, FN_PANIC, FN_ALLOC, FN_FREE,
+    FN_BROKEN
+from "term" import Terms, maskOf, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_ITE, OP_ZEXT,
     OP_CONCAT, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR
 from "store" import Store, State, WriteSet, OB_LOCAL, OB_HEAP, OB_CONSTANT, OB_GLOBAL, OB_FUNCTION
 from "flow" import Flow, NO_BLOCK, isMark, before
 from "blast" import Blaster
+from "float" import Floats
 from "sat" import SAT_NO
 
 /// The most bytes an allocation of unknown size gets.
@@ -77,12 +79,14 @@ export class Input {
     term: u32
     signed: bool
     isBool: bool
+    isFloat: bool
 
-    fn init(self, label: String, term: u32, signed: bool, isBool: bool) {
+    fn init(self, label: String, term: u32, signed: bool, isBool: bool, isFloat: bool) {
         self.label = label
         self.term = term
         self.signed = signed
         self.isBool = isBool
+        self.isFloat = isFloat
     }
 }
 
@@ -190,6 +194,7 @@ export class Exec {
     ctx: *CtContext
     terms: *Terms
     store: Store
+    floats: Floats
     solver: *Blaster
     ptr: u32                 ///< the bits of a pointer
     unwind: u32
@@ -200,6 +205,7 @@ export class Exec {
     inputs: Vec<*Input>
     assuming: bool           ///< a clause is assumed: a path that breaks it does not exist
     usedClauses: bool        ///< a loop was cut or a call replaced
+    assumed: StrIndex        ///< the `declare fn`s whose clauses were taken as given
     steps: u64
     typeNames: StrIndex
     types: Vec<*TypeInfo>
@@ -212,6 +218,7 @@ export class Exec {
         self.ctx = ctx
         self.terms = terms
         self.store = Store(terms)
+        self.floats = Floats(terms)
         self.solver = solver
         self.ptr = ctx.ptrBytes as u32 * 8
         self.unwind = 32
@@ -222,6 +229,7 @@ export class Exec {
         self.inputs = Vec<*Input>()
         self.assuming = false
         self.usedClauses = false
+        self.assumed = StrIndex()
         self.steps = 0
         self.typeNames = StrIndex()
         self.types = Vec<*TypeInfo>()
@@ -345,7 +353,7 @@ export class Exec {
         switch {
             case t.kind == K_INT || t.kind == K_FLOAT {
                 local x = self.terms.fresh(t.bits)
-                self.inputs.push(new Input(String(label), x, t.signed, t.scalar == KIND_BOOL))
+                self.inputs.push(new Input(String(label), x, t.signed, t.scalar == KIND_BOOL, t.kind == K_FLOAT))
                 self.putScalar(x, t, out)
                 self.oneOfEnum(st, name, x, t.bits)
             }
@@ -986,21 +994,41 @@ export class Exec {
         self.putScalar(self.resized(v, lt.signed, result.bits), result, out)
     }
 
-    /// Floats have no model: only constants are computed.
     fn floatBinary(self, f: *Frame, st: *State, op: str, a: u32, b: u32, t: *TypeInfo, result: *TypeInfo, out: *Vec<u32>) {
-        if !self.terms.isConst(a) || !self.terms.isConst(b) {
-            self.giveUp(f, st, format("it uses `{}` on floats that are not constant", op).asStr())
-            return
+        local m = self.terms
+        local v = m.no
+        switch {
+            case op == "+" || op == "-" || op == "*" || op == "/" { v = self.floatSum(op, a, b, t.bits) }
+            case op == "==" { v = self.floats.eq(a, b) }
+            case op == "!=" { v = m.not(self.floats.eq(a, b)) }
+            case op == "<" { v = self.floats.lt(a, b) }
+            case op == "<=" { v = self.floats.le(a, b) }
+            case op == ">" { v = self.floats.lt(b, a) }
+            case op == ">=" { v = self.floats.le(b, a) }
+            default {
+                self.giveUp(f, st, format("it uses `{}` on floats", op).asStr())
+                return
+            }
         }
-        local x = floatOf(self.terms.valueOf(a), t.bits)
-        local y = floatOf(self.terms.valueOf(b), t.bits)
-        if result.kind == K_FLOAT {
+        self.putScalar(v, result, out)
+    }
+
+    /// `a op b` of floats of `bits` bits. Constants are computed here, so a loop over them builds no
+    /// circuits; a NaN is left to the model, which keeps its bits open.
+    fn floatSum(self, op: str, a: u32, b: u32, bits: u32) -> u32 {
+        if self.terms.isConst(a) && self.terms.isConst(b) {
+            local x = floatOf(self.terms.valueOf(a), bits)
+            local y = floatOf(self.terms.valueOf(b), bits)
+            // A sum, product or quotient of two `f32` rounds to `f32` as if it was rounded once.
             local v = op == "+" ? x + y : op == "-" ? x - y : op == "*" ? x * y : x / y
-            self.store.split(self.terms.constant(floatBits(v, result.bits), result.bits), out)
-            return
+            if v == v { return self.terms.constant(floatBits(v, bits), bits) }
         }
-        local v = op == "==" ? x == y : op == "!=" ? x != y : op == "<" ? x < y : op == "<=" ? x <= y : op == ">" ? x > y : x >= y
-        self.putScalar(self.terms.truth(v), result, out)
+        switch {
+            case op == "+" { return self.floats.add(a, b) }
+            case op == "-" { return self.floats.sub(a, b) }
+            case op == "*" { return self.floats.mul(a, b) }
+            default { return self.floats.div(a, b) }
+        }
     }
 
     /// The order or equality of two `str` values, byte by byte up to the longest they can be.
@@ -1089,8 +1117,7 @@ export class Exec {
         local x = self.scalarAt(&a, 0, t)
         local w = m.width(x)
         if t.kind == K_FLOAT {
-            // The negation of a float is its sign bit turned.
-            self.putScalar(m.xor(x, m.constant((1 as u64) << (w - 1) as u64, w)), result, out)
+            self.putScalar(self.floats.neg(x), result, out)
             return
         }
         if op != "-" {
@@ -1121,28 +1148,14 @@ export class Exec {
         }
         if (from_.kind == K_FLOAT || to.kind == K_FLOAT) && a.length() > 0 {
             local x = self.scalarAt(&a, 0, from_)
-            if from_.kind == to.kind && from_.bits == to.bits {
-                self.putScalar(x, to, out)
-                return
+            local v = x
+            switch {
+                case from_.kind != K_FLOAT { v = self.floats.fromInt(x, from_.signed, to.bits) }
+                case to.kind == K_FLOAT { v = self.floats.resized(x, to.bits) }
+                case to.scalar == KIND_BOOL { v = m.not(self.floats.eq(x, m.constant(0, from_.bits))) }
+                default { v = self.floats.toInt(x, to.signed, to.bits) }
             }
-            if !m.isConst(x) {
-                self.giveUp(f, st, "it converts a float that is not constant")
-                return
-            }
-            local bits = m.valueOf(x)
-            if from_.kind == K_FLOAT {
-                local v = floatOf(bits, from_.bits)
-                if to.kind == K_FLOAT {
-                    self.putScalar(m.constant(floatBits(v, to.bits), to.bits), to, out)
-                } else if to.scalar == KIND_BOOL {
-                    self.putScalar(m.truth(v != 0.0), to, out)
-                } else {
-                    self.putScalar(m.constant(to.signed ? (v as i64) as u64 : v as u64, to.bits), to, out)
-                }
-                return
-            }
-            local v = from_.signed ? signedOf(bits, from_.bits) as f64 : bits as f64
-            self.putScalar(m.constant(floatBits(v, to.bits), to.bits), to, out)
+            self.putScalar(v, to, out)
             return
         }
         if a.length() as u64 != to.size {
@@ -1261,6 +1274,7 @@ export class Exec {
             local l = body.locals.get(i)
             local size = self.typeOf(l.typeName).size
             local id = self.store.object(OB_LOCAL, size, l.name)
+            self.store.at(id).typeName = l.typeName
             if i < body.paramCount as usize && i < args.length() && size > 0 {
                 local a = args.get(i)
                 self.store.write(st, id, 0, a, 0, a.length() < size as usize ? a.length() : size as usize)
@@ -1619,6 +1633,7 @@ export class Exec {
         switch {
             case how == FN_BODY {
                 if self.modular && self.hasClauses(name) {
+                    self.usedClauses = true
                     self.byClauses(f, st, body, args, out)
                     return
                 }
@@ -1645,7 +1660,8 @@ export class Exec {
                 self.allocate(f, st, args.length() > 0 ? self.store.join(args.get(0), 0, args.get(0).length()) : self.word(0), out)
             }
             case how == FN_FREE { if args.length() > 0 { self.free(f, st, self.store.join(args.get(0), 0, args.get(0).length())) } }
-            case how == FN_DECLARED { self.giveUp(f, st, format("it calls `{}`, a `declare fn` whose code is not here", name).asStr()) }
+            case how == FN_CLAUSES { self.outside(f, st, body, args, out) }
+            case how == FN_DECLARED { self.giveUp(f, st, format("it calls `{}`, a `declare fn` without clauses", name).asStr()) }
             case how == FN_BROKEN { self.giveUp(f, st, format("it calls `{}`, which has errors", name).asStr()) }
             default { self.giveUp(f, st, format("it calls `{}`, which --verify cannot reach", name).asStr()) }
         }
@@ -1866,7 +1882,6 @@ export class Exec {
     /// `ensures` holds. The parameters keep their values in such a body (index.xl), so its `ensures`
     /// read what the call gave.
     fn byClauses(self, f: *Frame, st: *State, body: *Body, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
-        self.usedClauses = true
         local g = self.enter(st, body, args, f)
         local none = Vec<u32>()
         local end = g.flow.markFrom(0, "$requiresEnd")
@@ -1887,6 +1902,30 @@ export class Exec {
         }
         if s == nil { st.pc = self.terms.no } else { self.store.become(st, s) }
         self.leave(st, g)
+    }
+
+    /// A call of a `declare fn` with clauses: they are taken to say all it does. What it may do through a
+    /// pointer no clause says, so with one the proof stops here.
+    fn outside(self, f: *Frame, st: *State, body: *Body, args: *Vec<Vec<u32>>, out: *Vec<u32>) {
+        local name = body.name.asStr()
+        local gives = self.typeOf(body.ret).size > 0
+        local plain = !gives || self.isPlain(body.ret)
+        for i in 0..body.paramCount as usize {
+            if !self.isPlain(body.locals.get(i).typeName) { plain = false }
+        }
+        if !plain {
+            self.giveUp(f, st, format("it calls `{}`, a `declare fn` that takes or gives a pointer", name).asStr())
+            return
+        }
+        if self.assumed.find(name) < 0 { self.assumed.put(name, 0) }
+        self.byClauses(f, st, body, args, out)
+        if st.pc == self.terms.no { return }
+        if body.ret.asStr() == "never" {
+            st.pc = self.terms.no
+        } else if gives && out.length() == 0 {
+            // No `ensures`: any value.
+            self.anyValue(st, body.ret, format("the result of `{}`", name).asStr(), out)
+        }
     }
 
     /// Whether the loop whose head `block` marks is not cut already and has its marks.
@@ -1986,7 +2025,11 @@ export class Exec {
                 if !name.isEmpty() && name.asStr()[0] != b'$' {
                     local label = k == 0 ? format("`{}` in some iteration", name.asStr())
                         : format("byte {} of `{}` in some iteration", k, name.asStr())
-                    self.inputs.push(new Input(label, x, false, false))
+                    local ty = self.store.at(o).typeName
+                    local t: *TypeInfo = ty.isEmpty() ? nil as *TypeInfo : self.typeOf(ty)
+                    local whole = t != nil && (t.kind == K_INT || t.kind == K_FLOAT) && t.size == n as u64
+                    self.inputs.push(new Input(label, x, whole && t.signed, whole && t.scalar == KIND_BOOL,
+                        whole && t.kind == K_FLOAT))
                 }
                 local cells = Vec<u32>()
                 self.store.split(x, &cells)
@@ -2044,7 +2087,8 @@ fn floatBits(x: f64, bits: u32) -> u64 {
     return *((&v) as *u64)
 }
 
-fn floatOf(bits: u64, width: u32) -> f64 {
+/// The float of `width` bits whose bits are `bits`.
+export fn floatOf(bits: u64, width: u32) -> f64 {
     if width == 32 {
         local b = bits as u32
         return *((&b) as *f32) as f64

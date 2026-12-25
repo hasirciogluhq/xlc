@@ -11,7 +11,8 @@ from "cli/emit" import EmitPlan, emitProgram, dumpPositions, prepareExpansions
 from "unit/build" import installCtCache
 from "session/config" import BuildConfig, ConfigValue, valueText
 from "lang/edition" import LATEST_EDITION, editionList, editionName
-from "codegen/target" import parseTarget
+from "codegen/target" import parseTarget, hasLse
+from "codegen/common/vector" import hasAvx2
 from "session/session" import Session, DiagSettings, explainCode, XLC_VERSION
 from "mir/opt" import isPassName
 from "util/parallel" import setThreads
@@ -19,6 +20,10 @@ from "cli/log" import writeLog, DEFAULT_LOG
 from "verify/index" import Verifier, VerifyOptions, smtFile
 from "std/io/fs" import fsWrite
 from "cli/path" import stemOf, dirOf
+from "query/index" import runQuery
+from "std/io/stream" import stdin
+from "std/io/fs" import fsReadAllString
+from "std/io/files" import exists
 
 // ---- the options ----------------------------------------------------------------------------
 
@@ -32,6 +37,10 @@ export class Opts {
     verify: bool           // `--verify`: prove the `@proof` functions, emit nothing (src/verify)
     unwind: u64
     conflicts: u64
+    query: String          // `--query symbol|complete` (src/query); "" = none
+    atLine: u64            // `--at LINE:COLUMN`: 1-based, columns in bytes
+    atColumn: u64
+    overlays: Vec<String>  // `--overlay PATH=FILE`
     dumpAst: bool
     dumpExpanded: bool
     dumpHir: bool
@@ -46,7 +55,10 @@ export class Opts {
     incremental: bool
     cacheDir: String
     previous: String
-    crt: bool
+    crt: String            // `--crt none|static|dynamic`
+    sysroot: String        // `--sysroot DIR`: the Windows libraries (src/driver/win_sysroot.xl)
+    subsystem: String      // `--subsystem console|windows|native`
+    integrityCheck: bool   // `--integrity-check`
     linkArgs: Vec<String>
     moduleRoots: Vec<String>
     units: Vec<String>
@@ -84,6 +96,8 @@ export class Opts {
         self.inputs = Vec<String>()
         self.moduleRoots = Vec<String>()
         self.units = Vec<String>()
+        self.overlays = Vec<String>()
+        self.query = String("")
         self.imports = Vec<String>()
         self.defines = Vec<String>()
         self.undefs = Vec<String>()
@@ -92,6 +106,8 @@ export class Opts {
         self.deny = Vec<String>()
         self.linkArgs = Vec<String>()
         self.emit = String("exe")
+        self.crt = String("none")
+        self.subsystem = String()
         self.cpu = String("generic")
         self.threads = String("")
         self.log = String("")
@@ -153,13 +169,37 @@ fn threadCount(text: str) -> usize {
     return n >= 1 && n <= 256 ? n : 0
 }
 
+/// The `LINE:COLUMN` of `--at`, both from 1.
+fn parsePlace(v: *String, o: *Opts) -> bool {
+    local cut = v.find(":")
+    if cut < 0 { return false }
+    local line = v.slice(0, cut as usize)
+    local column = v.slice(cut as usize + 1, v.length() - cut as usize - 1)
+    return toU64(&line, &o.atLine) && toU64(&column, &o.atColumn) && o.atLine > 0 && o.atColumn > 0 &&
+        o.atLine < 0x80000000 && o.atColumn < 0x80000000
+}
+
 /// Checks the options that take one of a fixed set of values. Sets `bad` and returns false on the
 /// first mismatch.
 fn validate(o: *Opts) -> bool {
     if o.emit.asStr() != "exe" && o.emit.asStr() != "obj" && o.emit.asStr() != "header" &&
             o.emit.asStr() != "static" && o.emit.asStr() != "shared" && o.emit.asStr() != "unit" &&
-            o.emit.asStr() != "smt2" {
-        o.bad = format("`--emit {}` must be exe|obj|header|static|shared|unit|smt2", o.emit.asStr())
+            o.emit.asStr() != "smt2" && o.emit.asStr() != "driver" {
+        o.bad = format("`--emit {}` must be exe|obj|header|static|shared|driver|unit|smt2", o.emit.asStr())
+        return false
+    }
+    local driver = o.emit.asStr() == "driver"
+    if driver && (o.crt.asStr() != "none" || o.incremental || o.test) {
+        o.bad = format("`--emit driver` does not take `{}`", o.incremental ? "--incremental" : o.test ? "--test" : "--crt")
+        return false
+    }
+    local sub = o.subsystem.asStr()
+    if sub.len > 0 && sub != "console" && sub != "windows" && sub != "native" {
+        o.bad = format("`--subsystem {}` must be console|windows|native", sub)
+        return false
+    }
+    if sub.len > 0 && (o.emit.asStr() != "exe" && !(driver && sub == "native")) {
+        o.bad = format("`--subsystem {}` does not fit `--emit {}`", sub, o.emit.asStr())
         return false
     }
     if o.emit.asStr() == "smt2" && !o.verify {
@@ -168,6 +208,14 @@ fn validate(o: *Opts) -> bool {
     }
     if o.verify && o.emit.asStr() != "exe" && o.emit.asStr() != "smt2" {
         o.bad = format("`--verify` proves and builds nothing: no `--emit {}` with it", o.emit.asStr())
+        return false
+    }
+    if o.query.length() > 0 && !o.query.equals("symbol") && !o.query.equals("complete") {
+        o.bad = format("`--query {}` must be symbol|complete", o.query.asStr())
+        return false
+    }
+    if (o.query.length() > 0) != (o.atLine > 0) {
+        o.bad = String("`--query` and `--at LINE:COLUMN` go together")
         return false
     }
     if o.verify && o.contracts.asStr() == "off" {
@@ -185,6 +233,10 @@ fn validate(o: *Opts) -> bool {
     }
     if o.threads.length() > 0 && threadCount(o.threads.asStr()) == 0 {
         o.bad = format("`-j {}` must be a number from 1 to 256", o.threads.asStr())
+        return false
+    }
+    if o.crt.asStr() != "none" && o.crt.asStr() != "static" && o.crt.asStr() != "dynamic" {
+        o.bad = format("`--crt {}` must be none|static|dynamic", o.crt.asStr())
         return false
     }
     if o.safety.asStr() != "checked" && o.safety.asStr() != "unchecked" {
@@ -267,6 +319,13 @@ export fn parseArgs(args: Vec<String>) -> Opts {
             if o.bad.len == 0 && !toU64(&v, &o.conflicts) {
                 o.bad = format("`--solver-conflicts {}` must be a count", v.asStr())
             }
+        } else if startsWith(a, "--query=") || a == "--query" {
+            o.query = String(valueOf(&argv, &i, a, &o))
+        } else if startsWith(a, "--at=") || a == "--at" {
+            local v = String(valueOf(&argv, &i, a, &o))
+            if o.bad.len == 0 && !parsePlace(&v, &o) { o.bad = format("`--at {}` must be LINE:COLUMN", v.asStr()) }
+        } else if startsWith(a, "--overlay=") || a == "--overlay" {
+            o.overlays.push(String(valueOf(&argv, &i, a, &o)))
         } else if a == "--dump-ast" {
             o.dumpAst = true
         } else if a == "--dump-expanded" {
@@ -299,8 +358,14 @@ export fn parseArgs(args: Vec<String>) -> Opts {
             o.printCfg = true
         } else if a == "--incremental" {
             o.incremental = true
-        } else if a == "--crt" {
-            o.crt = true
+        } else if startsWith(a, "--crt=") || a == "--crt" {
+            o.crt = String(valueOf(&argv, &i, a, &o))
+        } else if startsWith(a, "--sysroot=") || a == "--sysroot" {
+            o.sysroot = String(valueOf(&argv, &i, a, &o))
+        } else if startsWith(a, "--subsystem=") || a == "--subsystem" {
+            o.subsystem = String(valueOf(&argv, &i, a, &o))
+        } else if a == "--integrity-check" {
+            o.integrityCheck = true
         } else if startsWith(a, "--link-arg=") || a == "--link-arg" {
             o.linkArgs.push(String(valueOf(&argv, &i, a, &o)))
         } else if startsWith(a, "--cache-dir=") || a == "--cache-dir" {
@@ -415,7 +480,8 @@ export fn printHelp() {
     print("       xlc --emit=unit NAME --module-root NAME=DIR [OPTIONS] [-o NAME.xlu]\n\n")
     print("  INPUT...                   Program root (.xl) followed by prebuilt objects/libraries to link\n")
     print("  -o, --output TEXT          Output file (default: next to the input)\n")
-    print("      --emit KIND            exe|obj|header|static|shared|unit (default exe); smt2 with --verify\n")
+    print("      --emit KIND            exe|obj|header|static|shared|driver|unit (default exe); smt2 with\n")
+    print("                             --verify; driver: a Windows kernel-mode driver (.sys)\n")
     print("      --unit NAME=PATH       Read the modules of the module root NAME from a unit (repeatable)\n")
     print("      --previous PATH        With --emit=unit: reuse what this unit holds of unchanged modules\n")
     print("      --check                Parse, analyze and lower; write nothing (like -fsyntax-only)\n")
@@ -423,6 +489,11 @@ export fn printHelp() {
     print("                             program's modules; build nothing\n")
     print("      --unwind N             With --verify: how often a loop or a recursion may run (default 32)\n")
     print("      --solver-conflicts N   With --verify: the solver's effort per condition (default 50000)\n")
+    print("      --query KIND           Print what an editor asks about the place `--at` in INPUT, one JSON\n")
+    print("                             object a line: symbol (what the name there is) or complete (the\n")
+    print("                             names that can stand there); build and report nothing\n")
+    print("      --at LINE:COLUMN       The place of --query, both from 1, the column in bytes\n")
+    print("      --overlay PATH=FILE    Read FILE (- is stdin) wherever the program names PATH (repeatable)\n")
     print("      --dump-ast             Parse only: print the AST summary\n")
     print("      --dump-expanded        Analyze: print the source each module's attributes generate\n")
     print("      --dump-hir             Analyze and lower: print the typed HIR\n")
@@ -436,8 +507,13 @@ export fn printHelp() {
     print("      --layout-record        With --dump-layout: write the layouts to the history file\n")
     print("      --print-cfg            Print every resolved definition and exit\n")
     print("      --incremental          One object per module, reused from the cache when unchanged\n")
-    print("      --crt                  Link the platform CRT and C++ runtime (for programs with C++ code)\n")
-    print("      --link-arg ARG         -LDIR, -lNAME, -Wl,-rpath,DIR, /libpath:DIR or an input file\n")
+    print("      --crt MODE             none|static|dynamic: link the platform's C and C++ runtime (default\n")
+    print("                             none); static on Windows only, as cl.exe /MT, dynamic as /MD\n")
+    print("      --sysroot DIR          Windows: the CRT and SDK libraries, an xwin splat or a copy of\n")
+    print("                             `VC` and `Windows Kits`; LIB is not read then\n")
+    print("      --subsystem NAME       Windows: console|windows|native of a program (default console)\n")
+    print("      --integrity-check      Windows: the loader takes the image only with a valid signature\n")
+    print("      --link-arg ARG        -LDIR, -lNAME, -Wl,-rpath,DIR, /libpath:DIR or an input file\n")
     print("      --cache-dir TEXT       Object cache directory (default: .xlc-cache next to the output)\n")
     print("  -M, --module-root NAME=DIR `import \"NAME\"` and `\"NAME/x\"` resolve inside DIR (repeatable)\n")
     print("      --import SPEC          Load module SPEC into the program though nothing imports it (repeatable)\n")
@@ -450,7 +526,9 @@ export fn printHelp() {
     print("  -O LEVEL                   Optimization level 0..3 (default 0)\n")
     print("  -g[LEVEL]                  Debug info: 0 none (default), 1 lines, 2 variables too; -g is -g2\n")
     print("      --cpu TEXT             Target CPU (default generic); x86-64-v3, haswell or znver1\n")
-    print("                             and later ones: -O3 uses AVX2, which the CPU must have\n")
+    print("                             and later ones: -O3 uses AVX2, which the CPU must have;\n")
+    print("                             armv8.1-a and later, cortex-a76, neoverse-n1 and others:\n")
+    print("                             LSE atomics, which generic uses on Apple targets only\n")
     print("  -j, --jobs N               Threads for the parallel stages (default: one per CPU); the output\n")
     print("                             is the same for every N\n")
     print("      --log[=PATH]           Write a JSON record of the run: every stage with its time, the\n")
@@ -500,6 +578,7 @@ export fn buildConfig(o: *Opts, out: *BuildConfig) -> bool {
     out.debug = o.debug
     out.target.debug = o.debug
     out.cpu = o.cpu.clone()
+    out.target.lse = hasLse(&out.target, out.cpu.asStr())
     out.mangle = o.mangle.clone()
     out.safety = o.safety.clone()
     out.contracts = o.contracts.asStr() != "off"
@@ -508,8 +587,33 @@ export fn buildConfig(o: *Opts, out: *BuildConfig) -> bool {
     out.layoutScheme = o.layoutScheme.clone()
     out.dumpExpanded = o.dumpExpanded
     out.layoutHistory = o.layoutHistory.clone()
-    out.crt = o.crt
-    out.target.crt = o.crt
+    local windows = out.target.os.asStr() == "windows"
+    if o.crt.asStr() == "static" && !windows {
+        printError(&format("`--crt static` is for Windows targets; use `--crt dynamic` for {}", out.target.os.asStr()))
+        return false
+    }
+    if o.sysroot.length() > 0 && !windows {
+        printError(&format("`--sysroot` is for Windows targets, not {}", out.target.os.asStr()))
+        return false
+    }
+    if (o.subsystem.length() > 0 || o.integrityCheck) && !windows {
+        printError(&format("`{}` is for Windows targets, not {}", o.integrityCheck ? "--integrity-check" : "--subsystem",
+            out.target.os.asStr()))
+        return false
+    }
+    if o.emit.asStr() == "driver" {
+        if !windows || out.target.arch.asStr() == "x86" {
+            printError(&format("`--emit driver` builds for Windows on x86_64 and aarch64, not for `{}`", out.target.triple.asStr()))
+            return false
+        }
+        // The kernel saves no AVX state for a driver (docs/pc-windows-msvc/layouts.md, section 6).
+        if hasAvx2(o.cpu.asStr()) {
+            printError(&format("`--emit driver` cannot use AVX: `--cpu {}` has it", o.cpu.asStr()))
+            return false
+        }
+        out.target.driver = true
+    }
+    out.target.crt = o.crt.asStr() != "none"
     for def in o.defines {
         if !out.define(def.asStr()) {
             printError(&String("empty name in -D"))
@@ -565,11 +669,14 @@ fn emitPlan(o: *Opts, rootIdx: usize) -> EmitPlan {
     local plan = EmitPlan()
     plan.root = o.inputs.get(rootIdx).clone()
     plan.output = o.output.clone()
-    plan.emit = o.emit.clone()
+    plan.emit = o.emit.asStr() == "driver" ? String("exe") : o.emit.clone()
     plan.incremental = o.incremental
     plan.cacheDir = o.cacheDir.clone()
     plan.previous = o.previous.clone()
-    plan.crt = o.crt
+    plan.crt = o.crt.clone()
+    plan.sysroot = o.sysroot.clone()
+    plan.subsystem = String(o.subsystem.length() > 0 ? o.subsystem.asStr() : "console")
+    plan.integrityCheck = o.integrityCheck
     for input, i in o.inputs {
         if i != rootIdx { plan.inputs.push(input.clone()) }
     }
@@ -587,6 +694,23 @@ fn sourceIndex(o: *Opts) -> i64 {
         }
     }
     return -1
+}
+
+/// `--overlay PATH=FILE`, cut at the last `=`; false (reported) when FILE cannot be read.
+fn addOverlay(session: *Session, spec: *String) -> bool {
+    local cut = spec.findLast("=")
+    if cut <= 0 || cut as usize + 1 >= spec.length() {
+        printError(&format("`--overlay {}` must be PATH=FILE", spec.asStr()))
+        return false
+    }
+    local file = spec.slice(cut as usize + 1, spec.length() - cut as usize - 1)
+    if !file.equals("-") && !exists(&file) {
+        printError(&format("cannot read `{}`", file.asStr()))
+        return false
+    }
+    session.comp.addOverlay(spec.slice(0, cut as usize).asStr(),
+        file.equals("-") ? stdin().readAll() : fsReadAllString(file.cstr()))
+    return true
 }
 
 /// `--verify`: proves the program `session` lowered and, with `--emit=smt2`, writes the conditions
@@ -699,6 +823,18 @@ export fn run(args: Vec<String>) -> i32 {
                 break
             }
         }
+    }
+    if !failed {
+        for i in 0..o.overlays.length() {
+            if !addOverlay(session, o.overlays.get(i)) {
+                failed = true
+                break
+            }
+        }
+    }
+    if !failed && o.query.length() > 0 {
+        local answered = runQuery(session, root.asStr(), o.query.equals("complete"), o.atLine as u32, o.atColumn as u32)
+        return endRun(session, &o, &argv, answered ? 0 : 1)
     }
     local t = session.times.start()
     local plan = emitPlan(&o, rootIdx as usize)

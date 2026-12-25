@@ -138,7 +138,7 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (105)
+### @grammar (106)
 
 ```
 src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
@@ -190,40 +190,41 @@ src/lang/parser/items.xl:427:/// @grammar `+ - * / % & | ^ << >> == != < <= > >=
 src/lang/parser/items.xl:428:/// @grammar `fn <<T>(params)`, `fn <<>(params)`: the name `<` and its type parameters
 src/lang/parser/items.xl:583:/// @grammar `fn name(params) -> R { body }`, `fn name(params)`, `fn self.name(...)` in a member
 src/lang/parser/items.xl:584:/// @grammar `unsafe fn name(params) -> R { body }`: `unsafe` directly before `fn`
-src/lang/parser/items.xl:620:/// @grammar `fn name = fnType`
-src/lang/parser/items.xl:646:/// @grammar `global name: T = expr`
-src/lang/parser/items.xl:670:/// @grammar `const name: T = expr`
-src/lang/parser/items.xl:697:/// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
-src/lang/parser/items.xl:724:/// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
-src/lang/parser/items.xl:777:/// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
-src/lang/parser/items.xl:778:/// @grammar `invariant cond` as a class member: tested on the return of each method but `drop`
-src/lang/parser/items.xl:861:/// @grammar `[virtual|override] [unsafe] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
-src/lang/parser/items.xl:900:/// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
-src/lang/parser/items.xl:953:/// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
-src/lang/parser/items.xl:1069:/// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
-src/lang/parser/items.xl:1398:/// @grammar `type Name = T`, `type Name<T, U> = T`
-src/lang/parser/items.xl:1429:/// @grammar `define name = value` (a constant, also for the compiler's `-D`)
-src/lang/parser/items.xl:1430:/// @grammar `macro name(a: expr, b: type, rest: expr...) { body }`, used as `name!(...)`; the
-src/lang/parser/items.xl:1431:/// @grammar kinds are `expr`, `type`, `ident`, `block`, `items`, and only the last takes `...`
-src/lang/parser/items.xl:1432:/// @grammar in a macro body: `rest...`, `for x in rest... { }`, `for x, i in rest... { }`
-src/lang/parser/items.xl:1535:/// @grammar `name`, `name as alias`, separated by `,` while the line continues
-src/lang/parser/items.xl:1574:/// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
-src/lang/parser/items.xl:1575:/// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
-src/lang/parser/items.xl:1638:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
-src/lang/parser/items.xl:1639:/// @grammar `export { a, b as c } from "m"`
-src/lang/parser/items.xl:1717:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
-src/lang/parser/parser.xl:483:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
-src/lang/parser/parser.xl:521:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
-src/lang/parser/parser.xl:548:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
-src/lang/parser/parser.xl:560:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
-src/lang/parser/parser.xl:584:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
-src/lang/parser/parser.xl:714:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
-src/lang/parser/parser.xl:725:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
-src/lang/parser/parser.xl:726:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
-src/lang/parser/parser.xl:727:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
-src/lang/parser/parser.xl:728:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
-src/lang/parser/parser.xl:729:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
-src/lang/parser/parser.xl:730:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
+src/lang/parser/items.xl:613:/// @grammar `fn name = fnType`
+src/lang/parser/items.xl:639:/// @grammar `global name: T = expr`
+src/lang/parser/items.xl:663:/// @grammar `const name: T = expr`
+src/lang/parser/items.xl:690:/// @grammar `field: T`, `@attribute field: T`, member separated by `,` or a line break
+src/lang/parser/items.xl:717:/// @grammar `struct Name { fields }`, `struct Name<T, U> { fields }`, `@repr(c) struct ...`
+src/lang/parser/items.xl:763:/// @grammar `class Name [: Base] { members }`, `class Name<T> [: Base] { members }`
+src/lang/parser/items.xl:764:/// @grammar `invariant cond` as a class member: tested on the return of each method but `drop`
+src/lang/parser/items.xl:840:/// @grammar `[virtual|override] [unsafe] fn name(params) -> R { body }`, `fn +(...)`, `fn [](...)`
+src/lang/parser/items.xl:879:/// @grammar `interface Name { fn name(params) -> R }`, `interface Name : Base { ... }`
+src/lang/parser/items.xl:934:/// @grammar `impl T { fn +(...) ... }`, `impl<T> Box<T> { ... }`, `impl Iface for T { ... }`
+src/lang/parser/items.xl:1052:/// @grammar `enum E: T { A, B = 3, C }`, `enum E { A, B }` (i32 implied)
+src/lang/parser/items.xl:1381:/// @grammar `type Name = T`, `type Name<T, U> = T`
+src/lang/parser/items.xl:1410:/// @grammar `define name = value` (a constant, also for the compiler's `-D`)
+src/lang/parser/items.xl:1411:/// @grammar `macro name(a: expr, b: type, rest: expr...) { body }`, used as `name!(...)`; the
+src/lang/parser/items.xl:1412:/// @grammar kinds are `expr`, `type`, `ident`, `block`, `items`, and only the last takes `...`
+src/lang/parser/items.xl:1413:/// @grammar in a macro body: `rest...`, `for x in rest... { }`, `for x, i in rest... { }`
+src/lang/parser/items.xl:1516:/// @grammar `name`, `name as alias`, separated by `,` while the line continues
+src/lang/parser/items.xl:1555:/// @grammar `import "m"`, `import "m" as alias`, `import name from "m"`, `import * from "m"`
+src/lang/parser/items.xl:1556:/// @grammar `import * as ns from "m"`, `from "m" import name, other as alias`
+src/lang/parser/items.xl:1619:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
+src/lang/parser/items.xl:1620:/// @grammar `export { a, b as c } from "m"`
+src/lang/parser/items.xl:1698:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
+src/lang/parser/parser.xl:492:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
+src/lang/parser/parser.xl:530:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
+src/lang/parser/parser.xl:557:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
+src/lang/parser/parser.xl:569:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
+src/lang/parser/parser.xl:570:    /// @grammar `<T: Iface, U: A + B<T>>`: the interfaces each type argument must implement
+src/lang/parser/parser.xl:619:    /// @grammar `<A, B>` after a type name or an identifier in an expression, `>>` closing two levels
+src/lang/parser/parser.xl:749:    /// @grammar the type after `->`, which may be `never` (the one place it may be written)
+src/lang/parser/parser.xl:760:    /// @grammar `*T`, `[]T`, `[]mut T`, `[T; N]`, `(T,)`, `(A, B)`, `()`
+src/lang/parser/parser.xl:761:    /// @grammar `fn(A) -> R`, `fn(A)`, `Name`, `a.b.Name`, `Name<T, U>`
+src/lang/parser/parser.xl:762:    /// @grammar `*T` is written with a star, never a postfix form: the type grammar is prefix only
+src/lang/parser/parser.xl:763:    /// @grammar `(T)` without the trailing comma is `T` in parentheses, not a one-element tuple
+src/lang/parser/parser.xl:764:    /// @grammar `[T; N]` keeps N as an expression, parsed with `noStruct` cleared
+src/lang/parser/parser.xl:765:    /// @grammar `never` is accepted here and rejected later with E0765 unless it is a return type
 src/lang/parser/stmt.xl:58:/// @grammar `{ stmt; stmt }`
 src/lang/parser/stmt.xl:135:/// @grammar `@attribute` applied to a statement, before any statement form
 src/lang/parser/stmt.xl:153:/// @grammar `label: while ...`, `label: do ... while ...`, `label: for ...`
@@ -269,19 +270,19 @@ src/lang/parser/expr.xl:726:/// @invariant a parameter type may be omitted only 
 src/lang/parser/expr.xl:727:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
 src/lang/parser/expr.xl:991:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
 src/lang/parser/expr.xl:992:/// @invariant be a struct literal
-src/lang/parser/parser.xl:585:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
-src/lang/parser/parser.xl:586:    /// @invariant cast, so `castType` is cleared here and restored on exit
-src/lang/parser/parser.xl:731:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
-src/lang/parser/parser.xl:732:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
+src/lang/parser/parser.xl:620:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
+src/lang/parser/parser.xl:621:    /// @invariant cast, so `castType` is cleared here and restored on exit
+src/lang/parser/parser.xl:766:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
+src/lang/parser/parser.xl:767:    /// @invariant exit path, so a newline inside a type does not end the enclosing statement
 src/lang/parser/stmt.xl:426:/// @invariant `noStruct` and `forHeader` are put back on every return path, including the
 src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms; the `for` header is not a struct context
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:519:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
-src/mir/model.xl:417:    /// @invariant `declareCount` is never below the number of statements of the body whose
-src/mir/model.xl:418:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
-src/mir/model.xl:419:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
-src/mir/model.xl:420:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
+src/mir/model.xl:418:    /// @invariant `declareCount` is never below the number of statements of the body whose
+src/mir/model.xl:419:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
+src/mir/model.xl:420:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
+src/mir/model.xl:421:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
 src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
 src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
 src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
@@ -290,15 +291,16 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (48)
+### @spec (52)
 
 ```
-src/codegen/arm32/isel/asm.xl:18:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
-src/codegen/arm32/isel/index.xl:13:// @spec https://developer.arm.com/documentation/ddi0406/latest
-src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, DMB)
+src/codegen/arm32/isel/asm.xl:20:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
+src/codegen/arm32/isel/index.xl:15:// @spec https://developer.arm.com/documentation/ddi0406/latest
+src/codegen/arm32/isel/system.xl:12:// @spec https://developer.arm.com/documentation/ddi0403/latest (ARMv7-M, B5.2)
+src/codegen/arm64/encode/atomic.xl:6:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 CAS, LDADD, SWP, LDAR, STLR, LDAXR, STLXR, DMB)
 src/codegen/arm64/encode/index.xl:470:/// @spec https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/MCTargetDesc/AArch64AddressingModes.h
-src/codegen/arm64/isel/asm.xl:25:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
-src/codegen/arm64/isel/call.xl:25:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
+src/codegen/arm64/isel/asm.xl:29:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/call.xl:26:// @spec https://github.com/apple-oss-distributions/xnu (bsd/dev/arm/systemcalls.c)
 src/codegen/arm64/isel/conv.xl:20:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset, and register offset)
@@ -306,22 +308,25 @@ src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentati
 src/codegen/arm64/isel/index.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest
 src/codegen/arm64/isel/regs.xl:26:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/system.xl:15:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
+src/codegen/arm64/isel/system.xl:16:// @spec https://developer.arm.com/documentation/ddi0601/latest (system registers)
 src/codegen/arm64/isel/winunwind.xl:18:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
 src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
 src/codegen/common/regalloc.xl:30:// @spec https://doi.org/10.1145/330249.330250
 src/codegen/i686/isel/index.xl:14:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/native/debug.xl:48:/// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO")
-src/codegen/x86/asm/index.xl:29:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
-src/codegen/x86/asm/index.xl:30:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+src/codegen/x86/asm/index.xl:36:// @spec https://www.felixcloutier.com/x86/ (the one-byte and two-byte opcode maps)
+src/codegen/x86/asm/index.xl:37:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (Vol. 2)
+src/codegen/x86/asm/system.xl:15:// @spec https://www.felixcloutier.com/x86/ (one page for each instruction)
 src/codegen/x86/encode/vex.xl:3:// @spec Intel SDM vol. 2, 2.3 (the VEX prefix)
 src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
-src/codegen/x86_64/isel/index.xl:14:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/winunwind.xl:21:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
-src/link/elf.xl:34:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
-src/link/elf.xl:583:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+src/link/elf.xl:39:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+src/link/elf.xl:601:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
 src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
 src/link/macho.xl:37:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
@@ -343,13 +348,12 @@ src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)
 ```
 
-### @todo (4)
+### @todo (3)
 
 ```
 src/codegen/arm64/isel/winunwind.xl:20:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
 src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
 src/codegen/common/layout.xl:16:// @todo the rules above.
-src/codegen/native/debug.xl:49:/// @todo Unwind codes for the callee-saved registers, once SEH must restore them.
 ```
 
 ### @cost (20)
@@ -377,5 +381,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 209 tag lines.
+Total: 213 tag lines.
 <!-- END COLLECTED TAGS -->

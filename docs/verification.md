@@ -21,7 +21,10 @@ passes) MAY come once the solver exists.
   called; a stdlib `assert`, a bounds check and a failed contract are all such calls.
 - Under `--verify` an integer overflow is a proof obligation, as in Kani and SPARK. Code that
   means to wrap says so with a wrapping operation.
-- A `declare fn`, a `syscall` and `asm` have no model: a proof that reaches one is not complete.
+- A `syscall` and `asm` have no model: a proof that reaches one is not complete. Neither has the code of
+  a `declare fn`: its clauses stand for it, and the result of a proof names each one it rests on.
+- Floats are those of IEEE 754, not real numbers: a proof about them covers rounding, infinities and
+  NaN. The bits of a NaN are left open.
 - A proof that is not complete is never reported as one that holds.
 
 ## Contracts checked at run time (phase 0)
@@ -86,6 +89,16 @@ and test/unit/diag/verify_*.xl).
   global but `const` used in anything it calls. Its inputs are those `requires` allows. Any other
   function with clauses, a method or a generic one too, is checked where a proof calls it.
 
+- A `declare fn` MAY have clauses. At a call in a proof `requires` is proved, and `ensures` is taken as
+  given: the result is any value it allows, a new one at each call. The clauses are taken to say all
+  the function does, so one that changes a global of the program MUST NOT have any. The result line of
+  the proof ends in "given the clauses of `NAME`". A function that takes or gives a pointer, or has no
+  clause, leaves the proof open (E0797). An ordinary build checks the clauses and tests nothing.
+- `f32` and `f64` are computed as every target computes them: rounded to nearest, ties to even, with
+  subnormals. A division by zero is an infinity or a NaN and no failure. A conversion to an integer
+  truncates, gives the nearest bound for a value out of range, and 0 for a NaN; it is no failure
+  either. Take NaN out with `assume(x == x)`.
+
 What is proved, for every input: no call of the `panic` role (`assert!`, a clause, an index that
 panics), no overflow of `+ - *` and unary `-`, no shift by the width or more, no division by zero,
 no access through nil, outside its object, or to memory that is freed or gone with its function, no
@@ -96,9 +109,10 @@ Results: one line per proof and a count on stdout, and for each condition that i
 - E0796: it fails, with the values of a counterexample. Where an `invariant` or the clauses of a call
   were used, the values may be ones only the clauses allow: the clauses say too little.
 - E0797: the executor stopped there: a loop or a recursion past the limit, or a form without a
-  model (a system call, `asm`, `declare fn`, `try`, arithmetic on floats that are not constant, a
-  pointer from nowhere).
-- E0798: the solver gave up. Products and divisions of wide unknown numbers are what is hard.
+  model (a system call, `asm`, a `declare fn` without clauses or with a pointer, `try`, a pointer from
+  nowhere).
+- E0798: the solver gave up. Products and divisions of wide unknown numbers are what is hard, and so are
+  equations between sums, products or quotients of unknown floats.
 - W0776: as E0798, with `--emit=smt2`: the condition is in the output file (`-o`, default
   `NAME.smt2`), one `(check-sat)` each, and `unsat` proves it.
 
@@ -116,6 +130,8 @@ How it works:
   `decreases` must fall in that iteration. A call of a function that stands alone is replaced by its
   clauses. When a proof fails this way it is tried again with every loop and call run as it is, and
   only then reported.
+- float.xl builds the operators of floats from terms; test/unit/verify_floats.test.xl compares them with
+  the CPU's.
 - simplify.xl rewrites a condition word by word, blast.xl turns it into gates, sat.xl decides it.
 
 Limits: a proof says nothing about termination of a loop without `decreases` or of a recursive

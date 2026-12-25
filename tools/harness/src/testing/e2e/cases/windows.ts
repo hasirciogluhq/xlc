@@ -48,6 +48,37 @@ function winCabi(target: string): E2eCase {
   });
 }
 
+/** The x86-64 unwind records: win_unwind.xl walks its own frames with the system's unwinder. */
+const winUnwind = single(`${X64}/win_unwind`, async (env) => {
+  const dir = await env.dir("win-unwind");
+  const bin = join(dir, "win_unwind.exe");
+  const b = await env.build([env.src("win_unwind.xl"), "-O3", "--target", X64, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  if (env.has("llvm-readobj")) {
+    // Every record decodes, and those of frames that save registers name them.
+    const uw = (await exec("inspect", ["llvm-readobj", "--unwind", bin])).output;
+    const complaints = uw.split("\n").filter((l) => /warning|error/i.test(l));
+    if (complaints.length > 0) return bad("unreadable unwind data", head(complaints.join("\n"), 3));
+    if (!/SAVE_NONVOL reg=RBX/.test(uw) || !/SAVE_XMM128 reg=XMM6/.test(uw)) return bad("no save codes in the unwind data", head(uw, 20));
+  }
+  if (env.os !== "windows") return ok(" (linked; run skipped: needs Windows)");
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
+/** An exception raised under xlang frames and caught by a C `__try` above them (win_seh.xl, win_seh.c). */
+const winSeh = single(`${X64}/win_seh`, async (env) => {
+  const dir = await env.dir("win-seh");
+  const c = await exec("peer", ["clang-cl", `--target=${X64}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("win_seh.c")], { cwd: dir });
+  if (c.code !== 0) return bad("C peer", c.output);
+  const bin = join(dir, "win_seh.exe");
+  const b = await env.build([env.src("win_seh.xl"), join(dir, "peer.obj"), "-O3", "--allow", "W0301", "--target", X64, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  if (env.os !== "windows") return ok(" (linked; run skipped: needs Windows)");
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
 /** Section 3c: the arm64 programs; they run on Windows on Arm. */
 function arm64Program([name, code]: [string, number]): E2eCase {
   return single(`aarch64-windows/${name}`, async (env) => {
@@ -271,25 +302,32 @@ async function crtLib(env: E2eEnv, dir: string, msdir: string): Promise<string> 
 }
 
 /**
- * --crt: the static MSVC C runtime, linked by xlc's own PE linker. The image's entry is the
- * CRT's mainCRTStartup (libcmt), which calls the object's C `main`; the object defines no
- * mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42 through the CRT's
- * `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
+ * --crt=static and --crt=dynamic: the MSVC C runtime, linked by xlc's own PE linker. The image's
+ * entry is the CRT's mainCRTStartup (libcmt or msvcrt), which calls the object's C `main`; the
+ * object defines no mainCRTStartup of its own then (i386 adds `_` to both). exit.xl exits 42
+ * through the CRT's `exit` where it runs: x64 and i686 on any Windows, arm64 on Windows on Arm.
  */
-function crt(target: string, dir: string, msdir: string): E2eCase {
-  return single(`${target}/crt`, async (env) => {
+function crt(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
+  return single(`${target}/crt-${mode}`, async (env) => {
     const lib = await crtLib(env, dir, msdir);
     if (!lib) return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
-    const work = await env.dir(`crt-${target}`);
+    const work = await env.dir(`crt-${mode}-${target}`);
     const bin = join(work, `crt-${target}.exe`);
-    const b = await env.build([env.src("exit.xl"), "--crt", "--target", target, "-o", bin], { env: { LIB: lib } });
+    // An xwin splat is a sysroot; LIB must not be needed then.
+    const splat = Bun.env.XLC_WIN_CRT;
+    const where = splat ? ["--sysroot", splat] : [];
+    const b = await env.build([env.src("exit.xl"), `--crt=${mode}`, ...where, "--target", target, "-o", bin], { env: { LIB: splat ? "" : lib } });
     if (b.code !== 0) return bad("build", b.output);
-    // The object has no mainCRTStartup under --crt, so a link that succeeds took libcmt's.
-    // Without the CRT the image imports only ExitProcess; the CRT imports much more of kernel32.
+    // The object has no mainCRTStartup under --crt, so a link that succeeds took the CRT's.
+    // Without the CRT the image imports only ExitProcess; the static CRT imports much more of
+    // kernel32, and the dynamic one its own DLLs.
     if (env.has("llvm-readobj")) {
       const imports = await readobj(["--coff-imports"], bin);
-      if (imports.split("\n").filter((l) => l.includes("Symbol:")).length < 10) {
+      if (mode === "static" && imports.split("\n").filter((l) => l.includes("Symbol:")).length < 10) {
         return bad("the image does not import what the C runtime needs", head(imports, 20));
+      }
+      if (/api-ms-win-crt|ucrtbase/i.test(imports) !== (mode === "dynamic")) {
+        return bad(`the image imports the wrong C runtime for ${mode}`, head(imports, 20));
       }
     }
     if (!runsHere(env, target)) return ok(` (linked; run skipped: needs ${target.startsWith("aarch64-") ? "Windows on Arm" : "Windows"})`);
@@ -319,6 +357,92 @@ function winSyscallArgs(target: string, machine: string): E2eCase {
   });
 }
 
+/**
+ * --sysroot finds a library in both layouts, in names of any case, in the newest version, and for the
+ * target's CPU only; without the library directories of the CPU it is an error, and LIB is not read.
+ */
+const sysroot = single(`${X64}/sysroot`, async (env) => {
+  const dir = await env.dir("win-sysroot");
+  const lib = join(dir, "probe.lib");
+  const made = await env.build([env.src("two_libs_a.xl"), "--emit=static", "--target", X64, "-o", lib]);
+  if (made.code !== 0) return bad("library", made.output);
+  const good = await Bun.file(lib).bytes();
+  // The older version holds a file no linker reads, so taking it fails.
+  const files: [string, Uint8Array | string][] = [
+    ["splat/sdk/lib/um/x86_64/Probe.Lib", good],
+    ["kits/Windows Kits/10/Lib/10.0.9600.0/um/x64/probe.lib", "not a library"],
+    ["kits/Windows Kits/10/Lib/10.0.26100.0/um/x64/PROBE.lib", good],
+    ["empty/readme", ""],
+    // The SDK's directory holds hundreds of files. The order they are read in is the file system's, so eight
+    // libraries are asked for: not all of them can be among the first names.
+    ...Array.from({ length: 1500 }, (_, i): [string, string] => [`many/sdk/lib/um/x86_64/other${i}.lib`, ""]),
+    ...Array.from({ length: 8 }, (_, i): [string, Uint8Array] => [`many/sdk/lib/um/x86_64/Probe${i}.Lib`, good]),
+  ];
+  for (const [path, bytes] of files) await Bun.write(join(dir, path), bytes);
+  const link = (root: string, target: string, libs = ["probe"]) =>
+    env.build([env.src("exit.xl"), "--sysroot", join(dir, root), ...libs.flatMap((l) => ["--link-arg", `-l${l}`]), "--target", target, "-o", join(dir, "p.exe")], { env: { LIB: dir } });
+  const many = await link("many", X64, Array.from({ length: 8 }, (_, i) => `probe${i}`));
+  if (many.code !== 0) return bad("a directory of 1508 files", many.output);
+  for (const root of ["splat", "kits"]) {
+    const b = await link(root, X64);
+    if (b.code !== 0) return bad(`--sysroot ${root}`, b.output);
+  }
+  for (const [root, target] of [
+    ["empty", X64],
+    ["splat", ARM64],
+  ] as const) {
+    const b = await link(root, target);
+    if (b.code === 0 || !b.output.includes("has no Windows libraries")) return bad(`--sysroot ${root} for ${target} is not refused`, b.output);
+  }
+  return ok();
+});
+
+/**
+ * --emit=driver: win_driver.xl as a `.sys`, read back field by field. It is not loaded here: Windows takes
+ * a driver only with test signing on (docs/pc-windows-msvc/docs.md, section 11). What a driver may not do
+ * is refused.
+ */
+function driver(target: string): E2eCase {
+  return single(`${target}/driver`, async (env) => {
+    const dir = await env.dir(`driver-${target}`);
+    const sys = join(dir, "win_driver.sys");
+    const b = await env.build([env.src("win_driver.xl"), "--emit=driver", "-O3", "--target", target, "-o", sys]);
+    if (b.code !== 0) return bad("build", b.output);
+    const image = new DataView((await Bun.file(sys).bytes()).buffer);
+    const optional = image.getUint32(0x3c, true) + 24;
+    // CheckSumMappedFile: the u16 words without the field, the carries added back, plus the size.
+    let sum = 0;
+    for (let i = 0; i < image.byteLength; i += 2) {
+      if (i !== optional + 64 && i !== optional + 66) sum += image.getUint16(i, true);
+    }
+    while (sum > 0xffff) sum = (sum & 0xffff) + (sum >>> 16);
+    const want = sum + image.byteLength;
+    if (image.getUint32(optional + 64, true) !== want) return bad(`CheckSum ${image.getUint32(optional + 64, true)}, want ${want}`);
+    if (image.getUint16(optional + 68, true) !== 1) return bad("the subsystem is not NATIVE");
+    if (image.getUint16(optional + 70, true) !== 0x160) return bad("wrong DllCharacteristics");
+    const sections = image.getUint16(optional - 18, true);
+    const table = optional + image.getUint16(optional - 4, true);
+    for (let i = 0; i < sections; i++) {
+      const flags = image.getUint32(table + i * 40 + 36, true);
+      if ((flags & 0x20000000) !== 0 && flags >>> 31 === 1) return bad("a section both writable and executable");
+    }
+    const imports = await readobj(["--coff-imports"], sys);
+    if (!/Name: ntoskrnl\.exe/.test(imports) || /kernel32/i.test(imports)) return bad("wrong imports", head(imports, 20));
+    const refused: [string, string[], string][] = [
+      ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
+      ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
+      ["win_api.xl", ["--target", target], "a driver cannot import"],
+      ["win_driver.xl", ["--target", X86], "builds for Windows on x86_64 and aarch64"],
+      ["entry_args.xl", ["--target", target], "error[E0752]"],
+    ];
+    for (const [source, args, message] of refused) {
+      const r = await env.build([env.src(source), "--emit=driver", ...args, "-o", join(dir, "no.sys")]);
+      if (r.code === 0 || !r.output.includes(message)) return bad(`${source} ${args.join(" ")} is not refused with ${message}`, r.output);
+    }
+    return ok();
+  });
+}
+
 /** Sections 3c and 3c-x86. */
 export function windowsCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
@@ -339,12 +463,16 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   for (const [target, machine] of x86Rows) {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
+  cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
-  cases.push(crt(X64, "x86_64", "x64"), crt(ARM64, "aarch64", "arm64"), crt(X86, "x86", "x86"));
+  cases.push(sysroot, driver(X64), driver(ARM64));
+  for (const mode of ["static", "dynamic"] as const) {
+    cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
+  }
   return cases;
 }
 
@@ -428,7 +556,7 @@ function sharedX86(target: string): E2eCase {
     if (target === X64) {
       if (!/syscall$/m.test(await objdump(["-d"], dll))) return bad("no syscall stub for libRawClose");
       const entry = await entryHead(dll);
-      if (!/push\s*rdi/.test(entry) || !/push\s*rsi/.test(entry)) return bad("the DLL entry does not save rdi and rsi (callee-saved on Win64)");
+      if (!/mov\s.*\[rbp - 0x8\], rdi/.test(entry) || !/mov\s.*\[rbp - 0x10\], rsi/.test(entry)) return bad("the DLL entry does not save rdi and rsi (callee-saved on Win64)");
     }
     if (target === X86 && exports.includes("Name: libRawClose")) return bad("the i686 DLL exports libRawClose, which has no syscall on WOW64");
     return ok(" (linked; run skipped: needs Windows)");
