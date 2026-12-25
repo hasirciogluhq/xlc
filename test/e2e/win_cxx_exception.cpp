@@ -13,12 +13,13 @@ struct XlangPanic {
 };
 
 static int alive = 0;
+static int codes = 0; // the sum of `code` over the objects alive: a destructor given another address breaks it
 
 struct Failure {
     int code;
-    explicit Failure(int code) : code(code) { ++alive; }
-    Failure(const Failure &other) : code(other.code) { ++alive; }
-    ~Failure() { --alive; }
+    explicit Failure(int code) : code(code) { ++alive; codes += code; }
+    Failure(const Failure &other) : code(other.code) { ++alive; codes += code; }
+    ~Failure() { --alive; codes -= code; }
 };
 
 struct Other {
@@ -35,7 +36,7 @@ struct Guard {
     ~Guard() { *ran += 1; }
 };
 
-extern "C" int aliveObjects() { return alive; }
+extern "C" int aliveObjects() { return alive != 0 ? alive : codes; }
 extern "C" void throwInt(int n) { throw n; }
 extern "C" void throwFailure(int n) { throw Failure(n); }
 extern "C" void throwDerived(int n) { throw Derived(n); }
