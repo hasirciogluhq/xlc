@@ -62,12 +62,12 @@ const coffArm = single("coff-readobj", async (env) => {
   const { obj } = await objectOf(env, dir, "aarch64-pc-windows-msvc");
   const good =
     (await readobj(["--file-headers", "-r"], obj)).includes("IMAGE_FILE_MACHINE_ARM64") &&
-    (await readobj(["-r"], obj)).includes("IMAGE_REL_ARM64_ADDR64 answer");
+    (await readobj(["-r"], obj)).includes("IMAGE_REL_ARM64_ADDR64 ::answer");
   return good ? ok() : bad("not an ARM64 COFF object with the ADDR64 relocation of answer");
 });
 
 /**
- * The x86 COFF objects read back with their machine and the data relocation of answer (AMD64
+ * The x86 COFF objects read back with their machine and the data relocation of `::answer` (AMD64
  * ADDR64, I386 DIR32); the i386 symbols carry the cdecl `_` prefix.
  */
 const coffX86 = single("coff-readobj/x86", async (env) => {
@@ -75,9 +75,9 @@ const coffX86 = single("coff-readobj/x86", async (env) => {
   const [x64, x86] = await Promise.all([objectOf(env, dir, "x86_64-pc-windows-msvc"), objectOf(env, dir, "i686-pc-windows-msvc")]);
   const good =
     (await readobj(["--file-headers", "-r"], x64.obj)).includes("IMAGE_FILE_MACHINE_AMD64") &&
-    (await readobj(["-r"], x64.obj)).includes("IMAGE_REL_AMD64_ADDR64 answer") &&
+    (await readobj(["-r"], x64.obj)).includes("IMAGE_REL_AMD64_ADDR64 ::answer") &&
     (await readobj(["--file-headers"], x86.obj)).includes("IMAGE_FILE_MACHINE_I386") &&
-    (await readobj(["-r"], x86.obj)).includes("IMAGE_REL_I386_DIR32 _answer");
+    (await readobj(["-r"], x86.obj)).includes("IMAGE_REL_I386_DIR32 _::answer");
   return good ? ok() : bad("the x86 COFF objects lack the machine, the ADDR64/DIR32 relocation of answer, or the _ prefix");
 });
 
