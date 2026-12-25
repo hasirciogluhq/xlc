@@ -22,8 +22,9 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 
 - xlc is the xlang compiler. It translates its input and returns the result as a file or on
   stdout.
-- xlc MUST NOT package, run programs, manage packages or the stdlib, keep a cache directory of
-  its own, or use the network. These belong to the `xl` tool.
+- xlc MUST NOT package, run programs, manage packages or the stdlib, or use the network. These
+  belong to the `xl` tool.
+- xlc MAY write a cache, only below the cache root it is given or its documented default.
 - The compiler MUST NOT know any library type of the programs it translates. A library plugs in
   only through language forms.
 - The language and the CLI live in https://github.com/hasirciogluhq/xlang. The stdlib lives in
@@ -41,6 +42,14 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   `bun tools/harness/main.ts build -o <dir>/xlc`.
 - The harness and the quick checks (tools/quick, tools/mcp; docs/quick.md) are the only code not
   written in xlang: test drivers in TypeScript on Bun. They MUST NOT hold compiler logic.
+- Each part of the compiler (a directory of src/, such as lang, sema, mir, link) MUST be a separate
+  compiler unit. This is not the `.xlu` unit of docs/units.md.
+  - A compiler unit MUST have one job and one public entry, its `index.xl`. Other units MUST
+    import only that entry.
+  - Imports between compiler units MUST NOT form a cycle.
+  - A compiler unit MUST take its input and return its result through that entry, and MUST NOT
+    share mutable global state with another unit.
+  - A compiler unit MUST be testable without the CLI and MUST have its own tests in test/unit.
 
 ## Tests
 
@@ -56,10 +65,14 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   also add an e2e test.
 - Run the tests of what changed while working, and each full suite once at the end.
 - A release MUST be built only from a tree whose tests pass on the OS being built.
-- Work is tested locally: macOS arm64 natively, macOS x86-64 under Rosetta. Windows tests MAY run
-  locally with `kr` when the work is about Windows. Linux in Docker and the full e2e
-  suite MUST NOT be run locally; when a script runs such legs because `docker` is on PATH, run it
-  with `docker` off PATH. This holds in this repository and in xl-std.
+- Work is tested locally, macOS first: arm64 natively, x86-64 under Rosetta. When macOS passes,
+  what depends on the OS SHOULD be checked on Windows x64 with `kr` and on Linux in a container.
+  Every other target is left to CI. This holds in this repository and in xl-std.
+- Local Linux tests MUST run in one long-lived container: the repository bound as a volume, each
+  test started with `exec`, the container kept running between tests. Only the tests of what
+  changed run there.
+- The full e2e suite MUST NOT be run locally. When a script starts a new container per test because
+  `docker` is on PATH, run it with `docker` off PATH.
 - `kr EXE [ARGS]` runs a Windows x64 or x86 program under Wine and returns its exit code
   (`kr --help`). An argument that names an existing file becomes its Windows path. An exe outside
   the drives of the bottle is copied in without the files next to it; `kadeh bottle mount` shows a
