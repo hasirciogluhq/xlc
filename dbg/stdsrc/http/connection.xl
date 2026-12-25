@@ -1,0 +1,166 @@
+// std/http/connection: one HTTP/1.1 server connection, independent of sockets and threads. `HttpStream` is where its bytes come from
+// and go to; `Connection` turns them into requests, runs the handler for each one, and decides whether the connection stays open.
+// `server` feeds it from a pool of threads; a program with its own scheduler (fibers, a test) can feed it itself, either with
+// `Engine.ServeStream` or step by step with `receive` and `advance`.
+from "../str/str" import view, eq
+from "../str/string" import String
+from "request" import Framing, readFraming, lineEnd, ChunkReader, ChunkState, chunkReader, readChunks, decodePercent
+from "context" import Context, HttpStream
+
+define MAX_HEAD = 16384            // request line and headers
+define MAX_BODY = 1048576          // the decoded body
+define MAX_ENCODED = 4194304       // a chunked body as it was sent, sizes and extensions included
+define KEEP_BUFFER = 65536         // a larger buffer is given back once its requests are answered
+
+/// A connection and the bytes it received that no request has used yet.
+export class Connection {
+    stream: HttpStream
+    serve: fn(*void, *Context)
+    router: *void
+    buf: String
+    bodyStart: usize               // 0 while the head of the current request is not complete
+    scanned: usize                 // the head's end was looked for up to here
+    framing: Framing
+    chunks: ChunkReader
+    answered: usize                // requests that reached the handler
+
+    /// `serve(router, &context)` answers one request.
+    fn init(self, stream: HttpStream, serve: fn(*void, *Context), router: *void) {
+        self.stream = stream
+        self.serve = serve
+        self.router = router
+        self.buf = String()
+        self.bodyStart = 0
+        self.scanned = 0
+        self.answered = 0
+    }
+
+    /// True between requests: no byte of a next one has arrived.
+    fn isIdle(self) -> bool {
+        return self.buf.length() == 0
+    }
+
+    /// Reads once from the stream; false when it ended or failed.
+    fn receive(self) -> bool {
+        return self.stream.read(&self.buf) > 0
+    }
+
+    /// Answers every complete request received so far, in order (pipelining, RFC 9112 section 9.3.2). Returns whether the connection
+    /// stays open for more bytes; after false the caller closes it.
+    fn advance(self) -> bool {
+        local first: usize = 0                 // where the current request starts in the buffer
+        local open = true
+        while open {
+            if self.bodyStart == 0 {
+                local head = self.findHead(first)
+                if head < 0 { open = false }
+                if head <= 0 { break }
+            }
+            local bodyEnd: usize = 0
+            local next: usize = 0
+            if self.framing.chunked {
+                local state = readChunks(&self.chunks, self.buf.ptr, self.buf.length())
+                if state == ChunkState.More && self.buf.length() - self.bodyStart > MAX_ENCODED { state = ChunkState.TooLarge }
+                if state == ChunkState.More { break }
+                if state != ChunkState.Done {
+                    if state == ChunkState.TooLarge { self.refuse(413, "request body too large") } else { self.refuse(400, "malformed chunked request body") }
+                    open = false
+                    break
+                }
+                bodyEnd = self.chunks.end
+                next = self.chunks.next
+            } else {
+                next = self.bodyStart + self.framing.bodyLength
+                if self.buf.length() < next { break }
+                bodyEnd = next
+            }
+            open = self.answer(first, bodyEnd)
+            first = next
+            self.bodyStart = 0
+            self.scanned = first
+        }
+        if first > 0 { self.discard(first) }
+        return open
+    }
+
+    /// Looks for the end of the head of the request at `first`: 1 when it is complete and accepted, 0 when bytes are missing, -1 when
+    /// the request was refused.
+    fn findHead(self, first: usize) -> i32 {
+        local n = self.buf.length()
+        local at = self.scanned
+        while at + 3 < n && !(self.buf.ptr[at] == b'\r' && self.buf.ptr[at + 1] == b'\n' && self.buf.ptr[at + 2] == b'\r' && self.buf.ptr[at + 3] == b'\n') { at++ }
+        self.scanned = at
+        local complete = at + 3 < n
+        if at - first > MAX_HEAD { return self.refuse(431, "request header too large") }
+        if !complete { return 0 }
+        self.framing = readFraming(view(self.buf.asStr(), first, at - first))
+        if self.framing.status != 0 { return self.refuse(self.framing.status, self.framing.reason) }
+        if self.framing.bodyLength > MAX_BODY { return self.refuse(413, "request body too large") }
+        self.bodyStart = at + 4
+        self.chunks = chunkReader(self.bodyStart, MAX_BODY)
+        // the client holds the body back until it is asked for (RFC 9110 section 10.1.1)
+        if self.framing.expectsContinue && n == self.bodyStart && (self.framing.chunked || self.framing.bodyLength > 0) {
+            local go = String("HTTP/1.1 100 Continue\r\n\r\n")
+            if !self.stream.write(&go) { return -1 }
+        }
+        return 1
+    }
+
+    /// Answers a request that is refused before routing.
+    fn refuse(self, status: i32, reason: str) -> i32 {
+        local c = Context(self.stream)
+        c.String(status, reason)
+        return -1
+    }
+
+    /// Runs the handler for the request in `buf[first..bodyEnd)`. The request line is split in place: the path is percent-decoded there;
+    /// the query, the headers and the body are views. True when the connection may stay open.
+    fn answer(self, first: usize, bodyEnd: usize) -> bool {
+        local all = self.buf.asStr()
+        local headEnd = self.bodyStart - 4
+        local eol = first + lineEnd(view(all, first, headEnd - first), 0)
+        local c = Context(self.stream)
+        c.keepAlive = self.framing.keepAlive
+        // method SP target SP version
+        local at = first
+        while all[at] != b' ' { at++ }
+        c.method = view(all, first, at - first)
+        c.isHead = eq(c.method, "HEAD")
+        at++
+        local targetEnd = eol - 9                // " HTTP/1.x", checked by readFraming
+        if all[at] != b'/' && all[at] != b'*' {
+            // absolute form: the path starts at the first '/' after the authority, or is missing
+            while all[at] != b':' { at++ }
+            at += 3
+            while at < targetEnd && all[at] != b'/' && all[at] != b'?' { at++ }
+        }
+        local pathEnd = at
+        while pathEnd < targetEnd && all[pathEnd] != b'?' { pathEnd++ }
+        if pathEnd < targetEnd { c.rawQuery = view(all, pathEnd + 1, targetEnd - pathEnd - 1) }
+        c.path = pathEnd == at ? "/" : view(all, at, decodePercent(&self.buf.ptr[at], pathEnd - at))
+        c.headerBlock = eol + 2 <= headEnd ? view(all, eol + 2, headEnd - eol - 2) : ""
+        c.body = view(all, self.bodyStart, bodyEnd - self.bodyStart)
+        self.answered++
+        local serve = self.serve
+        serve(self.router, &c)
+        return c.keepAlive && c.responded && !c.streaming && !c.broken
+    }
+
+    /// Drops the first `n` bytes: the requests that were answered.
+    fn discard(self, n: usize) {
+        local left = self.buf.length() - n
+        if left == 0 && self.buf.cap > KEEP_BUFFER {
+            self.buf = String()
+        } else {
+            for i in 0 as usize..left { self.buf.ptr[i] = self.buf.ptr[n + i] }
+            self.buf.len = left
+        }
+        self.scanned = self.scanned > n ? self.scanned - n : 0
+        if self.bodyStart > 0 {
+            self.bodyStart -= n
+            self.chunks.start -= n
+            self.chunks.end -= n
+            self.chunks.next -= n
+        }
+    }
+}

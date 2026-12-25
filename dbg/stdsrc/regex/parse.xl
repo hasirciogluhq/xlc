@@ -1,0 +1,488 @@
+// std/regex/parse: the pattern text to a syntax tree. The syntax is that of RE2 (https://github.com/google/re2/wiki/Syntax) without the
+// Unicode property classes (`\p{...}`): every construct in it can be matched in time linear in the text. Back-references and look-around
+// cannot, and are reported as unsupported instead of being read as something else.
+//
+// The tree is a vector of nodes that name each other by index. The members of a concatenation or an alternation are a list linked
+// through `next`, so a long pattern makes a long list, not a deep tree; only groups nest, up to MAX_DEPTH.
+from "../str/string" import String
+from "../str/chars" import isAlnum, isAlpha, isDigit, isHex, hexValue
+from "../encoding/utf8" import utf8Decode, utf8Valid
+from "../collections/vec" import Vec
+from "class" import Range, Class, MAX_CHAR, addRange, addPerl, addPosix, normalize, complement, foldCase, seal
+
+/// Groups inside groups; the parser and the compiler recurse once per level.
+define MAX_DEPTH = 200
+/// The largest count of `{n,m}`, the limit of RE2.
+define MAX_REPEAT = 1000
+
+/// Why a pattern is not a regular expression.
+export enum RegexErrorKind: i32 {
+    Group         // a `(` without its `)`, or a `)` without its `(`
+    GroupSyntax   // an unknown form after `(?`, or a bad or repeated group name
+    Bracket       // a `[` without its `]`, or an unknown `[:name:]`
+    Range         // a range such as `z-a`
+    Escape        // an unknown escape, or a `\` at the end
+    Repeat        // a quantifier with nothing to repeat, or after another quantifier
+    RepeatCount   // `{n,m}` with n above m or a count above 1000
+    Unsupported   // a back-reference, look-around or a Unicode property
+    TooLarge      // the program would be over the size limit, or groups nest too deep
+    Encoding      // the pattern is not valid UTF-8
+}
+
+/// A pattern that did not compile: what is wrong, and the byte offset in the pattern where it was seen.
+export struct RegexError {
+    kind: RegexErrorKind
+    at: usize
+}
+
+export enum NodeKind: u8 {
+    Empty
+    Char          // the code point `a`
+    Any           // `.`: any code point but a line feed
+    AnyLine       // `.` under (?s): any code point
+    Set           // class number `a`
+    Assert        // a position, `Look` number `a`
+    Cat           // the list that starts at `a`, in order
+    Alt           // the list that starts at `a`, the earlier one preferred
+    Repeat        // `a`, from `min` to `max` times (`max` -1: no limit)
+    Capture       // `a`, recorded as group `b`
+}
+
+/// The conditions on a position.
+export enum Look: i32 {
+    TextStart
+    TextEnd
+    LineStart
+    LineEnd
+    Word
+    NotWord
+}
+
+export struct Node {
+    kind: NodeKind
+    lazy: bool
+    a: i32
+    b: i32
+    min: i32
+    max: i32
+    next: i32     // the next member of the list this node is in, or -1
+}
+
+struct Flags {
+    fold: bool        // i: ASCII letters match both cases
+    lines: bool       // m: ^ and $ match at line breaks
+    dotAll: bool      // s: . matches a line feed
+}
+
+export class Parser {
+    src: *String
+    at: usize
+    nodes: Vec<Node>
+    ranges: Vec<Range>
+    classes: Vec<Class>
+    names: Vec<String>    // by group number; "" for a group without a name; entry 0 is the whole match
+    flags: Flags
+    depth: usize
+    failed: bool
+    error: RegexError
+
+    fn init(self, src: *String) {
+        self.src = src
+        self.at = 0
+        self.nodes = Vec<Node>()
+        self.ranges = Vec<Range>()
+        self.classes = Vec<Class>()
+        self.names = Vec<String>()
+        self.names.push(String())
+        self.flags = Flags { fold: false, lines: false, dotAll: false }
+        self.depth = 0
+        self.failed = false
+        self.error = RegexError { kind: RegexErrorKind.Encoding, at: 0 }
+    }
+
+    /// Parses the whole pattern and returns the root node; `failed` and `error` tell whether that worked.
+    fn parse(self) -> i32 {
+        if !utf8Valid(self.src.asStr().ptr, self.src.length()) { return self.fail(RegexErrorKind.Encoding, 0) }
+        local root = self.alternation()
+        if !self.failed && self.at < self.src.length() { return self.fail(RegexErrorKind.Group, self.at) }
+        return root
+    }
+
+    /// Records the first error and returns -1, which no node has.
+    fn fail(self, kind: RegexErrorKind, at: usize) -> i32 {
+        if !self.failed { self.error = RegexError { kind: kind, at: at } }
+        self.failed = true
+        return -1
+    }
+
+    /// The byte `ahead` of the position, or 0 past the end (a NUL in the pattern is an ordinary character, never syntax).
+    fn peek(self, ahead: usize) -> u8 {
+        return self.at + ahead < self.src.length() ? self.src.at(self.at + ahead) : 0
+    }
+
+    fn accept(self, c: u8) -> bool {
+        if self.at >= self.src.length() || self.src.at(self.at) != c { return false }
+        self.at++
+        return true
+    }
+
+    /// Reads one code point; the caller has checked that there is one.
+    fn char(self) -> i32 {
+        local n: usize = 0
+        local rest = self.src.asStr()
+        local cp = utf8Decode(&rest.ptr[self.at], rest.len - self.at, &n)
+        self.at += n
+        return cp
+    }
+
+    fn node(self, kind: NodeKind, a: i32, b: i32) -> i32 {
+        self.nodes.push(Node { kind: kind, lazy: false, a: a, b: b, min: 0, max: 0, next: -1 })
+        return self.nodes.length() as i32 - 1
+    }
+
+    /// A list node over `first`, or its only member.
+    fn list(self, kind: NodeKind, first: i32) -> i32 {
+        if first < 0 { return self.node(NodeKind.Empty, 0, 0) }
+        return self.nodes.get(first as usize).next < 0 ? first : self.node(kind, first, 0)
+    }
+
+    fn alternation(self) -> i32 {
+        local first = self.concatenation()
+        local last = first
+        while !self.failed && self.accept(b'|') {
+            local n = self.concatenation()
+            if self.failed { return -1 }
+            self.nodes.get(last as usize).next = n
+            last = n
+        }
+        return self.failed ? -1 : self.list(NodeKind.Alt, first)
+    }
+
+    fn concatenation(self) -> i32 {
+        local first = -1
+        local last = -1
+        while self.at < self.src.length() && self.peek(0) != b'|' && self.peek(0) != b')' {
+            local before = self.at
+            local n = self.atom()
+            if self.failed { return -1 }
+            if n < 0 { continue }                              // (?i): only the flags changed
+            n = self.quantified(n)
+            if self.failed { return -1 }
+            if last < 0 { first = n } else { self.nodes.get(last as usize).next = n }
+            last = n
+        }
+        return self.list(NodeKind.Cat, first)
+    }
+
+    /// `n` with the quantifier that follows it, if one does.
+    fn quantified(self, n: i32) -> i32 {
+        local start = self.at
+        local min = 0
+        local max = -1
+        if !self.quantifier(&min, &max) { return n }
+        if min > MAX_REPEAT || max > MAX_REPEAT || (max >= 0 && min > max) { return self.fail(RegexErrorKind.RepeatCount, start) }
+        local r = self.node(NodeKind.Repeat, n, 0)
+        local node = self.nodes.get(r as usize)
+        node.min = min
+        node.max = max
+        node.lazy = self.accept(b'?')
+        // `a**` and `a+*` say nothing that `a*` does not, and are most often a possessive quantifier of another dialect.
+        local again = self.at
+        if self.quantifier(&min, &max) { return self.fail(RegexErrorKind.Repeat, again) }
+        return r
+    }
+
+    /// Reads `*`, `+`, `?` or `{n}`, `{n,}`, `{n,m}`. Braces of any other form are ordinary characters.
+    fn quantifier(self, min: *i32, max: *i32) -> bool {
+        *min = 0
+        *max = -1
+        if self.accept(b'*') { return true }
+        if self.accept(b'+') {
+            *min = 1
+            return true
+        }
+        if self.accept(b'?') {
+            *max = 1
+            return true
+        }
+        local start = self.at
+        if self.accept(b'{') && self.count(min) {
+            *max = *min
+            if self.accept(b',') {
+                *max = -1
+                if self.peek(0) != b'}' && !self.count(max) {
+                    self.at = start
+                    return false
+                }
+            }
+            if self.accept(b'}') { return true }
+        }
+        self.at = start
+        return false
+    }
+
+    /// Reads a decimal number; anything above the limit reads as one more than it.
+    fn count(self, out: *i32) -> bool {
+        if !isDigit(self.peek(0)) { return false }
+        local v = 0
+        while isDigit(self.peek(0)) {
+            v = v * 10 + (self.peek(0) - b'0') as i32
+            if v > MAX_REPEAT { v = MAX_REPEAT + 1 }
+            self.at++
+        }
+        *out = v
+        return true
+    }
+
+    /// One item before its quantifier; -1 without an error for a flag group, which matches nothing itself.
+    fn atom(self) -> i32 {
+        local start = self.at
+        switch self.peek(0) {
+            case b'(' { return self.group() }
+            case b'[' { return self.bracket() }
+            case b'\\' { return self.escape() }
+            case b'.' {
+                self.at++
+                return self.node(self.flags.dotAll ? NodeKind.AnyLine : NodeKind.Any, 0, 0)
+            }
+            case b'^' {
+                self.at++
+                return self.look(self.flags.lines ? Look.LineStart : Look.TextStart)
+            }
+            case b'$' {
+                self.at++
+                return self.look(self.flags.lines ? Look.LineEnd : Look.TextEnd)
+            }
+            case b'*', b'+', b'?' { return self.fail(RegexErrorKind.Repeat, start) }
+            case b'{' {
+                local min = 0
+                local max = 0
+                if self.quantifier(&min, &max) { return self.fail(RegexErrorKind.Repeat, start) }
+            }
+            default { }
+        }
+        return self.literal(self.char())
+    }
+
+    fn look(self, l: Look) -> i32 {
+        return self.node(NodeKind.Assert, l as i32, 0)
+    }
+
+    fn literal(self, cp: i32) -> i32 {
+        if !self.flags.fold || cp >= 128 || !isAlpha(cp as u8) { return self.node(NodeKind.Char, cp, 0) }
+        local set = Vec<Range>()
+        addRange(&set, cp, cp)
+        return self.setNode(&set, false)
+    }
+
+    /// The node of a finished set.
+    fn setNode(self, set: *Vec<Range>, negated: bool) -> i32 {
+        if self.flags.fold { foldCase(set) }
+        normalize(set)
+        if negated { complement(set) }
+        self.classes.push(seal(set, &self.ranges))
+        return self.node(NodeKind.Set, self.classes.length() as i32 - 1, 0)
+    }
+
+    /// `(...)`, `(?:...)`, `(?P<name>...)`, `(?<name>...)`, `(?flags)` and `(?flags:...)`.
+    fn group(self) -> i32 {
+        local start = self.at
+        local saved = self.flags
+        self.at++
+        local number = -1
+        if self.accept(b'?') {
+            local c = self.peek(0)
+            local d = self.peek(1)
+            if c == b'=' || c == b'!' || c == b'>' || (c == b'<' && (d == b'=' || d == b'!')) || (c == b'P' && (d == b'=' || d == b'>')) {
+                return self.fail(RegexErrorKind.Unsupported, start)
+            }
+            if c == b'<' || (c == b'P' && d == b'<') {
+                self.at += c == b'<' ? 1 : 2
+                local name = self.groupName()
+                if name.length() == 0 { return self.fail(RegexErrorKind.GroupSyntax, start) }
+                for other in &self.names {
+                    if other.equals(&name) { return self.fail(RegexErrorKind.GroupSyntax, start) }
+                }
+                number = self.names.length() as i32
+                self.names.push(name)
+            } else {
+                if !self.flagList() { return self.fail(RegexErrorKind.GroupSyntax, start) }
+                if self.accept(b')') { return -1 }              // the flags hold up to the end of the enclosing group
+                self.at++                                       // the ':' flagList stopped at
+            }
+        } else {
+            number = self.names.length() as i32
+            self.names.push(String())
+        }
+        self.depth++
+        if self.depth > MAX_DEPTH { return self.fail(RegexErrorKind.TooLarge, start) }
+        local body = self.alternation()
+        self.depth--
+        if self.failed { return -1 }
+        if !self.accept(b')') { return self.fail(RegexErrorKind.Group, start) }
+        self.flags = saved
+        return number < 0 ? body : self.node(NodeKind.Capture, body, number)
+    }
+
+    /// The name up to `>`: letters, digits and `_`, not starting with a digit; "" when it is anything else.
+    fn groupName(self) -> String {
+        local start = self.at
+        while isAlnum(self.peek(0)) || self.peek(0) == b'_' { self.at++ }
+        local name = self.src.slice(start, self.at - start)
+        if !self.accept(b'>') || name.length() == 0 || isDigit(name.at(0)) { return String() }
+        return name
+    }
+
+    /// Reads `ims-ims` up to `)` or `:` and applies it.
+    fn flagList(self) -> bool {
+        local on = true
+        local any = false
+        while true {
+            switch self.peek(0) {
+                case b'i' { self.flags.fold = on }
+                case b'm' { self.flags.lines = on }
+                case b's' { self.flags.dotAll = on }
+                case b'-' {
+                    if !on { return false }
+                    on = false
+                    any = false
+                    self.at++
+                    continue
+                }
+                case b':' { return any || on }
+                case b')' { return any }
+                default { return false }
+            }
+            any = true
+            self.at++
+        }
+        return false
+    }
+
+    /// An escape outside brackets.
+    fn escape(self) -> i32 {
+        local c = self.peek(1)
+        switch c {
+            case b'A' {
+                self.at += 2
+                return self.look(Look.TextStart)
+            }
+            case b'z' {
+                self.at += 2
+                return self.look(Look.TextEnd)
+            }
+            case b'b' {
+                self.at += 2
+                return self.look(Look.Word)
+            }
+            case b'B' {
+                self.at += 2
+                return self.look(Look.NotWord)
+            }
+            default { }
+        }
+        if (c >= b'1' && c <= b'9') || c == b'k' || c == b'p' || c == b'P' { return self.fail(RegexErrorKind.Unsupported, self.at) }
+        local set = Vec<Range>()
+        if addPerl(&set, c) {
+            self.at += 2
+            return self.setNode(&set, false)
+        }
+        local cp = self.escapedChar()
+        return cp < 0 ? -1 : self.literal(cp)
+    }
+
+    /// The code point an escape stands for: a control letter, `\xHH`, `\x{H...}`, or a punctuation character for itself.
+    fn escapedChar(self) -> i32 {
+        local start = self.at
+        self.at++
+        if self.at >= self.src.length() { return self.fail(RegexErrorKind.Escape, start) }
+        local c = self.peek(0)
+        if c >= 128 { return self.fail(RegexErrorKind.Escape, start) }
+        self.at++
+        switch c {
+            case b'n' { return 10 }
+            case b'r' { return 13 }
+            case b't' { return 9 }
+            case b'f' { return 12 }
+            case b'v' { return 11 }
+            case b'a' { return 7 }
+            case b'0' { return 0 }
+            case b'x' {
+                local braces = self.accept(b'{')
+                local cp = 0
+                local digits = 0
+                while isHex(self.peek(0)) && (braces || digits < 2) && cp <= MAX_CHAR {
+                    cp = cp * 16 + hexValue(self.peek(0))
+                    digits++
+                    self.at++
+                }
+                local whole = braces ? digits > 0 && self.accept(b'}') : digits == 2
+                return whole && cp <= MAX_CHAR ? cp : self.fail(RegexErrorKind.Escape, start)
+            }
+            default { }
+        }
+        return isAlnum(c) ? self.fail(RegexErrorKind.Escape, start) : c as i32
+    }
+
+    /// `[...]` and `[^...]`. A `]` first in the brackets is an ordinary character, and so is a `-` first or last.
+    fn bracket(self) -> i32 {
+        local start = self.at
+        self.at++
+        local negated = self.accept(b'^')
+        local set = Vec<Range>()
+        local first = true
+        while first || self.peek(0) != b']' {
+            if self.at >= self.src.length() { return self.fail(RegexErrorKind.Bracket, start) }
+            first = false
+            if self.peek(0) == b'[' && self.peek(1) == b':' {
+                if !self.posix(&set) { return self.fail(RegexErrorKind.Bracket, self.at) }
+                continue
+            }
+            if self.peek(0) == b'\\' && addPerl(&set, self.peek(1)) {
+                self.at += 2
+                continue
+            }
+            local item = self.at
+            local lo = self.member()
+            if self.failed { return -1 }
+            local hi = lo
+            if self.peek(0) == b'-' && self.at + 1 < self.src.length() && self.peek(1) != b']' {
+                self.at++
+                hi = self.member()
+                if self.failed { return -1 }
+                if hi < lo { return self.fail(RegexErrorKind.Range, item) }
+            }
+            addRange(&set, lo, hi)
+        }
+        self.at++
+        return self.setNode(&set, negated)
+    }
+
+    /// One code point inside brackets, escaped or not.
+    fn member(self) -> i32 {
+        if self.peek(0) != b'\\' { return self.char() }
+        local c = self.peek(1)
+        if c == b'p' || c == b'P' { return self.fail(RegexErrorKind.Unsupported, self.at) }
+        return self.escapedChar()
+    }
+
+    /// `[:name:]` or `[:^name:]` inside brackets.
+    fn posix(self, set: *Vec<Range>) -> bool {
+        local at = self.at + 2
+        local negated = at < self.src.length() && self.src.at(at) == b'^'
+        if negated { at++ }
+        local end = at
+        while end < self.src.length() && isAlpha(self.src.at(end)) { end++ }
+        if end + 1 >= self.src.length() || self.src.at(end) != b':' || self.src.at(end + 1) != b']' { return false }
+        local own = Vec<Range>()
+        local name = self.src.slice(at, end - at)
+        if !addPosix(&own, name.asStr()) { return false }
+        if negated {
+            normalize(&own)
+            complement(&own)
+        }
+        for r in &own { set.push(*r) }
+        self.at = end + 2
+        return true
+    }
+}

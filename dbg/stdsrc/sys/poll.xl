@@ -1,0 +1,326 @@
+// std/sys/poll: `Poller`, the readiness poller an event loop blocks in. It asks the kernel which descriptors can be read or written
+// without blocking, over epoll (Linux), kqueue (macOS) or WSAPoll (Windows).
+//
+// Compared with `sysPollWatch`/`sysPollWait`: reading and writing of one descriptor are two separate watches, a watch can be taken
+// back with `unwatch`, and `notify` makes the wait return from another thread.
+//
+// A watch is one-shot: it is gone once `wait` reports it. A poller belongs to one thread; only `notify` may be called from others.
+from "../collections/vec" import Vec
+from "sock" import sysSetNonBlocking
+
+define BATCH = 64                   // events taken from the kernel by one `wait`
+
+#if os == "linux"
+from "linux" import sysClose
+
+// Numbers: arch/x86/entry/syscalls/syscall_64.tbl and syscall_32.tbl, arch/arm/tools/syscall.tbl, include/uapi/asm-generic/unistd.h
+// (aarch64, which has only epoll_pwait: with a null mask it is epoll_wait) of https://github.com/torvalds/linux
+#if arch == "x86_64"
+define SYS_READ = 0
+define SYS_WRITE = 1
+define SYS_EPOLL_CREATE1 = 291
+define SYS_EPOLL_CTL = 233
+define SYS_EPOLL_WAIT = 232
+define SYS_EVENTFD2 = 290
+#elif arch == "aarch64"
+define SYS_READ = 63
+define SYS_WRITE = 64
+define SYS_EPOLL_CREATE1 = 20
+define SYS_EPOLL_CTL = 21
+define SYS_EPOLL_WAIT = 22
+define SYS_EVENTFD2 = 19
+#elif arch == "arm"
+define SYS_READ = 3
+define SYS_WRITE = 4
+define SYS_EPOLL_CREATE1 = 357
+define SYS_EPOLL_CTL = 251
+define SYS_EPOLL_WAIT = 252
+define SYS_EVENTFD2 = 356
+#elif arch == "x86"
+define SYS_READ = 3
+define SYS_WRITE = 4
+define SYS_EPOLL_CREATE1 = 329
+define SYS_EPOLL_CTL = 255
+define SYS_EPOLL_WAIT = 256
+define SYS_EVENTFD2 = 328
+#endif
+// struct epoll_event { u32 events; u64 data; }, packed on x86-64 and 4-aligned on i386 (the data at 4), 8-aligned elsewhere
+// (include/uapi/linux/eventpoll.h).
+#if arch == "x86_64" || arch == "x86"
+define DATA_AT = 4
+define STRIDE = 12
+#else
+define DATA_AT = 8
+define STRIDE = 16
+#endif
+define EPOLL_CTL_ADD = 1
+define EPOLL_CTL_DEL = 2
+define EPOLL_CTL_MOD = 3
+define EPOLLIN = 1
+define EPOLLOUT = 4
+define EPOLLERR = 8
+define EPOLLHUP = 16
+define EPOLLONESHOT = 1073741824
+define ENOENT = 2
+define EFD_NONBLOCK = 2048          // O_NONBLOCK, https://man7.org/linux/man-pages/man2/eventfd.2.html
+define NOTIFY = 4294967295          // the epoll data of the eventfd; no descriptor has this value
+
+/// What is watched on one descriptor. epoll holds one entry per descriptor, so both directions share it.
+struct Interest { read: bool, write: bool, readToken: usize, writeToken: usize }
+
+#elif os == "macos"
+from "macos" import sysClose
+
+// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master and bsd/sys/event.h
+define SYS_KQUEUE = 362
+define SYS_KEVENT = 363
+define EVFILT_READ = -1
+define EVFILT_WRITE = -2
+define EVFILT_USER = -10
+define EV_ADD = 1
+define EV_DELETE = 2
+define EV_ONESHOT = 16
+define EV_CLEAR = 32
+define NOTE_TRIGGER = 0x01000000
+
+/// struct kevent, 32 bytes. The filter of an event tells the directions apart, so nothing is kept per descriptor.
+@repr(c) struct KEvent { ident: usize, filter: i16, flags: u16, fflags: u32, data: i64, udata: usize }
+
+#elif os == "windows"
+from "windows" import sysClose, sysRead, sysWrite
+from "sock" import isSocket, socketOf, sysUdpSocket, sysBind, sysConnect, sysLocalAddr
+from "../net/addr" import ipv4
+
+// WSAPoll and WSAPOLLFD: https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll (sockets only).
+define POLLIN = 0x0300              // POLLRDNORM | POLLRDBAND
+define POLLOUT = 0x0010             // POLLWRNORM
+@library("ws2_32") declare fn WSAPoll(fds: *void, n: u32, timeout: i32) -> i32
+@library("kernel32") declare fn Sleep(ms: u32)
+
+/// WSAPOLLFD, 16 bytes with its padding.
+@repr(c) struct PollFd { sock: u64, events: i16, revents: i16 }
+#endif
+
+export class Poller {
+    fd: i32                         // the epoll or kqueue descriptor; on Windows the socket `notify` writes to
+    notified: u32                   // 1 from `notify` until the wait that saw it: later calls need no system call
+#if os == "linux"
+    wake: i32                       // the eventfd behind `notify`
+    interest: Vec<Interest>         // indexed by descriptor
+#elif os == "windows"
+    polls: Vec<PollFd>              // entry 0 is the notify socket; the rest are watches, one direction each
+    tokens: Vec<usize>              // parallel to `polls`
+#endif
+
+    fn init(self) {
+        self.notified = 0
+#if os == "linux"
+        self.interest = Vec<Interest>()
+        self.fd = syscall(SYS_EPOLL_CREATE1, 0) as i32
+        self.wake = syscall(SYS_EVENTFD2, 0, EFD_NONBLOCK) as i32
+        if self.fd >= 0 && self.wake >= 0 { self.control(EPOLL_CTL_ADD, self.wake, EPOLLIN, NOTIFY) }
+#elif os == "macos"
+        self.fd = syscall(SYS_KQUEUE) as i32
+        if self.fd >= 0 { self.change(0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0) }
+#else
+        self.polls = Vec<PollFd>()
+        self.tokens = Vec<usize>()
+        self.fd = notifySocket()
+        self.polls.push(PollFd { sock: socketOf(self.fd), events: POLLIN as i16, revents: 0 })
+        self.tokens.push(0)
+#endif
+    }
+
+    fn drop(self) {
+        if self.fd >= 0 { sysClose(self.fd) }
+#if os == "linux"
+        if self.wake >= 0 { sysClose(self.wake) }
+#endif
+    }
+
+    /// False when the OS refused to create the poller (out of descriptors).
+    fn isOpen(self) -> bool {
+#if os == "linux"
+        return self.fd >= 0 && self.wake >= 0
+#else
+        return self.fd >= 0
+#endif
+    }
+
+    /// Asks for one report of `token` once `fd` can be read, or written when `write`. End of file, a closed peer and an error count
+    /// as ready, so the next read or write tells them. A second watch of the same direction replaces the first.
+    /// False when the OS cannot watch `fd`.
+    /// @contract `unwatch` both directions of a watched descriptor before closing it.
+    /// @platform Linux refuses regular files (they are always ready); Windows watches only sockets.
+    fn watch(self, fd: i32, write: bool, token: usize) -> bool {
+        if fd < 0 { return false }
+#if os == "linux"
+        while self.interest.length() <= fd as usize {
+            self.interest.push(Interest { read: false, write: false, readToken: 0, writeToken: 0 })
+        }
+        local it := self.interest.get(fd as usize)
+        if write {
+            it.write = true
+            it.writeToken = token
+        } else {
+            it.read = true
+            it.readToken = token
+        }
+        if self.arm(fd, it) { return true }
+        if write { it.write = false } else { it.read = false }
+        return false
+#elif os == "macos"
+        return self.change(fd as usize, write ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, token)
+#else
+        if !isSocket(fd) { return false }
+        self.unwatch(fd, write)
+        self.polls.push(PollFd { sock: socketOf(fd), events: (write ? POLLOUT : POLLIN) as i16, revents: 0 })
+        self.tokens.push(token)
+        return true
+#endif
+    }
+
+    /// Takes a watch back: its token is not reported any more. Nothing happens when there is none.
+    fn unwatch(self, fd: i32, write: bool) {
+        if fd < 0 { return }
+#if os == "linux"
+        if fd as usize >= self.interest.length() { return }
+        local it := self.interest.get(fd as usize)
+        if write { it.write = false } else { it.read = false }
+        if it.read || it.write { self.arm(fd, it) } else { self.control(EPOLL_CTL_DEL, fd, 0, 0) }
+#elif os == "macos"
+        self.change(fd as usize, write ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0)
+#else
+        local events := (write ? POLLOUT : POLLIN) as i16
+        for i in 1..self.polls.length() {
+            local p := self.polls.get(i)
+            if p.sock == socketOf(fd) && p.events == events {
+                self.forget(i)
+                return
+            }
+        }
+#endif
+    }
+
+    /// Blocks until a watch is ready, `notify` is called or `timeoutMs` has passed (-1: no limit) and appends the tokens of the ready
+    /// watches to `out`. Returns how many there are; 0 after a timeout, a notification or an interrupted wait.
+    fn wait(self, out: *Vec<usize>, timeoutMs: i32) -> usize {
+        local before := out.length()
+#if os == "linux"
+        local buf: [u32; 256] = [0; 256]        // BATCH entries of at most 16 bytes
+        local n := syscall(SYS_EPOLL_WAIT, self.fd, &buf[0], BATCH, timeoutMs, 0, 0)
+        for i in 0..n {
+            local at := &buf[0] as usize + i as usize * STRIDE
+            local events := *(at as *u32)
+            local source := *((at + DATA_AT) as *u32)       // the low half of the data; every supported CPU is little-endian
+            if source == NOTIFY {
+                // In this order: a `notify` between the two finds the flag set and leaves it at that, and its work is seen after
+                // this wait. The other way round its write would be drained here with the flag left set, and no later one written.
+                local count: u64 = 0
+                syscall(SYS_READ, self.wake, &count, 8)
+                __builtin_atomicStore(&self.notified, 0, MemoryOrder.seqCst)
+                continue
+            }
+            local it := self.interest.get(source as usize)
+            local failed := (events & (EPOLLERR | EPOLLHUP)) != 0
+            if it.read && (failed || (events & EPOLLIN) != 0) {
+                it.read = false
+                out.push(it.readToken)
+            }
+            if it.write && (failed || (events & EPOLLOUT) != 0) {
+                it.write = false
+                out.push(it.writeToken)
+            }
+            if it.read || it.write { self.arm(source as i32, it) }      // one-shot disabled the other direction too
+        }
+#elif os == "macos"
+        local events: [KEvent; BATCH] = [KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }; BATCH]
+        local limit: [i64; 2] = [(timeoutMs / 1000) as i64, (timeoutMs % 1000) as i64 * 1000000]        // struct timespec
+        local n := syscall(SYS_KEVENT, self.fd, 0, 0, &events[0], BATCH, timeoutMs < 0 ? 0 as usize : &limit[0] as usize)
+        for i in 0..n {
+            local ev := &events[i as usize]
+            if ev.filter == EVFILT_USER as i16 {
+                __builtin_atomicStore(&self.notified, 0, MemoryOrder.seqCst)
+            } else {
+                out.push(ev.udata)
+            }
+        }
+#else
+        local n := WSAPoll(self.polls.get(0) as *void, self.polls.length() as u32, timeoutMs)
+        if n <= 0 { return 0 }
+        if self.polls.get(0).revents != 0 {
+            local bytes: [u8; 16] = [0; 16]
+            while sysRead(self.fd, &bytes[0], 16) > 0 { }
+            __builtin_atomicStore(&self.notified, 0, MemoryOrder.seqCst)        // after draining, as on Linux
+        }
+        local i := self.polls.length() - 1
+        while i > 0 {                           // downwards: `forget` moves the last entry, already looked at, into the hole
+            if self.polls.get(i).revents != 0 {
+                out.push(*self.tokens.get(i))
+                self.forget(i)
+            }
+            i--
+        }
+#endif
+        return out.length() - before
+    }
+
+    /// Makes the wait that is running, or else the next one, return early. Callable from every thread, and cheap when a notification
+    /// is already pending.
+    /// @contract publish the work (into a locked queue, say) before calling, and look for it after every `wait`.
+    fn notify(self) {
+        if __builtin_atomicXchg(&self.notified, 1, MemoryOrder.seqCst) == 1 { return }
+#if os == "linux"
+        local one: u64 = 1
+        syscall(SYS_WRITE, self.wake, &one, 8)
+#elif os == "macos"
+        self.change(0, EVFILT_USER, 0, NOTE_TRIGGER, 0)
+#else
+        local one: u8 = 1
+        sysWrite(self.fd, &one, 1)
+#endif
+    }
+
+#if os == "linux"
+    fn control(self, op: i32, fd: i32, events: u32, data: u64) -> i64 {
+        local ev: [u32; 4] = [events, 0, 0, 0]
+        *((&ev[0] as usize + DATA_AT) as *u32) = data as u32
+        return syscall(SYS_EPOLL_CTL, self.fd, op, fd, &ev[0])
+    }
+
+    /// Gives epoll the interest `it` holds for `fd`. The descriptor may be new to epoll, or its number reused after a close.
+    fn arm(self, fd: i32, it: *Interest) -> bool {
+        local events: u32 = EPOLLONESHOT
+        if it.read { events |= EPOLLIN }
+        if it.write { events |= EPOLLOUT }
+        local r := self.control(EPOLL_CTL_MOD, fd, events, fd as u64)
+        if r == -ENOENT { r = self.control(EPOLL_CTL_ADD, fd, events, fd as u64) }
+        return r >= 0
+    }
+#elif os == "macos"
+    fn change(self, ident: usize, filter: i32, flags: i32, fflags: u32, token: usize) -> bool {
+        local ev := KEvent { ident: ident, filter: filter as i16, flags: flags as u16, fflags: fflags, data: 0, udata: token }
+        return syscall(SYS_KEVENT, self.fd, &ev, 1, 0, 0, 0) >= 0
+    }
+#else
+    fn forget(self, i: usize) {
+        self.polls.swapRemove(i)
+        self.tokens.swapRemove(i)
+    }
+#endif
+}
+
+#if os == "windows"
+/// A UDP socket on the loopback interface connected to itself: what is written to it makes it readable.
+fn notifySocket() -> i32 {
+    local fd := sysUdpSocket()
+    if fd < 0 { return -1 }
+    local ip := ipv4(0x7F000001)
+    if sysBind(fd, &ip, 0) == 0 {
+        local port := sysLocalAddr(fd, &ip)
+        if port > 0 && sysConnect(fd, &ip, port as u16) == 0 && sysSetNonBlocking(fd, true) { return fd }
+    }
+    sysClose(fd)
+    return -1
+}
+#endif

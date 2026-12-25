@@ -1,0 +1,379 @@
+// macOS: raw BSD syscalls (the compiler adds the syscall class on x86_64; numbers are the same
+// on both architectures). No libSystem is called.
+define SYS_EXIT = 1
+define SYS_READ = 3
+define SYS_WRITE = 4
+define SYS_MUNMAP = 73
+define SYS_MMAP = 197
+
+define SYS_OPEN = 5
+define SYS_CLOSE = 6
+define SYS_UNLINK = 10
+define SYS_LSEEK = 199
+define O_RDONLY = 0
+define O_WRONLY_CREAT_TRUNC = 1537     // O_WRONLY | O_CREAT | O_TRUNC
+define O_WRONLY_CREAT_APPEND = 521     // O_WRONLY | O_CREAT | O_APPEND
+
+define PROT_READ_WRITE = 3
+define MAP_PRIVATE_ANON = 4098      // MAP_PRIVATE | MAP_ANON
+
+export fn sysWrite(fd: i32, buf: *u8, n: usize) -> isize {
+    return syscall(SYS_WRITE, fd, buf, n) as isize
+}
+
+/// Writes to a file descriptor; on macOS the same call as `sysWrite` (Windows separates the two).
+export fn sysWriteFile(fd: i32, buf: *u8, n: usize) -> isize {
+    return sysWrite(fd, buf, n)
+}
+
+export fn sysRead(fd: i32, buf: *u8, n: usize) -> isize {
+    return syscall(SYS_READ, fd, buf, n) as isize
+}
+
+/// Ends the process (exit(2) of XNU, https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/_exit.2.html).
+/// The call does not return; the loop only states that to the compiler.
+export fn sysExit(code: i32) -> never {
+    syscall(SYS_EXIT, code)
+    while true { }
+}
+
+export fn sysMap(size: usize) -> *void {
+    local r: i64 = syscall(SYS_MMAP, 0, size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    if r < 0 && r > -4096 { return nil }
+    return r as *void
+}
+
+export fn sysUnmap(p: *void, size: usize) {
+    syscall(SYS_MUNMAP, p, size)
+}
+
+// sched_yield(2) and pthread_threadid_np(3) are libSystem functions; XNU has no system call of its own for either.
+@library("System") declare fn sched_yield() -> i32
+@library("System") declare fn pthread_threadid_np(thread: *void, id: *u64) -> i32
+
+export fn sysYield() {
+    sched_yield()
+}
+
+// nanosleep(2), https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/nanosleep.2.html:
+// a libSystem function too, 0 when the time has passed and -1 when a signal ended it, with the rest in `left`.
+@library("System") declare fn nanosleep(wanted: *i64, left: *i64) -> i32
+
+/// Suspends the calling thread for `ms` milliseconds; a signal does not shorten it.
+export fn sysSleep(ms: u64) {
+    local left: [i64; 2] = [(ms / 1000) as i64, (ms % 1000 * 1000000) as i64]      // struct timespec: tv_sec, tv_nsec
+    while nanosleep(&left[0], &left[0]) != 0 { }
+}
+
+export fn sysThreadId() -> i64 {
+    local id: u64 = 0
+    pthread_threadid_np(nil, &id)        // nil: the calling thread
+    return id as i64
+}
+
+// The futex of XNU: ulock_wait and ulock_wake, the calls under libc++'s atomic wait and libplatform's locks. Operation
+// UL_COMPARE_AND_WAIT compares 32 bits; a timeout of 0 waits for ever.
+// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/ulock.h and bsd/kern/syscalls.master
+define SYS_ULOCK_WAIT = 515
+define SYS_ULOCK_WAKE = 516
+define UL_COMPARE_AND_WAIT = 1
+define ULF_WAKE_ALL = 0x100
+
+/// Blocks while `*addr == expected` (may return spuriously).
+export fn sysWait(addr: *u32, expected: u32) {
+    syscall(SYS_ULOCK_WAIT, UL_COMPARE_AND_WAIT, addr, expected as u64, 0)
+}
+
+/// Wakes one waiter on `addr` when `count` is 1, all of them otherwise.
+export fn sysWake(addr: *u32, count: i32) {
+    syscall(SYS_ULOCK_WAKE, count == 1 ? UL_COMPARE_AND_WAIT : UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, addr, 0)
+}
+
+// ---- threads: libSystem pthreads ------------------------------------------------------------------------
+//
+// pthread_create, pthread_attr_setstacksize and pthread_detach are the documented interface of libSystem (Apple, pthread(3)). The raw
+// bsdthread_* system calls are not used: the kernel refuses bsdthread_register in a process that did not start through libSystem.
+// The thread module keeps its own stack (sysMap) and its own exit word (`ctid`, cleared when the entry returns), so the pthread
+// attribute only points at that stack; the thread is detached at creation.
+
+@library("System") declare fn pthread_create(th: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
+@library("System") declare fn pthread_attr_init(attr: *void) -> i32
+@library("System") declare fn pthread_attr_setstacksize(attr: *void, size: usize) -> i32
+@library("System") declare fn pthread_attr_destroy(attr: *void) -> i32
+@library("System") declare fn pthread_detach(th: u64) -> i32
+
+/// Runs on the new pthread: the user entry, then the exit word is cleared and its waiters woken (the join protocol of
+/// std/thread; macOS has no CLONE_CHILD_CLEARTID).
+fn threadTrampoline(p: *void) -> *void {
+    local words: *usize = p as *usize
+    local entry: fn(*void) = words[0] as fn(*void)
+    local arg: *void = words[1] as *void
+    local ctid: *u32 = words[2] as *u32
+    entry(arg)
+    __builtin_atomicStore(ctid, 0, MemoryOrder.release)
+    sysWake(ctid, 2)
+    return nil
+}
+
+export fn sysThreadCreate(entry: fn(*void), arg: *void, stack: *void, size: usize, ctid: *u32) -> i64 {
+    // The argument block sits at the bottom of the region: Darwin keeps its own thread structure at the top of a custom stack.
+    local block: *usize = stack as *usize
+    block[0] = entry as usize
+    block[1] = arg as usize
+    block[2] = ctid as usize
+    // pthread_attr_t is 64 bytes on arm64 and x86-64 macOS; 128 bytes of u64 leave room for the opaque layout
+    local attr: [u64; 16] = [0; 16]
+    if pthread_attr_init(&attr[0] as *void) != 0 { return -1 }
+    // Darwin takes the TOP (highest address) of a caller-provided stack: stacks grow down from it
+    // pthread allocates the thread stack itself; the caller region only carries the argument block until the join
+    if pthread_attr_setstacksize(&attr[0] as *void, size) != 0 {
+        pthread_attr_destroy(&attr[0] as *void)
+        return -1
+    }
+    local tid: u64 = 0
+    local r: i32 = pthread_create(&tid, &attr[0] as *void, threadTrampoline, block as *void)
+    pthread_attr_destroy(&attr[0] as *void)
+    if r != 0 { return -1 }
+    pthread_detach(tid)
+    return tid as i64
+}
+
+/// Releases the caller region once the thread has been joined (std/thread calls this from its reap step).
+export fn sysThreadRelease(stack: *void, size: usize) {
+    sysUnmap(stack, size)
+}
+
+// ---- readiness polling (kqueue) ----------------------------------------------------------
+
+define SYS_KQUEUE = 362
+define SYS_KEVENT = 363
+define EVFILT_READ = -1
+define EVFILT_WRITE = -2
+define EV_ADD_ONESHOT = 17          // EV_ADD | EV_ONESHOT
+
+export fn sysPollCreate() -> i32 {
+    return syscall(SYS_KQUEUE) as i32
+}
+
+export fn sysPollWatch(pfd: i32, fd: i32, write: bool, token: usize) -> i32 {
+    // struct kevent: ident u64, filter i16, flags u16, fflags u32, data i64, udata u64 (32 bytes)
+    local ev: [usize; 4] = [0; 4]
+    ev[0] = fd as usize
+    ev[1] = 0
+    ev[2] = 0
+    ev[3] = token
+    local filter: i16 = EVFILT_READ
+    if write { filter = EVFILT_WRITE }
+    local head: *i16 = &ev[1] as *i16
+    head[0] = filter
+    local flags: *u16 = (&ev[1] as usize + 2) as *u16
+    flags[0] = EV_ADD_ONESHOT
+    return syscall(SYS_KEVENT, pfd, &ev[0], 1, 0, 0, 0) as i32
+}
+
+export fn sysPollWait(pfd: i32, tokens: *usize, max: i32, timeoutMs: i32) -> i32 {
+    if max > 16 { max = 16 }
+    local buf: [usize; 64] = [0; 64]
+    local ts: [usize; 2] = [0; 2]
+    local tsp: *usize = nil
+    if timeoutMs >= 0 {
+        ts[0] = (timeoutMs / 1000) as usize
+        ts[1] = ((timeoutMs % 1000) as usize) * 1000000
+        tsp = &ts[0]
+    }
+    local n: i64 = syscall(SYS_KEVENT, pfd, 0, 0, &buf[0], max, tsp)
+    if n <= 0 { return 0 }
+    local i: i32 = 0
+    while i < n as i32 {
+        tokens[i as usize] = buf[(i as usize) * 4 + 3]
+        i = i + 1
+    }
+    return n as i32
+}
+
+// libSystem's `pipe(int fds[2])`: the raw BSD call returns both descriptors in registers (rax/rdx on x86-64, x0/x1 on arm64), and a
+// wrong hand-written number there is a crash on one CPU only (0x42 is `vfork`, pipe is 0x2a). The library call is the same on both.
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pipe.2.html
+@library("System") declare fn pipe(fds: *i32) -> i32
+
+// macOS has no `pipe2`, so `O_NONBLOCK` is set on each end afterwards with the raw BSD fcntl (92): libSystem's `fcntl` is variadic, and
+// on arm64 Apple passes variadic arguments on the stack, so a fixed-argument declaration of it would hand the kernel garbage.
+// Numbers from bsd/sys/fcntl.h (F_GETFL 3, F_SETFL 4, O_NONBLOCK 0x4) and bsd/kern/syscalls.master in
+// https://github.com/apple-oss-distributions/xnu; https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html
+define SYS_FCNTL = 92
+define F_GETFL = 3
+define F_SETFL = 4
+define O_NONBLOCK = 0x4
+
+/// A pipe: `fds[0]` reads, `fds[1]` writes; 0, or -1 on failure. With `nonblocking`, both ends are `O_NONBLOCK` (a read of an empty or
+/// write to a full pipe fails with EAGAIN); when that cannot be set, both ends are closed and the result is -1.
+export fn sysPipe(fds: *i32, nonblocking: bool) -> i32 {
+    if pipe(fds) < 0 { return -1 }
+    if !nonblocking { return 0 }
+    for i in 0..2 {
+        local flags: i64 = syscall(SYS_FCNTL, fds[i], F_GETFL, 0)
+        if flags < 0 || syscall(SYS_FCNTL, fds[i], F_SETFL, flags | O_NONBLOCK) < 0 {
+            sysClose(fds[0])
+            sysClose(fds[1])
+            return -1
+        }
+    }
+    return 0
+}
+
+// ---- files -----------------------------------------------------------------------------------
+
+fn openPath(path: *u8, flags: i32) -> i32 {
+    return syscall(SYS_OPEN, path, flags, 420) as i32
+}
+
+/// Opens for reading; negative errno on failure.
+export fn sysOpenRead(path: *u8) -> i32 {
+    return openPath(path, O_RDONLY)
+}
+
+/// Opens for writing, creating the file; truncates unless `append`.
+export fn sysOpenWrite(path: *u8, append: bool) -> i32 {
+    if append { return openPath(path, O_WRONLY_CREAT_APPEND) }
+    return openPath(path, O_WRONLY_CREAT_TRUNC)
+}
+
+export fn sysClose(fd: i32) -> i32 {
+    return syscall(SYS_CLOSE, fd) as i32
+}
+
+export fn sysUnlink(path: *u8) -> i32 {
+    return syscall(SYS_UNLINK, path) as i32
+}
+
+// Directories and terminals through libSystem (mkdir(2), rmdir(2), rename(2), getcwd(3), isatty(3)): `getcwd` has no BSD call of its
+// own on macOS (it is built from fcntl F_GETPATH), and the others keep one interface for both CPUs.
+@library("System") declare fn mkdir(path: *u8, mode: i32) -> i32
+@library("System") declare fn rmdir(path: *u8) -> i32
+@library("System") declare fn rename(src: *u8, dst: *u8) -> i32
+@library("System") declare fn getcwd(buf: *u8, size: usize) -> *u8
+@library("System") declare fn isatty(fd: i32) -> i32
+// Permissions, times and symbolic links (chmod(2), utimensat(2), symlink(2), readlink(2)); `mode_t` is 16 bits and the register is
+// wider, so the argument is passed as `u32`. `AT_FDCWD` is -2 in <sys/fcntl.h> (-100 on Linux).
+@library("System") declare fn chmod(path: *u8, mode: u32) -> i32
+@library("System") declare fn utimensat(fd: i32, path: *u8, times: *void, flag: i32) -> i32
+@library("System") declare fn symlink(target: *u8, link: *u8) -> i32
+@library("System") declare fn readlink(path: *u8, buf: *u8, size: usize) -> i64
+define AT_FDCWD = -2
+
+/// Creates a directory (mode 0755 before the umask); 0 on success, -1 on failure.
+export fn sysMkdir(path: *u8) -> i32 {
+    return mkdir(path, 493)
+}
+
+/// Removes an empty directory; 0 on success.
+export fn sysRmdir(path: *u8) -> i32 {
+    return rmdir(path)
+}
+
+/// Renames `src` to `dst`, replacing an existing file or empty directory; 0 on success.
+export fn sysRename(src: *u8, dst: *u8) -> i32 {
+    return rename(src, dst)
+}
+
+/// Sets the permission bits of `path` (the low 12 bits of `mode`), following symbolic links; 0 on success, -1 on failure.
+export fn sysChmod(path: *u8, mode: u32) -> i32 {
+    return chmod(path, mode & 4095)
+}
+
+/// Sets the access and modification times of `path` in whole seconds since 1970, following symbolic links; 0 on success, -1 on
+/// failure. `times` is two `struct timespec`, each seconds then nanoseconds as `i64`.
+export fn sysSetTimes(path: *u8, accessSec: i64, modifySec: i64) -> i32 {
+    local times: [i64; 4] = [0; 4]
+    times[0] = accessSec
+    times[1] = 0
+    times[2] = modifySec
+    times[3] = 0
+    return utimensat(AT_FDCWD, path, &times[0] as *void, 0)
+}
+
+/// Creates the symbolic link `linkPath` holding the text `target` (the target need not exist); 0 on success, -1 on failure.
+export fn sysSymlink(target: *u8, linkPath: *u8) -> i32 {
+    return symlink(target, linkPath)
+}
+
+/// Writes the target text of the symbolic link `path` (not NUL terminated) into `buf` and returns its length; -1 when `path` is not a
+/// symbolic link or the text does not fit in `cap` (the call truncates silently, so a full buffer is taken as not fitting).
+export fn sysReadlink(path: *u8, buf: *u8, cap: usize) -> i64 {
+    local n: i64 = readlink(path, buf, cap)
+    return n >= 0 && n < cap as i64 ? n : -1
+}
+
+/// Writes the current directory (NUL terminated) into `buf` and returns its length without the NUL, or -1 when `cap` is too small.
+export fn sysGetcwd(buf: *u8, cap: usize) -> i64 {
+    if getcwd(buf, cap) == nil { return -1 }
+    local n: i64 = 0
+    while buf[n as usize] != 0 { n = n + 1 }
+    return n
+}
+
+/// True when `fd` is a terminal.
+export fn sysIsTerminal(fd: i32) -> bool {
+    return isatty(fd) == 1
+}
+
+/// Size of an open file in bytes (the read position is left at the start); negative on failure.
+export fn sysFileSize(fd: i32) -> i64 {
+    local n: i64 = syscall(SYS_LSEEK, fd, 0, 2)
+    syscall(SYS_LSEEK, fd, 0, 0)
+    return n
+}
+
+// ---- entropy and wall clock --------------------------------------------------------------------
+
+define SYS_GETENTROPY = 500
+define SYS_GETTIMEOFDAY = 116
+
+/// Fills `buf[0..n]` with kernel random bytes (getentropy, at most 256 bytes per call).
+export fn sysRandom(buf: *u8, n: usize) -> bool {
+    local done: usize = 0
+    while done < n {
+        local take: usize = n - done
+        if take > 256 { take = 256 }
+        if syscall(SYS_GETENTROPY, &buf[done], take) < 0 { return false }
+        done = done + take
+    }
+    return true
+}
+
+/// Seconds since 1970-01-01 UTC (gettimeofday); negative on failure.
+export fn sysClockSeconds() -> i64 {
+    local tv: [i64; 2] = [0; 2]
+    tv[0] = -1
+    if syscall(SYS_GETTIMEOFDAY, &tv[0], 0, 0) < 0 { return -1 }
+    return tv[0]
+}
+
+/// Nanoseconds since 1970-01-01 UTC, with microsecond resolution: gettimeofday fills `struct timeval` (tv_sec i64 at 0, tv_usec
+/// i32 at 8, bsd/sys/time.h user64_timeval); negative on failure.
+export fn sysClockNanos() -> i64 {
+    local tv: [i64; 2] = [0; 2]
+    return syscall(SYS_GETTIMEOFDAY, &tv[0], 0, 0) < 0 ? -1 : tv[0] * 1000000000 + (tv[1] & 0xffffffff) * 1000
+}
+
+/// sysctlbyname(3) from libSystem: reads or writes the Apple sysctl `name`. 0 on success, -1 on failure (errno is not kept).
+@library("System") declare fn sysctlbyname(name: *u8, oldp: *void, oldlenp: *usize, newp: *void, newlen: usize) -> i32
+
+export fn sysSysctl(name: *u8, oldp: *void, oldlen: *usize) -> bool {
+    return sysctlbyname(name, oldp, oldlen, nil, 0) == 0
+}
+
+/// Maps `size` bytes with a PROT_NONE guard page below them; see the Linux variant. macOS mprotect is BSD number 74.
+export fn sysMapGuarded(size: usize) -> *void {
+    local base: *void = sysMap(size + 4096)
+    if base == nil { return nil }
+    if syscall(74, base, 4096, 0) < 0 {
+        sysUnmap(base, size + 4096)
+        return nil
+    }
+    return ((base as usize) + 4096) as *void
+}
+
+export fn sysUnmapGuarded(p: *void, size: usize) {
+    sysUnmap(((p as usize) - 4096) as *void, size + 4096)
+}

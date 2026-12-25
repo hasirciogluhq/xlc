@@ -1,0 +1,316 @@
+// std/tls/truststore: the operating system's trusted root certificates and X.509 chain validation
+// (RFC 5280 path building, simplified). The roots are read from the OS's own PEM bundle the first
+// time they are needed and kept mapped for the life of the process:
+//   Linux    /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/ca-bundle.pem,
+//            /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem, /etc/ssl/cert.pem (first that exists)
+//   macOS    /etc/ssl/cert.pem (the system roots exported by the OS; the keychain itself is not read)
+//   Windows  the system "ROOT" certificate store, enumerated through crypt32.dll (CertOpenSystemStoreW,
+//            CertEnumCertificatesInStore): the store is a locked, serialized registry hive with no
+//            syscall-level interface, so the OS library is the only stable way (see CLAUDE.md)
+// `trustSetBundle(path)` overrides the search. Nothing is ever trusted implicitly: with no roots a
+// chain fails with TRUST_NO_ROOTS.
+from "../crypto/x509/x509" import Cert, x509Parse, x509IssuedBy, x509CheckSignedBy, x509MatchesHost, x509ValidAt
+from "../crypto/x509/names" import x509CheckIp
+from "../net/addr" import parseIp
+from "../str/str" import fromC
+from "../str/string" import String
+from "../collections/option" import Option
+from "../io/fs" import fsSize, fsReadAll
+from "../sys" import sysMap
+from "../thread/sync" import Mutex, mutexLock, mutexUnlock
+
+export define TRUST_OK = 0
+export define TRUST_NO_ROOTS = 1
+export define TRUST_BAD_HOST = 2
+export define TRUST_EXPIRED = 3
+export define TRUST_UNKNOWN_ISSUER = 4
+export define TRUST_BAD_SIGNATURE = 5
+export define TRUST_NOT_CA = 6
+export define TRUST_EMPTY_CHAIN = 7
+
+define DER_CAP = 4096
+
+global bundle: *u8
+global bundleCap: usize
+global bundleLen: usize
+global bundleTried: bool
+global bundleLock: Mutex
+global bundleOverride: *u8
+/// The bundle is a PEM text (false) or a list of `[u32 length, DER bytes]` records (true, Windows).
+global bundleDer: bool
+
+#if os == "windows"
+@library("crypt32") declare fn CertOpenSystemStoreW(prov: *void, name: *u16) -> *void
+@library("crypt32") declare fn CertEnumCertificatesInStore(store: *void, prev: *void) -> *void
+@library("crypt32") declare fn CertCloseStore(store: *void, flags: u32) -> i32
+
+define WIN_STORE_CAP = 4194304
+
+/// Copies every certificate of the system ROOT store into one DER record list. false if none.
+fn loadWindowsRoots() -> bool {
+    // L"ROOT"
+    local name: [u16; 5] = [0; 5]
+    name[0] = 82
+    name[1] = 79
+    name[2] = 79
+    name[3] = 84
+    name[4] = 0
+    local store: *void = CertOpenSystemStoreW(nil, &name[0])
+    if store == nil { return false }
+    local mem: *u8 = sysMap(WIN_STORE_CAP) as *u8
+    if mem == nil {
+        CertCloseStore(store, 0)
+        return false
+    }
+    local used: usize = 0
+    local ctx: *void = CertEnumCertificatesInStore(store, nil)
+    while ctx != nil {
+        // CERT_CONTEXT: dwCertEncodingType (u32), pbCertEncoded (*u8) at 8, cbCertEncoded (u32) at 16.
+        local words: *u64 = ctx as *u64
+        local der: *u8 = words[1] as *u8
+        local len: usize = ((ctx as *u32)[4]) as usize
+        if der != nil && len > 0 && used + 4 + len <= WIN_STORE_CAP {
+            mem[used] = (len % 256) as u8
+            mem[used + 1] = ((len / 256) % 256) as u8
+            mem[used + 2] = ((len / 65536) % 256) as u8
+            mem[used + 3] = ((len / 16777216) % 256) as u8
+            local i: usize = 0
+            while i < len {
+                mem[used + 4 + i] = der[i]
+                i = i + 1
+            }
+            used = used + 4 + len
+        }
+        ctx = CertEnumCertificatesInStore(store, ctx)     // frees the previous context
+    }
+    CertCloseStore(store, 0)
+    if used == 0 { return false }
+    bundle = mem
+    bundleCap = WIN_STORE_CAP
+    bundleLen = used
+    bundleDer = true
+    return true
+}
+#endif
+
+/// Uses `path` (a PEM file with CERTIFICATE blocks) instead of the OS location. Call before any
+/// verification; the NUL-terminated string must stay valid.
+export fn trustSetBundle(path: *u8) {
+    bundleOverride = path
+    bundleTried = false
+    bundleDer = false
+    bundle = nil
+    bundleLen = 0
+}
+
+/// Like `trustSetBundle`, but the PEM text is already in memory (`pem[0..len]`, which must stay
+/// valid and unchanged). Useful for embedded roots and tests; nothing is copied.
+export fn trustSetBundlePem(pem: *u8, len: usize) {
+    bundleOverride = nil
+    bundle = pem
+    bundleCap = len
+    bundleLen = len
+    bundleDer = false
+    bundleTried = true
+}
+
+fn loadFile(path: *u8) -> bool {
+    local size: i64 = fsSize(path)
+    if size <= 0 { return false }
+    local cap: usize = (size as usize) + 4096
+    local mem: *u8 = sysMap(cap) as *u8
+    if mem == nil { return false }
+    local n: isize = fsReadAll(path, mem, cap)
+    if n <= 0 { return false }
+    bundle = mem
+    bundleCap = cap
+    bundleLen = n as usize
+    return true
+}
+
+/// Loads the bundle on first use. Several threads can verify at once: one loads, the others wait for it.
+fn load() {
+    mutexLock(&bundleLock)
+    if !bundleTried { loadBundle() }
+    bundleTried = true
+    mutexUnlock(&bundleLock)
+}
+
+fn loadBundle() {
+    if bundleOverride != nil {
+        loadFile(bundleOverride)
+        return
+    }
+#if os == "linux"
+    if loadFile("/etc/ssl/certs/ca-certificates.crt") { return }
+    if loadFile("/etc/pki/tls/certs/ca-bundle.crt") { return }
+    if loadFile("/etc/ssl/ca-bundle.pem") { return }
+    if loadFile("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem") { return }
+    if loadFile("/etc/ssl/cert.pem") { return }
+#elif os == "macos"
+    if loadFile("/etc/ssl/cert.pem") { return }
+    if loadFile("/private/etc/ssl/cert.pem") { return }
+#elif os == "windows"
+    if loadWindowsRoots() { return }
+#endif
+}
+
+// ---- PEM ---------------------------------------------------------------------------------------
+
+fn b64(c: u8) -> i32 {
+    if c >= 65 && c <= 90 { return (c - 65) as i32 }
+    if c >= 97 && c <= 122 { return (c - 97 + 26) as i32 }
+    if c >= 48 && c <= 57 { return (c - 48 + 52) as i32 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+fn startsWith(p: *u8, end: usize, at: usize, s: *u8) -> bool {
+    local i: usize = 0
+    while s[i] != 0 {
+        if at + i >= end || p[at + i] != s[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Decodes the next `-----BEGIN CERTIFICATE-----` block at or after `*pos` into `der` (capacity
+/// `cap`). Returns the DER length, 0 at the end of the bundle; a block that does not decode or fit
+/// is skipped.
+fn nextCert(pos: *usize, der: *u8, cap: usize) -> usize {
+    if bundleDer {
+        // `[u32 length, DER]` records; an oversized record is skipped.
+        while *pos + 4 <= bundleLen {
+            local at: usize = *pos
+            local n: usize = (bundle[at] as usize) + (bundle[at + 1] as usize) * 256 +
+                             (bundle[at + 2] as usize) * 65536 + (bundle[at + 3] as usize) * 16777216
+            *pos = at + 4 + n
+            if n != 0 && n <= cap && at + 4 + n <= bundleLen {
+                local i: usize = 0
+                while i < n {
+                    der[i] = bundle[at + 4 + i]
+                    i = i + 1
+                }
+                return n
+            }
+        }
+        *pos = bundleLen
+        return 0
+    }
+    while true {
+        local p: usize = *pos
+        while p < bundleLen && !startsWith(bundle, bundleLen, p, "-----BEGIN CERTIFICATE-----") {
+            p = p + 1
+        }
+        if p >= bundleLen {
+            *pos = bundleLen
+            return 0
+        }
+        p = p + 27
+        local n: usize = 0
+        local acc: u32 = 0
+        local bits: i32 = 0
+        local ok: bool = true
+        while p < bundleLen && bundle[p] != 45 {            // until '-' of the END line
+            local v: i32 = b64(bundle[p])
+            if v >= 0 {
+                acc = (acc << 6) | (v as u32)
+                bits = bits + 6
+                if bits >= 8 {
+                    bits = bits - 8
+                    if n >= cap {
+                        ok = false
+                    } else {
+                        der[n] = ((acc >> (bits as u32)) & 0xff) as u8
+                        n = n + 1
+                    }
+                }
+            }
+            p = p + 1
+        }
+        *pos = p
+        if ok && n > 0 { return n }
+    }
+    return 0
+}
+
+/// Number of certificates in the loaded bundle (0 when none could be read).
+export fn trustCount() -> usize {
+    load()
+    if bundle == nil { return 0 }
+    local der: [u8; 4096] = [0; 4096]
+    local pos: usize = 0
+    local count: usize = 0
+    local n: usize = nextCert(&pos, &der[0], DER_CAP)
+    while n != 0 {
+        count = count + 1
+        n = nextCert(&pos, &der[0], DER_CAP)
+    }
+    return count
+}
+
+/// Is there a trusted root, valid at `now`, that issued `c` (names match and its key verifies the
+/// signature)?
+fn anchoredAt(c: *Cert, now: i64) -> bool {
+    local der: [u8; 4096] = [0; 4096]
+    local root: Cert = Cert { }
+    local pos: usize = 0
+    local n: usize = nextCert(&pos, &der[0], DER_CAP)
+    while n != 0 {
+        if x509Parse(&root, &der[0], n) {
+            if x509IssuedBy(c, &root) && x509ValidAt(&root, now) && x509CheckSignedBy(c, &root) {
+                return true
+            }
+        }
+        n = nextCert(&pos, &der[0], DER_CAP)
+    }
+    return false
+}
+
+/// Does the subjectAltName of `c` name `host`? An IP literal is compared with the iPAddress entries (4 or 16 bytes) and never with
+/// the DNS names (RFC 9110 section 4.3.5, https://www.rfc-editor.org/rfc/rfc9110#section-4.3.5; RFC 5280 section 4.2.1.6).
+fn coversHost(c: *Cert, host: *u8) -> bool {
+    local text = String(fromC(host))
+    switch parseIp(&text) {
+        case Option.Some(ip) { return ip.v6 ? x509CheckIp(c, &ip.bytes[0], 16) : x509CheckIp(c, &ip.bytes[12], 4) }
+        case Option.None { }
+    }
+    return x509MatchesHost(c, host)
+}
+
+/// Validates `chain[0..count]` (leaf first, as the server sent it) for `host` at time `now`:
+/// the leaf covers `host`, every certificate is within its validity period, each is signed by the
+/// next (which must be a CA), and the chain reaches a trusted root. Returns a TRUST_* code.
+export fn trustVerifyChain(chain: *Cert, count: usize, host: *u8, now: i64) -> i32 {
+    if count == 0 { return TRUST_EMPTY_CHAIN }
+    load()
+    if bundle == nil { return TRUST_NO_ROOTS }
+    if !coversHost(&chain[0], host) { return TRUST_BAD_HOST }
+    local i: usize = 0
+    while i < count {
+        if !x509ValidAt(&chain[i], now) { return TRUST_EXPIRED }
+        if anchoredAt(&chain[i], now) { return TRUST_OK }
+        if i + 1 >= count { return TRUST_UNKNOWN_ISSUER }
+        local parent: *Cert = &chain[i + 1]
+        if !x509IssuedBy(&chain[i], parent) { return TRUST_UNKNOWN_ISSUER }
+        if !parent.hasBasic || !parent.isCa { return TRUST_NOT_CA }
+        if parent.hasKeyUsage && !parent.keyCertSign { return TRUST_NOT_CA }
+        if parent.pathLen >= 0 && (i as i32) > parent.pathLen { return TRUST_NOT_CA }
+        if !x509CheckSignedBy(&chain[i], parent) { return TRUST_BAD_SIGNATURE }
+        i = i + 1
+    }
+    return TRUST_UNKNOWN_ISSUER
+}
+
+export fn trustErrorText(code: i32) -> *u8 {
+    if code == TRUST_OK { return "ok" }
+    if code == TRUST_NO_ROOTS { return "no trusted root certificates could be loaded from this OS" }
+    if code == TRUST_BAD_HOST { return "certificate does not match the host name" }
+    if code == TRUST_EXPIRED { return "certificate is expired or not yet valid" }
+    if code == TRUST_UNKNOWN_ISSUER { return "certificate chain does not lead to a trusted root" }
+    if code == TRUST_BAD_SIGNATURE { return "certificate signature is invalid" }
+    if code == TRUST_NOT_CA { return "issuer certificate is not a CA" }
+    if code == TRUST_EMPTY_CHAIN { return "server sent no certificate" }
+    return "unknown error"
+}

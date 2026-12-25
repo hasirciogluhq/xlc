@@ -1,0 +1,253 @@
+// std/regex/program: the syntax tree to the instructions of a Pike machine (R. Cox, "Regular Expression Matching: the Virtual Machine
+// Approach", https://swtch.com/~rsc/regexp/regexp2.html). An instruction either consumes one code point, or moves on without one
+// (`Split`, `Jump`, `Save`, `Assert`). A `Split` prefers `x` over `y`; that order is what makes a quantifier greedy or lazy.
+from "../str/string" import String
+from "../collections/vec" import Vec
+from "../collections/result" import Result
+from "class" import Range, Class, has
+from "parse" import Parser, Node, NodeKind, Look, RegexError, RegexErrorKind
+
+/// The most instructions a pattern may need. Counted repeats copy their operand, so `(a{1000}){1000}` would need a million.
+define MAX_PROGRAM = 32768
+/// The most slots (instructions times the slots of one thread) a search may allocate, 8 bytes each and twice.
+define MAX_SLOTS = 4194304
+
+export enum Op: u8 {
+    Char          // the code point `x`
+    Any           // any code point but a line feed
+    AnyLine
+    Set           // a member of class `x`
+    Assert        // the condition `Look` number `x` holds here
+    Save          // records the position in slot `x`
+    Split         // continues at `x`, and at `y` with a lower priority
+    Jump          // continues at `x`
+    Match
+}
+
+export struct Inst {
+    op: Op
+    x: u32
+    y: u32
+}
+
+export class Program {
+    code: Vec<Inst>
+    ranges: Vec<Range>
+    classes: Vec<Class>
+    names: Vec<String>      // by group number, "" for a group without a name
+    starts: [bool; 256]     // the bytes a match can start with
+    scan: bool              // every match has a first byte, so `starts` can skip text
+    anchored: bool          // a match can only start at the start of the text
+
+    fn init(self) {
+        self.code = Vec<Inst>()
+        self.ranges = Vec<Range>()
+        self.classes = Vec<Class>()
+        self.names = Vec<String>()
+        self.starts = [false; 256]
+        self.scan = true
+        self.anchored = false
+    }
+
+    /// The slots of a thread that records every group: the start and the end of each.
+    fn slots(self) -> usize {
+        return self.names.length() * 2
+    }
+
+    /// Follows the instructions reachable before the first code point, to fill `starts` and `scan`. Conditions are taken to hold.
+    fn analyze(self) {
+        // Slot 0 is saved first, so the code of the pattern starts at 1.
+        local head = self.code.get(1)
+        self.anchored = head.op == Op.Assert && head.x == Look.TextStart as u32
+        local seen = Vec<bool>()
+        for i in 0 as usize..self.code.length() { seen.push(false) }
+        local todo = Vec<u32>()
+        todo.push(0)
+        while !todo.isEmpty() {
+            local pc = todo.pop()
+            if *seen.get(pc as usize) { continue }
+            seen.set(pc as usize, true)
+            local i = *self.code.get(pc as usize)
+            switch i.op {
+                case Op.Char {
+                    if i.x < 128 { self.starts[i.x] = true } else { self.startAbove() }
+                }
+                case Op.Any, Op.AnyLine {
+                    for b in 0..128 {
+                        if b != 10 || i.op == Op.AnyLine { self.starts[b] = true }
+                    }
+                    self.startAbove()
+                }
+                case Op.Set {
+                    for b in 0..128 {
+                        if has(self.classes.get(i.x as usize), &self.ranges, b) { self.starts[b] = true }
+                    }
+                    self.startAbove()
+                }
+                case Op.Split {
+                    todo.push(i.x)
+                    todo.push(i.y)
+                }
+                case Op.Jump { todo.push(i.x) }
+                case Op.Save, Op.Assert { todo.push(pc + 1) }
+                case Op.Match { self.scan = false }
+            }
+        }
+    }
+
+    /// Lets a match start with any byte above ASCII: the lead bytes are not told apart, and U+FFFD stands for any invalid byte.
+    fn startAbove(self) {
+        for b in 128..256 { self.starts[b] = true }
+    }
+}
+
+class Compiler {
+    nodes: *Vec<Node>
+    code: *Vec<Inst>
+    steps: usize      // nodes visited: a repeat of an empty group adds no instruction, but it still takes time
+    full: bool
+    empty: Vec<bool>  // by node: it can match without consuming anything
+
+    fn init(self, nodes: *Vec<Node>, code: *Vec<Inst>) {
+        self.nodes = nodes
+        self.code = code
+        self.steps = 0
+        self.full = false
+        self.empty = Vec<bool>()
+        // A node is made after the nodes it is made of, so one pass in order sees them first.
+        for n in nodes { self.empty.push(self.canBeEmpty(n)) }
+    }
+
+    fn canBeEmpty(self, n: *Node) -> bool {
+        switch n.kind {
+            case NodeKind.Char, NodeKind.Any, NodeKind.AnyLine, NodeKind.Set { return false }
+            case NodeKind.Empty, NodeKind.Assert { return true }
+            case NodeKind.Capture { return *self.empty.get(n.a as usize) }
+            case NodeKind.Repeat { return n.min == 0 || *self.empty.get(n.a as usize) }
+            case NodeKind.Cat, NodeKind.Alt {
+                // A concatenation needs every member to be empty, an alternation one.
+                local any = n.kind == NodeKind.Alt
+                local at = n.a
+                while at >= 0 {
+                    if *self.empty.get(at as usize) == any { return any }
+                    at = self.nodes.get(at as usize).next
+                }
+                return !any
+            }
+        }
+        return true
+    }
+
+    fn emit(self, op: Op, x: u32) -> usize {
+        if self.code.length() >= MAX_PROGRAM { self.full = true } else { self.code.push(Inst { op: op, x: x, y: 0 }) }
+        return self.code.length() - 1
+    }
+
+    /// Points the two ways of the split at `pc`: `inside` is the way into the operand, which a lazy quantifier tries last.
+    fn aim(self, pc: usize, inside: usize, outside: usize, lazy: bool) {
+        local i = self.code.get(pc)
+        i.x = (lazy ? outside : inside) as u32
+        i.y = (lazy ? inside : outside) as u32
+    }
+
+    fn node(self, index: i32) {
+        self.steps++
+        if self.steps > MAX_PROGRAM * 4 { self.full = true }
+        if self.full { return }
+        local n = *self.nodes.get(index as usize)
+        switch n.kind {
+            case NodeKind.Empty { }
+            case NodeKind.Char { self.emit(Op.Char, n.a as u32) }
+            case NodeKind.Any { self.emit(Op.Any, 0) }
+            case NodeKind.AnyLine { self.emit(Op.AnyLine, 0) }
+            case NodeKind.Set { self.emit(Op.Set, n.a as u32) }
+            case NodeKind.Assert { self.emit(Op.Assert, n.a as u32) }
+            case NodeKind.Cat {
+                local at = n.a
+                while at >= 0 && !self.full {
+                    self.node(at)
+                    at = self.nodes.get(at as usize).next
+                }
+            }
+            case NodeKind.Alt { self.alternatives(n.a) }
+            case NodeKind.Repeat { self.repeat(&n) }
+            case NodeKind.Capture {
+                self.emit(Op.Save, n.b as u32 * 2)
+                self.node(n.a)
+                self.emit(Op.Save, n.b as u32 * 2 + 1)
+            }
+        }
+    }
+
+    /// `a|b|c`: split(a, split(b, c)), and a jump to the end after each but the last.
+    fn alternatives(self, first: i32) {
+        local ends = Vec<usize>()
+        local at = first
+        while at >= 0 && !self.full {
+            local next = self.nodes.get(at as usize).next
+            if next < 0 {
+                self.node(at)
+            } else {
+                local split = self.emit(Op.Split, 0)
+                self.node(at)
+                ends.push(self.emit(Op.Jump, 0))
+                self.aim(split, split + 1, self.code.length(), false)
+            }
+            at = next
+        }
+        for e in &ends { self.code.get(*e).x = self.code.length() as u32 }
+    }
+
+    /// `x{min,max}`: `min` copies, then either a loop back over the last copy or `max - min` nested optional copies. `x*` is a split
+    /// in front of `x` and a jump back to it; when `x` can be empty it is `(x+)?` instead, because the jump back would find the split
+    /// already visited at this position and lose the way out (https://github.com/golang/go/issues/46123).
+    fn repeat(self, n: *Node) {
+        if n.max < 0 && n.min == 0 && !*self.empty.get(n.a as usize) {
+            local split = self.emit(Op.Split, 0)
+            self.node(n.a)
+            self.emit(Op.Jump, split as u32)
+            if !self.full { self.aim(split, split + 1, self.code.length(), n.lazy) }
+            return
+        }
+        if n.max < 0 {
+            local skip = n.min == 0 ? self.emit(Op.Split, 0) : 0
+            for i in 1..n.min { self.node(n.a) }
+            local start = self.code.length()
+            self.node(n.a)
+            local split = self.emit(Op.Split, 0)
+            if self.full { return }
+            self.aim(split, start, split + 1, n.lazy)
+            if n.min == 0 { self.aim(skip, skip + 1, split + 1, n.lazy) }
+            return
+        }
+        for i in 0..n.min { self.node(n.a) }
+        local splits = Vec<usize>()
+        for i in n.min..n.max {
+            if self.full { return }
+            splits.push(self.emit(Op.Split, 0))
+            self.node(n.a)
+        }
+        for s in &splits { self.aim(*s, *s + 1, self.code.length(), n.lazy) }
+    }
+}
+
+/// The program of `pattern`, or why it is not one.
+export fn build(pattern: *String) -> Result<Program, RegexError> {
+    local parser = Parser(pattern)
+    local root = parser.parse()
+    if parser.failed { return Result.Err(parser.error) }
+    local p = Program()
+    p.ranges = parser.ranges.clone()
+    p.classes = parser.classes.clone()
+    for name in &parser.names { p.names.push(name.clone()) }
+    local c = Compiler(&parser.nodes, &p.code)
+    c.emit(Op.Save, 0)
+    c.node(root)
+    c.emit(Op.Save, 1)
+    c.emit(Op.Match, 0)
+    if c.full || p.code.length() * p.slots() > MAX_SLOTS {
+        return Result.Err(RegexError { kind: RegexErrorKind.TooLarge, at: 0 })
+    }
+    p.analyze()
+    return Result.Ok(p)
+}
