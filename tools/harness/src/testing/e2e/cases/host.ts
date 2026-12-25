@@ -35,6 +35,34 @@ const threads = single("threads", async (env) => {
 });
 
 /**
+ * `--progress=json` (docs/progress.md): every line of stderr is one JSON object, from `start` to
+ * `finish`; every stage that starts ends; an error is an event too.
+ */
+const progress = single("progress", async (env) => {
+  if (!env.std || !(await isDir(env.std))) return { kind: "skip", why: "no stdlib (XLANG_STD; run through `harness e2e`)" };
+  const dir = await env.dir("progress");
+  const bin = join(dir, `progress${env.exe}`);
+  const flags = ["--progress=json", "-M", `std=${env.std}`, "--import", "std", "-DfeatureDefaultAllocator=true", "-o", bin];
+  const b = await env.build([env.src("threads.xl"), ...flags]);
+  if (b.code !== 0) return bad("build", b.output);
+  type Event = { event: string; name?: string; stage?: string; done?: number; total?: number; ok?: boolean };
+  const events = b.output.trim().split("\n").map((l) => JSON.parse(l) as Event);
+  if (events[0]?.event !== "start") return bad("the first event is not `start`", b.output);
+  const last = events.at(-1);
+  if (last?.event !== "finish" || last.ok !== true) return bad("the last event is not a good `finish`", b.output);
+  if (events.filter((e) => e.event === "package" && e.name === "std").length !== 1) return bad("not one `package` of std", b.output);
+  if (events.some((e) => e.event === "progress" && (e.done ?? 0) > (e.total ?? 0))) return bad("more done than there is", b.output);
+  const begun = events.filter((e) => e.event === "stage").map((e) => e.name);
+  const ended = events.filter((e) => e.event === "stage-end").map((e) => e.name);
+  const want = "load sema hir mir analysis opt codegen link";
+  if (begun.join(" ") !== want || ended.join(" ") !== want) return bad(`stages ${begun.join(" ")}; ended ${ended.join(" ")}`, b.output);
+  const f = await env.build([join(dir, "missing.xl"), ...flags]);
+  const failed = f.output.trim().split("\n").map((l) => JSON.parse(l) as Event);
+  if (f.code === 0 || !failed.some((e) => e.event === "error") || failed.at(-1)?.ok !== false) return bad("a missing file", f.output);
+  return ok();
+});
+
+/**
  * `--crt` on a Linux host: xlc's own linker makes a dynamic program with the host's crt1.o,
  * crti.o, crtbegin.o, libc.so (a linker script on glibc), libgcc, crtend.o and crtn.o. exit.xl
  * exits 42 from `main`, called by the C library's `_start`; crt_cxx.xl adds C++ with libstdc++.
@@ -132,8 +160,8 @@ const headerLayout = single("header_layout", async (env) => {
   return c.code === 0 ? ok() : bad("the C compiler rejects it", c.output);
 });
 
-/** Section 2n: argv and threads with the stdlib, thread-locals in OS threads. */
-export const stdArgsCases = (): E2eCase[] => [stdArgs, threads, threadLocal];
+/** Section 2n: argv, threads and `--progress` with the stdlib, thread-locals in OS threads. */
+export const stdArgsCases = (): E2eCase[] => [stdArgs, threads, progress, threadLocal];
 
 /** Section 2o: `--crt` on Linux. */
 export function linuxCrtCases(env: E2eEnv): E2eCase[] {

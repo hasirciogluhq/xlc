@@ -47,6 +47,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Dumps | `--dump-ast`, `--dump-expanded`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |
 | Debug record of a run | `--log[=PATH]`: every stage with its start and time, the passes, the result, as JSON (default `logs/xlc.json`) |
+| Progress | `--progress text` for a person, `--progress json` for a tool: one event a line on stderr, diagnostics included ([docs/progress.md](docs/progress.md)) |
 | Threads | `-j N` (`--jobs N`; default: one per CPU); the output is the same for every N |
 | Language edition | `--edition 2027-q1-merve` (default: the newest), `--edition ROOT=EDITION` per module root ([docs/editions.md](docs/editions.md)) |
 | Explain a diagnostic | `xlc --explain E0501` |
@@ -444,7 +445,7 @@ src/codegen/     the code generator (details in docs/codegen.md): target/ (tripl
 src/driver/      the linker driver (`link.xl`, one file per format): finds the libraries and feeds
                  the linkers
 src/link/        xlc's own linkers: ELF, Mach-O, PE/COFF, and the archive writer
-src/util/        source files, diagnostics, timing, and the compiler's own fast tables
+src/util/        source files, diagnostics, timing, progress, and the compiler's own fast tables
                  (`strindex.xl`, `rapidhash.xl`)
 src/session/     the compilation session: module loading, the multi-module lowering driver
 src/main.xl      the CLI entry
