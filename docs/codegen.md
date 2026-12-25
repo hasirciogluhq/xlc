@@ -151,6 +151,15 @@ relies on, each with its source. Keep it current with every codegen change.
   with VFPv3-D16 and the hard-float ABI: T32 (Thumb-2) when the triple starts with `thumb`, A32
   (ARM state) otherwise.
 
+## Calls through a function value
+
+- A `fn(...)` value is called with the xlang convention and a `fn(c)(...)` value with the C
+  convention, on every target (`Callee.index` is `CALL_C`). A function follows C when it is
+  `export(c)`, `declare` or an adapter (`usesC`, hir/abi.xl).
+- An adapter (lower/convention.xl) gives the name of a function the other convention: `f$toC` and
+  `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
+  a drop glue. test/unit/c_function_type.test.xl.
+
 ## arm64 calling convention and registers
 
 - AAPCS64: x0-x7 arguments and results, x8 indirect result, x9-x15 temporaries, x16/x17 IP0/IP1
