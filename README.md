@@ -167,6 +167,11 @@ around it, so the next expression knows its return type.
 Diagnostics: `E0770` parameter type unknown, `E0771` wrong parameter count for the `fn(...)` type,
 `E0773` captures in a `fn(...)` position, `E0774` `move` of a type that needs drop.
 
+## Ownership
+
+A value that needs drop (a class with a `drop` method, or a struct, tuple, array or payload enum
+that holds one) has one owner, which drops it once: [docs/ownership.md](docs/ownership.md).
+
 ## Methods of structs and iterators
 
 `impl T { fn name(self: *T, ...) }` also holds the methods of a struct (not only operators). Each
