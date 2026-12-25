@@ -211,4 +211,17 @@ const expansions = single("incremental/expansions", async (env) => {
   return (await exits(42)) ?? ok();
 });
 
-export const incrementalCases = (): E2eCase[] => [modules, body, expansions];
+/** A panic runs the cleanups of the functions of every object (unwind_objects.xl). */
+const unwind = single("incremental/unwind", async (env) => {
+  if (!env.std) return { kind: "skip", why: "no stdlib (XLANG_STD; run through `harness e2e`)" };
+  const dir = await env.dir("incunwind");
+  const out = join(dir, `p${env.exe}`);
+  const std = ["-M", `std=${env.std}`, "--import", "std", "-DfeatureDefaultAllocator=true"];
+  const cache = join(dir, "cache");
+  const b = await env.build([env.src("unwind_objects.xl"), ...std, "--incremental", "--cache-dir", cache, "-o", out]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([out]);
+  return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+});
+
+export const incrementalCases = (): E2eCase[] => [modules, body, expansions, unwind];
