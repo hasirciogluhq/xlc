@@ -172,6 +172,11 @@ Diagnostics: `E0770` parameter type unknown, `E0771` wrong parameter count for t
 A value that needs drop (a class with a `drop` method, or a struct, tuple, array or payload enum
 that holds one) has one owner, which drops it once: [docs/ownership.md](docs/ownership.md).
 
+## String literals and constants
+
+`"""` starts a text of several lines, `r"..."` and `r#"..."#` are raw, and the initializer of a `const` reads
+other `const`s and joins strings with `+`: [docs/constants.md](docs/constants.md).
+
 ## Patterns
 
 A `case` takes constants, `str`, ranges (`0..10`, `b'a'..=b'z'`) and variants whose payload holds

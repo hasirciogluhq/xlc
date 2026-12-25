@@ -138,11 +138,16 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (110)
+### @grammar (115)
 
 ```
-src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
-src/lang/lexer/lexer.xl:54:/// @grammar keyword, number, string, `#directive`, then punctuation
+src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, `r"x"` raw string,
+src/lang/lexer/lexer.xl:54:/// @grammar identifier or keyword, number, string, `#directive`, then punctuation
+src/lang/lexer/strings.xl:13:/// @grammar "text"
+src/lang/lexer/strings.xl:47:/// @grammar r"text"
+src/lang/lexer/strings.xl:48:/// @grammar r#"text"#
+src/lang/lexer/strings.xl:75:/// @grammar """ NEWLINE lines NEWLINE """
+src/lang/lexer/strings.xl:76:/// @grammar r""" NEWLINE lines NEWLINE """
 src/lang/parser/expr.xl:64:/// @grammar `cond ? a : b` is right associative and the lowest precedence level
 src/lang/parser/expr.xl:67:/// @grammar `unsafe e` covers the whole expression after it; `(unsafe a) + b` covers `a` alone
 src/lang/parser/expr.xl:108:/// @grammar `a || b`, also with `||` at the start of the next line
@@ -161,21 +166,21 @@ src/lang/parser/expr.xl:395:/// @grammar `case lo..hi`, `case lo..=hi`, `case E.
 src/lang/parser/expr.xl:557:/// @grammar `f(a, b)`, `a[i]`, `a[lo..hi]`, `a[lo..]`, `e.field`, `e<T>(...)`, `e!`, `e?`
 src/lang/parser/expr.xl:558:/// @grammar `name!(args...)`, `in(reg) x` / `out("rax") y` / `inout(reg) z` as a call argument
 src/lang/parser/expr.xl:559:/// @grammar `..pack` as a call argument, chained (`a.b(c)[d]?.e`)
-src/lang/parser/expr.xl:560:/// @grammar the loop keeps applying suffixes while `continues()` holds, so a newline ends the
-src/lang/parser/expr.xl:561:/// @grammar chain unless a `(`/`[`/`{` is still open
-src/lang/parser/expr.xl:720:/// @grammar `fn(params) -> R { body }` as an expression
-src/lang/parser/expr.xl:721:/// @grammar `unsafe fn(params) -> R { body }`: `unsafe` directly before the literal marks its body
-src/lang/parser/expr.xl:745:/// @grammar `||`, `|a, b|`, `|a: T, b| -> R { body }`, `|x| expr`, `move |x| expr`
-src/lang/parser/expr.xl:746:/// @grammar `move` is a keyword only directly in front of `|`, so `a | b` and `a || b` stay
-src/lang/parser/expr.xl:747:/// @grammar operators
-src/lang/parser/expr.xl:839:/// @grammar `forall i in lo..hi { cond }`, `exists i in lo..hi { cond }`, `..=` for an inclusive end
-src/lang/parser/expr.xl:876:/// @grammar `123`, `1.5`, `"text"`, `b'x'`, `true`, `false`, `self`, `name`, `name::name`
-src/lang/parser/expr.xl:877:/// @grammar `name<T, U>`, `(a)`, `(a, b)`, `[a, b]`, `[v; n]`, `new T`, `new(p) T`
-src/lang/parser/expr.xl:878:/// @grammar `__builtin_asm(...)`
-src/lang/parser/expr.xl:879:/// @grammar a name is a primary; the suffixes (`call`, `index`, `field`, `?`) are applied by
-src/lang/parser/expr.xl:880:/// @grammar `parsePostfix`, so `a.b(c)` is not a single primary form
-src/lang/parser/expr.xl:1012:/// @grammar `[a, b]`, `[v; n]`, `[a, b,]`, `[]`
-src/lang/parser/expr.xl:1068:/// @grammar `new T { fields }`, `new T(args)`, `new(p) T { fields }`, `new(p) T(args)`
+src/lang/parser/expr.xl:560:/// @grammar a newline ends the chain unless a `(`/`[` is still open or the next line starts with
+src/lang/parser/expr.xl:561:/// @grammar `.`: `list` / `.map(f)` / `.len()` on three lines is one expression
+src/lang/parser/expr.xl:721:/// @grammar `fn(params) -> R { body }` as an expression
+src/lang/parser/expr.xl:722:/// @grammar `unsafe fn(params) -> R { body }`: `unsafe` directly before the literal marks its body
+src/lang/parser/expr.xl:746:/// @grammar `||`, `|a, b|`, `|a: T, b| -> R { body }`, `|x| expr`, `move |x| expr`
+src/lang/parser/expr.xl:747:/// @grammar `move` is a keyword only directly in front of `|`, so `a | b` and `a || b` stay
+src/lang/parser/expr.xl:748:/// @grammar operators
+src/lang/parser/expr.xl:840:/// @grammar `forall i in lo..hi { cond }`, `exists i in lo..hi { cond }`, `..=` for an inclusive end
+src/lang/parser/expr.xl:877:/// @grammar `123`, `1.5`, `"text"`, `b'x'`, `true`, `false`, `self`, `name`, `name::name`
+src/lang/parser/expr.xl:878:/// @grammar `name<T, U>`, `(a)`, `(a, b)`, `[a, b]`, `[v; n]`, `new T`, `new(p) T`
+src/lang/parser/expr.xl:879:/// @grammar `__builtin_asm(...)`
+src/lang/parser/expr.xl:880:/// @grammar a name is a primary; the suffixes (`call`, `index`, `field`, `?`) are applied by
+src/lang/parser/expr.xl:881:/// @grammar `parsePostfix`, so `a.b(c)` is not a single primary form
+src/lang/parser/expr.xl:1013:/// @grammar `[a, b]`, `[v; n]`, `[a, b,]`, `[]`
+src/lang/parser/expr.xl:1069:/// @grammar `new T { fields }`, `new T(args)`, `new(p) T { fields }`, `new(p) T(args)`
 src/lang/parser/items.xl:90:/// @grammar `fn name<T>(params) -> R { body }`, `fn +(...)` and the other operator names
 src/lang/parser/items.xl:91:/// @grammar `fn name: sig`, `global name: T = c`, `const name: T = c`
 src/lang/parser/items.xl:92:/// @grammar `struct`, `class`, `interface`, `enum`, `impl`, `type Name = T`, `define`
@@ -214,8 +219,8 @@ src/lang/parser/items.xl:1659:/// @grammar `import * as ns from "m"`, `from "m" 
 src/lang/parser/items.xl:1722:/// @grammar `export * from "m"`, `export * as ns from "m"`, `export * from "m" except a, b`
 src/lang/parser/items.xl:1723:/// @grammar `export { a, b as c } from "m"`
 src/lang/parser/items.xl:1801:/// @grammar a module-level `name!(...)` call, or a plain call, as an item
-src/lang/parser/parser.xl:506:    /// @grammar `@name`, `@name(a, key = v, ...)`, `@file(name(...))` at the top of a file
-src/lang/parser/parser.xl:544:    /// @grammar the value of an attribute argument: an identifier, an integer literal or a string
+src/lang/parser/parser.xl:506:    /// @grammar `@name`, `@name(a, key = v, ...)` (`key` may be a keyword: `default = 1`), `@file(name(...))` at the top of a file
+src/lang/parser/parser.xl:544:    /// @grammar the value of an attribute argument: an identifier or keyword, an integer literal or a string
 src/lang/parser/parser.xl:571:    /// @grammar one or more `@attribute` lines before an item, a statement or a parameter
 src/lang/parser/parser.xl:583:    /// @grammar `<T, U>` after a `fn`, `struct`, `class` or `interface` name, `<>` empty
 src/lang/parser/parser.xl:584:    /// @grammar `<T: Iface, U: A + B<T>>`: the interfaces each type argument must implement
@@ -270,10 +275,10 @@ src/lang/parser/expr.xl:207:/// @invariant `prefixOperand` and `prefixNlBase` ar
 src/lang/parser/expr.xl:208:/// @invariant newline in front of a binary `&`/`*` ends the operand, not the next argument
 src/lang/parser/expr.xl:562:/// @invariant `noStruct` is cleared inside `(` and `[` and restored on exit, so `{` in an
 src/lang/parser/expr.xl:563:/// @invariant argument list is a struct literal even inside an `if` condition
-src/lang/parser/expr.xl:748:/// @invariant a parameter type may be omitted only where the context names a `fn(...)` type; the
-src/lang/parser/expr.xl:749:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
-src/lang/parser/expr.xl:1013:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
-src/lang/parser/expr.xl:1014:/// @invariant be a struct literal
+src/lang/parser/expr.xl:749:/// @invariant a parameter type may be omitted only where the context names a `fn(...)` type; the
+src/lang/parser/expr.xl:750:/// @invariant parser accepts the omission and lowering rejects an unknown one with E0770
+src/lang/parser/expr.xl:1014:/// @invariant `noStruct` is cleared inside the brackets and restored on exit, so an element may
+src/lang/parser/expr.xl:1015:/// @invariant be a struct literal
 src/lang/parser/parser.xl:635:    /// @invariant inside `<...>` a nested `<` always opens type arguments, also in the type of a
 src/lang/parser/parser.xl:636:    /// @invariant cast, so `castType` is cleared here and restored on exit
 src/lang/parser/parser.xl:782:    /// @invariant `nlDepth` is raised around every bracket the rule consumes and lowered on every
@@ -295,7 +300,7 @@ src/util/collections/swiss.xl:26:// @invariant than a group, else a tombstone, s
 src/util/sym.xl:10:// @invariant The arena is never freed and never moves: a `Sym` stays valid to the end of the
 ```
 
-### @spec (57)
+### @spec (59)
 
 ```
 src/codegen/arm32/isel/asm.xl:20:// @spec https://developer.arm.com/documentation/ddi0406/latest (ARMv7-A, the A32 encodings)
@@ -310,11 +315,12 @@ src/codegen/arm64/isel/conv.xl:21:// @spec https://github.com/ARM-software/abi-a
 src/codegen/arm64/isel/emit.xl:10:// @spec https://developer.arm.com/documentation/ddi0487/latest (C6.2 LDR/STR immediate, unsigned offset, and register offset)
 src/codegen/arm64/isel/expr.xl:29:// @spec https://developer.arm.com/documentation/ddi0487/latest (C1.2.4 condition codes, FCMP)
 src/codegen/arm64/isel/index.xl:19:// @spec https://developer.arm.com/documentation/ddi0487/latest
-src/codegen/arm64/isel/regs.xl:26:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
-src/codegen/arm64/isel/regs.xl:27:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/regs.xl:29:// @spec https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+src/codegen/arm64/isel/regs.xl:30:// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+src/codegen/arm64/isel/seh.xl:17:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling (".xdata records")
 src/codegen/arm64/isel/system.xl:15:// @spec https://developer.arm.com/documentation/ddi0602/latest (A64 instruction set)
 src/codegen/arm64/isel/system.xl:16:// @spec https://developer.arm.com/documentation/ddi0601/latest (system registers)
-src/codegen/arm64/isel/winunwind.xl:18:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
+src/codegen/arm64/isel/winunwind.xl:23:// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 src/codegen/common/codeview.xl:5:// @spec https://github.com/microsoft/microsoft-pdb (include/cvinfo.h)
 src/codegen/common/codeview.xl:6:// @spec https://llvm.org/docs/PDB/CodeViewSymbols.html
 src/codegen/common/early.xl:17:// @spec https://doi.org/10.1145/53990.53999
@@ -327,6 +333,7 @@ src/codegen/x86/asm/system.xl:91:/// @spec https://www.felixcloutier.com/x86/rds
 src/codegen/x86/encode/vex.xl:3:// @spec Intel SDM vol. 2, 2.3 (the VEX prefix)
 src/codegen/x86_64/isel/decode.xl:5:// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (SysV AMD64), Intel SDM vol. 2 (instruction set)
+src/codegen/x86_64/isel/seh.xl:13:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("Language-specific handler")
 src/codegen/x86_64/isel/winunwind.xl:21:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
@@ -357,10 +364,9 @@ src/util/cvdefs.xl:4:// @spec https://llvm.org/docs/PDB/CodeViewTypes.html
 src/util/hash/sha256.xl:5:// @spec https://csrc.nist.gov/pubs/fips/180-4/upd1/final (FIPS 180-4, section 6.2)
 ```
 
-### @todo (3)
+### @todo (2)
 
 ```
-src/codegen/arm64/isel/winunwind.xl:20:// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
 src/codegen/common/layout.xl:15:// @todo recorded layouts of `declare`d types are not in the flat HIR; such a type is laid out by
 src/codegen/common/layout.xl:16:// @todo the rules above.
 ```
@@ -390,5 +396,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 222 tag lines.
+Total: 228 tag lines.
 <!-- END COLLECTED TAGS -->

@@ -1,0 +1,144 @@
+// The code of the frames with a `try` or a landing pad in a Windows x64 program with a `personality`;
+// common/seh.xl has the mechanism and what the handler finds. The frame pointer is rbp, `frame` the distance
+// from the frame base of the unwind record to it (-1 for a landing pad, whose frame base holds it).
+//
+// The landing pad, `fn(establisher: usize)`:
+//   push rbp; push rbx; sub rsp, 8
+//   mov rbx, rsp                 rbx is its frame register: calls move rsp, and no local lives there
+//   lea rbp, [rdi + frame]
+//   mov [rbx], rbp
+//   ... the cleanups ...
+//   lea rsp, [rbx + 8]; pop rbx; pop rbp; ret
+//
+// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("Language-specific handler")
+from "std" import Vec
+from "../../../hir/abi" import view
+from "../../../mir/model" import Terminator
+from "../../common/positions" import SavedReg
+from "../../common/seh" import SehFrame
+from "../../x86/encode" import RAX, RBX, RDI, RSP, RBP, ALU_SUB, ALU_XOR, mem, movRR, movMR, movRI, lea, push,
+    pop, ret, int3, aluRI, aluRR
+from "peephole" import Bytes
+from "gen" import Gen
+
+/// The bytes of the prolog of a landing pad, up to and with `mov rbx, rsp`.
+export const PAD_PROLOG: u32 = 9
+
+/// The bytes from the frame base an unwind record names up to rbp, for a frame that saves `regs` under rbp:
+/// down to the lowest of them, in units of 16.
+export fn frameBase(regs: *Vec<SavedReg>) -> u32 {
+    local base: u32 = 0
+    for i in 0..regs.length() {
+        local under = (-regs.get(i).at) as u32
+        if under > base { base = under }
+    }
+    return (base + 15) & ~(15 as u32)
+}
+
+/// The frame base of the function being generated.
+fn currentBase(g: *Gen) -> u32 {
+    local regs = Vec<SavedReg>()
+    local f = g.pos.fns.get(g.pos.fns.length() - 1)
+    for i in f.regFirst as usize..g.pos.regs.length() { regs.push(*g.pos.regs.get(i)) }
+    return frameBase(&regs)
+}
+
+/// The record of the function being generated, with the `try`s of its body (marked 1) and its pad (2); nil
+/// when it has neither a `try` nor a pad.
+export fn sehFrame(g: *Gen, fi: u32, body: *Vec<u8>, pad: *Vec<u8>) -> *SehFrame {
+    local seh = SehFrame(fi, g.padLabel)
+    seh.collect(g.body, body, pad)
+    if seh.tries.length() == 0 && seh.pad == 0 { return nil }
+    for i in 0..seh.tries.length() {
+        local t = seh.tries.get(i)
+        t.message = *g.slot.get(t.message as usize)
+        t.state = *g.slot.get(t.word as usize)
+        t.land = g.newLabel()
+    }
+    // The symbol exists before the unwind records name it.
+    local handler = g.findFunction(view(g.m.personality))
+    if handler < 0 {
+        g.fail("the registered `personality` function is not in the program")
+        return nil
+    }
+    g.syms.id(g.fnSymbol(handler as u32))
+    g.sehFrames.push(seh)
+    return g.sehFrames.get(g.sehFrames.length() - 1)
+}
+
+/// The end of the prolog: no `try` runs yet.
+export fn clearStates(g: *Gen, seh: *SehFrame) {
+    if seh.tries.length() == 0 { return }
+    aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+    for i in 0..seh.tries.length() { movMR(&g.code, 8, mem(RBP, seh.tries.get(i).state), RAX) }
+}
+
+/// `try`: from here on it runs.
+export fn enterTry(g: *Gen, t: *Terminator) {
+    local seh = g.sehFrames.get(g.sehFrames.length() - 1)
+    local e = seh.find(g.body, t, g.inPad)
+    if e != nil {
+        movRI(&g.code, 8, RAX, e.id as i64)
+        movMR(&g.code, 8, mem(RBP, e.state), RAX)
+        return
+    }
+    g.fail("internal error: a `try` without a record")
+}
+
+/// The code the peephole pass leaves as it is: the function's unwind record counts its bytes, or the
+/// system enters it.
+fn keep(g: *Gen, start: u32) {
+    g.opaque.push(Bytes { lo: start, hi: g.code.length() as u32 })
+}
+
+/// Where RtlUnwindEx goes on for each `try` of the body or, in the pad, of the pad: rsp back to where the
+/// statements have it, the state word cleared, then the catch block. The displacement of rsp is the size of
+/// the frame, which the caller patches at the offsets put in `patches`.
+export fn genLandings(g: *Gen, seh: *SehFrame, patches: *Vec<u32>) {
+    for i in seh.from0(g.inPad)..seh.to(g.inPad) {
+        local e = seh.tries.get(i)
+        local start = g.code.length() as u32
+        g.bind(e.land)
+        g.pos.stepNone(g.here())
+        if g.inPad {
+            movRR(&g.code, 8, RSP, RBX)
+        } else {
+            // lea rsp, [rbp + disp32] (48 8d a5 disp32)
+            g.code.push(0x48)
+            g.code.push(0x8d)
+            g.code.push(0xa5)
+            patches.push(g.code.length() as u32)
+            for k in 0..4 { g.code.push(0) }
+        }
+        aluRR(&g.code, 4, ALU_XOR, RAX, RAX)
+        movMR(&g.code, 8, mem(RBP, e.state), RAX)
+        keep(g, start)
+        g.jump(*g.blockLabel.get(*g.body.blocks.get(e.block as usize).terminator.targets.get(1) as usize))
+    }
+}
+
+/// The start of the landing pad.
+export fn beginPad(g: *Gen) {
+    // The return address of a call that never returns stays in the body.
+    int3(&g.code)
+    local start = g.code.length() as u32
+    g.bind(g.padLabel)
+    push(&g.code, RBP)
+    push(&g.code, RBX)
+    aluRI(&g.code, 8, ALU_SUB, RSP, 8)
+    movRR(&g.code, 8, RBX, RSP)
+    if g.code.length() as u32 - start != PAD_PROLOG { g.fail("internal error: the prolog of a landing pad") }
+    lea(&g.code, 8, RBP, mem(RDI, currentBase(g) as i32))
+    movMR(&g.code, 8, mem(RBX, 0), RBP)
+    keep(g, start)
+}
+
+/// The end of the landing pad.
+export fn endPad(g: *Gen) {
+    local start = g.code.length() as u32
+    lea(&g.code, 8, RSP, mem(RBX, 8))
+    pop(&g.code, RBX)
+    pop(&g.code, RBP)
+    ret(&g.code)
+    keep(g, start)
+}

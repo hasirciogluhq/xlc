@@ -53,8 +53,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
   no other tool can read them).
 - Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; COMDAT; weak
-  externals; `.drectve`; the reader takes short imports and the directives `/DEFAULTLIB`,
-  `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`, `/EXPORT`.
+  externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
+  short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
+  `/EXPORT`.
 - Missing:
   - `/bigobj` objects (ANON_OBJECT_HEADER_BIGOBJ, 32-bit section numbers), read and write.
   - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
@@ -92,22 +93,26 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - Stack probes call `__chkstk` with MSVC's register contract (x86-64 rax = size; arm64
     x15 = size / 16).
 - Today:
-  - arm64: `.xdata` and `.pdata` for every generated function, none for the boot stubs. x86-64:
-    both for every function that is not a leaf, the boot stubs included, with the saved registers
-    (docs/codegen.md, "Unwind data, x86-64"). i686 has no such tables.
+  - arm64 and x86-64: `.xdata` and `.pdata` for every function that is not a leaf, the boot stubs
+    included, with the saved registers (docs/codegen.md, "Unwind data"). i686 has no such tables.
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
+  - x86-64 and arm64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
+    (docs/codegen.md, "Unwind data"). A foreign exception runs the cleanups of xlang frames
+    and is caught by `catch` only when the personality takes it. xl-std registers none, so its programs
+    keep the snapshot.
+  - C++ exceptions both ways, with no part in the compiler: a C++ exception is an SEH exception (code
+    0xE06D7363) whose parameters name the object and a ThrowInfo with its types. The personality of the
+    program finds the type by name, and destroys the object when the target frame is unwound; a raise with
+    the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
+    `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
+    destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
-  - arm64 unwind data for the boot stubs.
-  - SEH-based `try` on x86-64 and arm64: scope tables in `.xdata`, the handler, raise and
-    unwind. The handler is run-time code, so it lives in the stdlib and reaches the compiler
-    through a new `register` role (section 12; xlang repository).
+  - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
+    in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
-  - C++ exception interop (required, section 12): catching a C++ exception by type and
-    raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs
-    vcruntime at run time.
 
 ## 6. Security features
 
@@ -127,10 +132,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Required: the target is not done without the PDB.
 - Today: xlc writes both (docs/linker.md), and the PDB holds the types and symbols of C and C++
   objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
-- Missing: link.exe takes the symbols of an xlc object but calls its debug information corrupt
-  (LNK4209) and drops the lines; the hash of each source file, S_OBJNAME and S_BUILDINFO in the
-  objects of xlc; the frame
-  data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
+- Today, with link.exe: it takes the debug information of an x64 and an arm64 object of xlc, and
+  cdb shows the lines and the variables from the PDB it writes.
+- Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
+  frame data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
   (section 11).
 
 ## 8. C runtime
@@ -226,7 +231,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - The SEH seam is a role `register(personality)`, added to the language docs and the closed role list in
   the xlang repository first. Its function has the signature of an EXCEPTION_ROUTINE; the compiler names
   it in the unwind data of every frame with a `try` or a `defer` and knows nothing else of it. A raise
-  goes through the `panic` and `unwind` roles. The snapshot and the (function, pad) table go away on
+  goes through the `panic` role; `unwind` is not needed beside it. The snapshot and the (function, pad) table go away on
   Windows; other systems keep them.
 - Options: `--sysroot DIR`; `--crt=none|static|dynamic|ucrt` (default `none`); `--subsystem=console|windows|native` (default `console`, `native` for a driver);
   `--emit=driver`; `--kernel`; `--gs=on|off`; `--guard=cf|off`; `--cet=on|off`; `--safeseh=on|off`

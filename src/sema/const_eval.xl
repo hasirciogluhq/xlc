@@ -12,7 +12,7 @@ from "../lang/ast/ast" import XStr, XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_
     XB_GT, XB_GE, XB_AND, XB_OR, XB_BITAND, XB_BITOR, XB_BITXOR, XB_SHL, XB_SHR
 from "./sema" import Sema, SY_DEFINE, SY_ENUM, SY_GLOBAL
 from "./types" import T_INT, T_FLOAT, T_BOOL, T_ENUM, T_STRUCT, T_CLASS
-from "./module_scope" import lookupEntity, lookupQualified, entityOfExpr, exprToType
+from "./module_scope" import lookupEntity, lookupQualified, entityByQName, entityOfExpr, exprToType
 from "./const_value" import ConstValue, CV_INT, CV_FLOAT, CV_BOOL, CV_STRING, constInt, constFloat,
     constBool, constString
 from "./int128" import I128, i128Of, i128Negate, i128Not, i128Add, i128Sub, i128Mul, i128Div,
@@ -142,7 +142,7 @@ fn evalName(s: *Sema, exprIdx: i32) -> i32 {
     if s.cx().readConsts {
         // A block `const` hides a module one; the innermost (last pushed) wins.
         local k = s.cx().blockConstNames.length()
-        while k > 0 {
+        while k > s.cx().blockConstFloor {
             k = k - 1
             if s.cx().blockConstNames.get(k).asStr() != name { continue }
             // -1: a `local` (evalLength); -2: a `const` whose initializer is not constant, which
@@ -161,6 +161,8 @@ fn evalName(s: *Sema, exprIdx: i32) -> i32 {
     local sym = s.find(name)
     if sym < 0 {
         local ref = lookupEntity(s, name)
+        // `ns.K` used as a value is lowered under its qualified name (`lib::K`, `namespaceValue`).
+        if ref.sym < 0 { ref = entityByQName(s, name) }
         if ref.sym >= 0 && ref.owner != nil && ref.owner != s {
             return evalRemoteDefine(s, ref.owner, ref.owner.text(ref.foundAs), (*e).span)
         }
@@ -169,8 +171,9 @@ fn evalName(s: *Sema, exprIdx: i32) -> i32 {
 }
 
 /// With `readConsts`: true when `name` is a module `const` of `s` or of a module it imports, its
-/// value (-1 when the initializer is not constant) in `out`. The initializer is evaluated without
-/// `readConsts`: it cannot read another `const` (E0715).
+/// value (-1 when the initializer is not constant) in `out`. The initializer may read other module
+/// `const`s, but not its own, and it does not see the block `const`s of the reader. The value has the
+/// declared type.
 fn constGlobal(s: *Sema, name: str, out: *i32) -> bool {
     local ref = lookupEntity(s, name)
     if ref.sym < 0 { return false }
@@ -180,18 +183,47 @@ fn constGlobal(s: *Sema, name: str, out: *i32) -> bool {
     if decl < 0 { return false }
     local d = owner.declAt(decl as usize)
     if (*d).isConst == 0 || (*d).init < 0 { return false }
-    local saved = s.cx().readConsts
-    s.cx().readConsts = false
+    (*out) = -1
+    for active in owner.cx().constInProgress {
+        if *active != (*d).init { continue }
+        owner.error("E0707", (*d).nameSpan, format("`const {}` depends on itself", name).asStr(),
+            "its value needs its own value")
+        return true
+    }
+    owner.cx().constInProgress.push((*d).init)
     local savedOwner = owner.cx().readConsts
-    owner.cx().readConsts = false
-    (*out) = fromOwner(s, owner, evalConst(owner, (*d).init))
+    owner.cx().readConsts = true
+    local savedFloor = owner.cx().blockConstFloor
+    owner.cx().blockConstFloor = owner.cx().blockConstNames.length()
+    local value = evalConst(owner, (*d).init)
+    d = owner.declAt(decl as usize)
+    if value >= 0 && (*d).ty >= 0 { value = numberAs(owner, value, resolve(owner, (*d).ty)) }
+    owner.cx().blockConstFloor = savedFloor
     owner.cx().readConsts = savedOwner
-    s.cx().readConsts = saved
+    owner.cx().constInProgress.pop()
+    (*out) = fromOwner(s, owner, value)
     return true
 }
 
-/// A define of another module: evaluated there under its own name, the value copied into `s`.
+/// The constant `v` as the integer or float type `ty`, as a conversion makes it; `v` itself for a value or a
+/// type that is no number.
+export fn numberAs(s: *Sema, v: i32, ty: i32) -> i32 {
+    if ty < 0 { return v }
+    local t = s.types.get(ty)
+    local cv = *s.consts.get(v as usize)
+    if t.kind == T_INT && (*cv).kind == CV_INT {
+        return pushInt(s, i128Wrap((*cv).intValue, t.bits != 0 ? t.bits : s.pointerBits, t.isSigned != 0))
+    }
+    if t.kind != T_FLOAT || ((*cv).kind != CV_INT && (*cv).kind != CV_FLOAT) { return v }
+    local f = (*cv).kind == CV_INT ? i128ToF64((*cv).intValue) : (*cv).floatValue
+    return pushFloat(s, t.bits == 32 && f == f ? f32ToF64(f64ToF32(f)) : f)
+}
+
+/// A define of another module: evaluated there under its own name, the value copied into `s`. A
+/// `-D` value of that name wins, as it does inside that module.
 fn evalRemoteDefine(s: *Sema, owner: *Sema, name: str, at: XSpan) -> i32 {
+    local cfg = fromConfig(s, name)
+    if cfg >= 0 { return cfg }
     local sym = owner.find(name)
     local value = evalDefine(owner, name, sym, at)
     if value < 0 { return -1 }
@@ -337,7 +369,12 @@ fn evalBinary(s: *Sema, exprIdx: i32) -> i32 {
         if (*lv).kind == (*rv).kind && isCmp(op) {
             return pushBool(s, cmpResult(op, (*lv).text.compare((*rv).text.asStr())))
         }
-        s.notConstant((*e).span, "strings only support comparison with another string")
+        if (*lv).kind == (*rv).kind && op == XB_ADD {
+            local joined = String((*lv).text.asStr())
+            joined.append((*rv).text.asStr())
+            return pushString(s, joined.asStr())
+        }
+        s.notConstant((*e).span, "strings only support `+` and comparison with another string")
         return -1
     }
     if (*lv).kind == CV_BOOL && (*rv).kind == CV_BOOL && isCmp(op) {
