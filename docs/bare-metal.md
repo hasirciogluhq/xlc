@@ -38,6 +38,8 @@ A form with no meaning is E0800.
   no epilog. The body holds `__builtin_asm` only, with `in(sym)` operands only. There is no return
   type. The template returns by itself; code that runs past the end traps.
 - `@align(N) fn name() { }`: the code starts at a multiple of N, a power of two from 4 to 65536.
+- `@align(N) global g: T`: the address of the global is a multiple of N, a power of two from 1 to
+  4096. It is never less than the type needs.
 - `@section("name") global g: T = v`: the output section of a global. A `const` goes in a read-only
   section, any other global in a writable one. A name that starts with `.bss` is a section of zero
   bytes the file does not hold. ELF only.
@@ -45,7 +47,8 @@ A form with no meaning is E0800.
   stands where an address stands. x86: `call {0}`, `lea rax, [rip + {0}]`, `mov eax, {0}`. arm64:
   `b {0}`, `bl {0}`, `adrp x0, {0}`, `add x0, x0, :lo12:{0}`. arm: `b {0}`, `bl {0}`, `ldr r0, ={0}`.
 - A global whose address or layout the hardware reads needs `@repr(c)` or `@packed` on its type,
-  since the default layout orders the fields, and `@align(N)` on the type for its alignment.
+  since the default layout orders the fields, and `@align(N)` on the type or the global for its
+  alignment.
 
 These forms also work on an OS target of the same CPU.
 
