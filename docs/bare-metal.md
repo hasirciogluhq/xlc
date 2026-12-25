@@ -107,6 +107,20 @@ Read and write a device register with `__builtin_atomicLoad` and `__builtin_atom
 `MemoryOrder.relaxed`. Each one is one access of the width of the type; the optimizer does not
 remove, repeat or merge it. A plain load or store has no such promise.
 
+## Thread-locals
+
+A `@threadLocal` global (docs/thread-local.md) is one variable for each CPU, or for each thread of a
+kernel. On x86_64 and aarch64 the program sets it up itself before the first use:
+
+- The first CPU's block is reserved. Copy `__tls_image` .. `__tls_image_end` to `__tls_data`, on x86_64 write
+  the address of `__tls_pointer` at `__tls_pointer`, and load that address into the FS base (MSR
+  0xc0000100) or TPIDR_EL0.
+- Another CPU needs a block of its own with the same layout: `__tls_data` .. `__tls_data_end` at the same
+  distance from its thread pointer, zero before the copy.
+
+Declare the names as `declare global __tls_pointer: u8` and use their addresses. test/e2e/bare shows both.
+The arm targets have no thread-locals (E0801).
+
 ## SIMD registers
 
 The compiler uses a SIMD or float register only for float values of the program. It does not

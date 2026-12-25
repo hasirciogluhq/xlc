@@ -182,6 +182,11 @@ other `const`s and joins strings with `+`: [docs/constants.md](docs/constants.md
 A `case` takes constants, `str`, ranges (`0..10`, `b'a'..=b'z'`) and variants whose payload holds
 patterns again (`case E.B(Option.Some(x))`): [docs/patterns.md](docs/patterns.md).
 
+## Thread-local globals and weak names
+
+`@threadLocal global x: T = c` is one variable per thread. `@weak declare fn f()` names something that
+may be missing (ELF): [docs/thread-local.md](docs/thread-local.md).
+
 ## Methods of structs and iterators
 
 `impl T { fn name(self: *T, ...) }` also holds the methods of a struct (not only operators). Each

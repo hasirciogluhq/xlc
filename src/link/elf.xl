@@ -33,7 +33,11 @@
 // boot header, a vector table), in the order of the inputs, then the code and the other read-only
 // data; the hook tables, `.data.rel.ro` and `.got` are read-only there, as nothing relocates the image.
 // The writable segment follows, or runs at `dataBase` and is loaded behind the first one (p_paddr).
-// Not done: TLS sections (refused), a dynamically linked program, section garbage collection,
+// Thread-locals (docs/thread-local.md; 64-bit machines): `.tdata`, then `.tbss`, start the writable
+// segment, and PT_TLS names them. A program reaches its own by their distance from the thread pointer; a
+// library, or an import, through the GOT. In a program without a loader the linker also reserves the
+// first thread's block and defines the `__tls_*` names its start code sets it up with.
+// Not done: thread-locals on 32-bit machines (refused), TLS descriptors, section garbage collection,
 // string merging (merged string sections are kept whole), Arm veneers (a branch out of range, or
 // a Thumb tail call to an Arm stub, is an error).
 // @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
@@ -42,7 +46,15 @@ from "std/str" import fromParts
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, fill, putField
 from "archive" import ArEntry, readArchive, isArchive
 from "symbols" import definedSymbols
-from "reloc" import RelocSite, apply, usesGot, implicitAddend, EM_386, EM_ARM, EM_X86_64, EM_AARCH64
+from "reloc" import RelocSite, apply, usesGot, slotOf, threadUse, implicitAddend, EM_386, EM_ARM, EM_X86_64, EM_AARCH64,
+    SLOT_NONE, SLOT_ADDRESS, SLOT_STUB, SLOT_THREAD, SLOT_PAIR, SLOT_BLOCK, THREAD_NONE, THREAD_POINTER
+
+/// What a word of a GOT pair holds: the number the loader gives the image that defines a thread-local, its
+/// place in that image's block; for the block of this image itself, its number and its start.
+const WORD_MODULE: u32 = 16
+const WORD_OFFSET: u32 = 17
+const WORD_OWN_MODULE: u32 = 18
+const WORD_OWN_BLOCK: u32 = 19
 
 /// No address given.
 export const NO_ADDRESS: u64 = 0xffffffffffffffff
@@ -79,6 +91,8 @@ const SHT_GNU_VERDEF: u32 = 0x6ffffffd
 const PT_DYNAMIC: u32 = 2
 const PT_INTERP: u32 = 3
 const PT_PHDR: u32 = 6
+const PT_TLS: u32 = 7
+const STT_TLS: u32 = 6
 const PT_GNU_EH_FRAME: u32 = 0x6474e550
 const DT_DEBUG: u64 = 21
 const DT_INIT_ARRAY: u64 = 25
@@ -92,6 +106,7 @@ const DT_VERSYM: u64 = 0x6ffffff0
 const DT_VERNEED: u64 = 0x6ffffffe
 const DT_VERNEEDNUM: u64 = 0x6fffffff
 const DF_BIND_NOW: u64 = 8
+const DF_STATIC_TLS: u64 = 16
 const DF_1_NOW: u64 = 1
 const DT_NULL: u64 = 0
 const DT_HASH: u64 = 4
@@ -280,7 +295,15 @@ export class ElfLinker {
     // is its stub (canonical, exported with the stub's address), and data referenced other than
     // through the GOT is copied into the program's `.bss` (R_*_COPY, exported there).
     interp: String
-    gotIsStub: Vec<bool>        // per GOT slot: the slot of a stub (JUMP_SLOT in a program)
+    gotKind: Vec<u32>           // per GOT word: SLOT_ADDRESS, SLOT_STUB, SLOT_THREAD or a WORD_*
+    // The thread-local block of the image: whether it has one, the address, size and alignment of its
+    // image, the size of `.tdata`; and the first thread's block of a program without a loader, -1 for none.
+    hasThread: bool
+    threadAddr: u64
+    threadSize: u64
+    threadAlign: u64
+    threadBlockOut: i64
+    staticThread: bool          // a shared library with SLOT_THREAD words (DF_STATIC_TLS)
     soAsNeeded: Vec<bool>       // per shared object: needed only when it gives an import
     soUsed: Vec<bool>
     soSoname: Vec<String>
@@ -318,7 +341,13 @@ export class ElfLinker {
         self.versymOut = -1
         self.verneedOut = -1
         self.interp = String()
-        self.gotIsStub = Vec<bool>()
+        self.gotKind = Vec<u32>()
+        self.hasThread = false
+        self.threadAddr = 0
+        self.threadSize = 0
+        self.threadAlign = 1
+        self.threadBlockOut = -1
+        self.staticThread = false
         self.soAsNeeded = Vec<bool>()
         self.soUsed = Vec<bool>()
         self.soSoname = Vec<String>()
@@ -862,7 +891,7 @@ export class ElfLinker {
                 return i as u32
             }
         }
-        self.outs.push(OutSec(name, stype, flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)))
+        self.outs.push(OutSec(name, stype, flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | SHF_TLS)))
         return (self.outs.length() - 1) as u32
     }
 
@@ -908,10 +937,12 @@ export class ElfLinker {
                     ty != SHT_PREINIT_ARRAY && ty != SHT_ARM_EXIDX && ty != SHT_NOTE {
                 continue
             }
-            if (flags & SHF_TLS) != 0 {
-                return self.fail(format("{}: thread-local sections are not supported", self.fileName.get(f).asStr()))
+            local thread = (flags & SHF_TLS) != 0
+            if thread && !wide {
+                return self.fail(format("{}: thread-local sections are not supported on a 32-bit machine", self.fileName.get(f).asStr()))
             }
-            local on = outName(self.secName(f, i))
+            if thread { self.hasThread = true }
+            local on = thread ? String(ty == SHT_NOBITS ? ".tbss" : ".tdata") : outName(self.secName(f, i))
             local stype: u32 = ty == SHT_NOBITS ? SHT_NOBITS : ty == SHT_ARM_EXIDX ? SHT_ARM_EXIDX
                 : ty == SHT_INIT_ARRAY || ty == SHT_FINI_ARRAY || ty == SHT_PREINIT_ARRAY ? ty
                 : ty == SHT_NOTE && self.bare ? SHT_NOTE : SHT_PROGBITS
@@ -1045,6 +1076,11 @@ export class ElfLinker {
         for s in fixed { if name == *s { return true } }
         if name == "__rel_iplt_end" { return true }
         if self.bare && (name == "__data_start" || name == "__data_load") { return true }
+        // Under a loader, which sets up the first thread's block, nothing defines these: they are 0.
+        if !self.shared && !self.dynExe() && (name == "__tls_image" || name == "__tls_image_end" ||
+                name == "__tls_data" || name == "__tls_data_end" || name == "__tls_pointer") {
+            return true
+        }
         local cut: usize = name.len >= 8 && sliceAt(name, 0, 8) == "__start_" ? 8
             : name.len >= 7 && sliceAt(name, 0, 7) == "__stop_" ? 7 : 0
         if cut == 0 { return false }
@@ -1070,19 +1106,20 @@ export class ElfLinker {
         return self.bare && (o.flags & (SHF_WRITE | SHF_EXECINSTR)) == 0
     }
 
-    /// The loaded output sections in file order: code, read-only, read-write data, the GOT, NOBITS;
-    /// before them the sections that `leads`.
+    /// The loaded output sections in file order: code, read-only, thread-local (`.tbss` last), read-write
+    /// data, the GOT, NOBITS; before them the sections that `leads`.
     fn order(self) -> Vec<u32> {
         local v = Vec<u32>()
-        for pass in -1..4 {
+        for pass in -1..6 {
             for i in 0..self.outs.length() {
                 local s: *OutSec = self.outs.get(i)
                 if (s.flags & SHF_ALLOC) == 0 { continue }
                 local x: bool = (s.flags & SHF_EXECINSTR) != 0
                 local w: bool = (s.flags & SHF_WRITE) != 0
                 local nob: bool = s.stype == SHT_NOBITS
-                local p: i32 = x && !w ? 0 : !w ? 1 : !nob ? 2 : 3
-                if i as i64 == self.gotOut && !self.bare { p = 2 }
+                local p: i32 = x && !w ? 0 : !w ? 1 : !nob ? 4 : 5
+                if (s.flags & SHF_TLS) != 0 { p = nob ? 3 : 2 }
+                if i as i64 == self.gotOut && !self.bare { p = 4 }
                 if self.leads(s) { p = -1 }
                 if p == pass { v.push(i as u32) }
             }
@@ -1105,12 +1142,73 @@ export class ElfLinker {
         return self.shared ? k : format("p{}", k.asStr())
     }
 
-    /// The GOT slot `key` of `flat`, made when new; `stub` marks a stub's slot.
-    fn gotSlot(self, key: String, flat: usize, stub: bool) {
+    /// The key of the GOT slot of kind `kind` (SLOT_*) of `flat`; every SLOT_BLOCK is the same one.
+    fn slotKey(self, flat: usize, kind: u32) -> String {
+        if kind == SLOT_BLOCK { return String("b") }
+        local k = self.gotKey(flat)
+        return kind == SLOT_THREAD ? format("t{}", k.asStr()) : kind == SLOT_PAIR ? format("m{}", k.asStr()) : k
+    }
+
+    /// The GOT slot `key` of `flat`, made when new.
+    fn gotSlot(self, key: String, flat: usize, kind: u32) {
         if self.gotKeys.containsKey(key.clone()) { return }
         self.gotKeys.put(key, self.gotTargets.length() as u32)
         self.gotTargets.push(flat as u64)
-        self.gotIsStub.push(stub)
+        if kind != SLOT_PAIR && kind != SLOT_BLOCK {
+            self.gotKind.push(kind)
+            if kind == SLOT_THREAD && self.shared { self.staticThread = true }
+            return
+        }
+        self.gotTargets.push(flat as u64)
+        self.gotKind.push(kind == SLOT_PAIR ? WORD_MODULE : WORD_OWN_MODULE)
+        self.gotKind.push(kind == SLOT_PAIR ? WORD_OFFSET : WORD_OWN_BLOCK)
+    }
+
+    /// The distance of the byte at `offset` of the thread-local block from the thread pointer: the block ends
+    /// there on x86-64, and starts behind 16 bytes of the system's on arm64.
+    fn fromThreadPointer(self, offset: u64) -> i64 {
+        if self.arch.machine == EM_X86_64 { return offset as i64 - alignUp(self.threadSize, self.threadAlign) as i64 }
+        return (offset + alignUp(16, self.threadAlign)) as i64
+    }
+
+    /// True when the program calls `__tls_get_addr`, which its C library or loader then gives. A pair is the
+    /// one that function takes: the program is number 1. Otherwise only the getter xlc's own code calls reads
+    /// a pair, and it takes 0 for "the distance from the thread pointer".
+    fn hasThreadLookup(self) -> bool {
+        local found = self.globalIds.get(String("__tls_get_addr"))
+        if found.isNone() { return false }
+        local gl: *Global = self.globals.get(*found.unwrap() as usize)
+        return gl.def >= 0 || gl.dyn >= 0
+    }
+
+    /// What GOT word `i` holds in the file (what a relocation adds to it is in `slotReloc`).
+    fn slotValue(self, i: usize) -> u64 {
+        local kind = *self.gotKind.get(i)
+        local flat = *self.gotTargets.get(i) as usize
+        if kind == SLOT_ADDRESS || kind == SLOT_STUB { return self.symAddr(flat) }
+        local fixed = !self.shared && !self.hasThreadLookup()
+        if kind == WORD_MODULE || kind == WORD_OWN_MODULE { return self.shared || fixed ? 0 : 1 }
+        local offset: u64 = kind == WORD_OWN_BLOCK ? 0 : self.importOf(flat) >= 0 || self.undefinedWeak(flat) ? 0
+            : self.symAddr(flat) - self.threadAddr
+        if self.shared { return offset }
+        return kind == SLOT_THREAD || fixed ? self.fromThreadPointer(offset) as u64 : offset
+    }
+
+    /// The dynamic relocation of GOT word `i`, 0 for none, and whether it names the import.
+    fn slotReloc(self, i: usize, byName: *bool) -> u32 {
+        local kind = *self.gotKind.get(i)
+        local flat = *self.gotTargets.get(i) as usize
+        local machine = self.arch.machine
+        local x64 = machine == EM_X86_64
+        local imp = kind != WORD_OWN_MODULE && kind != WORD_OWN_BLOCK && self.importOf(flat) >= 0
+        *byName = imp
+        if kind == WORD_OWN_BLOCK || (!imp && !self.shared) { return 0 }
+        if kind == WORD_OFFSET { return !imp ? 0 : x64 ? 17 : 1029 }                    // DTPOFF64, TLS_DTPREL
+        if kind == WORD_MODULE || kind == WORD_OWN_MODULE { return x64 ? 16 : 1028 }    // DTPMOD64, TLS_DTPMOD
+        if kind == SLOT_THREAD { return x64 ? 18 : 1030 }                               // TPOFF64, TLS_TPREL
+        if !imp { return self.undefinedWeak(flat) ? 0 : relativeType(machine) }
+        if !self.shared && self.globals.get(*self.symGlobal.get(flat) as usize).copy { return 0 }
+        return kind == SLOT_STUB ? jumpSlotType(machine) : globDatType(machine)
     }
 
     /// The stub of the import `flat` and its slot, made when new.
@@ -1120,7 +1218,7 @@ export class ElfLinker {
             self.stubOf.put(key.clone(), self.stubFlat.length() as u32)
             self.stubFlat.push(flat as u64)
         }
-        self.gotSlot(key, flat, !self.shared)
+        self.gotSlot(key, flat, self.shared ? SLOT_ADDRESS : SLOT_STUB)
     }
 
     /// Calls `visit` style work: walks every relocation of every kept section. `mode` 0 collects
@@ -1156,17 +1254,24 @@ export class ElfLinker {
                     local flat: usize = symBase + sym
                     local imp: i64 = self.importOf(flat)
                     if mode == 0 {
-                        local viaGot = usesGot(self.arch.machine, rtype)
+                        local slot = slotOf(self.arch.machine, rtype)
+                        local viaGot = slot != SLOT_NONE
+                        if threadUse(self.arch.machine, rtype) == THREAD_POINTER && (self.shared || imp >= 0) {
+                            return self.fail(imp >= 0
+                                ? format("{}: `{}` is a thread-local of a shared object; relocation type {} cannot reach it (build the object position-independent)",
+                                    self.fileName.get(f).asStr(), self.flatName(flat).asStr(), rtype)
+                                : format("{}: the code reads the thread-local `{}` as only a program can; build it for a shared library (xlc: --emit=shared or --emit=unit; C: -fPIC)",
+                                    self.fileName.get(f).asStr(), self.flatName(flat).asStr()))
+                        }
                         if imp >= 0 && self.dynExe() {
                             local gl: *Global = self.globals.get(*self.symGlobal.get(flat) as usize)
                             local writable = (self.outs.get(*self.isOut.get(is as usize) as usize).flags & SHF_WRITE) != 0
-                            if gl.soDef >= 0 && *self.soDefTls.get(gl.soDef as usize) {
-                                return self.fail(format("{}: `{}` is thread-local data of a shared object, which is not supported",
-                                    self.fileName.get(f).asStr(), gl.name.asStr()))
-                            }
                             local func: bool = gl.soDef < 0 || *self.soDefFunc.get(gl.soDef as usize)
                             if viaGot {
-                                self.gotSlot(self.gotKey(flat), flat, false)
+                                self.gotSlot(self.slotKey(flat, slot), flat, slot)
+                            } else if gl.soDef >= 0 && *self.soDefTls.get(gl.soDef as usize) {
+                                return self.fail(format("{}: `{}` is a thread-local of a shared object; relocation type {} cannot reach it",
+                                    self.fileName.get(f).asStr(), gl.name.asStr(), rtype))
                             } else if !func {
                                 gl.copy = true
                             } else if isCall(self.arch.machine, rtype) {
@@ -1188,7 +1293,7 @@ export class ElfLinker {
                             }
                             self.addStub(flat)
                         } else if viaGot {
-                            self.gotSlot(self.gotKey(flat), flat, false)
+                            self.gotSlot(self.slotKey(flat, slot), flat, slot)
                         }
                         if self.shared {
                             if isAbsNarrow(self.arch.machine, rtype) {
@@ -1235,8 +1340,17 @@ export class ElfLinker {
                         }
                     }
                     if dynAbs && imp >= 0 { site.s = 0 }
-                    if usesGot(self.arch.machine, rtype) {
-                        site.g = self.gotAddr(*self.gotKeys.get(self.gotKey(flat)).unwrap())
+                    local slot = slotOf(self.arch.machine, rtype)
+                    if slot != SLOT_NONE { site.g = self.gotAddr(*self.gotKeys.get(self.slotKey(flat, slot)).unwrap()) }
+                    local thread = threadUse(self.arch.machine, rtype)
+                    if thread != THREAD_NONE {
+                        site.s = self.undefinedWeak(flat) ? 0 : site.s - self.threadAddr
+                        if thread == THREAD_POINTER { site.s = self.fromThreadPointer(site.s) as u64 }
+                    }
+                    // The arm64 ABI: a branch to a weak function nothing defines goes to the next instruction (address
+                    // 0 can be out of its range).
+                    if self.arch.machine == EM_AARCH64 && isCall(self.arch.machine, rtype) && self.undefinedWeak(flat) {
+                        site.s = site.p + 4
                     }
                     site.got = self.gotOut >= 0 ? self.outs.get(self.gotOut as usize).addr : 0
                     local err = apply(&site, field)
@@ -1337,6 +1451,61 @@ export class ElfLinker {
         }
     }
 
+    /// The value of the symbol `flat` as a symbol table holds it: a thread-local's is its place in the block.
+    fn tableValue(self, flat: usize) -> u64 {
+        local value = self.localAddr(flat)
+        return (*self.symInfo.get(flat) & 0xf) == STT_TLS ? value - self.threadAddr : value
+    }
+
+    /// Sizes the thread-local block, whose parts keep their places wherever it stands, and, in a program that
+    /// asks for it, reserves the first thread's: on x86-64 the variables, then the thread pointer's 64 bytes (the
+    /// pointer itself, then words of the system's); on arm64 16 bytes of the system's, then the variables.
+    fn planThread(self) -> bool {
+        if !self.hasThread { return true }
+        for name in [String(".tdata"), String(".tbss")] {
+            local oi = self.outByName(name.asStr())
+            if oi < 0 { continue }
+            local o: *OutSec = self.outs.get(oi as usize)
+            if o.align > self.threadAlign { self.threadAlign = o.align }
+            self.threadSize = alignUp(self.threadSize, o.align)
+            for is in 0..self.isFile.length() {
+                if *self.isOut.get(is) as i64 != oi { continue }
+                self.threadSize = alignUp(self.threadSize, *self.isAlign.get(is)) + *self.isSize.get(is)
+            }
+        }
+        // The block starts with the alignment of all of it.
+        local first = self.outByName(".tdata")
+        if first < 0 { first = self.outByName(".tbss") }
+        self.outs.get(first as usize).align = self.threadAlign
+        if self.shared || self.dynExe() { return true }
+        if !self.globalIds.containsKey(String("__tls_pointer")) { return true }
+        local align: u64 = self.threadAlign > 16 ? self.threadAlign : 16
+        local size: u64 = self.arch.machine == EM_X86_64 ? alignUp(self.threadSize, align) + 64
+            : alignUp(16, self.threadAlign) + self.threadSize
+        self.threadBlockOut = self.synthetic(".tls_block", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, size, align, 0)
+        return true
+    }
+
+    /// Defines the names the start code sets the first thread's block up with.
+    fn defineThread(self, fileSize: u64) {
+        if self.shared || self.dynExe() { return }
+        local block: u64 = self.threadBlockOut >= 0 ? self.outs.get(self.threadBlockOut as usize).addr : 0
+        local pointer = block
+        local data = block
+        if block != 0 && self.arch.machine == EM_X86_64 {
+            // The pointer is aligned as the block, the variables end at it.
+            pointer += alignUp(self.threadSize, self.threadAlign > 16 ? self.threadAlign : 16)
+            data = pointer - alignUp(self.threadSize, self.threadAlign)
+        } else if block != 0 {
+            data += alignUp(16, self.threadAlign)
+        }
+        self.setLinker("__tls_image", self.threadAddr)
+        self.setLinker("__tls_image_end", self.threadAddr + fileSize)
+        self.setLinker("__tls_data", data)
+        self.setLinker("__tls_data_end", block != 0 ? data + self.threadSize : 0)
+        self.setLinker("__tls_pointer", pointer)
+    }
+
     /// The flat index of the symbol that defines `flat`: its global definition, or itself.
     fn defOf(self, flat: usize) -> usize {
         local g: i64 = *self.symGlobal.get(flat)
@@ -1425,6 +1594,8 @@ export class ElfLinker {
         // A shared library or a dynamically linked program imports what nothing defines and a
         // shared object gives, or the driver allows (`allowImport`).
         if self.shared || self.dynExe() {
+            // The loader of every process that opens a library with thread-locals has this one.
+            if self.shared && self.hasThread { self.allowImport("__tls_get_addr") }
             for gi in 0..self.globals.length() {
                 local gl: *Global = self.globals.get(gi)
                 if gl.def >= 0 || gl.common > 0 || self.linkerDefined(gl.name.asStr()) { continue }
@@ -1436,7 +1607,8 @@ export class ElfLinker {
                         self.soUsed.set(so, true)
                         self.addNeeded(self.soSoname.get(so).asStr())
                     }
-                } else if !self.importable.containsKey(gl.name.clone()) {
+                } else if !self.importable.containsKey(gl.name.clone()) && (!self.shared || gl.strongRef) {
+                    // The process that loads a library may define what the library names weakly.
                     continue
                 }
                 gl.dyn = self.imports.length() as i64
@@ -1459,6 +1631,7 @@ export class ElfLinker {
             self.fail(format("{} undefined symbol(s):{}", count, missing.asStr()))
             return String()
         }
+        if !self.planThread() { return String() }
         // GOT slots, and the GOT itself when a relocation needs one (or `_GLOBAL_OFFSET_TABLE_`).
         local nothing: *u8 = nil
         if !self.relocations(0, nothing, 0) { return String() }
@@ -1507,10 +1680,8 @@ export class ElfLinker {
             } else {
                 // A program binds only the GOT slots of imports (its own addresses are fixed) and
                 // copies each copied symbol.
-                for i in 0..self.gotTargets.length() {
-                    local g: i64 = *self.symGlobal.get(*self.gotTargets.get(i) as usize)
-                    if g >= 0 && self.globals.get(g as usize).dyn >= 0 && !self.globals.get(g as usize).copy { self.dynCount += 1 }
-                }
+                local byName = false
+                for i in 0..self.gotTargets.length() { if self.slotReloc(i, &byName) != 0 { self.dynCount += 1 } }
                 for gl in self.globals { if gl.copy { self.dynCount += 1 } }
             }
             dynstr.push(0)
@@ -1575,7 +1746,7 @@ export class ElfLinker {
         local ehsize: u64 = self.arch.wide ? 64 : 52
         local phent: u64 = self.arch.wide ? 56 : 32
         local phnum: u64 = (exidx >= 0 ? 4 : 3) + (self.shared || self.dynExe() ? 1 : 0) + (self.dynExe() ? 2 : 0) +
-            (self.ehHdrOut >= 0 ? 1 : 0)
+            (self.ehHdrOut >= 0 ? 1 : 0) + (self.hasThread ? 1 : 0)
         local page: u64 = self.arch.page
         local notes = Vec<u32>()       // the note sections of an image without an OS
         for i in 0..self.outs.length() {
@@ -1610,6 +1781,10 @@ export class ElfLinker {
                 rwStart = addr
                 rwOff = off
             }
+            // `.tbss` is not in the image: its addresses only place it behind `.tdata`, and what follows has
+            // them too.
+            local behind = addr
+            local ghost = (o.flags & SHF_TLS) != 0 && o.stype == SHT_NOBITS
             addr = alignUp(addr, o.align)
             if o.stype != SHT_NOBITS { off = alignUp(off, o.align) }
             // Keep offset and address congruent within the segment.
@@ -1645,7 +1820,8 @@ export class ElfLinker {
                 }
             }
             o.size = size
-            addr += size
+            if (o.flags & SHF_TLS) != 0 && self.threadAddr == 0 { self.threadAddr = o.addr }
+            addr = ghost ? behind : addr + size
             if o.stype != SHT_NOBITS { off += size }
         }
         if !inRw {
@@ -1695,6 +1871,10 @@ export class ElfLinker {
         self.setLinker("_end", addr)
         self.setLinker("end", addr)
         if self.gotOut >= 0 { self.setLinker("_GLOBAL_OFFSET_TABLE_", self.outs.get(self.gotOut as usize).addr) }
+        local threadOut: i64 = self.outByName(".tdata")
+        local threadFile: u64 = threadOut >= 0 ? self.outs.get(threadOut as usize).size : 0
+        if threadOut < 0 { threadOut = self.outByName(".tbss") }
+        self.defineThread(threadFile)
         self.boundsOf(".ARM.exidx", "__exidx_start", "__exidx_end")
         self.boundsOf(".init_array", "__init_array_start", "__init_array_end")
         self.boundsOf(".fini_array", "__fini_array_start", "__fini_array_end")
@@ -1748,7 +1928,7 @@ export class ElfLinker {
         if self.gotOut >= 0 {
             local got: *OutSec = self.outs.get(self.gotOut as usize)
             for i in 0..self.gotTargets.length() {
-                local v: u64 = self.symAddr(*self.gotTargets.get(i) as usize)
+                local v: u64 = self.slotValue(i)
                 local at: usize = (got.off + (i as u64) * w) as usize
                 for k in 0..w as usize { p[at + k] = ((v >> ((k * 8) as u64)) & 0xff) as u8 }
             }
@@ -1767,20 +1947,13 @@ export class ElfLinker {
             if self.gotOut >= 0 {
                 local got: *OutSec = self.outs.get(self.gotOut as usize)
                 for i in 0..self.gotTargets.length() {
-                    local flat = *self.gotTargets.get(i) as usize
-                    if self.undefinedWeak(flat) { continue }
-                    local imp = self.importOf(flat)
-                    local rtype: u32 = relativeType(self.arch.machine)
-                    if imp >= 0 {
-                        if self.globals.get(*self.symGlobal.get(flat) as usize).copy && !self.shared { continue }
-                        rtype = *self.gotIsStub.get(i) ? jumpSlotType(self.arch.machine) : globDatType(self.arch.machine)
-                    } else if !self.shared {
-                        continue
-                    }
+                    local byName = false
+                    local rtype = self.slotReloc(i, &byName)
+                    if rtype == 0 { continue }
                     self.dynAt.push(got.addr + (i as u64) * w)
-                    self.dynValue.push(imp >= 0 ? 0 : self.symAddr(flat))
+                    self.dynValue.push(byName ? 0 : self.slotValue(i))
                     self.dynType.push(rtype)
-                    self.dynSym.push(imp >= 0 ? (imp + 1) as u32 : 0)
+                    self.dynSym.push(byName ? (self.importOf(*self.gotTargets.get(i) as usize) + 1) as u32 : 0)
                 }
             }
             for gl in self.globals {
@@ -1815,7 +1988,11 @@ export class ElfLinker {
             local h: *OutSec = self.outs.get(self.ehHdrOut as usize)
             self.writePhdr(&head, PT_GNU_EH_FRAME, 4, h.off, h.addr, h.size, h.size, 4)
         }
-        self.writePhdr(&head, 0x6474e551, 6, 0, 0, 0, 0, 16)   // PT_GNU_STACK: no executable stack
+        if self.hasThread {
+            local t: *OutSec = self.outs.get(threadOut as usize)
+            self.writePhdr(&head, PT_TLS, 4, t.off, self.threadAddr, threadFile, self.threadSize, self.threadAlign)
+        }
+        self.writePhdr(&head, 0x6474e551, 6, 0, 0, 0, 0, 16)  // PT_GNU_STACK: no executable stack
         if exidx >= 0 {
             local x: *OutSec = self.outs.get(exidx as usize)
             self.writePhdr(&head, 0x70000001, 4, x.off, x.addr, x.size, x.size, 4)
@@ -1852,7 +2029,7 @@ export class ElfLinker {
         for e in exports {
             local gl: *Global = self.globals.get(*e as usize)
             local d = gl.def as usize
-            local value = self.localAddr(d)
+            local value = self.tableValue(d)
             local shndx: u32 = SHN_ABS
             local sh = *self.symShndx.get(d)
             if sh != SHN_ABS {
@@ -2037,7 +2214,7 @@ export class ElfLinker {
         }
         if self.shared {
             self.putDyn(&dyn, DT_SONAME, 1, &entries)
-            self.putDyn(&dyn, DT_FLAGS, DF_SYMBOLIC, &entries)
+            self.putDyn(&dyn, DT_FLAGS, DF_SYMBOLIC | (self.staticThread ? DF_STATIC_TLS : 0), &entries)
         } else {
             // A program binds every import at start (its stubs have no lazy path).
             self.putDyn(&dyn, DT_DEBUG, 0, &entries)
@@ -2181,7 +2358,7 @@ export class ElfLinker {
             local info: u32 = 0x10
             if gl.def >= 0 {
                 local d: usize = gl.def as usize
-                value = self.localAddr(d)
+                value = self.tableValue(d)
                 info = *self.symInfo.get(d)
                 local sh: u32 = *self.symShndx.get(d)
                 if sh != SHN_ABS {

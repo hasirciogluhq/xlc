@@ -1,0 +1,133 @@
+// `@threadLocal` globals on x86-64 (docs/thread-local.md): their address, the getter of code that may end
+// up in a shared library, and the first thread's block of a program without a C library.
+//
+// References: ELF Handling For Thread-Local Storage, https://www.akkadia.org/drepper/tls.pdf (variant II:
+// the variables end at the thread pointer, whose first word holds the thread pointer itself); the PE
+// format, https://learn.microsoft.com/en-us/windows/win32/debug/pe-format (".tls"): the array at gs:[0x58]
+// holds the block of each image, `_tls_index` this image's place in it.
+from "std" import String, format
+from "../../../hir/abi" import view
+from "../../../mir/model" import Constant, CK_THREAD_KEY, CK_THREAD_GETTER
+from "../../common/syms" import weakRef
+from "../../obj" import R_X86_TPOFF32, R_X86_TLSGD, R_X86_TLV, R_SECREL32
+from "../../x86/encode" import RAX, RCX, RSI, RDI, R8, R9, mem, ripMem, movRM, movMR, movRR, movRI, lea, aluRR, aluMI,
+    testRR, shiftI, SH_SHL, ret, syscall, repMovsb, ALU_SUB, ALU_CMP, CC_E, CC_NE
+from "gen" import Gen
+from "peephole" import Bytes
+
+/// The getter of an ELF image, one per image: `fn(key: *[u64; 2]) -> *void`.
+const GETTER: str = "xl$tlsGet"
+const SYS_ARCH_PRCTL: i64 = 158
+const ARCH_SET_FS: i64 = 0x1002
+
+fn bytes(g: *Gen, b: *[u8; 9], n: usize) {
+    for i in 0..n { g.code.push((*b)[i]) }
+}
+
+/// `mov rax, fs:[0]`: the thread pointer.
+fn threadPointer(g: *Gen) {
+    local b: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]
+    bytes(g, &b, 9)
+}
+
+/// rax = the value of `c`, a constant of kind CK_THREAD_LOCAL, CK_THREAD_KEY or CK_THREAD_GETTER. The
+/// instructions with a segment prefix, and those with a field no other instruction has, are `opaque`: the
+/// peephole pass leaves them as they are. A relocated field ends such a range.
+export fn threadConst(g: *Gen, c: *Constant) {
+    local gi: i32 = g.findGlobal(c.text.asStr())
+    if gi < 0 {
+        g.fail("a reference to an unknown global")
+        return
+    }
+    local id = g.syms.id(g.globSymbol(gi as u32))
+    if c.kind == CK_THREAD_GETTER && g.target.elf() {
+        local getter = g.syms.id(GETTER)
+        g.syms.hidden.set(getter as usize, true)
+        g.symAddr(RAX, getter)
+        return
+    }
+    local lo = g.code.length() as u32
+    local kind: u32 = R_X86_TPOFF32
+    if c.kind == CK_THREAD_KEY || c.kind == CK_THREAD_GETTER {
+        if g.target.elf() {
+            kind = R_X86_TLSGD
+            lea(&g.code, 8, RAX, ripMem())
+        } else {
+            kind = R_X86_TLV
+            movRM(&g.code, 8, RAX, ripMem())
+        }
+    } else if g.target.elf() {
+        threadPointer(g)
+        lea(&g.code, 8, RAX, mem(RAX, 0x1000))
+    } else {
+        g.symAddr(RAX, g.syms.id("_tls_index"))
+        lo = g.code.length() as u32
+        movRM(&g.code, 4, RAX, mem(RAX, 0))
+        shiftI(&g.code, 8, SH_SHL, RAX, 3)
+        local add: [u8; 9] = [0x65, 0x48, 0x03, 0x04, 0x25, 0x58, 0, 0, 0]  // add rax, gs:[0x58]
+        bytes(g, &add, 9)
+        movRM(&g.code, 8, RAX, mem(RAX, 0))
+        kind = R_SECREL32
+        lea(&g.code, 8, RAX, mem(RAX, 0x1000))
+    }
+    // The displacement, 4 bytes wide, is the last field: the relocation fills it.
+    local end = g.code.length() as u32
+    for k in 1..=4 as u32 { g.code.set((end - k) as usize, 0) }
+    g.relAt(end - 4, id, kind)
+    g.opaque.push(Bytes { lo: lo, hi: end })
+    // The descriptor starts with its getter.
+    if c.kind == CK_THREAD_GETTER { movRM(&g.code, 8, RAX, mem(RAX, 0)) }
+}
+
+/// The getter of this image, weak and hidden, in each object that uses it. The two words of a key are the pair of
+/// `__tls_get_addr(tls_index *)`: the number the loader gave the image, and the offset in the image's
+/// block. In a program xlc links, the number is 0 and the offset counts from the thread pointer, so it
+/// needs no loader.
+export fn emitThreadGetter(g: *Gen) {
+    if !g.syms.has(GETTER) { return }
+    local id: u32 = g.syms.id(GETTER)
+    g.syms.define(id, g.text, g.code.length() as u64)
+    g.syms.weak.set(id as usize, true)
+    g.syms.hidden.set(id as usize, true)
+    local loaded: u32 = g.newLabel()
+    aluMI(&g.code, 8, ALU_CMP, mem(RDI, 0), 0)
+    g.branch(CC_NE, loaded)
+    threadPointer(g)
+    local add: [u8; 9] = [0x48, 0x03, 0x47, 0x08, 0, 0, 0, 0, 0]            // add rax, [rdi + 8]
+    bytes(g, &add, 4)
+    ret(&g.code)
+    g.bind(loaded)
+    g.jumpSym(weakRef(&g.syms, "__tls_get_addr"))
+}
+
+/// In `_start`: the block of the first thread. The linker reserves it in a static program and defines the
+/// `__tls_*` names; they are 0 in a program without thread-locals, and under a dynamic loader, which made
+/// the block itself. Every program asks: another object may have the thread-locals.
+export fn emitThreadStart(g: *Gen) {
+    local names: [str; 4] = ["__tls_pointer", "__tls_image", "__tls_image_end", "__tls_data"]
+    local table: u32 = g.syms.id("xl$tlsStart")
+    g.syms.fileLocal.set(table as usize, true)
+    g.o.padTo(g.dconst, 8)
+    g.syms.define(table, g.dconst, g.o.size(g.dconst))
+    for name in names {
+        local at = g.o.size(g.dconst)
+        g.o.addQuad(g.dconst, 0)
+        g.dataPointer(g.dconst, at, weakRef(&g.syms, *name), 0)
+    }
+    local done: u32 = g.newLabel()
+    g.symAddr(R8, table)
+    movRM(&g.code, 8, R9, mem(R8, 0))
+    testRR(&g.code, 8, R9, R9)
+    g.branch(CC_E, done)
+    movMR(&g.code, 8, mem(R9, 0), R9)
+    movRM(&g.code, 8, RSI, mem(R8, 8))
+    movRM(&g.code, 8, RCX, mem(R8, 16))
+    aluRR(&g.code, 8, ALU_SUB, RCX, RSI)
+    movRM(&g.code, 8, RDI, mem(R8, 24))
+    repMovsb(&g.code)
+    movRI(&g.code, 8, RDI, ARCH_SET_FS)
+    movRR(&g.code, 8, RSI, R9)
+    movRI(&g.code, 8, RAX, SYS_ARCH_PRCTL)
+    syscall(&g.code)
+    g.bind(done)
+}

@@ -60,7 +60,26 @@ const crtCxxLinux = single("crt_cxx/linux", async (env) => {
   return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
 });
 
-/** The C compiler of the host: clang-cl on Windows, `$CC` or `cc` elsewhere. */
+/**
+ * thread_local.xl loads thread_local_lib.xl, a shared library, at run time, and starts threads of the OS: each one
+ * has the first values of the thread-locals of both. Linux needs `--crt=dynamic` for dlopen and
+ * pthread_create.
+ */
+const threadLocal = single("thread_local", async (env) => {
+  const dir = await env.dir("thread_local");
+  const ext = env.os === "windows" ? "dll" : env.os === "macos" ? "dylib" : "so";
+  const lib = join(dir, `libthread_local.${ext}`);
+  const l = await env.build([env.src("thread_local_lib.xl"), "--emit=shared", "-o", lib]);
+  if (l.code !== 0) return bad("build the library", l.output);
+  const bin = join(dir, `thread_local${env.exe}`);
+  const crt = env.os === "linux" ? ["--crt=dynamic"] : [];
+  const b = await env.build([env.src("thread_local.xl"), ...crt, "--allow", "W0301", `-Dlib="${lib.replaceAll("\\", "/")}"`, "-o", bin]);
+  if (b.code !== 0) return bad("build", b.output);
+  const r = await runProgram([bin]);
+  return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
+});
+
+/** The C compiler of the host:clang-cl on Windows, `$CC` or `cc` elsewhere. */
 export const hostCc = (env: E2eEnv): string => (env.os === "windows" ? "clang-cl" : Bun.env.CC || "cc");
 
 /**
@@ -113,8 +132,8 @@ const headerLayout = single("header_layout", async (env) => {
   return c.code === 0 ? ok() : bad("the C compiler rejects it", c.output);
 });
 
-/** Section 2n: argv with the stdlib. */
-export const stdArgsCases = (): E2eCase[] => [stdArgs, threads];
+/** Section 2n: argv and threads with the stdlib, thread-locals in OS threads. */
+export const stdArgsCases = (): E2eCase[] => [stdArgs, threads, threadLocal];
 
 /** Section 2o: `--crt` on Linux. */
 export function linuxCrtCases(env: E2eEnv): E2eCase[] {
