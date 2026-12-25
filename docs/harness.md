@@ -24,8 +24,8 @@ packages go to the root node_modules (ignored by git). `bun run typecheck` check
 - src/commands: one folder per command. `index.ts` declares the command (name, options, help,
   examples); `action.ts` does its work. A command of subcommands (`bench`) has a folder per
   subcommand.
-- src/testing: the test suites, one folder each (mir, diag, programs, native, e2e), and their
-  runner.
+- src/testing: the test suites, one folder each (mir, diag, programs, native, e2e, fuzz), and
+  their runner.
 - src/toolchain: the released xlc and the stdlib of toolchain.json, and the std unit.
 - src/lib: what the rest is made of. fs (files, directories, globs, temp directories, hashes),
   process (Bun.spawn, every process measured), cmd (the command lines of xlc, git, tar, bash,
@@ -115,6 +115,8 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
 - `e2e [XLC] [-j N] [--slowest [N]] [patterns]`: the e2e tests (below). XLC defaults to $XLC,
   else build/xlc. A pattern keeps the cases whose name holds it.
 - `test [XLC]`: `unit`, then `e2e`.
+- `fuzz [XLC] [-s SEED] [-n COUNT] [-j N] [--ways LIST] [--reduce] [--print]`: random programs
+  whose output is known (below). XLC defaults to $XLC, else build/xlc.
 - `native [-j N] [--xlc XLC]`: the encoders against the system assembler (macOS). Each case
   assembles test/native/NAME.s with clang and compares the listed bytes, halfwords or words with
   what NAME.xl prints, built with the stdlib by `--xlc`, else XLC, else the released xlc. The arm64
@@ -250,6 +252,26 @@ another OS or CPU that the host cannot run is linked and read back, and its line
 `(linked; run skipped: needs ...)`. Checks that must run in order, such as the builds of one
 incremental cache, are one case. The checks write into a directory of build/harness/tmp,
 removed after the run. The stdlib of std_args.xl is the one of the toolchain.
+
+## Random programs
+
+`fuzz` looks for programs that compile and then do the wrong thing. A seed makes one program
+(testing/fuzz/gen.ts) of functions, closures, loops, `switch`, `try`, `?`, structs, classes,
+payload enums, arrays and `Vec`, around a class whose every object is numbered and prints when it
+is made, moved, read and dropped. An interpreter of the program tree (interp.ts) computes the
+output, so a fault that is the same at every `-O` level is found too. The judge (judge.ts) builds
+the program in each of the `--ways`, runs it and compares: a different output, a refused program, a
+crash and a hang are failures. `--reduce` cuts the program down while it fails the same way
+(reduce.ts); `--print` prints it.
+
+- A failure is a fault of the compiler or of the interpreter. Check the reduced program against
+  docs/ before reporting it.
+- `KNOWN` in gen.ts and `KNOWN_REFUSALS` in judge.ts list the forms left out because of a known
+  compiler bug. The change that fixes the bug SHOULD remove its entry.
+- Drops that follow each other are compared as a set, unless `--strict` is given.
+- A change of gen.ts changes the program of every seed.
+- CI runs seeds 1 to 150 at -O0 with stage 3 of the linux-amd64 and windows-amd64 hosts. Other
+  seeds and ways are run by hand: `fuzz -s 5000 -n 2000 --ways O0,O2,inc build/xlc`.
 
 ## Measurements
 

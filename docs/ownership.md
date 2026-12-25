@@ -27,6 +27,8 @@ struct User { name: String
 - A part MUST NOT be moved out of its owner (E0720). Take its address, or `clone()` it.
 - A `case` that binds a droppable value of a local or a parameter moves the whole local, on that path
   only. A later use of it is E0780. `switch *p` and `switch x.f` lend the payload and move nothing.
+- A `return`, `break` or `continue` out of a `try` leaves it before the cleanups around it run: their
+  panic does not come back to its `catch`.
 - `x.f = v` and `a[i] = v` compute `v`, drop the old value, then store. The place is evaluated once.
 - `[v; N]` copies one value, so `v` MUST NOT need drop (E0721). Write each element, or declare the
   local without a value and assign the elements.
@@ -35,11 +37,20 @@ struct User { name: String
 
 - `local a: [T; N]` without a value, and a field that a literal or `init` does not name, hold zero
   bytes. They are owned and dropped like any other value, so a `drop` method MUST accept zero bytes.
+- W0779 reports a field whose class has an `init` when the `init` of the object does not name it. It is
+  silent when that class's own `init()` stores only zeros, when `self` is handed on, and for a field
+  whose type is a type parameter.
+- A local declared without a value owns nothing until it is used. `t = v` stores the first value and
+  drops nothing. Any other use (`&t`, `t.f = v`, a method call, a capture in a closure) makes `t` own
+  its zero bytes from the start of that statement, so what is stored through it is dropped.
 
 ## Temporaries
 
 - `make().f`, `make()[i]` and `make().f.method()` read a part of a temporary. The temporary lives
   until the enclosing block ends, and is dropped there.
 - `for x in make()` keeps the array until the loop ends.
+- An operand of a call or a literal is owned until every operand is there. In `f(make(), g())` a panic of
+  `g` drops the value of `make()`, and a local that was moved in. The unfinished object of
+  a `new` leaks, with the fields of `new T { ... }` stored in it so far.
 
 The drop functions are built by `src/lower/own.xl` (`ensureGlue`).

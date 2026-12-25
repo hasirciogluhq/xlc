@@ -79,6 +79,25 @@ const winSeh = single(`${X64}/win_seh`, async (env) => {
   return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
 });
 
+/**
+ * `try`, `defer` and panics through `register(personality)`: win_seh_try between C frames, win_cxx_exception
+ * with C++ exceptions both ways. `NAME.xl` returns 0, or the number of the check that failed.
+ */
+const winPersonality = (target: string, name: string, peer: string, flags: string[]): E2eCase => single(`${target}/${name}`, async (env) => {
+  const dir = await env.dir(`${name}-${target}`);
+  const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", ...flags, "-c", "-Fopeer.obj", "--", env.src(peer)], { cwd: dir });
+  if (c.code !== 0) return bad("peer", c.output);
+  for (const level of ["-O0", "-O3"]) {
+    const bin = join(dir, `${name}${level}.exe`);
+    const b = await env.build([env.src(`${name}.xl`), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", target, "-o", bin]);
+    if (b.code !== 0) return bad(`build ${level}`, b.output);
+    if (!runsHere(env, target)) continue;
+    const r = await runProgram([bin]);
+    if (r.code !== 0) return bad(`${level}: check ${r.code} failed`, r.output);
+  }
+  return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
+});
+
 /** Section 3c: the arm64 programs; they run on Windows on Arm. */
 function arm64Program([name, code]: [string, number]): E2eCase {
   return single(`aarch64-windows/${name}`, async (env) => {
@@ -443,6 +462,27 @@ function driver(target: string): E2eCase {
   });
 }
 
+/**
+ * An optimized object with debug information, linked by link.exe, which checks what lld-link takes unseen: the order of
+ * the function table (LNK1223) and the debug sections (LNK4209, a warning). The program exits 42.
+ */
+function msvcLink(target: string): E2eCase {
+  return single(`${target}/link.exe`, async (env) => {
+    const { vsLib, sdkLib } = await env.once("msvc", () => findMsvc(env));
+    const link = `${vsLib}/../bin/Hostx64/x64/link.exe`;
+    const um = `${sdkLib}/um/${target === ARM64 ? "arm64" : "x64"}`;
+    if (!vsLib || !(await exists(link)) || !(await exists(`${um}/kernel32.lib`))) return { kind: "skip", why: "needs link.exe and the SDK" };
+    const dir = await env.dir(`link-exe-${target}`);
+    const v = await buildAll(env, [[env.src("debug_vars.xl"), "-O2", "-g", "--emit=obj", "--allow", "W0301", "--target", target, "-o", join(dir, "vars.obj")]]);
+    if (v) return v;
+    const flags = ["/nologo", "/debug", "/nodefaultlib", "/subsystem:console", "/entry:mainCRTStartup", "/out:vars.exe"];
+    const l = await exec("link", [link, ...flags, "vars.obj", winPath(`${um}/kernel32.lib`)], { cwd: dir });
+    if (l.code !== 0 || /LNK\d/.test(l.output)) return bad("link.exe", l.output);
+    const r = await runProgram([join(dir, "vars.exe")]);
+    return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+  });
+}
+
 /** Sections 3c and 3c-x86. */
 export function windowsCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
@@ -464,9 +504,14 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
   cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
+  for (const t of [X64, ARM64]) {
+    const both = [winPersonality(t, "win_seh_try", "win_seh_try.c", []), winPersonality(t, "win_cxx_exception", "win_cxx_exception.cpp", ["-EHs"])];
+    cases.push(...(env.has("clang-cl") ? both : [skipCase(`${t}/win_seh_try`, "no clang-cl"), skipCase(`${t}/win_cxx_exception`, "no clang-cl")]));
+  }
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);
+  if (env.os === "windows") cases.push(msvcLink(env.winArm ? ARM64 : X64));
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
   cases.push(sysroot, driver(X64), driver(ARM64));

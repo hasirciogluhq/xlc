@@ -1,0 +1,133 @@
+// The code of the frames with a `try` or a landing pad in a Windows arm64 program with a `personality`;
+// common/seh.xl has the mechanism and what the handler finds. The establisher frame is the sp at the entry
+// of the function, the frame pointer x29, `Gen.above` bytes below it (func.xl).
+//
+// The landing pad, `fn(establisher: usize)`:
+//   stp x29, x30, [sp, #-32]!
+//   str x28, [sp, #16]
+//   mov x29, sp
+//   sub x16, x0, #above          x29 of the function
+//   str x16, [x29, #24]
+//   sub x28, x16, #total         two patched words: the body's sp
+//   ... the cleanups ...
+//   mov sp, x29; ldr x28, [sp, #16]; ldp x29, x30, [sp], #32; ret
+// Code in the pad reads the frame through x28 (`Gen.base`): no local lives there, as the function keeps what
+// its pad names in memory (regs.xl), and an `asm` that changes x28 is refused (asm.xl).
+//
+// @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling (".xdata records")
+from "std" import Vec
+from "../../../hir/abi" import view
+from "../../../mir/model" import Terminator
+from "../../common/seh" import SehFrame
+from "../encode" import X0, X16, X28, X29, X30, SP, XZR, add64Imm, sub64Imm, stp64Pre, ldp64Post, ret, brk, b
+from "conv" import word
+from "emit" import loadTyped, storeTyped, movConst
+from "gen" import Gen, AsmWords
+
+/// The `frame` of a landing pad's own record: its frame pointer is at the establisher frame - 32 + 24.
+export const PAD_FRAME: i32 = -9
+
+/// The record of the function being generated, with the `try`s of its body and its pad; without either it
+/// is empty.
+export fn sehFrame(g: *Gen, fi: u32, body: *Vec<u8>, pad: *Vec<u8>) -> SehFrame {
+    local seh = SehFrame(fi, g.padLabel)
+    seh.collect(g.body, body, pad)
+    for i in 0..seh.tries.length() {
+        local t = seh.tries.get(i)
+        t.message = *g.fr.off.get(t.message as usize) as i32
+        t.state = *g.fr.off.get(t.word as usize) as i32
+        t.land = g.newLabel()
+    }
+    if (seh.pad != 0 || seh.tries.length() > 0) && g.findFunction(view(g.m.personality)) < 0 {
+        g.fail("the registered `personality` function is not in the program")
+    }
+    return seh
+}
+
+/// Whether the frame names the personality function.
+export fn isHandled(seh: *SehFrame) -> bool {
+    return seh.pad != 0 || seh.tries.length() > 0
+}
+
+/// The end of the prolog: no `try` runs yet.
+export fn clearStates(g: *Gen, seh: *SehFrame) {
+    for i in 0..seh.tries.length() { storeTyped(&g.code, XZR, SP, seh.tries.get(i).state as i64, word()) }
+}
+
+/// `try`: from here on it runs.
+export fn enterTry(g: *Gen, t: *Terminator) {
+    local e = g.sehNow.find(g.body, t, g.inPad)
+    if e == nil {
+        g.fail("internal error: a `try` without a record")
+        return
+    }
+    local r = g.allocI()
+    movConst(&g.code, r, e.id as u64)
+    storeTyped(&g.code, r, g.base, e.state as i64, word())
+    g.freeI(r)
+}
+
+/// The words the peephole pass leaves as they are: an unwind record counts them, or they wait for the frame
+/// size.
+fn keep(g: *Gen, start: u32) {
+    g.asmWords.push(AsmWords { lo: start, hi: g.code.length() as u32 })
+}
+
+/// A label at the next word, one of a pair that takes the frame size once it is known (func.xl).
+fn sized(g: *Gen, labels: *Vec<u32>) {
+    local l = g.newLabel()
+    g.bind(l)
+    labels.push(l)
+}
+
+/// Where RtlUnwindEx goes on for each `try` of the body or, in the pad, of the pad: sp back to where the
+/// statements have it, the state word cleared, then the catch block. `total` gets the labels of the pairs
+/// `sub sp, x29, #total`.
+export fn genLandings(g: *Gen, seh: *SehFrame, total: *Vec<u32>) {
+    for i in seh.from0(g.inPad)..seh.to(g.inPad) {
+        local e = seh.tries.get(i)
+        local start = g.code.length() as u32
+        g.bind(e.land)
+        g.pos.stepNone(g.inFunction())
+        if g.inPad {
+            add64Imm(&g.code, SP, X29, 0, false)
+        } else {
+            sized(g, total)
+            sub64Imm(&g.code, SP, X29, 0, false)
+            sub64Imm(&g.code, SP, SP, 0, true)
+        }
+        keep(g, start)
+        storeTyped(&g.code, XZR, g.base, e.state as i64, word())
+        b(&g.code, 0)
+        g.fixup(*g.blockLabel.get(*g.body.blocks.get(e.block as usize).terminator.targets.get(1) as usize))
+    }
+}
+
+/// The start of the landing pad. `total` gets the label of the pair `sub x28, x16, #total`.
+export fn beginPad(g: *Gen, total: *Vec<u32>) {
+    // The return address of a call that never returns stays in the body.
+    brk(&g.code, 1)
+    local start = g.code.length() as u32
+    g.bind(g.padLabel)
+    stp64Pre(&g.code, X29, X30, SP, -32)
+    storeTyped(&g.code, X28, SP, 16, word())
+    add64Imm(&g.code, X29, SP, 0, false)
+    sub64Imm(&g.code, X16, X0, g.above, false)
+    storeTyped(&g.code, X16, X29, 24, word())
+    sized(g, total)
+    sub64Imm(&g.code, X28, X16, 0, false)
+    sub64Imm(&g.code, X28, X28, 0, true)
+    keep(g, start)
+    g.base = X28
+}
+
+/// The end of the landing pad; `g.padLeaves` gets a label at its first word.
+export fn endPad(g: *Gen) {
+    local start = g.code.length() as u32
+    sized(g, &g.padLeaves)
+    add64Imm(&g.code, SP, X29, 0, false)
+    loadTyped(&g.code, X28, SP, 16, word())
+    ldp64Post(&g.code, X29, X30, SP, 32)
+    ret(&g.code)
+    keep(g, start)
+}

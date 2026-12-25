@@ -17,6 +17,7 @@
 //   cold blocks: `panic(message)` out of line
 //   landing pad (when the body has one): entered by the unwinder with rbp = the frame
 //     lea rsp, [rbp - imm32]      the frame size again, patched; the pad's blocks, unwind(2) at `resume`
+//                                 with a `personality` the pad is a function of its own (seh.xl)
 // Every local but a folded temporary (common/mirinfo.xl) and a register local has a frame slot
 // below rbp: a scalar 8 bytes, a memory value its own size rounded to 8; a memory parameter's slot
 // (or register) holds the address of the caller's copy (`byRef`) in the xlang convention, or its
@@ -55,6 +56,8 @@ from "asm" import genNaked
 from "stmt" import genStatement, genReturn, genTry
 from "call" import callUnwind, genCall, genDrop, genTail, tailFits
 from "../../common/tail" import findTails
+from "../../common/seh" import SehFrame
+from "seh" import sehFrame, clearStates, genLandings, beginPad, endPad
 from "expr" import norm, normReg,genCond, localType, flagsOf, setBool, simpleReg, simpleLocalInto, sumInto, storeToPlace,
     inRegister
 
@@ -319,8 +322,9 @@ fn assignRegs(g: *Gen) {
     g.saved = Vec<u32>()
     g.xmmSaved = Vec<u32>()
     local windows: bool = g.target.os.asStr() == "windows"
-    if windows && g.info.tries {
-        // A caught panic leaves callees that saved these registers without their epilogs.
+    if windows && g.info.tries && !g.seh {
+        // A caught panic leaves callees that saved these registers without their epilogs. The unwinder of the
+        // system gives them back.
         for x in FIRST_XMM_SAVED..16 as u32 { g.xmmSaved.push(x) }
     }
     local cls = Vec<u8>()
@@ -631,8 +635,12 @@ fn genTerminator(g: *Gen, t: *Terminator, next: i32, last: bool) {
     } else if k == TK_RETURN {
         genReturn(g, t, last)
     } else if k == TK_RESUME {
-        callUnwind(g, 2, -1, -1)
-        ud2(&g.code)
+        if g.seh {
+            endPad(g)
+        } else {
+            callUnwind(g, 2, -1, -1)
+            ud2(&g.code)
+        }
     } else {
         ud2(&g.code)
     }
@@ -959,9 +967,16 @@ export fn genFunction(g: *Gen, fi: u32) {
     reach(g.body, early.on, &g.info.tails, &seen, 1)
     // Of these blocks only the definitions are left (`genBlocks`), but their edges still count.
     for k in 0..early.path.length() { seen.set(*early.path.get(k) as usize, 3) }
-    if g.body.hasPad {
-        reach(g.body, g.body.padBlock, &g.info.tails, &seen, 2)
+    // The pad of a program with a `personality` is a function of its own: it shares no block with the body.
+    local padSeen = Vec<u8>()
+    if g.seh {
+        for i in 0..g.body.blocks.length() { padSeen.push(0) }
     }
+    if g.body.hasPad {
+        reach(g.body, g.body.padBlock, &g.info.tails, g.seh ? &padSeen : &seen, 2)
+    }
+    local seh: *SehFrame = g.seh ? sehFrame(g, fi, &seen, &padSeen) : nil
+    g.inPad = false
     g.leave(home)
     push(&g.code, RBP)
     g.pos.marks().pushed = g.here()
@@ -1002,6 +1017,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     }
     g.pos.marks().saved = g.here()
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
+    if seh != nil { clearStates(g, seh) }
     if g.sretSlot != 0 { movMR(&g.code, 8, mem(RBP, g.sretSlot), sretReg(g, g.cabi)) }
     genParams(g)
     genBlocks(g, &seen, 1, &early)
@@ -1017,8 +1033,23 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.pos.marks().returned = g.here()
     }
     g.emitCold(0)
-    local padAt: u32 = 0
-    if g.padLabel != 0 {
+    // Where `lea rsp, [rbp + disp32]` waits for the frame size.
+    local frameAt = Vec<u32>()
+    if seh != nil { genLandings(g, seh, &frameAt) }
+    if g.padLabel != 0 && g.seh {
+        for i in 0..g.body.blocks.length() {
+            if *padSeen.get(i) != 0 { g.blockLabel.set(i, g.newLabel()) }
+        }
+        g.inPad = true
+        g.leave(home)
+        beginPad(g)
+        g.tempTop = base
+        g.pushed = 0
+        local cold0 = g.cold.length()
+        genBlocks(g, &padSeen, 2, &early)
+        g.emitCold(cold0)
+        genLandings(g, seh, &frameAt)
+    } else if g.padLabel != 0 {
         g.bind(g.padLabel)
         g.pos.stepNone(g.here())
         g.leave(home)
@@ -1026,7 +1057,7 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.code.push(0x48)
         g.code.push(0x8d)
         g.code.push(0xa5)
-        padAt = g.code.length() as u32
+        frameAt.push(g.code.length() as u32)
         for k in 0..4 { g.code.push(0) }
         g.tempTop = base
         g.pushed = 0
@@ -1041,9 +1072,7 @@ export fn genFunction(g: *Gen, fi: u32) {
     }
     if g.target.driver && total > KERNEL_STACK { g.fail(kernelFrame(total).asStr()) }
     patch32(&g.code, g.prologAt, total)
-    if g.padLabel != 0 {
-        patch32(&g.code, padAt, (~total) + 1)
-    }
+    for i in 0..frameAt.length() { patch32(&g.code, *frameAt.get(i), (~total) + 1) }
     if g.target.optLevel > 0 && !g.failed { peephole(g, &from0, total, windows) }
     if g.target.debug > 1 {
         local homes = Vec<Home>()
@@ -1062,5 +1091,5 @@ export fn genFunction(g: *Gen, fi: u32) {
         describeVars(&g.pos, &g.lay, g.body, &g.info, &homes, &g.byRef, g.here())
     }
     g.pos.end(g.here())
-    g.pads.push(PadRec { fnIndex: fi, pad: g.padLabel })
+    g.pads.push(PadRec { fnIndex: fi, pad: g.seh ? 0 : g.padLabel })
 }

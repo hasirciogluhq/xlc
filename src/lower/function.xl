@@ -1,7 +1,7 @@
 // Lowering of function bodies: parameters, locals, statements and the expression walk.
 from "std" import String, Vec, format
 from "../hir/abi" import XlcHirLocal, XlcHirStr, XlcHirFieldInit, E_STRUCT_LIT, E_SELECT, E_FIELD, E_INDEX, E_DEREF,
-    E_LOCAL_REF, E_GLOBAL_REF, S_RETURN, S_BREAK, S_CONTINUE, view
+    E_LOCAL_REF, E_GLOBAL_REF, E_STR_CONST, E_INT_CONST, S_RETURN, S_BREAK, S_CONTINUE, view
 from "../lang/ast/ast" import XSpan, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL, XE_STRING_LITERAL,
     XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE, XE_FIELD,
     XE_CAST, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_NEW,
@@ -16,7 +16,7 @@ from "../lang/ast/ast" import XStmt, XExpr, XU_NEG, XU_NOT, XU_DEREF, XU_ADDROF,
     XB_AND, XB_OR, XB_BITAND, XB_BITOR, XB_BITXOR, XB_SHL, XB_SHR
 from "../sema/types" import T_NAMED, T_POINTER, T_INTERFACE, T_SLICE, T_ARRAY, T_STR, T_INT, T_BOOL, T_ENUM, T_TUPLE, T_NEVER, T_VOID,
     T_FLOAT, T_STRUCT
-from "../sema/int128" import I128
+from "../sema/int128" import I128, i128Eq
 from "./stmt" import switchChain
 from "./flow" import checkReachesEnd
 from "./contracts" import lowerRequires, lowerEnsures, lowerEnsuresAtEnd, lowerDeclared, lowerQuantifier,
@@ -37,17 +37,19 @@ from "./sum" import sumNamed, sumOfType, lowerSumValue, lowerSumSwitch, genericS
 from "./methods" import classSelfType, classLoc, baseLoc, initHolder, plainInitKey
 from "./statics" import staticName, staticMissing
 from "./super_init" import superInitOf
-from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp, flagOf,
+from "./fold" import foldConstInit
+from "./own" import needsDrop, registerDrop, moveOut, dropAssign, dropPlace, dropCallOn, materializeTemp, flagOf, markOwned, ownOperands, ownElements,
     takeSelect, flushCalls
 from "./vtable" import dropThrough
 from "./operators" import operatorOf, binaryOperatorOf, comparable, hasOperators, OP_BUILTIN, OP_MISSING,
     compoundOperatorOf, indexAssignOperatorOf, indexAssigns, callsOperator, blank, checkComparisonInstance,
     selfOperandBehindPointer
 from "./typing" import isPlace, isScalarType, comparesWith, hasSideEffects, listFits, pointerLiteral,exprType, exprTypeName, isLiteralExpr, isFloatLiteralExpr, isNumeric,
-    effectiveType, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
+    effectiveType, untypedConst, typeNameOf, isIntType, isFloatType, resolveBase, fieldIndexOf, aggregateTypeOf,
     fieldTypeOf, arrayLength
 from "./convention" import toConvention
 from "./operands" import checkBinaryOperands, checkUnaryOperand
+from "./unset" import SelfUses, noteSelfUse, checkUnsetFields
 from "./diagnose" import markLentWrite, coerceChecked, checkCast, checkIndex, checkSlice, checkDeref, checkField,
     checkConstIndex, checkConstSlice, constFormValue, pushBlockConsts,
     checkStructLit, checkNoInit, checkDuplicateInit, knownField, reportTwoSites, checkWritable, checkNotLent, checkEscape,
@@ -60,7 +62,7 @@ from "./iterate" import lowerForEach
 from "./closure" import lowerClosure
 from "./pack" import isPackName, isPackLen, lowerPackLoop
 from "../sema/packs" import packInstanceOf, reportPackValue
-from "../sema/const_eval" import evalConst, arrayLengthOf, configValue, callsFunction
+from "../sema/const_eval" import evalConst, arrayLengthOf, configValue, callsFunction, numberAs
 from "../sema/const_value" import ConstValue, CV_INT, CV_FLOAT, CV_BOOL, CV_STRING, CV_AGGREGATE, CV_ARRAY,
     CV_TUPLE
 from "../sema/layout_calc" import layoutOfName
@@ -131,7 +133,7 @@ export fn endFunction(l: *Lowerer, item: i32) {
         (*f).bodyCount = body.1
         // The landing pad: every registered cleanup, newest first, when an unwinder is registered.
         local pads = Vec<i32>()
-        if l.b.unwindFunction.asStr().len > 0 {
+        if l.b.unwinds() {
             for i in 0..l.fnUnwind.length() {
                 pads.push(*l.fnUnwind.get(l.fnUnwind.length() - 1 - i))
             }
@@ -303,7 +305,15 @@ export fn runFunction(l: *Lowerer, item: i32, d: *SDecl, qname: str, localName: 
             // The body of a `ghost fn` or a `@proof fn` may call ghost functions (contracts.xl ghostCall).
             local savedClause = l.inClause
             l.inClause = (*d).isGhost != 0 || l.s.findAttr((*d).attrsFirst, (*d).attrsCount, "proof") >= 0 ? 1 : 0
+            local savedUses = l.selfUses
+            local builds = owner.len > 0 && l.s.text((*d).name) == "init"
+            l.selfUses = builds ? new SelfUses() : nil
             local body = lowerBlockInto(l, (*d).body)
+            if builds {
+                checkUnsetFields(l, owner, l.selfUses)
+                delete l.selfUses
+            }
+            l.selfUses = savedUses
             l.inClause = savedClause
             l.unsafeDepth = savedUnsafe
             checkReachesEnd(l, d, &body)
@@ -768,6 +778,7 @@ export fn lowerLet(l: *Lowerer, idx: i32) -> i32 {
         (*e).name = String(name)
         (*e).ty = vty
         (*e).localId = id
+        (*e).unset = value < 0
         l.scopes.declare(e)
         local decl = l.b.localStmt(id, name, tyName, value)
         local flag = value >= 0 ? flagOf(l, id) : -1
@@ -863,9 +874,9 @@ fn lowerLocalConst(l: *Lowerer, idx: i32) -> i32 {
                 l.s.cx().blockConstValues.pop()
             }
         } else if (*st).hasType != 0 {
-            value = lowerExprAs(l, (*st).expr, t)
+            value = lowerInit(l, (*st).expr, t, true)
         } else {
-            value = lowerExprWant(l, (*st).expr, -1)
+            value = lowerInit(l, (*st).expr, -1, false)
             if value >= 0 { t = exprType(l, (*st).expr) }
         }
         // The initializer of a `const` must be a compile-time constant (E0715); otherwise the
@@ -875,9 +886,10 @@ fn lowerLocalConst(l: *Lowerer, idx: i32) -> i32 {
             if !isConstValue(l, value, &off) {
                 local at = (*l.b.exprAt(off >= 0 ? off : value)).span
                 l.s.diag.error("E0715", at, "`const` initializer is not a compile-time constant",
-                    "a `const` holds literals, arithmetic on them, arrays and struct literals; it cannot call functions or read other names")
+                    "a `const` holds literals, other `const`s, arithmetic on them, arrays and struct literals; it cannot read a variable")
                 value = -1
             }
+            if l.constRead { value = checkInitRange(l, (*st).expr, foldConstInit(l, value), t, (*st).hasType != 0) }
         }
         local gname = format("{}${}${}", l.fnName.asStr(), name, l.hiddenCount)
         l.hiddenCount = l.hiddenCount + 1
@@ -897,7 +909,10 @@ fn lowerLocalConst(l: *Lowerer, idx: i32) -> i32 {
         // So does a value the interpreter computed.
         // (not an aggregate: a name folds only to a scalar).
         if evaluated && cv >= 0 && (*(*l.s.consts.get(cv as usize))).kind == CV_AGGREGATE { cv = -1 }
-        if value >= 0 { (*e).constValue = evaluated ? cv : constFormValue(l, (*st).expr) }
+        if value >= 0 {
+            cv = evaluated ? cv : scalarValue(l, (*st).expr)
+            (*e).constValue = cv >= 0 && (*st).hasType != 0 ? numberAs(l.s, cv, t) : cv
+        }
         warnRegisteredShadow(l, name, (*st).span)
         if !l.scopes.declare(e) {
             local first = (*l.scopes.lookup(name)).span
@@ -907,6 +922,51 @@ fn lowerLocalConst(l: *Lowerer, idx: i32) -> i32 {
         }
         return -1
     }
+
+/// Lowers the initializer `expr` of a `const` or a global, converted to `want` when `typed`. A `const` it
+/// names becomes its value, and `+` joins two constant strings (docs/constants.md). `l.constRead` tells
+/// whether it named one.
+export fn lowerInit(l: *Lowerer, expr: i32, want: i32, typed: bool) -> i32 {
+    l.constInit = true
+    l.constRead = false
+    local v = typed ? lowerExprAs(l, expr, want) : lowerExprWant(l, expr, want)
+    l.constInit = false
+    return v
+}
+
+/// The scalar ConstValue (in `l.s`) of the initializer `expr`, -1 when it has none. Nothing is reported.
+fn scalarValue(l: *Lowerer, expr: i32) -> i32 {
+    local saved = l.s.cx().blockConstNames.length()
+    local savedRead = l.s.cx().readConsts
+    pushBlockConsts(l, expr)
+    l.s.diag.beginQuiet()
+    l.s.cx().readConsts = true
+    local v = evalConst(l.s, expr)
+    l.s.cx().readConsts = savedRead
+    l.s.diag.endQuiet()
+    while l.s.cx().blockConstNames.length() > saved {
+        l.s.cx().blockConstNames.pop()
+        l.s.cx().blockConstValues.pop()
+    }
+    return v >= 0 && (*(*l.s.consts.get(v as usize))).kind != CV_AGGREGATE ? v : -1
+}
+
+/// The initializer `value` (its expression is `expr`) of a `const` or global of type `t` when it is the exact
+/// integer the expression means; -1 after E0707 when a step overflowed. The code gets the typed
+/// arithmetic, and another `const` that reads this one the exact arithmetic of the evaluator, so the two
+/// must agree. A declared type cuts the value for both.
+export fn checkInitRange(l: *Lowerer, expr: i32, value: i32, t: i32, typed: bool) -> i32 {
+    if value < 0 || t < 0 || !isIntType(l, t) || (*l.b.exprAt(value)).kind != E_INT_CONST { return value }
+    local exact = scalarValue(l, expr)
+    if exact < 0 || (*(*l.s.consts.get(exact as usize))).kind != CV_INT { return value }
+    local cut = (*(*l.s.consts.get(numberAs(l.s, exact, t) as usize))).intValue
+    if cut.lo == (*l.b.exprAt(value)).intValue &&
+        (typed || i128Eq(cut, (*(*l.s.consts.get(exact as usize))).intValue)) { return value }
+    l.err("E0707", (*l.s.exprAt(expr)).span,
+        format("the constant arithmetic overflows `{}`", typeNameOf(l, t)).asStr(),
+        "write the type of the `const`, or convert an operand with `as`")
+    return -1
+}
 
 /// True when the initializer `expr` of a `const` or global of type `t` is evaluated at compile
 /// time by the interpreter: it calls a function (const_eval.xl `callsFunction`) and `t` is a type
@@ -982,6 +1042,7 @@ export fn lowerExprAs(l: *Lowerer, idx: i32, want: i32) -> i32 {
     /// the operands are lowered inside, and each restores the span of its parent.
 export fn lowerExprWant(l: *Lowerer, idx: i32, want: i32) -> i32 {
         if idx < 0 { return -1 }
+        if l.selfUses != nil { noteSelfUse(l, idx) }
         local saved = l.b.span
         l.b.span = l.s.span((*l.s.exprAt(idx)).span)
         local probe = l.scopes.probe
@@ -1038,6 +1099,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             // A negative or inverted literal takes the context type; the other operators do not
             // pass it on.
             local passWant = (*e).unaryOp == XU_NEG || (*e).unaryOp == XU_BITNOT
+            if (*e).unaryOp == XU_ADDROF { l.placeName = (*e).lhs }
             local lhs = lowerExprWant(l, (*e).lhs, passWant ? want : -1)
             if (*e).unaryOp == XU_DEREF {
                 if !checkDeref(l, e) { return -1 }
@@ -1175,6 +1237,7 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             // value is moved into the tuple, which owns it from then on.
             local w = l.s.types.get(want)
             local typed = Vec<i32>()
+            local types = Vec<i32>()
             local ok = true
             for i in 0..(*e).argsCount as usize {
                 local et = (w.argsFirst + i as u32) as i32
@@ -1184,19 +1247,23 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                     continue
                 }
                 typed.push(v)
+                types.push(et)
             }
             if !ok { return -1 }
+            ownOperands(l, &typed, &types)
             return l.b.tupleLit(typed, typeNameOf(l, want))
         }
         if (*e).kind == XE_ARRAY_LIST && listFits(l, idx, want) {
-            // A list written for an array type: every element takes the element type.
+            // A list written for an array type: every element takes the element type, and a droppable
+            // value is moved into the list.
             local elem = l.s.types.get(want).elem
             local typed = Vec<i32>()
             for i in 0..(*e).argsCount as usize {
-                local v = lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), elem)
+                local v = moveOut(l, lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), elem), elem, false)
                 if v < 0 { return -1 }
                 typed.push(v)
             }
+            ownElements(l, &typed, elem)
             return l.b.arrayList(typed, typeNameOf(l, want))
         }
         if (*e).kind == XE_ARRAY_LIST {
@@ -1207,15 +1274,17 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
             local elem = l.s.types.get(lt).elem
             local typed = Vec<i32>()
             for i in 0..(*e).argsCount as usize {
-                local v = lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), elem)
+                local v = moveOut(l, lowerExprAs(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), elem), elem, false)
                 if v < 0 { return -1 }
                 typed.push(v)
             }
+            ownElements(l, &typed, elem)
             return l.b.arrayList(typed, typeNameOf(l, lt))
         }
         if (*e).kind == XE_TUPLE_LITERAL {
             // A droppable value is moved into the tuple, as in the typed form above.
             local items = Vec<i32>()
+            local types = Vec<i32>()
             local ok = true
             for i in 0..(*e).argsCount as usize {
                 local a = l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32)
@@ -1225,8 +1294,10 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                     continue
                 }
                 items.push(v)
+                types.push(exprType(l, a))
             }
             if !ok { return -1 }
+            ownOperands(l, &items, &types)
             return l.b.tupleLit(items, exprTypeName(l, idx))
         }
         if (*e).kind == XE_ARRAY_REPEAT {
@@ -1274,9 +1345,10 @@ fn lowerExprNode(l: *Lowerer, idx: i32, want: i32) -> i32 {
                 elseWant = want
             } else {
                 // A branch with no type of its own (`Result.Ok(x)`, a generic variant) takes
-                // the context type; a typed one keeps its own.
-                thenWant = exprType(l, thenIdx) < 0 ? want : -1
-                elseWant = exprType(l, elseIdx) < 0 ? want : -1
+                // the context type, else the type of the other branch; a typed one keeps its own.
+                local context = want >= 0 ? want : exprType(l, idx)
+                thenWant = takesContext(l, thenIdx) ? context : -1
+                elseWant = takesContext(l, elseIdx) ? context : -1
             }
             // What a branch puts in front of itself (a hoisted `?`) runs only on that branch.
             local preThen = Vec<i32>()
@@ -1502,6 +1574,12 @@ export fn lowerBinaryOf(l: *Lowerer, op: i32, lhsExpr: i32, rhsExpr: i32, want: 
             rhs = lowerExprWant(l, rhsExpr, rightHint)
             rt = effectiveType(l, rhsExpr, rightHint)
         }
+        if l.constInit && op == XB_ADD && lhs >= 0 && rhs >= 0 && (*l.b.exprAt(lhs)).kind == E_STR_CONST &&
+            (*l.b.exprAt(rhs)).kind == E_STR_CONST {
+            local joined = String(view((*l.b.exprAt(lhs)).text))
+            joined.append(view((*l.b.exprAt(rhs)).text))
+            return l.b.strConst(joined.asStr(), typeNameOf(l, lt))
+        }
         if isCmp && !(comparable(l, lt) && comparable(l, rt)) {
             local shown = l.s.types.text(comparable(l, lt) ? rt : lt)
             l.err("E0709", (*l.s.exprAt(lhsExpr)).span,
@@ -1580,6 +1658,7 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
         if !isConfig && (*entry).kind == SE_LOCAL {
             if (*entry).lent { flushCalls(l) }
             if l.staleUse(entry, (*l.s.exprAt(idx)).span) { return -1 }
+            markOwned(l, entry)
             // A closure's capture: the local holds the variable's address.
             if (*entry).viaPointer {
                 local ptrName = typeNameOf(l, l.s.types.makePointer((*entry).ty))
@@ -1588,8 +1667,25 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
             return l.b.localRef((*entry).localId, tyName)
         }
         if !isConfig && (*entry).kind == SE_GLOBAL {
-            // An untyped `const n = 1` has no declared type: it takes the context's, else i32.
+            local place = l.placeName == idx
+            if place { l.placeName = -1 }
+            // A `const` without a type stands for its value (typing.xl `untypedConst`).
+            local untyped = place ? -1 : untypedConst(l, idx)
+            if untyped >= 0 && (*(*l.s.consts.get(untyped as usize))).kind != CV_AGGREGATE {
+                l.constRead = true
+                return constantOf(l, idx, *l.s.consts.get(untyped as usize), tyName, want)
+            }
+            // `const RED = Color.Red` has no declared type: it takes the context's.
             if tyName.len == 0 { tyName = want >= 0 ? typeNameOf(l, want) : "i32" }
+            if l.constInit && !place && (*entry).readonly {
+                local v = constFormValue(l, idx)
+                local t = exprType(l, idx)
+                if v >= 0 && (*(*l.s.consts.get(v as usize))).kind != CV_AGGREGATE {
+                    l.constRead = true
+                    v = numberAs(l.s, v, t)
+                    return constHir(l, *l.s.consts.get(v as usize), tyName, t)
+                }
+            }
             local own = (*entry).owner
             local threadLocal = own != nil && (*entry).item >= 0 && isThreadLocal(own, own.declOf((*entry).item))
             return l.b.globalRef((*entry).qname.asStr(), tyName, threadLocal)
@@ -1658,32 +1754,36 @@ export fn lowerName(l: *Lowerer, idx: i32, want: i32) -> i32 {
         if isConfig || (*entry).kind == SE_CONSTANT {
             // A define constant (this module's or an import's) folds to its value.
             local value = evalConst(l.s, idx)
-            if value < 0 { return -1 }
-            local cv = *l.s.consts.get(value as usize)
-            // A numeric define is typed like a literal: it takes the type the context expects.
-            if want >= 0 && (*cv).kind == CV_INT && isFloatType(l, want) {
-                return l.b.floatConst((*cv).intValue.lo as f64, typeNameOf(l, want))
-            }
-            if want >= 0 && (*cv).kind == CV_INT && isIntType(l, want) {
-                return l.b.intConst((*cv).intValue.lo, typeNameOf(l, want))
-            }
-            if want >= 0 && (*cv).kind == CV_FLOAT && isFloatType(l, want) {
-                return l.b.floatConst((*cv).floatValue, typeNameOf(l, want))
-            }
-            if (*cv).kind == CV_FLOAT { return l.b.floatConst((*cv).floatValue, tyName) }
-            if (*cv).kind == CV_BOOL { return l.b.boolConst((*cv).boolValue, tyName) }
-            if (*cv).kind == CV_STRING {
-                // Where a `*u8` / `*i8` is wanted the string is the address of its bytes, as a
-                // string literal there is (`sysOpenRead(NULL_DEVICE)`).
-                if pointerLiteral(l, idx, want) { return l.b.strConst((*cv).text.asStr(), typeNameOf(l, want)) }
-                return l.b.strConst((*cv).text.asStr(), tyName)
-            }
-            return l.b.intConst((*cv).intValue.lo, tyName)
+            return value < 0 ? -1 : constantOf(l, idx, *l.s.consts.get(value as usize), tyName, want)
         }
         l.err("E0706", (*l.s.exprAt(idx)).span,
             format("`{}` has no lowered form here", name).asStr(), "not a value")
         return -1
     }
+
+/// The HIR constant for the name `idx` of a `define` or an untyped `const` with the value `cv`, of type `tyName`
+/// unless the context `want` fits.
+fn constantOf(l: *Lowerer, idx: i32, cv: *ConstValue, tyName: str, want: i32) -> i32 {
+    // A numeric define is typed like a literal: it takes the type the context expects.
+    if want >= 0 && (*cv).kind == CV_INT && isFloatType(l, want) {
+        return l.b.floatConst(i128Float((*cv).intValue), typeNameOf(l, want))
+    }
+    if want >= 0 && (*cv).kind == CV_INT && isIntType(l, want) {
+        return l.b.intConst((*cv).intValue.lo, typeNameOf(l, want))
+    }
+    if want >= 0 && (*cv).kind == CV_FLOAT && isFloatType(l, want) {
+        return l.b.floatConst((*cv).floatValue, typeNameOf(l, want))
+    }
+    if (*cv).kind == CV_FLOAT { return l.b.floatConst((*cv).floatValue, tyName) }
+    if (*cv).kind == CV_BOOL { return l.b.boolConst((*cv).boolValue, tyName) }
+    if (*cv).kind == CV_STRING {
+        // Where a `*u8` / `*i8` is wanted the string is the address of its bytes, as a
+        // string literal there is (`sysOpenRead(NULL_DEVICE)`).
+        if pointerLiteral(l, idx, want) { return l.b.strConst((*cv).text.asStr(), typeNameOf(l, want)) }
+        return l.b.strConst((*cv).text.asStr(), tyName)
+    }
+    return l.b.intConst((*cv).intValue.lo, tyName)
+}
 
 /// The statements of the single-statement block or statement `idx`, as a list.
 export fn lowerStmtList(l: *Lowerer, idx: i32) -> Vec<i32> {
@@ -1730,12 +1830,21 @@ export fn warnRegisteredShadow(l: *Lowerer, name: str, at: XSpan) {
             "a `register`ed name is hidden here; its role binding is unaffected")
     }
 
+/// True when the branch `idx` of a ternary needs the type of its context: it has no type of its own,
+/// or it is a ternary with such a branch (`c ? (d ? Option.None : x) : y`).
+fn takesContext(l: *Lowerer, idx: i32) -> bool {
+    if exprType(l, idx) < 0 { return true }
+    local e = l.s.exprAt(idx)
+    if (*e).kind != XE_TERNARY { return false }
+    return takesContext(l, (*e).rhs) || takesContext(l, l.s.refAt("expr", (*e).argsFirst as i32))
+}
+
 /// A struct literal: the field initializers in source order.
 export fn lowerStructLit(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local agg = aggregateTypeOf(l, e)
     if !checkStructLit(l, e, agg) || !checkNoInit(l, e, agg, false) { return -1 }
     local tyName = typeNameOf(l, agg)
-    local first = lowerFieldInits(l, e, agg)
+    local first = lowerFieldInits(l, e, agg, true)
     local at = l.b.expr(E_STRUCT_LIT, tyName)
     local p = l.b.exprAt(at)
     (*p).fieldFirst = first
@@ -1748,9 +1857,11 @@ export fn lowerStructLit(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
 /// own errors; a repeated field is E0709 and dropped; every other value is converted to the
 /// declared type of its field. The records are one run of the arena, pushed after every value is
 /// lowered: a value that is itself a struct literal pushes its own records first. Returns the
-/// index of the first record; the run ends at the arena's end.
-fn lowerFieldInits(l: *Lowerer, e: *XExpr, agg: i32) -> u32 {
+/// index of the first record; the run ends at the arena's end. The values of a `literal` are all
+/// there before the struct is (`ownOperands`); `new` stores each into the object at once.
+fn lowerFieldInits(l: *Lowerer, e: *XExpr, agg: i32, literal: bool) -> u32 {
     local values = Vec<i32>()
+    local types = Vec<i32>()
     local inits = Vec<u32>()
     for i in 0..(*e).fieldsCount as usize {
         local f = l.s.flat.initAt(((*e).fieldsFirst + i as u32) as i32)
@@ -1769,8 +1880,10 @@ fn lowerFieldInits(l: *Lowerer, e: *XExpr, agg: i32) -> u32 {
         }
         if v < 0 { continue }
         values.push(v)
+        types.push(ft)
         inits.push(i as u32)
     }
+    if literal { ownOperands(l, &values, &types) }
     local first = l.b.fieldInits.length() as u32
     for k in 0..values.length() {
         local f = l.s.flat.initAt(((*e).fieldsFirst + *inits.get(k)) as i32)
@@ -1794,7 +1907,7 @@ export fn lowerNew(l: *Lowerer, idx: i32, e: *XExpr) -> i32 {
     local args = Vec<i32>()
     if (*e).hasCallArgs != 0 && !initCall(l, e, agg, &key, &args) { return -1 }
     if (*e).hasCallArgs == 0 && !checkNoInit(l, e, agg, true) { return -1 }
-    local first = lowerFieldInits(l, e, agg)
+    local first = lowerFieldInits(l, e, agg, false)
     local count = l.b.fieldInits.length() as u32 - first
     // `new(p) T`: the memory `p` points at is initialized; nothing is allocated.
     local place = (*e).lhs >= 0 ? lowerExpr(l, (*e).lhs) : -1
