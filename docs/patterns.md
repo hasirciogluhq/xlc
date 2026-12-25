@@ -30,6 +30,9 @@ stand alone in its `case` (E0749).
   what is left, such as `E.B(Option.None)`.
 - Another `switch` MAY leave values out. When its cases do cover the type (`true` and `false`, or
   ranges over all of `u8`), the function does not need a `return` after it.
+- The same holds for a `switch` with a `case` for every member of an enum. A cast can make a value that is
+  no member. It matches no `case`: control goes on behind the `switch`, and where the function ends there
+  without a `return` the program traps. Write a `default` or a `return` to handle such a value.
 - A pattern that no value can reach, because earlier ones take them all, is E0709. A range that
   covers only a part of a later one is allowed.
 
