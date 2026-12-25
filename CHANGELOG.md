@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0-rc.21](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.20...v1.0.0-rc.21) (2026-12-25)
+
+
+### Features
+
+* **codegen:** thread-local globals and weak declarations ([66c8718](https://github.com/hasirciogluhq/xlc/commit/66c87182897c74808e57d2b1592ffcc0e541099f))
+
+
+### Bug Fixes
+
+* **link:** a DLL with thread-locals always has an import ([66c8718](https://github.com/hasirciogluhq/xlc/commit/66c87182897c74808e57d2b1592ffcc0e541099f))
+
 ## [1.0.0-rc.20](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.19...v1.0.0-rc.20) (2026-12-25)
 
 
