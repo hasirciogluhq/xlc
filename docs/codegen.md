@@ -158,7 +158,8 @@ relies on, each with its source. Keep it current with every codegen change.
   `export(c)`, `declare` or an adapter (`usesC`, hir/abi.xl).
 - An adapter (lower/convention.xl) gives the name of a function the other convention: `f$toC` and
   `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
-  a drop glue. test/unit/c_function_type.test.xl.
+  a drop glue. A `@naked` function gets none: its address is used as it is.
+  test/unit/c_function_type.test.xl, test/e2e/bare/cortex_m.xl.
 
 ## arm64 calling convention and registers
 
