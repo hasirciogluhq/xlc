@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc.22](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.21...v1.0.0-rc.22) (2026-12-25)
+
+
+### Features
+
+* **cli:** report the progress of a run with --progress text|json ([89c9191](https://github.com/hasirciogluhq/xlc/commit/89c91917885d195e01f599834e63488c64d3d1f3))
+
 ## [1.0.0-rc.21](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.20...v1.0.0-rc.21) (2026-12-25)
 
 
