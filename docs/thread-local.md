@@ -16,7 +16,9 @@ fn enter() { depth += 1 }              // the variable of the thread that runs t
 - `&x` is the address in the running thread. It is valid until that thread ends. It MUST NOT be kept
   across a switch of a fiber to another thread: read `x` again there.
 - `@align(N)` works as on any global. On Windows the image asks the loader for it, and it is the loader
-  that places the block: Wine does not keep an alignment above 16.
+  that places the block: Wine does not keep an alignment above 16. On macOS an alignment above 16 is
+  not kept: dyld takes the block from `malloc`, whatever the image asks for
+  (https://github.com/apple-oss-distributions/dyld/blob/main/libdyld/ThreadLocalVariables.cpp).
 - `&x` is no constant: in the initializer of a global it is E0707.
 - Nothing runs when a thread ends. A thread-local is not dropped, as no global is.
 - E0801: `@threadLocal` with arguments, on something else than a `global`, on a `const` or a
