@@ -72,7 +72,8 @@ Without an OS nobody runs this start code: see docs/bare-metal.md.
 ### PE and Mach-O
 
 - PE: the values are in `.tls$`, and `_tls_used` is the directory. The loader fills `_tls_index` and
-  makes a block for every thread, also in a DLL loaded later. xlc's objects need `_tls_index` from the C
+  makes a block for every thread, also in a DLL loaded later, but not for a DLL without imports: the
+  linker gives such a DLL the import of `GetCurrentThreadId` from kernel32. xlc's objects need `_tls_index` from the C
   runtime when another linker links them.
 - Mach-O: `__thread_vars` has a descriptor of three words for each variable: `_tlv_bootstrap`, which dyld
   replaces, a key, and the offset in the block. The values are in `__thread_data`.
