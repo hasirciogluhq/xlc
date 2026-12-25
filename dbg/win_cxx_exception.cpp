@@ -1,4 +1,5 @@
-// The C++ peer of win_cxx_exception.xl, built with clang-cl or cl.exe and /EHsc.
+// The C++ peer of win_cxx_exception.xl, built with clang-cl or cl.exe and /EHs. With /EHsc cl.exe takes it that
+// no extern "C" function throws, and leaves out the destructor in `guarded`.
 typedef void (*Callback)(int);
 
 // The vtable of std::type_info, which every type descriptor names and nothing here calls: it comes from the
