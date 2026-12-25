@@ -93,6 +93,7 @@ struct Point {
   the use, then optionally a `[]str` parameter, and returns `str`. It has one overload.
 - A `[]str` last parameter takes the remaining arguments, any number of them: an identifier or
   an integer as written, a string without its quotes, `key=value` for a keyed argument.
+- A keyword MAY be an argument or a key: `@field(1, default = 3)`.
 - A use sits on a struct, class, enum or function. The source returned is appended to the
   using module, which is parsed and analyzed again. Errors in it point into the added text.
 - An attribute that names no attribute function is left to the rest of the compiler. On a
