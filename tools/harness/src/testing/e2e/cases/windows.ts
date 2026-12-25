@@ -79,14 +79,17 @@ const winSeh = single(`${X64}/win_seh`, async (env) => {
   return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
 });
 
-/** `try`, `defer` and panics through `register(personality)`, between C frames (win_seh_try.xl, win_seh_try.c). */
-const winSehTry = (target: string): E2eCase => single(`${target}/win_seh_try`, async (env) => {
-  const dir = await env.dir(`win-seh-try-${target}`);
-  const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("win_seh_try.c")], { cwd: dir });
-  if (c.code !== 0) return bad("C peer", c.output);
+/**
+ * `try`, `defer` and panics through `register(personality)`: win_seh_try between C frames, win_cxx_exception
+ * with C++ exceptions both ways. `NAME.xl` returns 0, or the number of the check that failed.
+ */
+const winPersonality = (target: string, name: string, peer: string, flags: string[]): E2eCase => single(`${target}/${name}`, async (env) => {
+  const dir = await env.dir(`${name}-${target}`);
+  const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", ...flags, "-c", "-Fopeer.obj", "--", env.src(peer)], { cwd: dir });
+  if (c.code !== 0) return bad("peer", c.output);
   for (const level of ["-O0", "-O3"]) {
-    const bin = join(dir, `win_seh_try${level}.exe`);
-    const b = await env.build([env.src("win_seh_try.xl"), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", target, "-o", bin]);
+    const bin = join(dir, `${name}${level}.exe`);
+    const b = await env.build([env.src(`${name}.xl`), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", target, "-o", bin]);
     if (b.code !== 0) return bad(`build ${level}`, b.output);
     if (!runsHere(env, target)) continue;
     const r = await runProgram([bin]);
@@ -480,7 +483,10 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
   cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
-  for (const t of [X64, ARM64]) cases.push(env.has("clang-cl") ? winSehTry(t) : skipCase(`${t}/win_seh_try`, "no clang-cl"));
+  for (const t of [X64, ARM64]) {
+    const both = [winPersonality(t, "win_seh_try", "win_seh_try.c", []), winPersonality(t, "win_cxx_exception", "win_cxx_exception.cpp", ["-EHs"])];
+    cases.push(...(env.has("clang-cl") ? both : [skipCase(`${t}/win_seh_try`, "no clang-cl"), skipCase(`${t}/win_cxx_exception`, "no clang-cl")]));
+  }
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);

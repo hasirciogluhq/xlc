@@ -99,15 +99,19 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     see C++ or system frames and the system does not see it.
   - x86-64 and arm64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
     (docs/codegen.md, "Unwind data"). A foreign exception runs the cleanups of xlang frames
-    and is not caught by `catch`. xl-std registers none, so its programs keep the snapshot.
+    and is caught by `catch` only when the personality takes it. xl-std registers none, so its programs
+    keep the snapshot.
+  - C++ exceptions both ways, with no part in the compiler: a C++ exception is an SEH exception (code
+    0xE06D7363) whose parameters name the object and a ThrowInfo with its types. The personality of the
+    program finds the type by name, and destroys the object when the target frame is unwound; a raise with
+    the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
+    `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
+    destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
-  - The `personality` of xl-std and its raise with `RaiseException` (xl-std repository), and the role
+  - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
-  - C++ exception interop (required, section 12): catching a C++ exception by type and
-    raising one C++ can catch by type (`__CxxFrameHandler4` tables, ThrowInfo, RTTI). Needs
-    vcruntime at run time.
 
 ## 6. Security features
 

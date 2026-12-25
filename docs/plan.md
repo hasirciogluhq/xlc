@@ -65,8 +65,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 12. The Windows MSVC targets
 
-- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables, security features, the PDB comparison, i686, C++
-  exceptions. Built beside steps 8 to 11.
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables, security features, the PDB comparison, i686. Built beside steps 8 to 11.
 
 ## On hold
 
