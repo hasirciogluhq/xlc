@@ -20,12 +20,15 @@
 //
 // @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 // "struct UNWIND_CODE", "struct RUNTIME_FUNCTION")
-from "std" import String, Vec
+from "std" import String, Vec, format
+from "../../../hir/abi" import view
 from "../../obj" import SEC_XDATA, SEC_PDATA, R_RVA32
 from "../../common/positions" import FnPositions, SavedReg
 from "../../../util/strindex" import StrIndex
-from "../../x86/encode" import RCX, RDX, RSP, RBP, RSI, RDI
+from "../../x86/encode" import RBX, RCX, RDX, RSP, RBP, RSI, RDI
 from "gen" import Gen, BootFrame
+from "../../common/seh" import SehFrame
+from "seh" import PAD_PROLOG, frameBase
 from "func" import DWARF_XMM
 
 const UWOP_PUSH_NONVOL: u32 = 0
@@ -50,12 +53,7 @@ fn code(at: u32, op: u32, info: u32) -> u32 {
 /// more than 240 bytes under rbp, or a prolog over 255 bytes.
 export fn unwindInfo(prolog: u32, regs: *Vec<SavedReg>) -> Vec<u32> {
     local out = Vec<u32>()
-    local base: u32 = 0
-    for i in 0..regs.length() {
-        local under = (-regs.get(i).at) as u32
-        if under > base { base = under }
-    }
-    base = (base + 15) & ~(15 as u32)
+    local base = frameBase(regs)
     if base > 240 || prolog > 255 { return out }
     local slots = Vec<u32>()
     for i in 0..regs.length() {
@@ -80,15 +78,38 @@ export fn unwindInfo(prolog: u32, regs: *Vec<SavedReg>) -> Vec<u32> {
     return out
 }
 
-/// The `.xdata` and `.pdata` under construction; equal records are stored once.
+/// The UNWIND_INFO of a landing pad (seh.xl): rbx is its frame register.
+export fn padInfo() -> Vec<u32> {
+    local out = Vec<u32>()
+    out.push(1 | (PAD_PROLOG << 8) | (4 << 16) | (RBX << 24))
+    out.push(code(PAD_PROLOG, UWOP_SET_FPREG, 0) | (code(6, UWOP_ALLOC_SMALL, 0) << 16))
+    out.push(code(2, UWOP_PUSH_NONVOL, RBX) | (code(1, UWOP_PUSH_NONVOL, RBP) << 16))
+    return out
+}
+
+/// UNW_FLAG_EHANDLER and UNW_FLAG_UHANDLER in the first word of a record: the handler is called to find
+/// where an exception is caught, and in the unwind.
+const HANDLES: u32 = (1 | 2) << 3
+
+/// An address in a record: at word `at`, `sym` of the object, plus what the word holds.
+struct Address {
+    at: usize
+    sym: u32
+}
+
+/// The `.xdata` and `.pdata` under construction; equal records without a handler are stored once, at the
+/// start. A record with one has a symbol of its own, `xl$xdata$N`: it names its function, so it goes with it
+/// (obj/reach.xl).
 class Tables {
     g: *Gen
     xdata: u32
     pdata: u32
     record: u32         ///< the symbol at the start of `.xdata`
     known: StrIndex     ///< the bytes of a record -> its offset
+    handled: u32        ///< the records with a handler so far
 
     fn init(self, g: *Gen) {
+        self.handled = 0
         self.g = g
         self.xdata = g.o.addSection(SEC_XDATA, 2)
         self.pdata = g.o.addSection(SEC_PDATA, 2)
@@ -113,16 +134,73 @@ class Tables {
     /// The entry of the code from byte `from` to byte `to` after symbol `sym` of the object.
     fn add(self, sym: u32, from0: u32, to: u32, info: *Vec<u32>) {
         if info.length() == 0 { return }
+        self.entry(sym, from0, to, self.record, self.place(info))
+    }
+
+    /// The same for a frame with a handler; `addresses` are the words of the record that hold one.
+    fn addHandled(self, sym: u32, from0: u32, to: u32, info: *Vec<u32>, addresses: *Vec<Address>) {
+        local o = self.g.o
+        local at = o.size(self.xdata) as u32
+        local record = o.addLocal(format("xl$xdata${}", self.handled).asStr(), self.xdata, at as u64)
+        self.handled++
+        for i in 0..info.length() { o.addWord(self.xdata, *info.get(i)) }
+        for i in 0..addresses.length() {
+            local a = addresses.get(i)
+            o.addReloc(self.xdata, at + (a.at * 4) as u32, a.sym, R_RVA32)
+        }
+        self.entry(sym, from0, to, record, 0)
+    }
+
+    fn entry(self, sym: u32, from0: u32, to: u32, record: u32, offset: u32) {
         local o = self.g.o
         local at = o.size(self.pdata) as u32
-        local record = self.place(info)
         o.addWord(self.pdata, from0)
         o.addWord(self.pdata, to)
-        o.addWord(self.pdata, record)
+        o.addWord(self.pdata, offset)
         o.addReloc(self.pdata, at, sym, R_RVA32)
         o.addReloc(self.pdata, at + 4, sym, R_RVA32)
-        o.addReloc(self.pdata, at + 8, self.record, R_RVA32)
+        o.addReloc(self.pdata, at + 8, record, R_RVA32)
     }
+}
+
+/// Adds the handler and its data (common/seh.xl) to `info`, the record of a frame of function `sym` whose code
+/// begins at byte `start` of `.text`: `frame` and `pad` as they are written, the `try`s from `lo` to `hi`.
+fn handle(g: *Gen, info: *Vec<u32>, seh: *SehFrame, sym: u32, handler: u32, start: u32, frame: i32, pad: u32, lo: usize,
+          hi: usize) -> Vec<Address> {
+    local out = Vec<Address>()
+    info.set(0, *info.get(0) | HANDLES)
+    out.push(Address { at: info.length(), sym: handler })
+    info.push(0)
+    info.push(frame as u32)
+    if pad != 0 { out.push(Address { at: info.length(), sym: sym }) }
+    info.push(pad)
+    info.push((hi - lo) as u32)
+    for i in lo..hi {
+        local t = seh.tries.get(i)
+        info.push(t.state as u32)
+        info.push(t.id)
+        info.push(t.message as u32)
+        out.push(Address { at: info.length(), sym: sym })
+        info.push(g.labelAddr(t.land) - start)
+    }
+    return out
+}
+
+/// The entries of function `f`, whose frame names the personality function: its body and its landing pad.
+fn addSeh(t: *Tables, f: *FnPositions, seh: *SehFrame, sym: u32, handler: u32, info: *Vec<u32>, base: u32) {
+    local g = t.g
+    local start = g.labelAddr(f.fnIndex)
+    local padAt = seh.pad != 0 ? g.labelAddr(seh.pad) - start : 0
+    local addresses = handle(g, info, seh, sym, handler, start, base as i32, padAt, 0, seh.inBody)
+    t.addHandled(sym, f.marks.pushed - 1, seh.pad != 0 ? padAt : f.size, info, &addresses)
+    if seh.pad == 0 { return }
+    local pad = padInfo()
+    if seh.inBody == seh.tries.length() {
+        t.add(sym, padAt, f.size, &pad)
+        return
+    }
+    local more = handle(g, &pad, seh, sym, handler, start, -1, 0, seh.inBody, seh.tries.length())
+    t.addHandled(sym, padAt, f.size, &pad, &more)
 }
 
 /// Writes `.xdata` and `.pdata` once the symbols are flushed (`mapped` is the object symbol of each Gen
@@ -130,20 +208,39 @@ class Tables {
 export fn emitWinUnwind(g: *Gen, mapped: *Vec<u32>) {
     if g.pos.fns.length() == 0 && g.boots.length() == 0 { return }
     local t = Tables(g)
-    for i in 0..g.pos.fns.length() {
-        local f: *FnPositions = g.pos.fns.get(i)
-        if f.size == 0 { continue }
-        local regs = Vec<SavedReg>()
-        for k in 0..f.regCount { regs.push(*g.pos.regs.get((f.regFirst + k) as usize)) }
-        // The code before `push rbp`, of one byte, runs in no frame (common/early.xl): a leaf.
-        local start = f.marks.pushed - 1
-        local info = unwindInfo(f.marks.saved - start, &regs)
-        if info.length() == 0 { g.fail("internal error: a frame the Windows unwind codes cannot describe") }
-        t.add(*mapped.get(g.syms.id(g.fnSymbol(f.fnIndex)) as usize), start, f.size, &info)
-    }
+    // Every record without a handler goes before the first with one.
     for i in 0..g.boots.length() {
         local b: *BootFrame = g.boots.get(i)
         local info = unwindInfo(b.prolog, &b.regs)
         t.add(*mapped.get(b.sym as usize), 0, b.size, &info)
+    }
+    local handlers = Vec<i32>()      // per function of the module: its frame in `sehFrames`, -1 = none
+    if g.sehFrames.length() > 0 {
+        for i in 0..g.m.functionCount { handlers.push(-1) }
+        for i in 0..g.sehFrames.length() { handlers.set(g.sehFrames.get(i).fnIndex as usize, i as i32) }
+    }
+    for round in 0..(handlers.length() > 0 ? 2 : 1) {
+        for i in 0..g.pos.fns.length() {
+            local f: *FnPositions = g.pos.fns.get(i)
+            local h: i32 = handlers.length() > 0 ? *handlers.get(f.fnIndex as usize) : -1
+            if f.size == 0 || (round == 1) != (h >= 0) { continue }
+            local regs = Vec<SavedReg>()
+            for k in 0..f.regCount { regs.push(*g.pos.regs.get((f.regFirst + k) as usize)) }
+            // The code before `push rbp`, of one byte, runs in no frame (common/early.xl): a leaf.
+            local start = f.marks.pushed - 1
+            local info = unwindInfo(f.marks.saved - start, &regs)
+            if info.length() == 0 {
+                g.fail("internal error: a frame the Windows unwind codes cannot describe")
+                continue
+            }
+            local sym = *mapped.get(g.syms.id(g.fnSymbol(f.fnIndex)) as usize)
+            if h < 0 {
+                t.add(sym, start, f.size, &info)
+                continue
+            }
+            local named = g.fnSymbol(g.findFunction(view(g.m.personality)) as u32)
+            local handler = *mapped.get(g.syms.id(named) as usize)
+            addSeh(&t, f, g.sehFrames.get(h as usize), sym, handler, &info, frameBase(&regs))
+        }
     }
 }
