@@ -53,8 +53,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
   no other tool can read them).
 - Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; COMDAT; weak
-  externals; `.drectve`; the reader takes short imports and the directives `/DEFAULTLIB`,
-  `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`, `/EXPORT`.
+  externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
+  short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
+  `/EXPORT`.
 - Missing:
   - `/bigobj` objects (ANON_OBJECT_HEADER_BIGOBJ, 32-bit section numbers), read and write.
   - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
@@ -131,10 +132,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Required: the target is not done without the PDB.
 - Today: xlc writes both (docs/linker.md), and the PDB holds the types and symbols of C and C++
   objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
-- Missing: link.exe takes the symbols of an xlc object but calls its debug information corrupt
-  (LNK4209) and drops the lines; the hash of each source file, S_OBJNAME and S_BUILDINFO in the
-  objects of xlc; the frame
-  data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
+- Today, with link.exe: it takes the debug information of an x64 and an arm64 object of xlc, and
+  cdb shows the lines and the variables from the PDB it writes.
+- Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
+  frame data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
   (section 11).
 
 ## 8. C runtime

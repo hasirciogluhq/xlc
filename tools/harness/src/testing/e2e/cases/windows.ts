@@ -462,6 +462,27 @@ function driver(target: string): E2eCase {
   });
 }
 
+/**
+ * An optimized object with debug information, linked by link.exe, which checks what lld-link takes unseen: the order of
+ * the function table (LNK1223) and the debug sections (LNK4209, a warning). The program exits 42.
+ */
+function msvcLink(target: string): E2eCase {
+  return single(`${target}/link.exe`, async (env) => {
+    const { vsLib, sdkLib } = await env.once("msvc", () => findMsvc(env));
+    const link = `${vsLib}/../bin/Hostx64/x64/link.exe`;
+    const um = `${sdkLib}/um/${target === ARM64 ? "arm64" : "x64"}`;
+    if (!vsLib || !(await exists(link)) || !(await exists(`${um}/kernel32.lib`))) return { kind: "skip", why: "needs link.exe and the SDK" };
+    const dir = await env.dir(`link-exe-${target}`);
+    const v = await buildAll(env, [[env.src("debug_vars.xl"), "-O2", "-g", "--emit=obj", "--allow", "W0301", "--target", target, "-o", join(dir, "vars.obj")]]);
+    if (v) return v;
+    const flags = ["/nologo", "/debug", "/nodefaultlib", "/subsystem:console", "/entry:mainCRTStartup", "/out:vars.exe"];
+    const l = await exec("link", [link, ...flags, "vars.obj", winPath(`${um}/kernel32.lib`)], { cwd: dir });
+    if (l.code !== 0 || /LNK\d/.test(l.output)) return bad("link.exe", l.output);
+    const r = await runProgram([join(dir, "vars.exe")]);
+    return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+  });
+}
+
 /** Sections 3c and 3c-x86. */
 export function windowsCases(env: E2eEnv): E2eCase[] {
   const cases: E2eCase[] = [];
@@ -490,6 +511,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);
+  if (env.os === "windows") cases.push(msvcLink(env.winArm ? ARM64 : X64));
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
   cases.push(sysroot, driver(X64), driver(ARM64));
