@@ -1,0 +1,495 @@
+// Patterns of `case`: reading them, testing them, and what a list of them covers.
+//
+// A pattern is a constant (`3`, `Color.Red`, `"get"`), a range of integers (`0..10`, `'a'..='z'`),
+// a variant of a payload enum (`E.A`, `E.A(p, q)`), whose values are patterns again, and, as such
+// a value, a name, which takes whatever is there (`_` drops it). A constant inside a payload is
+// written as a literal, a member (`Color.Red`) or arithmetic: a bare name always binds.
+//
+// Coverage is the usefulness of a pattern after the ones before it (Maranget, "Warnings for
+// pattern matching", http://moscova.inria.fr/~maranget/papers/warn/index.html): a pattern that
+// takes no value the earlier ones leave is a duplicate, and a `switch` covers everything when `_`
+// is not useful after its last `case`. Integers are compared by intervals, text by its bytes.
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XExpr, XE_NAME, XE_CALL, XE_FIELD, XE_RANGE
+from "../sema/sema" import Sema, SY_ENUM
+from "../sema/item" import SDecl
+from "../sema/types" import T_INT, T_BOOL, T_ENUM, T_STR
+from "../sema/const_eval" import evalConst
+from "../sema/const_value" import ConstValue, CV_INT, CV_BOOL, CV_STRING
+from "../sema/int128" import i128Of
+from "../sema/module_scope" import entityOfExpr
+from "./queries" import enumMemberConst, enumMemberValueIn
+from "./state" import Lowerer
+from "./typing" import typeNameOf
+from "./function" import lowerExprAs
+from "./call" import typeHeadName
+from "./sum" import Sum, sumOfType, sumNamed, payloadType, baseOf, variantIndex, tagOf, payloadOf
+
+export const P_ANY: i32 = 0     ///< a name or `_`
+export const P_VARIANT: i32 = 1 ///< a variant of `sum`, with one pattern per payload value
+export const P_RANGE: i32 = 2   ///< the integers with the keys `lo..=hi` (`keyOf`); one value is `lo == hi`
+export const P_TEXT: i32 = 3    ///< the `str` with the bytes `text`
+export const P_VALUE: i32 = 4   ///< a value that is no constant (reported): covers nothing
+
+export class Pattern {
+    kind: i32
+    ty: i32       ///< type of the value it is matched with
+    expr: i32     ///< the expression as written, -1 for a pattern the compiler made
+    text: String  ///< P_ANY: the name, "" for `_`; P_TEXT: the bytes
+    sum: Sum
+    variant: i32
+    parts: Vec<*Pattern>
+    lo: u64
+    hi: u64
+
+    fn init(self, kind: i32, ty: i32, expr: i32) {
+        self.kind = kind
+        self.ty = ty
+        self.expr = expr
+        self.text = String()
+        self.sum = Sum { owner: nil as *Sema, decl: nil as *SDecl }
+        self.variant = -1
+        self.parts = Vec<*Pattern>()
+        self.lo = 0
+        self.hi = 0
+    }
+}
+
+/// The pattern `idx` of a value of type `ty`, nil after a diagnostic. `inner` is true for a payload
+/// value, where a name binds.
+export fn readPattern(l: *Lowerer, idx: i32, ty: i32, inner: bool) -> *Pattern {
+    local e: XExpr = *l.s.exprAt(idx)
+    if inner && e.kind == XE_NAME {
+        local any = new Pattern(P_ANY, ty, idx)
+        local name = l.s.exprTextAt(idx)
+        if name != "_" { any.text = String(name) }
+        return any
+    }
+    local sum = sumOfType(l, ty)
+    if sum.decl != nil as *SDecl { return readVariant(l, idx, &e, sum, ty) }
+    local k = ty < 0 ? -1 : l.s.types.get(ty).kind
+    if k != T_INT && k != T_BOOL && k != T_ENUM && k != T_STR {
+        l.err("E0749", e.span, format("a value of type `{}` has no pattern", typeNameOf(l, ty)).asStr(),
+            "write a name, or `_` to ignore the value")
+        return nil
+    }
+    if e.kind == XE_RANGE { return readRange(l, idx, &e, ty) }
+    local member = k == T_ENUM ? memberKey(l, &e, idx) : -1
+    if member >= 0 {
+        local one = new Pattern(P_RANGE, ty, idx)
+        one.lo = keyOf(l, ty, (*l.s.consts.get(member as usize)).intValue.lo)
+        one.hi = one.lo
+        return one
+    }
+    local cv = constantOf(l, idx)
+    if cv >= 0 {
+        local c = *l.s.consts.get(cv as usize)
+        if c.kind == CV_STRING && k == T_STR {
+            local text = new Pattern(P_TEXT, ty, idx)
+            text.text = c.text.clone()
+            return text
+        }
+        if (c.kind == CV_INT || c.kind == CV_BOOL) && k != T_STR {
+            local one = new Pattern(P_RANGE, ty, idx)
+            one.lo = keyOf(l, ty, c.kind == CV_BOOL ? (c.boolValue ? 1 : 0) : c.intValue.lo)
+            one.hi = one.lo
+            return one
+        }
+    }
+    return new Pattern(P_VALUE, ty, idx)
+}
+
+/// The constant `idx` is, an index of `s.consts`; -1 after the E0707 of one that is not.
+fn constantOf(l: *Lowerer, idx: i32) -> i32 {
+    local saved = l.s.cx().readConsts
+    l.s.cx().readConsts = true
+    local value = evalConst(l.s, idx)
+    l.s.cx().readConsts = saved
+    return value
+}
+
+/// The value of the enum member `e` names as a constant, -1 when it names none. The members of an
+/// enum of text or floats have no integer value: their position tells them apart.
+fn memberKey(l: *Lowerer, e: *XExpr, idx: i32) -> i32 {
+    if (*e).kind != XE_FIELD { return -1 }
+    local ref = entityOfExpr(l.s, (*e).lhs)
+    if ref.sym < 0 { return -1 }
+    local owner = ref.owner != nil ? ref.owner : l.s
+    if (*owner.symbols.get(ref.sym as usize)).kind != SY_ENUM { return -1 }
+    local at = owner.declOfItem(owner.itemOf(ref.sym))
+    if at < 0 { return -1 }
+    local d = owner.declAt(at as usize)
+    local name = l.s.exprTextAt(idx)
+    for i in 0..(*d).membersCount as usize {
+        if owner.text((*owner.memberAt((*d).membersFirst as usize + i)).name) != name { continue }
+        local c = enumMemberConst(owner, d, name)
+        local isInt = c < 0 || (*owner.consts.get(c as usize)).kind == CV_INT
+        local value = new ConstValue()
+        value.intValue = i128Of(isInt ? enumMemberValueIn(owner, d, name) : i as i64)
+        return l.s.consts.push(value) as i32
+    }
+    return -1
+}
+
+/// `lo..hi` or `lo..=hi`. Bounds that are both constants must hold at least one value (E0709).
+fn readRange(l: *Lowerer, idx: i32, e: *XExpr, ty: i32) -> *Pattern {
+    if l.s.types.get(ty).kind != T_INT {
+        l.err("E0749", (*e).span, format("a range has integers, not `{}`", typeNameOf(l, ty)).asStr(),
+            "list the values: `case a, b`")
+        return nil
+    }
+    local a = constantOf(l, (*e).lhs)
+    local b = constantOf(l, (*e).rhs)
+    if a < 0 || b < 0 { return new Pattern(P_VALUE, ty, idx) }
+    local lo = *l.s.consts.get(a as usize)
+    local hi = *l.s.consts.get(b as usize)
+    if lo.kind != CV_INT || hi.kind != CV_INT { return new Pattern(P_VALUE, ty, idx) }
+    local first = keyOf(l, ty, lo.intValue.lo)
+    local last = keyOf(l, ty, hi.intValue.lo)
+    local inclusive = (*e).intValue != 0
+    if first > last || (!inclusive && first == last) {
+        l.err("E0709", (*e).span, "this range holds no value", "the lower bound comes first; `..=` includes the upper one")
+        return nil
+    }
+    local range = new Pattern(P_RANGE, ty, idx)
+    range.lo = first
+    range.hi = inclusive ? last : last - 1
+    return range
+}
+
+/// `E.V` or `E.V(p, q)` where the value is the payload enum `sum`.
+fn readVariant(l: *Lowerer, idx: i32, e: *XExpr, sum: Sum, ty: i32) -> *Pattern {
+    // Kept: a view of the sema's bytes dangles once a type is interned and they grow.
+    local ename = l.keep(baseOf(sum))
+    local isCall = (*e).kind == XE_CALL
+    local patIdx = isCall ? (*e).lhs : idx
+    local pat: XExpr = *l.s.exprAt(patIdx)
+    local named = Sum { owner: l.s, decl: nil as *SDecl }
+    if pat.kind == XE_FIELD {
+        local head = typeHeadName(l, pat.lhs)
+        if head.len != 0 {
+            l.sumWant = ty
+            named = sumNamed(l, head)
+        }
+    }
+    if named.decl == nil as *SDecl {
+        l.err("E0749", (*e).span,
+            format("`case` of a `{}` switch must name one of its variants", ename).asStr(),
+            format("write `{}.Variant` or `{}.Variant(names...)`", ename, ename).asStr())
+        return nil
+    }
+    local member = l.keep(l.s.exprTextAt(patIdx))
+    if baseOf(named) != ename {
+        l.err("E0757", (*e).span,
+            format("`case {}.{}` names a variant of `{}`, but the value is a `{}`",
+                baseOf(named), member, baseOf(named), ename).asStr(),
+            format("write `{}.{}`", ename, member).asStr())
+        return nil
+    }
+    local variant = variantIndex(sum, member)
+    if variant < 0 {
+        l.err("E0706", pat.span, format("enum `{}` has no member `{}`", ename, member).asStr(), "unknown member")
+        return nil
+    }
+    local out = variantOf(l, sum, variant, ty)
+    out.expr = idx
+    if !isCall { return out }
+    if (*e).argsCount as usize != out.parts.length() {
+        l.err("E0749", (*e).span,
+            format("pattern `{}.{}(...)` needs one pattern per payload value ({})", ename, member,
+                out.parts.length()).asStr(),
+            "write `case E.A(x, y) { }`; use `_` to ignore a value")
+        return nil
+    }
+    for i in 0..out.parts.length() {
+        local part = readPattern(l, l.s.refAt("expr", ((*e).argsFirst + i as u32) as i32), (*out.parts.get(i)).ty, true)
+        if part == nil { return nil }
+        out.parts.set(i, part)
+    }
+    return out
+}
+
+/// Variant `variant` of `sum` with any payload.
+export fn variantOf(l: *Lowerer, sum: Sum, variant: i32, ty: i32) -> *Pattern {
+    local out = new Pattern(P_VARIANT, ty, -1)
+    out.sum = sum
+    out.variant = variant
+    local v = sum.owner.variants.get(((*sum.decl).variantsFirst + variant as u32) as usize)
+    local count = (*v).payloadCount
+    for i in 0..count { out.parts.push(new Pattern(P_ANY, payloadType(l, sum, v, i), -1)) }
+    return out
+}
+
+/// True when a name of the pattern binds a value.
+export fn bindsName(p: *Pattern) -> bool {
+    if (*p).kind == P_ANY { return (*p).text.length() > 0 }
+    for part in (*p).parts { if bindsName(*part) { return true } }
+    return false
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tests.
+
+/// The value a `switch` looks at: the hidden local `$swN`, or what it points to when it holds the
+/// address of a place.
+export struct Subject {
+    id: u32
+    typeName: str
+    viaPointer: bool
+}
+
+/// One step from an enum value into payload value `index` of its variant.
+export struct PlaceStep {
+    sum: Sum
+    variant: i32
+    index: u32
+}
+
+/// The place `steps` leads to from the subject. Its nodes are built again for every use, because
+/// a node of the HIR has one parent.
+export fn placeAt(l: *Lowerer, of: Subject, steps: *Vec<PlaceStep>) -> i32 {
+    local held = of.viaPointer ? l.keep(format("*{}", of.typeName).asStr()) : of.typeName
+    local at = l.b.localRef(of.id, held)
+    if of.viaPointer { at = l.b.deref(at, of.typeName) }
+    for s in *steps { at = payloadOf(l, (*s).sum, at, (*s).variant, (*s).index) }
+    return at
+}
+
+/// The test that the value at `steps` matches `p`: a `bool` expression, -1 when every value does or
+/// after a diagnostic. A payload is read only after the test of its tag.
+export fn patternTest(l: *Lowerer, p: *Pattern, of: Subject, steps: *Vec<PlaceStep>) -> i32 {
+    if (*p).kind == P_ANY { return -1 }
+    if (*p).kind == P_VARIANT {
+        local cond = tagOf(l, (*p).sum, placeAt(l, of, steps), (*p).variant)
+        for part, i in (*p).parts {
+            steps.push(PlaceStep { sum: (*p).sum, variant: (*p).variant, index: i as u32 })
+            local test = patternTest(l, *part, of, steps)
+            steps.pop()
+            if test >= 0 { cond = l.b.binary("&&", cond, test, "bool") }
+        }
+        return cond
+    }
+    local e: XExpr = *l.s.exprAt((*p).expr)
+    if e.kind != XE_RANGE {
+        return compareWith(l, "==", placeAt(l, of, steps), (*p).expr, (*p).ty)
+    }
+    local low = compareWith(l, ">=", placeAt(l, of, steps), e.lhs, (*p).ty)
+    local high = compareWith(l, e.intValue != 0 ? "<=" : "<", placeAt(l, of, steps), e.rhs, (*p).ty)
+    if low < 0 || high < 0 { return -1 }
+    return l.b.binary("&&", low, high, "bool")
+}
+
+fn compareWith(l: *Lowerer, op: str, value: i32, bound: i32, ty: i32) -> i32 {
+    local other = lowerExprAs(l, bound, ty)
+    return other < 0 ? -1 : l.b.binary(op, value, other, "bool")
+}
+
+// ------------------------------------------------------------------------------------------------
+// Coverage.
+
+/// The place of an integer in the order of its type: the value itself, or, for a signed type, the
+/// value with the sign bit turned, so that keys compare as the values do.
+fn keyOf(l: *Lowerer, ty: i32, value: u64) -> u64 {
+    return keyIsSigned(l, ty) ? value ^ 0x8000000000000000 : value
+}
+
+fn keyIsSigned(l: *Lowerer, ty: i32) -> bool {
+    local t = l.s.types.get(ty)
+    return t.kind == T_ENUM || t.kind == T_INT && t.isSigned != 0
+}
+
+/// The keys of the smallest and the largest value of `ty`. The values of an enum are not closed (a
+/// cast makes others), so its members alone never cover it.
+fn keyBounds(l: *Lowerer, ty: i32) -> (u64, u64) {
+    local t = l.s.types.get(ty)
+    if t.kind == T_BOOL { return (0, 1) }
+    local bits: u32 = t.kind == T_INT ? (t.bits == 0 ? l.s.pointerBits as u32 : t.bits as u32) : 64
+    if bits >= 64 { return (0, 0xFFFFFFFFFFFFFFFF) }
+    if !keyIsSigned(l, ty) { return (0, (1 as u64 << bits) - 1) }
+    local half = 1 as u64 << (bits - 1)
+    return (0x8000000000000000 - half, 0x8000000000000000 + (half - 1))
+}
+
+/// True when some value matches the patterns `want`, one per column, and none of `rows`.
+export fn useful(l: *Lowerer, rows: *Vec<Vec<*Pattern>>, want: *Vec<*Pattern>) -> bool {
+    if want.length() == 0 { return rows.length() == 0 }
+    if rows.length() == 0 { return true }
+    local head = *want.get(0)
+    if (*head).kind == P_VALUE { return true }
+    if (*head).kind == P_VARIANT { return usefulVariant(l, rows, want, head) }
+    if (*head).kind == P_TEXT {
+        local left = Vec<Vec<*Pattern>>()
+        for row in *rows {
+            local p = *row.get(0)
+            if (*p).kind == P_ANY || (*p).kind == P_TEXT && (*p).text.asStr() == (*head).text.asStr() {
+                left.push(tail(row))
+            }
+        }
+        local rest = tail(want)
+        return useful(l, &left, &rest)
+    }
+    if (*head).kind == P_RANGE { return usefulKeys(l, rows, want, (*head).lo, (*head).hi) }
+    // `_`: the rows split the values of the type into cases; one of them must be left.
+    for row in *rows {
+        local p = *row.get(0)
+        if (*p).kind == P_VARIANT {
+            for v in 0..(*(*p).sum.decl).variantsCount as i32 {
+                if usefulVariant(l, rows, want, variantOf(l, (*p).sum, v, (*p).ty)) { return true }
+            }
+            return false
+        }
+        if (*p).kind == P_RANGE {
+            local bounds = keyBounds(l, (*p).ty)
+            return usefulKeys(l, rows, want, bounds.0, bounds.1)
+        }
+    }
+    local left = Vec<Vec<*Pattern>>()
+    for row in *rows {
+        if (*(*row.get(0))).kind == P_ANY { left.push(tail(row)) }
+    }
+    local rest = tail(want)
+    return useful(l, &left, &rest)
+}
+
+/// `useful` with the first column narrowed to the variant pattern `head`: the payload values of the
+/// variant take the place of the column.
+fn usefulVariant(l: *Lowerer, rows: *Vec<Vec<*Pattern>>, want: *Vec<*Pattern>, head: *Pattern) -> bool {
+    local left = Vec<Vec<*Pattern>>()
+    for row in *rows {
+        local p = *row.get(0)
+        if (*p).kind == P_VARIANT && (*p).variant == (*head).variant {
+            left.push(expanded(p, row))
+        } else if (*p).kind == P_ANY {
+            // `_` is the variant with any payload.
+            left.push(expanded(variantOf(l, (*head).sum, (*head).variant, (*head).ty), row))
+        }
+    }
+    local rest = expanded(head, want)
+    return useful(l, &left, &rest)
+}
+
+/// `useful` with the first column narrowed to the keys `lo..=hi`. Every key at which a row starts,
+/// or behind which one ends, stands for all the keys up to the next such one.
+fn usefulKeys(l: *Lowerer, rows: *Vec<Vec<*Pattern>>, want: *Vec<*Pattern>, lo: u64, hi: u64) -> bool {
+    local starts = Vec<u64>()
+    starts.push(lo)
+    for row in *rows {
+        local p = *row.get(0)
+        if (*p).kind != P_RANGE { continue }
+        if (*p).lo > lo && (*p).lo <= hi { starts.push((*p).lo) }
+        if (*p).hi >= lo && (*p).hi < hi { starts.push((*p).hi + 1) }
+    }
+    local rest = tail(want)
+    for key in starts {
+        local left = Vec<Vec<*Pattern>>()
+        for row in *rows {
+            local p = *row.get(0)
+            if (*p).kind == P_ANY || (*p).kind == P_RANGE && (*p).lo <= *key && *key <= (*p).hi { left.push(tail(row)) }
+        }
+        if useful(l, &left, &rest) { return true }
+    }
+    return false
+}
+
+/// `row` without its first column.
+fn tail(row: *Vec<*Pattern>) -> Vec<*Pattern> {
+    local out = Vec<*Pattern>()
+    for i in 1..row.length() { out.push(*row.get(i)) }
+    return out
+}
+
+/// `row` with the parts of the variant pattern `head` in place of its first column.
+fn expanded(head: *Pattern, row: *Vec<*Pattern>) -> Vec<*Pattern> {
+    local out = Vec<*Pattern>()
+    for part in (*head).parts { out.push(*part) }
+    for i in 1..row.length() { out.push(*row.get(i)) }
+    return out
+}
+
+/// The patterns that the arms of one `switch` have so far.
+export class Coverage {
+    rows: Vec<Vec<*Pattern>>
+
+    fn init(self) { self.rows = Vec<Vec<*Pattern>>() }
+
+    /// Adds the pattern of a `case`: E0709 when the earlier ones leave no value for it.
+    fn add(self, l: *Lowerer, p: *Pattern) {
+        if !self.leaves(l, p) {
+            l.err("E0709", (*l.s.exprAt((*p).expr)).span,
+                (*p).kind == P_VARIANT ? "duplicate `case` variant" : "duplicate `case` value",
+                "every value it matches is already handled by an earlier `case`")
+            return
+        }
+        local row = Vec<*Pattern>()
+        row.push(p)
+        self.rows.push(row)
+    }
+
+    /// True when some value matches `p` and no pattern added so far.
+    fn leaves(self, l: *Lowerer, p: *Pattern) -> bool {
+        local want = Vec<*Pattern>()
+        want.push(p)
+        return useful(l, &self.rows, &want)
+    }
+
+    /// True when every value of type `ty` matches a pattern added so far.
+    fn covers(self, l: *Lowerer, ty: i32) -> bool {
+        return !self.leaves(l, new Pattern(P_ANY, ty, -1))
+    }
+
+    /// The variants of `sum` that are not covered, as patterns: "`E.A`, `E.B(Option.None)`".
+    fn missing(self, l: *Lowerer, sum: Sum, ty: i32) -> String {
+        local out = String()
+        for v in 0..(*sum.decl).variantsCount as i32 {
+            local p = variantOf(l, sum, v, ty)
+            if !self.leaves(l, p) { continue }
+            self.narrow(l, p, p)
+            if out.length() > 0 { out.append(", ") }
+            out.append(format("`{}`", shown(p).asStr()).asStr())
+        }
+        return out
+    }
+
+    /// Narrows the payload of `at`, a part of `whole`, to one variant that is left, where the
+    /// others are covered.
+    fn narrow(self, l: *Lowerer, whole: *Pattern, at: *Pattern) {
+        for i in 0..(*at).parts.length() {
+            local any = *(*at).parts.get(i)
+            local sum = sumOfType(l, (*any).ty)
+            if sum.decl == nil as *SDecl { continue }
+            local count = (*sum.decl).variantsCount as i32
+            local left: *Pattern = nil
+            local open = 0
+            for v in 0..count {
+                local p = variantOf(l, sum, v, (*any).ty)
+                (*at).parts.set(i, p)
+                if !self.leaves(l, whole) { continue }
+                open++
+                if left == nil { left = p }
+            }
+            if open == count || left == nil {
+                (*at).parts.set(i, any)
+                continue
+            }
+            (*at).parts.set(i, left)
+            self.narrow(l, whole, left)
+        }
+    }
+}
+
+/// `E.B(Option.None, _)`: a pattern made by `narrow`; `E.B` when nothing of the payload is fixed.
+fn shown(p: *Pattern) -> String {
+    if (*p).kind != P_VARIANT { return String("_") }
+    local sum = (*p).sum
+    local v = sum.owner.variants.get(((*sum.decl).variantsFirst + (*p).variant as u32) as usize)
+    local out = format("{}.{}", baseOf(sum), sum.owner.text((*v).name))
+    local fixed = false
+    local parts = String()
+    for part in (*p).parts {
+        if parts.length() > 0 { parts.append(", ") }
+        if (*(*part)).kind == P_VARIANT { fixed = true }
+        parts.append(shown(*part).asStr())
+    }
+    if fixed { out.append(format("({})", parts.asStr()).asStr()) }
+    return out
+}
