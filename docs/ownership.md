@@ -38,6 +38,9 @@ struct User { name: String
 - W0779 reports a field whose class has an `init` when the `init` of the object does not name it. It is
   silent when that class's own `init()` stores only zeros, when `self` is handed on, and for a field
   whose type is a type parameter.
+- A local declared without a value owns nothing until it is used. `t = v` stores the first value and
+  drops nothing. Any other use (`&t`, `t.f = v`, a method call, a capture in a closure) makes `t` own
+  its zero bytes from the start of that statement, so what is stored through it is dropped.
 
 ## Temporaries
 
