@@ -138,11 +138,16 @@ which keeps the view in the same commit as the tag it came from.
 <!-- written by scripts/tags.sh sync; every line below is a tag found in src/,
      grouped by tag and then by file. Do not edit inside the markers. -->
 
-### @grammar (110)
+### @grammar (115)
 
 ```
-src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, identifier or
-src/lang/lexer/lexer.xl:54:/// @grammar keyword, number, string, `#directive`, then punctuation
+src/lang/lexer/lexer.xl:53:/// @grammar the lexical forms are dispatched by first byte: `b'x'` byte literal, `r"x"` raw string,
+src/lang/lexer/lexer.xl:54:/// @grammar identifier or keyword, number, string, `#directive`, then punctuation
+src/lang/lexer/strings.xl:13:/// @grammar "text"
+src/lang/lexer/strings.xl:47:/// @grammar r"text"
+src/lang/lexer/strings.xl:48:/// @grammar r#"text"#
+src/lang/lexer/strings.xl:75:/// @grammar """ NEWLINE lines NEWLINE """
+src/lang/lexer/strings.xl:76:/// @grammar r""" NEWLINE lines NEWLINE """
 src/lang/parser/expr.xl:64:/// @grammar `cond ? a : b` is right associative and the lowest precedence level
 src/lang/parser/expr.xl:67:/// @grammar `unsafe e` covers the whole expression after it; `(unsafe a) + b` covers `a` alone
 src/lang/parser/expr.xl:108:/// @grammar `a || b`, also with `||` at the start of the next line
@@ -390,5 +395,5 @@ src/util/hash/mix.xl:24:/// @cost one multiply and two shift-xors, no branch.
 src/util/hash/mix.xl:47:/// @cost up to 16 bytes: two loads and three multiplies; then two multiplies per 16 bytes.
 ```
 
-Total: 222 tag lines.
+Total: 227 tag lines.
 <!-- END COLLECTED TAGS -->
