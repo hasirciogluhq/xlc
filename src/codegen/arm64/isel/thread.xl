@@ -1,0 +1,126 @@
+// `@threadLocal` globals on arm64 (docs/thread-local.md): their address, the getter of code that may end up
+// in a shared library, and the first thread's block of a program without a C library.
+//
+// References: ELF for the Arm 64-bit Architecture, "Thread Local Storage",
+// https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (TPIDR_EL0 points at 16 bytes of the
+// system's, the variables follow them); the PE format,
+// https://learn.microsoft.com/en-us/windows/win32/debug/pe-format (".tls") and the arm64 ABI of Windows,
+// https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions (x18 is the TEB, whose word at
+// 0x58 is the array of the images' blocks).
+from "std" import String, format
+from "../../../hir/abi" import view
+from "../../../mir/model" import Constant, CK_THREAD_KEY, CK_THREAD_GETTER
+from "../../common/syms" import weakRef
+from "../../obj" import R_TPREL_HI12, R_TPREL_LO12, R_TLSGD_PAGE21, R_TLSGD_LO12, R_SECREL_HI12, R_SECREL_LO12,
+    R_TLV_PAGE21, R_TLV_PAGEOFF12
+from "../encode" import X0, X1, X2, X18, EQ, add64Imm, add64Reg, ldr64Imm, ldr32Imm, ldrbImm, strbImm, cmp64Reg, bCond, b,
+    cbz64, cbnz64, adrp, ret, ldstReg, LDST_LDRX
+from "gen" import Gen, AsmWords, DRel
+from "system" import moveSystem
+
+/// The getter of an ELF image, one per image: `fn(key: *[u64; 2]) -> *void`.
+const GETTER: str = "xl$tlsGet"
+const THREAD_POINTER: str = "tpidr_el0"
+
+/// d = the value of `c`, a constant of kind CK_THREAD_LOCAL, CK_THREAD_KEY or CK_THREAD_GETTER. The words with
+/// a relocation of a thread-local are left as they are by the peephole pass, like those of an `asm`: a load
+/// or store cannot take the low bits of such an address.
+export fn threadConst(g: *Gen, c: *Constant, d: u32) {
+    local gi: i32 = g.findGlobal(c.text.asStr())
+    if gi < 0 {
+        g.fail("unknown global")
+        return
+    }
+    local id = g.syms.id(g.globSymbol(gi as u32))
+    if c.kind == CK_THREAD_GETTER && g.target.elf() {
+        local getter = g.syms.id(GETTER)
+        g.syms.hidden.set(getter as usize, true)
+        g.symAddr(d, getter, false)
+        return
+    }
+    local lo = g.code.length() as u32
+    if c.kind == CK_THREAD_KEY || c.kind == CK_THREAD_GETTER {
+        adrp(&g.code, d, 0)
+        g.relocHere(id, g.target.elf() ? R_TLSGD_PAGE21 : R_TLV_PAGE21)
+        if g.target.elf() {
+            add64Imm(&g.code, d, d, 0, false)
+            g.relocHere(id, R_TLSGD_LO12)
+        } else {
+            // A pointer to the descriptor, which starts with its getter.
+            ldr64Imm(&g.code, d, d, 0)
+            g.relocHere(id, R_TLV_PAGEOFF12)
+            if c.kind == CK_THREAD_GETTER { ldr64Imm(&g.code, d, d, 0) }
+        }
+    } else if g.target.elf() {
+        g.code.push(moveSystem(true, THREAD_POINTER, d))
+        add64Imm(&g.code, d, d, 0, true)
+        g.relocHere(id, R_TPREL_HI12)
+        add64Imm(&g.code, d, d, 0, false)
+        g.relocHere(id, R_TPREL_LO12)
+    } else {
+        local t: u32 = g.allocI()
+        g.symAddr(d, g.syms.id("_tls_index"), false)
+        lo = g.code.length() as u32
+        ldr32Imm(&g.code, d, d, 0)
+        ldr64Imm(&g.code, t, X18, 0x58)
+        ldstReg(&g.code, LDST_LDRX, d, t, d, true)
+        add64Imm(&g.code, d, d, 0, true)
+        g.relocHere(id, R_SECREL_HI12)
+        add64Imm(&g.code, d, d, 0, false)
+        g.relocHere(id, R_SECREL_LO12)
+        g.freeI(t)
+    }
+    g.asmWords.push(AsmWords { lo: lo, hi: g.code.length() as u32 })
+}
+
+/// The getter of this image, weak and hidden, in each object that uses it (see the one of x86-64): the first word of a key is 0 in a
+/// program xlc links, and the second one then counts from the thread pointer.
+export fn emitThreadGetter(g: *Gen) {
+    if !g.syms.has(GETTER) { return }
+    local label: u32 = g.newLabel()
+    g.bind(label)
+    ldr64Imm(&g.code, X1, X0, 0)
+    cbnz64(&g.code, X1, 5)
+    g.code.push(moveSystem(true, THREAD_POINTER, X1))
+    ldr64Imm(&g.code, X0, X0, 8)
+    add64Reg(&g.code, X0, X1, X0)
+    ret(&g.code)
+    g.jumpSym(weakRef(&g.syms, "__tls_get_addr"))
+    local id: u32 = g.syms.id(GETTER)
+    g.syms.define(id, g.text, *g.labelPos.get(label as usize) as u64 * 4)
+    g.syms.weak.set(id as usize, true)
+    g.syms.hidden.set(id as usize, true)
+}
+
+/// In `_start`: the block of the first thread. The linker reserves it in a static program and defines the
+/// `__tls_*` names; they are 0 in a program without thread-locals, and under a dynamic loader, which made
+/// the block itself. Every program asks: another object may have the thread-locals.
+export fn emitThreadStart(g: *Gen) {
+    local names: [str; 4] = ["__tls_pointer", "__tls_image", "__tls_image_end", "__tls_data"]
+    local table: u32 = g.syms.id("xl$tlsStart")
+    g.syms.fileLocal.set(table as usize, true)
+    g.o.padTo(g.dconst, 8)
+    g.syms.define(table, g.dconst, g.o.size(g.dconst))
+    for name in names {
+        local at = g.o.size(g.dconst)
+        g.o.addQuad(g.dconst, 0)
+        g.drels.push(DRel { section: g.dconst, addr: at as u32, sym: weakRef(&g.syms, *name) })
+    }
+    local pointer: u32 = 9
+    local to: u32 = 3
+    local byte: u32 = 4
+    g.symAddr(X0, table, false)
+    ldr64Imm(&g.code, pointer, X0, 0)
+    cbz64(&g.code, pointer, 12)
+    ldr64Imm(&g.code, X1, X0, 8)
+    ldr64Imm(&g.code, X2, X0, 16)
+    ldr64Imm(&g.code, to, X0, 24)
+    cmp64Reg(&g.code, X1, X2)
+    bCond(&g.code, EQ, 6)
+    ldrbImm(&g.code, byte, X1, 0)
+    add64Imm(&g.code, X1, X1, 1, false)
+    strbImm(&g.code, byte, to, 0)
+    add64Imm(&g.code, to, to, 1, false)
+    b(&g.code, -6)
+    g.code.push(moveSystem(false, THREAD_POINTER, pointer))
+}

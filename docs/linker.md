@@ -139,8 +139,9 @@ long-name members; the linkers read each member's own symbol table.
   needs: a call through a stub whose GOT slot a JUMP_SLOT binds; a GOT access through a slot
   GLOB_DAT binds; a pointer in writable data by the absolute relocation; data addressed directly
   is copied into `.bss` (R_*_COPY, the program exports the copy); a function whose address code
-  takes is its stub (canonical, exported with the stub's address). A thread-local import is
-  refused. An import that asks for a version gets `.gnu.version` and `.gnu.version_r` entries
+  takes is its stub (canonical, exported with the stub's address). A thread-local
+  import is reached through its GOT slot (TPOFF64) or pair (DTPMOD64, DTPOFF64); code that adds a
+  constant to the thread pointer cannot reach one and is refused. An import that asks for a version gets `.gnu.version` and `.gnu.version_r` entries
   (glibc refuses an unversioned reference to a name of several versions). `__dso_handle` is the
   image's base.
   - The driver's `--crt` inputs, in order: crt1.o (a program), crti.o, crtbegin.o (crtbeginS.o
@@ -153,7 +154,10 @@ long-name members; the linkers read each member's own symbol table.
     version whose crtbegin.o has the machine), skipping an ELF file of another machine. The
     interpreter is the first of glibc's and musl's loaders for the arch that exists on the host.
     A Linux host is needed: the files are the host's.
-- Not done: thread-local sections (refused), string merging, section garbage collection,
+- Thread-locals (docs/thread-local.md): `.tdata` and `.tbss` start the writable segment, and PT_TLS names
+  them. In a static program that asks for `__tls_pointer` the first thread's block is `.tls_block`.
+- Weak undefined names are 0 in a program, and a weak import in a shared library.
+- Not done: thread-locals on 32-bit machines (refused), TLS descriptors, string merging, section garbage collection,
   veneers (a Thumb tail call to an Arm stub is an error), lazy binding.
 - Debug information: under `-g` the `.debug_*` sections of every input, a C object's too, are
   joined by name, relocated and written after the loaded contents, at address 0. A file with a
@@ -194,7 +198,10 @@ long-name members; the linkers read each member's own symbol table.
 
 - Input: 64-bit Mach-O objects (ours and prebuilt ones) and `ar` archives of them, read as the
   ELF linker reads them. Debug sections are dropped; `__eh_frame` and `__compact_unwind` too
-  unless `--crt` (xlang code unwinds with its own tables); thread-local sections are refused.
+  unless `--crt` (xlang code unwinds with its own tables).
+- Thread-locals: `__thread_data` ends the file part of `__DATA` and `__thread_bss` starts its zero-filled
+  part, so the block is one range; the third word of a descriptor is the offset in it. A load of
+  the pointer to a descriptor of this image becomes its address; an imported one gets a GOT slot.
 - Unwind info (`--crt`): `__unwind_info` (version 1) from the objects' `__compact_unwind`
   entries, sorted by function: the common encodings table is empty, the personalities are
   GOT slots (ARM64_RELOC_POINTER_TO_GOT in a CIE uses the same slots), the LSDA index lists the
@@ -318,6 +325,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - Directories: export, import, exception (`.pdata`), base relocations, IAT, TLS (`_tls_used`,
   40 bytes, or `__tls_used`, 24 bytes, on i686) and load configuration (`_load_config_used`,
   `__load_config_used` on i686; its size is the structure's first field), each when present.
+  Without a C runtime the linker makes the TLS directory itself (docs/thread-local.md).
 - Relocations: x86-64 ADDR64, ADDR32, ADDR32NB, REL32 (and REL32_1..5), SECTION, SECREL; i386
   DIR32, DIR32NB, REL32, SECTION, SECREL; arm64 ADDR64, ADDR32, ADDR32NB, REL32, BRANCH26, BRANCH19,
   BRANCH14, PAGEBASE_REL21, REL21, PAGEOFFSET_12A, PAGEOFFSET_12L, SECTION, SECREL,

@@ -283,10 +283,10 @@ src/lang/parser/stmt.xl:427:/// @invariant two early returns of the range forms;
 src/lang/parser/stmt.xl:518:/// @invariant `nlDepth` is reset to 0 inside the body and restored on every exit, including
 src/lang/parser/stmt.xl:519:/// @invariant the end-of-file error, so a raised depth never leaks past it
 src/mir/model.xl:13:// @invariant MIR is built only from HIR and never refers back to it: names, type spellings,
-src/mir/model.xl:417:    /// @invariant `declareCount` is never below the number of statements of the body whose
-src/mir/model.xl:418:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
-src/mir/model.xl:419:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
-src/mir/model.xl:420:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
+src/mir/model.xl:427:    /// @invariant `declareCount` is never below the number of statements of the body whose
+src/mir/model.xl:428:    /// @invariant `declares` is set: the builder counts each one, `clone` and the inliner carry
+src/mir/model.xl:429:    /// @invariant the count, a pass that drops one leaves it high, and a body decoded from a unit
+src/mir/model.xl:430:    /// @invariant has neither. W0772 (src/analysis/assigned.xl) skips a body whose count is 0.
 src/util/collections/bitset.xl:12:// @invariant The bits past `nbits` in the last word are 0. Every operation keeps them 0, so
 src/util/collections/bitset.xl:13:// @invariant `count`, `equals` and `isEmpty` read whole words.
 src/util/collections/swiss.xl:24:// @invariant An empty slot is never inside a run of 8 or more non-empty slots that a probe may have
@@ -329,19 +329,19 @@ src/codegen/x86_64/isel/index.xl:15:// @spec https://gitlab.com/x86-psABI/x86-64
 src/codegen/x86_64/isel/winunwind.xl:21:// @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("struct UNWIND_INFO",
 src/link/archive.xl:14:// @spec https://www.freebsd.org/cgi/man.cgi?query=ar&sektion=5 (ar(5): BSD and SVR4/GNU variants)
 src/link/archive.xl:15:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#archive-library-file-format
-src/link/elf.xl:39:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
-src/link/elf.xl:601:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
-src/link/macho.xl:35:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
-src/link/macho.xl:36:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
-src/link/macho.xl:37:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
-src/link/macho.xl:1405:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
+src/link/elf.xl:43:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html (headers, segments, groups)
+src/link/elf.xl:630:    /// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+src/link/macho.xl:40:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+src/link/macho.xl:41:// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+src/link/macho.xl:42:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h (code signature)
+src/link/macho.xl:1461:    // @spec https://github.com/apple-oss-distributions/libunwind/blob/main/include/mach-o/compact_unwind_encoding.h
 src/link/pdb.xl:3:// @spec https://llvm.org/docs/PDB/index.html (the MSF container and each stream)
 src/link/pdb.xl:4:// @spec https://github.com/microsoft/microsoft-pdb
 src/link/pe.xl:39:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
-src/link/reloc.xl:6:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
-src/link/reloc.xl:7:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)
-src/link/reloc.xl:8:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (AArch64 relocations)
-src/link/reloc.xl:9:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst (Arm relocations)
+src/link/reloc.xl:8:// @spec https://gitlab.com/x86-psABI/x86-64-ABI (x86-64 relocation types)
+src/link/reloc.xl:9:// @spec https://refspecs.linuxfoundation.org/elf/abi386-4.pdf (i386 relocation types)
+src/link/reloc.xl:10:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (AArch64 relocations)
+src/link/reloc.xl:11:// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst (Arm relocations)
 src/link/symbols.xl:6:// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.symtab.html (ELF symbol table)
 src/link/symbols.xl:7:// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/nlist.h (nlist_64)
 src/link/symbols.xl:8:// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-symbol-table
