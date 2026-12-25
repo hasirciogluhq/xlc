@@ -601,10 +601,10 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
     ALLOC of the base at 4 (after `mov rbp, rsp`), PUSH_NONVOL rbp at 1.
   - The boot stubs and hooks have records too. The runtime routines, `xl$chkstk` and the import thunks
     push nothing and move no rsp: leaves, with no record.
-  - With a registered `personality` (x86_64/isel/seh.xl) a function with a `try` or a landing pad has a
+  - With a registered `personality` (common/seh.xl, x86_64/isel/seh.xl) a function with a `try` or a landing pad has a
     record of its own, `xl$xdata$N`, with EHANDLER and UHANDLER, that function as the handler and the data
     it reads: the way from the establisher frame to rbp, the pad, and per `try` its state word, id, message
-    buffer and landing address. The header of seh.xl has the layout. No snapshot and no pad table is made.
+    buffer and landing address. The header of common/seh.xl has the layout. No snapshot and no pad table is made.
     - A `try` is one store of its id in its state word, and leaving it one store of 0. The prolog clears
       the state words.
     - The landing pad is a function of its own with its own entry, called by the handler with the
@@ -613,12 +613,16 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
     - Without a registration the mechanism of the other targets is used ("try" below).
   - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl,
     test/e2e/win_seh_try.xl.
-- Unwind data, arm64 (winunwind.xl): every generated function gets an `.xdata` record (header, one
-  scope per epilog, a tail call's included, unwind codes: save_reg/save_freg, alloc_s/m/l, set_fp, save_fplr_x, end) and a
-  `.pdata` entry of two ADDR32NB words (the function's prolog, record). Spec:
-  https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling. Limits: callee-saved
-  registers of a frame suspended in a call with stack arguments are read from shifted slots (sp
-  is lowered around that `bl`; the walk itself is right); the boot stubs have no records.
+- Unwind data, arm64 (arm64/isel/winunwind.xl): every generated function and boot stub gets an `.xdata`
+  record (header, one scope per epilog, a tail call's included, unwind codes: alloc_s/m/l, set_fp,
+  save_reg/save_freg, save_fplr_x, end) and a `.pdata` entry of two ADDR32NB words (the function's prolog,
+  record). Spec: https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling.
+  - The callee-saved registers lie above the frame record, from x29 + 16, where the unwinder reads them
+    after set_fp: a call with stack arguments lowers sp, and changes nothing. The other systems keep them at
+    the bottom of the frame.
+  - With a registered `personality` (common/seh.xl, arm64/isel/seh.xl) `try` and the landing pads work as on
+    x86-64. The establisher frame is the sp at the entry of the function. The landing pad reads the frame
+    through x28, which holds the sp of the body; an `asm` in it that changes x28 is refused.
 - `--emit=driver` (x86-64 and arm64; data.xl `emitWinDriver`): the object defines `GsDriverEntry`, which
   runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
   its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then; a

@@ -1,34 +1,41 @@
-// Windows arm64 unwind data: one `.xdata` record per generated function and the `.pdata` table
-// that maps each function to it, so SEH, debuggers and ETW can walk through xlang frames. Spec:
-// "ARM64 exception handling", https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
-// (".xdata records", "Unwind codes"). `try` does not use them: it has its own pad table (data.xl).
+// Windows arm64 unwind data: `.xdata` records and the `.pdata` table that maps the code to them, so SEH,
+// debuggers and ETW can walk through xlang frames. Spec: "ARM64 exception handling",
+// https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling (".xdata records", "Unwind codes").
 //
 // The prologue of func.xl, and the unwind code of each instruction (listed in reverse):
-//   stp x29, x30, [sp, #-16]!        save_fplr_x   10zzzzzz        z = 16 / 8 - 1
+//   stp x29, x30, [sp, #-N]!         save_fplr_x   10zzzzzz        z = N / 8 - 1
+//   str x<19+X>, [sp, #16 + 8i]      save_reg      110100xx'xxzzzzzz
+//   str d<8+X>, [sp, #16 + 8j]       save_freg     1101110x'xxzzzzzz
 //   mov x29, sp                      set_fp        11100001
 //   sub sp, sp, #lo                  alloc_s/m/l (nop 11100011 when lo is 0)
 //   sub sp, sp, #hi, lsl #12         alloc_m/l (nop when hi is 0); from -O1 on a word of 0 bytes
 //                                    is not there, and neither is its code
-//   str x<19+X>, [sp, #8i]           save_reg      110100xx'xxzzzzzz
-//   str d<8+X>, [sp, #8j]            save_freg     1101110x'xxzzzzzz
-// An epilog (func.xl `leaveFrame`) restores the registers, `mov sp, x29`, `ldp x29, x30, [sp],
-// #16`, then `ret` or the jump of a tail call: its codes are save_reg/save_freg in that order, set_fp, save_fplr_x, end. A
+// The unwinder reads the registers after set_fp, from where x29 points: a call that lowers sp for its stack
+// arguments changes nothing. An epilog (func.xl `leaveFrame`) is the prologue backwards from `mov sp, x29`, so
+// its codes are those of the record from set_fp on; the `ret` or the jump of a tail call ends it. A
 // multi-byte code is stored high byte first.
+//
+// A frame with a `try` or a landing pad of a program with a `personality` has a record of its own that names
+// the function (common/seh.xl), and its landing pad (seh.xl) one more. The records
+// without a handler come first; one with a handler has a symbol of its own, `xl$xdata$N`, and goes with its
+// function (obj/reach.xl).
 //
 // @spec https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling ("Unwind codes"): one
 // code per prologue instruction, in reverse order; an epilog scope names its first code.
-// @todo A call that passes arguments on the stack lowers sp around the `bl`, so the callee-saved
-// registers of a frame suspended there are read from shifted slots. Acceptable while `try` uses
-// its own pad table: sp is right again after set_fp, so a stack walk is not affected; it becomes
-// wrong once SEH must restore those registers. The boot stubs (data.xl) have no records.
-from "std" import Vec
+from "std" import Vec, format
+from "../../../hir/abi" import view
 from "../../obj" import SEC_XDATA, SEC_PDATA, R_RVA32
-from "gen" import Gen, UnwindRec
+from "../../common/seh" import SehFrame
+from "gen" import Gen, UnwindRec, RecordAddr
+from "seh" import isHandled, PAD_FRAME
 
-const SAVE_FPLR_16: u8 = 0x81
+const SAVE_FPLR_X: u8 = 0x80
 const SET_FP: u8 = 0xe1
 const NOP: u8 = 0xe3
 const END: u8 = 0xe4
+
+/// `UnwindRec.sym` of a record of `fnIndex`.
+export const OF_FUNCTION: i32 = -1
 
 /// The code of `sub sp, sp, #bytes` (a multiple of 16). With `trimmed` there is no word of 0
 /// bytes.
@@ -58,90 +65,186 @@ fn save(codes: *Vec<u8>, reg: u32, off: u32, float: bool) {
     codes.push((((x & 3) << 6) | z) as u8)
 }
 
-/// Records the unwind data of function `fi` once its code is complete: it spans its prologue, `skip`
-/// words after its start, to the end of the code, its epilogs start at the labels `Gen.leaves`, the frame
-/// below the {x29, x30} record is `frame` bytes. The code before the prologue (common/early.xl) has no
-/// record, and neither has a function whose frame the codes cannot describe: Windows treats both as a
-/// leaf. `trimmed`: the words of the prologue that lower sp by 0 are gone.
-export fn recordUnwind(g: *Gen, fi: u32, skip: u32, frame: u32, trimmed: bool) {
-    local start: u32 = *g.labelPos.get(fi as usize) + skip
-    local saved = &g.fr.saved
-    local savedFloat = &g.fr.savedFloat
-    local count = saved.length() + savedFloat.length()
-    if count * 8 > 504 { return }
-    for i in 0..saved.length() {
-        local r = *saved.get(i)
-        if r < 19 || r > 28 { return }
-    }
-    for j in 0..savedFloat.length() {
-        local r = *savedFloat.get(j)
-        if r < 8 || r > 15 { return }
-    }
+/// The unwind codes of a frame: `below` bytes under the frame record, the registers `ints` and then `floats`
+/// from 16 bytes above it, all in `above` bytes. `*epilog` gets the first code of an epilog. `trimmed`: the
+/// words of the prologue that lower sp by 0 are gone.
+export fn frameCodes(ints: *Vec<u32>, floats: *Vec<u32>, above: u32, below: u32, trimmed: bool, epilog: *u32) -> Vec<u8> {
     local codes = Vec<u8>()
-    // The prologue, last instruction first.
-    for k in 0..savedFloat.length() {
-        local j = savedFloat.length() - 1 - k
-        save(&codes, *savedFloat.get(j), ((saved.length() + j) * 8) as u32, true)
-    }
-    for k in 0..saved.length() {
-        local i = saved.length() - 1 - k
-        save(&codes, *saved.get(i), (i * 8) as u32, false)
-    }
-    alloc(&codes, frame & 0xfff000, trimmed)
-    alloc(&codes, frame & 0xfff, trimmed)
+    alloc(&codes, below & 0xfff000, trimmed)
+    alloc(&codes, below & 0xfff, trimmed)
+    *epilog = codes.length() as u32
     codes.push(SET_FP)
-    codes.push(SAVE_FPLR_16)
-    codes.push(END)
-    // The epilog, in its instruction order.
-    local epilogIndex = codes.length() as u32
-    for i in 0..saved.length() {
-        save(&codes, *saved.get(i), (i * 8) as u32, false)
+    local n = ints.length() + floats.length()
+    for k in 0..n {
+        local i = n - 1 - k
+        local float = i >= ints.length()
+        save(&codes, float ? *floats.get(i - ints.length()) : *ints.get(i), (16 + i * 8) as u32, float)
     }
-    for j in 0..savedFloat.length() {
-        save(&codes, *savedFloat.get(j), ((saved.length() + j) * 8) as u32, true)
-    }
-    codes.push(SET_FP)
-    codes.push(SAVE_FPLR_16)
+    codes.push(SAVE_FPLR_X | (above / 8 - 1) as u8)
     codes.push(END)
+    return codes
+}
+
+/// The codes of a landing pad (seh.xl); its epilog has all of them.
+export fn padCodes() -> Vec<u8> {
+    local ints = Vec<u32>()
+    local none = Vec<u32>()
+    local epilog: u32 = 0
+    ints.push(28)
+    return frameCodes(&ints, &none, 32, 0, true, &epilog)
+}
+
+/// Starts the record of `rec`, `length` words of code whose epilogs start at the words `epilogs` with code
+/// `first`: the header, the scopes and the codes. False when no record can describe so much code.
+fn begin(g: *Gen, rec: *UnwindRec, length: u32, codes: *Vec<u8>, epilogs: *Vec<u32>, first: u32) -> bool {
     while codes.length() % 4 != 0 { codes.push(END) }
     local words = (codes.length() / 4) as u32
-    local length = g.code.length() as u32 - start
-    if length >= 0x40000 || words > 31 { return }
-    g.unwinds.push(UnwindRec { fnIndex: fi, at: g.xdata.length() as u32, skip: skip * 4 })
-    // Header: function length in words, Vers 0, X 0 (no handler), E 0, the number of epilog scopes,
+    if length >= 0x40000 || words > 31 { return false }
+    rec.at = g.xdata.length() as u32
+    // Header: function length in words, Vers 0, X (bit 20: a handler), E 0, the number of epilog scopes,
     // the code words; both are 0 when the scopes need more than 5 bits, and a second word has them. Then
     // the scopes: the start in words from the function, the byte of the first code, the same for all.
-    local scopes = g.leaves.length() as u32
+    local scopes = epilogs.length() as u32
+    local x: u32 = rec.named ? 0x100000 : 0
     if scopes < 32 {
-        g.xdata.push(length | (scopes << 22) | (words << 27))
+        g.xdata.push(length | x | (scopes << 22) | (words << 27))
     } else {
-        g.xdata.push(length)
+        g.xdata.push(length | x)
         g.xdata.push(scopes | (words << 16))
     }
-    for i in 0..g.leaves.length() {
-        g.xdata.push((*g.labelPos.get(*g.leaves.get(i) as usize) - start) | (epilogIndex << 22))
-    }
+    for i in 0..epilogs.length() { g.xdata.push(*epilogs.get(i) | (first << 22)) }
     for w in 0..words as usize {
         local v: u32 = 0
         for b in 0..4 as usize { v = v | ((*codes.get(w * 4 + b) as u32) << ((b * 8) as u32)) }
         g.xdata.push(v)
     }
+    return true
+}
+
+fn finish(g: *Gen, rec: *UnwindRec) {
+    rec.count = g.xdata.length() as u32 - rec.at
+    g.unwinds.push(*rec)
+}
+
+/// A word that is the address of the function plus `off`, or of the handler.
+fn address(g: *Gen, off: u32, handler: bool) {
+    g.recordAddrs.push(RecordAddr { at: g.xdata.length() as u32, handler: handler })
+    g.xdata.push(off)
+}
+
+/// The handler and its data (common/seh.xl), for the `try`s of the body or of the pad; the frame has `below`
+/// bytes under x29.
+fn handle(g: *Gen, seh: *SehFrame, frame: i32, pad: u32, inPad: bool, below: u32) {
+    local start = *g.labelPos.get(seh.fnIndex as usize)
+    address(g, 0, true)
+    g.xdata.push(frame as u32)
+    if pad != 0 { address(g, pad * 4, false) } else { g.xdata.push(0) }
+    g.xdata.push((seh.to(inPad) - seh.from0(inPad)) as u32)
+    for i in seh.from0(inPad)..seh.to(inPad) {
+        local t = seh.tries.get(i)
+        g.xdata.push((t.state - below as i32) as u32)
+        g.xdata.push(t.id)
+        g.xdata.push((t.message - below as i32) as u32)
+        address(g, (*g.labelPos.get(t.land as usize) - start) * 4, false)
+    }
+}
+
+/// The words `labels` stand at, from word `start` of the code.
+fn places(g: *Gen, labels: *Vec<u32>, start: u32) -> Vec<u32> {
+    local out = Vec<u32>()
+    for i in 0..labels.length() { out.push(*g.labelPos.get(*labels.get(i) as usize) - start) }
+    return out
+}
+
+/// Records the unwind data of function `fi` once its code is complete: it spans its prologue, `skip`
+/// words after its start, to the end of the code or its landing pad in `seh`, its epilogs start at the labels
+/// `Gen.leaves`, the frame below the {x29, x30} record is `below` bytes. The code before the prologue
+/// (common/early.xl) has no record: Windows treats it as a leaf.
+export fn recordUnwind(g: *Gen, fi: u32, skip: u32, below: u32, trimmed: bool, seh: *SehFrame) {
+    local entry = *g.labelPos.get(fi as usize)
+    local start = entry + skip
+    local end = g.code.length() as u32
+    local padAt = seh.pad != 0 ? *g.labelPos.get(seh.pad as usize) : end
+    local first: u32 = 0
+    local codes = frameCodes(&g.fr.saved, &g.fr.savedFloat, g.above, below, trimmed, &first)
+    local rec = UnwindRec { fnIndex: fi, sym: OF_FUNCTION, at: 0, count: 0, skip: skip * 4, named: isHandled(seh) }
+    local epilogs = places(g, &g.leaves, start)
+    if !begin(g, &rec, padAt - start, &codes, &epilogs, first) {
+        // Without a `personality` nothing but a stack walk needs the record.
+        if g.seh { g.fail("a function of 1 MiB or more, which no Windows unwind record describes") }
+        return
+    }
+    if rec.named { handle(g, seh, -(g.above as i32), seh.pad != 0 ? padAt - entry : 0, false, below) }
+    finish(g, &rec)
+    if seh.pad == 0 { return }
+    local pad = padCodes()
+    rec.skip = (padAt - entry) * 4
+    rec.named = seh.inBody < seh.tries.length()
+    epilogs = places(g, &g.padLeaves, padAt)
+    if !begin(g, &rec, end - padAt, &pad, &epilogs, 0) {
+        g.fail("a landing pad of 1 MiB or more, which no Windows unwind record describes")
+        return
+    }
+    if rec.named { handle(g, seh, PAD_FRAME, 0, true, below) }
+    finish(g, &rec)
+}
+
+/// The record of a boot function (data.xl) from word `start` to the end of the code, symbol `sym`:
+///   stp x29, x30, [sp, #-size]!; mov x29, sp; with `pair` stp x19, x20, [sp, #16]
+/// and, with `returns`, the epilog at its end: the pair, the frame record, `ret`.
+export fn recordBoot(g: *Gen, sym: u32, start: u32, size: u32, pair: bool, returns: bool) {
+    if g.target.os.asStr() != "windows" { return }
+    local codes = Vec<u8>()
+    // The prologue, and the epilog after it, which has no set_fp.
+    for epilog in 0..(returns ? 2 : 1) {
+        if pair {
+            codes.push(0xc8)                         // save_regp 110010xx'xxzzzzzz: x19, x20 at 2 * 8
+            codes.push(0x02)
+        }
+        if epilog == 0 { codes.push(SET_FP) }
+        codes.push(SAVE_FPLR_X | (size / 8 - 1) as u8)
+        codes.push(END)
+    }
+    local length = g.code.length() as u32 - start
+    local epilogs = Vec<u32>()
+    if returns { epilogs.push(length - (pair ? 3 : 2)) }
+    local rec = UnwindRec { fnIndex: 0, sym: sym as i32, at: 0, count: 0, skip: 0, named: false }
+    if begin(g, &rec, length, &codes, &epilogs, pair ? 5 : 3) { finish(g, &rec) }
 }
 
 /// Writes `.xdata` and `.pdata` once the symbols are flushed (`mapped` is the object symbol of each
-/// Gen symbol). Each `.pdata` entry is two image-relative words: the function, its record.
+/// Gen symbol). Each `.pdata` entry is two image-relative words: the code, its record.
 export fn emitWinUnwind(g: *Gen, mapped: *Vec<u32>) {
     if g.unwinds.length() == 0 { return }
-    local xdata = g.o.addSection(SEC_XDATA, 2)
-    local pdata = g.o.addSection(SEC_PDATA, 2)
-    for i in 0..g.xdata.length() { g.o.addWord(xdata, *g.xdata.get(i)) }
-    local base = g.o.addLocal("xl$xdata", xdata, 0)
-    for i in 0..g.unwinds.length() {
-        local u = g.unwinds.get(i)
-        local at = g.o.size(pdata) as u32
-        g.o.addWord(pdata, u.skip)
-        g.o.addWord(pdata, u.at * 4)
-        g.o.addReloc(pdata, at, *mapped.get(g.syms.id(g.fnSymbol(u.fnIndex)) as usize), R_RVA32)
-        g.o.addReloc(pdata, at + 4, base, R_RVA32)
+    local o = g.o
+    local xdata = o.addSection(SEC_XDATA, 2)
+    local pdata = o.addSection(SEC_PDATA, 2)
+    local base = o.addLocal("xl$xdata", xdata, 0)
+    local named: u32 = 0
+    for round in 0..2 {
+        local next: usize = 0
+        for i in 0..g.unwinds.length() {
+            local u = g.unwinds.get(i)
+            if (round == 1) != u.named { continue }
+            local sym = *mapped.get(u.sym != OF_FUNCTION ? u.sym as usize : g.syms.id(g.fnSymbol(u.fnIndex)) as usize)
+            local to = o.size(xdata) as u32
+            local record = base
+            if u.named {
+                record = o.addLocal(format("xl$xdata${}", named).asStr(), xdata, to as u64)
+                named++
+            }
+            for k in u.at..u.at + u.count { o.addWord(xdata, *g.xdata.get(k as usize)) }
+            while u.named && next < g.recordAddrs.length() && g.recordAddrs.get(next).at < u.at + u.count {
+                local a = g.recordAddrs.get(next)
+                next++
+                local target = a.handler ? *mapped.get(g.syms.id(g.fnSymbol(g.findFunction(view(g.m.personality)) as u32)) as usize) : sym
+                o.addReloc(xdata, to + (a.at - u.at) * 4, target, R_RVA32)
+            }
+            local at = o.size(pdata) as u32
+            o.addWord(pdata, u.skip)
+            o.addWord(pdata, u.named ? 0 : to)
+            o.addReloc(pdata, at, sym, R_RVA32)
+            o.addReloc(pdata, at + 4, record, R_RVA32)
+        }
     }
 }

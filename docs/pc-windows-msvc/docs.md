@@ -92,19 +92,16 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - Stack probes call `__chkstk` with MSVC's register contract (x86-64 rax = size; arm64
     x15 = size / 16).
 - Today:
-  - arm64: `.xdata` and `.pdata` for every generated function, none for the boot stubs. x86-64:
-    both for every function that is not a leaf, the boot stubs included, with the saved registers
-    (docs/codegen.md, "Unwind data, x86-64"). i686 has no such tables.
+  - arm64 and x86-64: `.xdata` and `.pdata` for every function that is not a leaf, the boot stubs
+    included, with the saved registers (docs/codegen.md, "Unwind data"). i686 has no such tables.
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
-  - x86-64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
-    (docs/codegen.md, "Unwind data, x86-64"). A foreign exception runs the cleanups of xlang frames
+  - x86-64 and arm64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
+    (docs/codegen.md, "Unwind data"). A foreign exception runs the cleanups of xlang frames
     and is not caught by `catch`. xl-std registers none, so its programs keep the snapshot.
   - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
 - Missing:
-  - arm64 unwind data for the boot stubs.
-  - SEH-based `try` on arm64, and the role `personality` there.
   - The `personality` of xl-std and its raise with `RaiseException` (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.

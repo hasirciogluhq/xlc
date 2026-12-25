@@ -1,76 +1,25 @@
-// Windows x64 with a registered `personality`: `try` and the landing pads run on the exception handling of
-// the system. A frame with a `try` or a landing pad names the personality function in its UNWIND_INFO
-// (winunwind.xl), and the system calls it, first to find a handler and then to run the cleanups. Nothing
-// here is tied to the other mechanism, the snapshots and the pad table of `register(unwind)`.
+// The code of the frames with a `try` or a landing pad in a Windows x64 program with a `personality`;
+// common/seh.xl has the mechanism and what the handler finds. The frame pointer is rbp, `frame` the distance
+// from the frame base of the unwind record to it (-1 for a landing pad, whose frame base holds it).
 //
-// What the handler finds (DISPATCHER_CONTEXT.HandlerData), all 4-byte words:
-//   frame      the frame pointer less the establisher frame; -1: the frame pointer is the 8-byte word at the
-//              establisher frame (a landing pad's own frame)
-//   pad        the address of the landing pad relative to the image, 0 = none
-//   count      then `count` times, an inner `try` after the one around it:
-//     state    the `try` is running while the 8-byte word at frame pointer + state is `id`
-//     id
-//     message  its message buffer of 256 bytes, from the frame pointer
-//     land     where RtlUnwindEx goes on, relative to the image, with this frame as its target
-// The word `state` is 0 from the prolog on (`clearStates`), `id` while the body runs and 0 once it is left
-// (src/lower/control.xl) or its catch block is entered.
-//
-// A landing pad is a function of its own, `fn(establisher: usize)` in the xlang convention, on the machine
-// stack of its caller; it reads the locals through the frame pointer of its function:
+// The landing pad, `fn(establisher: usize)`:
 //   push rbp; push rbx; sub rsp, 8
 //   mov rbx, rsp                 rbx is its frame register: calls move rsp, and no local lives there
 //   lea rbp, [rdi + frame]
 //   mov [rbx], rbp
 //   ... the cleanups ...
 //   lea rsp, [rbx + 8]; pop rbx; pop rbp; ret
-// It holds a copy of every block it reaches, so the address of a call says which of the two frames it is in.
 //
 // @spec https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64 ("Language-specific handler")
 from "std" import Vec
 from "../../../hir/abi" import view
-from "../../../mir/model" import Terminator, TK_TRY
+from "../../../mir/model" import Terminator
 from "../../common/positions" import SavedReg
+from "../../common/seh" import SehFrame
 from "../../x86/encode" import RAX, RBX, RDI, RSP, RBP, ALU_SUB, ALU_XOR, mem, movRR, movMR, movRI, lea, push,
     pop, ret, int3, aluRI, aluRR
 from "peephole" import Bytes
 from "gen" import Gen
-
-/// One `try` of a function.
-export struct SehTry {
-    block: u32      ///< the MIR block it ends
-    word: u32       ///< the local that is its state word
-    message: i32    ///< its message buffer, from rbp
-    state: i32      ///< its state word, from rbp
-    id: u32
-    land: u32       ///< label: the code that enters the catch block
-}
-
-/// A function whose frame names the personality function.
-export class SehFrame {
-    fnIndex: u32
-    pad: u32              ///< label: the landing pad, 0 = none
-    tries: Vec<SehTry>    ///< those of the body, then those of the pad
-    inBody: usize         ///< the count of the first
-
-    fn init(self, fnIndex: u32, pad: u32) {
-        self.fnIndex = fnIndex
-        self.pad = pad
-        self.tries = Vec<SehTry>()
-        self.inBody = 0
-    }
-
-    /// A copy whose labels past `first` moved by `shift`: `Gen` parts joined (index.xl `absorb`).
-    fn moved(self, first: u32, shift: u32) -> SehFrame {
-        local f = SehFrame(self.fnIndex, self.pad < first ? self.pad : self.pad + shift)
-        f.inBody = self.inBody
-        for i in 0..self.tries.length() {
-            local t: SehTry = *self.tries.get(i)
-            t.land += shift
-            f.tries.push(t)
-        }
-        return f
-    }
-}
 
 /// The bytes of the prolog of a landing pad, up to and with `mov rbx, rsp`.
 export const PAD_PROLOG: u32 = 9
@@ -94,34 +43,18 @@ fn currentBase(g: *Gen) -> u32 {
     return frameBase(&regs)
 }
 
-/// Adds the `try`s of the blocks marked `mark` in `seen`. The state words are hidden locals made from the
-/// outer `try` to the inner one, so their numbers give the order.
-fn collect(g: *Gen, seh: *SehFrame, seen: *Vec<u8>, mark: u8) {
-    local first = seh.tries.length()
-    for bi in 0..g.body.blocks.length() {
-        local t: *Terminator = &g.body.blocks.get(bi).terminator
-        if *seen.get(bi) != mark || t.kind != TK_TRY { continue }
-        local e = SehTry { block: bi as u32, word: t.place.localId, message: *g.slot.get(t.message as usize),
-            state: *g.slot.get(t.place.localId as usize), id: 0, land: g.newLabel() }
-        local k = seh.tries.length()
-        seh.tries.push(e)
-        while k > first && seh.tries.get(k - 1).word > e.word {
-            seh.tries.set(k, *seh.tries.get(k - 1))
-            k--
-        }
-        seh.tries.set(k, e)
-    }
-    for i in first..seh.tries.length() { seh.tries.get(i).id = i as u32 + 1 }
-}
-
 /// The record of the function being generated, with the `try`s of its body (marked 1) and its pad (2); nil
 /// when it has neither a `try` nor a pad.
 export fn sehFrame(g: *Gen, fi: u32, body: *Vec<u8>, pad: *Vec<u8>) -> *SehFrame {
     local seh = SehFrame(fi, g.padLabel)
-    collect(g, &seh, body, 1)
-    seh.inBody = seh.tries.length()
-    collect(g, &seh, pad, 2)
+    seh.collect(g.body, body, pad)
     if seh.tries.length() == 0 && seh.pad == 0 { return nil }
+    for i in 0..seh.tries.length() {
+        local t = seh.tries.get(i)
+        t.message = *g.slot.get(t.message as usize)
+        t.state = *g.slot.get(t.word as usize)
+        t.land = g.newLabel()
+    }
     // The symbol exists before the unwind records name it.
     local handler = g.findFunction(view(g.m.personality))
     if handler < 0 {
@@ -143,10 +76,8 @@ export fn clearStates(g: *Gen, seh: *SehFrame) {
 /// `try`: from here on it runs.
 export fn enterTry(g: *Gen, t: *Terminator) {
     local seh = g.sehFrames.get(g.sehFrames.length() - 1)
-    local from0: usize = g.inPad ? seh.inBody : 0
-    for i in from0..seh.tries.length() {
-        local e = seh.tries.get(i)
-        if &g.body.blocks.get(e.block as usize).terminator != t { continue }
+    local e = seh.find(g.body, t, g.inPad)
+    if e != nil {
         movRI(&g.code, 8, RAX, e.id as i64)
         movMR(&g.code, 8, mem(RBP, e.state), RAX)
         return
@@ -164,9 +95,7 @@ fn keep(g: *Gen, start: u32) {
 /// statements have it, the state word cleared, then the catch block. The displacement of rsp is the size of
 /// the frame, which the caller patches at the offsets put in `patches`.
 export fn genLandings(g: *Gen, seh: *SehFrame, patches: *Vec<u32>) {
-    local from0: usize = g.inPad ? seh.inBody : 0
-    local to: usize = g.inPad ? seh.tries.length() : seh.inBody
-    for i in from0..to {
+    for i in seh.from0(g.inPad)..seh.to(g.inPad) {
         local e = seh.tries.get(i)
         local start = g.code.length() as u32
         g.bind(e.land)

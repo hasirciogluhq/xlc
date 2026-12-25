@@ -80,19 +80,19 @@ const winSeh = single(`${X64}/win_seh`, async (env) => {
 });
 
 /** `try`, `defer` and panics through `register(personality)`, between C frames (win_seh_try.xl, win_seh_try.c). */
-const winSehTry = single(`${X64}/win_seh_try`, async (env) => {
-  const dir = await env.dir("win-seh-try");
-  const c = await exec("peer", ["clang-cl", `--target=${X64}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("win_seh_try.c")], { cwd: dir });
+const winSehTry = (target: string): E2eCase => single(`${target}/win_seh_try`, async (env) => {
+  const dir = await env.dir(`win-seh-try-${target}`);
+  const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", "-c", "-Fopeer.obj", "--", env.src("win_seh_try.c")], { cwd: dir });
   if (c.code !== 0) return bad("C peer", c.output);
   for (const level of ["-O0", "-O3"]) {
     const bin = join(dir, `win_seh_try${level}.exe`);
-    const b = await env.build([env.src("win_seh_try.xl"), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", X64, "-o", bin]);
+    const b = await env.build([env.src("win_seh_try.xl"), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", target, "-o", bin]);
     if (b.code !== 0) return bad(`build ${level}`, b.output);
-    if (env.os !== "windows") continue;
+    if (!runsHere(env, target)) continue;
     const r = await runProgram([bin]);
     if (r.code !== 0) return bad(`${level}: check ${r.code} failed`, r.output);
   }
-  return env.os === "windows" ? ok() : ok(" (linked; run skipped: needs Windows)");
+  return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
 });
 
 /** Section 3c: the arm64 programs; they run on Windows on Arm. */
@@ -480,7 +480,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
   cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
-  cases.push(env.has("clang-cl") ? winSehTry : skipCase(`${X64}/win_seh_try`, "no clang-cl"));
+  for (const t of [X64, ARM64]) cases.push(env.has("clang-cl") ? winSehTry(t) : skipCase(`${t}/win_seh_try`, "no clang-cl"));
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));
   if (env.os === "windows") cases.push(heldOutput);
