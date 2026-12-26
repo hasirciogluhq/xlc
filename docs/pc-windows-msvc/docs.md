@@ -198,15 +198,13 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     on every host; `xl` MAY wrap a signing tool.
   - The kernel stdlib (allocation with ExAllocatePool2, panic as KeBugCheckEx or a status, no
     threads of its own) is xl-std's work; xlc only provides the target and the roles.
-- Today: `--emit=driver` for x86-64 and arm64 with the entry, the image fields, the CheckSum,
-  `--integrity-check` and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
+- Today: `--emit=driver` for x86-64 and arm64 with the entry, the unload routine, the image fields, the
+  CheckSum, `--integrity-check`, `INIT` and `PAGE` sections (`@section`, also of C objects), `--kernel` for
+  objects and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
   Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
 - Missing:
   - A load on Windows itself (section 11).
-  - `--kernel` for objects (`@feat.00`), and `/GS`: the entry sets no security cookie yet.
-  - `INIT` and `PAGE` as sections of their own: such code of a C object goes into `.text`, which is
-    right but stays in memory. The language has no form that places a function in a section.
-  - `@fini` when a loaded driver is unloaded.
+  - `/GS`: the entry sets no security cookie yet.
   - i686.
 
 ## 11. How "the same as MSVC" is checked

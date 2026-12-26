@@ -337,6 +337,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   without one), and a sysroot gives its `km` libraries only. Subsystem NATIVE, OS version 10.0, no
   TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`). An import
   of a common user-mode library (`isUserMode`) is an error: Windows would not load the driver.
+  `driverFlags` marks `INIT` and `.reloc` DISCARDABLE and every other section but `PAGE...` NOT_PAGED. A
+  section with code and writable data is an error, in the input and in the image.
+- An input section whose name does not start with `.` or `_` (`INIT`, `PAGE`, `PAGEDATA`) is a section of its
+  own in the image, joined over the objects by the name before `$`. The image keeps 8 bytes of the name.
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE

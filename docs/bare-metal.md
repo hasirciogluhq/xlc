@@ -40,9 +40,14 @@ A form with no meaning is E0800.
 - `@align(N) fn name() { }`: the code starts at a multiple of N, a power of two from 4 to 65536.
 - `@align(N) global g: T`: the address of the global is a multiple of N, a power of two from 1 to
   4096. It is never less than the type needs.
-- `@section("name") global g: T = v`: the output section of a global. A `const` goes in a read-only
-  section, any other global in a writable one. A name that starts with `.bss` is a section of zero
-  bytes the file does not hold. ELF only.
+- `@section("name") global g: T = v`: the section of a global in the object. A `const` goes in a
+  read-only section, any other global in a writable one. A name that starts with `.bss` is a section
+  of zero bytes the file does not hold. ELF and COFF; an error in a Mach-O object.
+- `@section("name") fn f() { }`: the section of a function's code, with a body and not `.bss`. Its
+  unwind data and its debug information stay where those of every function are. The optimizer moves no
+  code between two sections: a function is inlined into one of another section only when it has no
+  section itself and is `@inline`. What the name means is the linker's matter: `INIT` and `PAGE` of a
+  Windows driver are in docs/windows-driver.md.
 - `in(sym) name`: an `__builtin_asm` operand that is the address of a function or a global. It
   stands where an address stands. x86: `call {0}`, `lea rax, [rip + {0}]`, `mov eax, {0}`. arm64:
   `b {0}`, `bl {0}`, `adrp x0, {0}`, `add x0, x0, :lo12:{0}`. arm: `b {0}`, `bl {0}`, `ldr r0, ={0}`.

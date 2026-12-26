@@ -25,7 +25,7 @@
 //   access);
 // - lay out `.text`, `.rdata` (with `.xdata`, the import directory, lookup and address tables,
 //   names), `.data` (with the uninitialized data, zero-filled), `.tls`, `.fptable`, `.pdata`,
-//   `.reloc`. Input
+//   the sections with a name of their own (`PAGE`, `INIT`; `ownOutput`) and `.reloc`. Input
 //   sections merge by the name before `$` and sort by the full name, so `.rdata$xlhka` ..
 //   `$xlhkz` (the hook table) and the C runtime's `.CRT$XCA` .. `$XCZ` come in order across
 //   objects. `_tls_used` is the TLS directory and `_load_config_used` the load configuration
@@ -39,6 +39,7 @@
 // See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii, fromParts
+from "std/testing" import assert
 from "../util/algo/sort" import sortIdsByString, argsortU64
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, patch16, patch32, fill, putField
 from "pdb" import PdbWriter, PdbContribution, pdbSign, linkerModule
@@ -58,9 +59,12 @@ const SCN_LNK_REMOVE: u32 = 0x800
 const SCN_LNK_COMDAT: u32 = 0x1000
 const SCN_NRELOC_OVFL: u32 = 0x01000000
 const SCN_DISCARDABLE: u32 = 0x02000000
+const SCN_NOT_PAGED: u32 = 0x08000000
 const SCN_EXECUTE: u32 = 0x20000000
 const SCN_READ: u32 = 0x40000000
 const SCN_WRITE: u32 = 0x80000000
+/// The flags an input section gives a section with a name of its own.
+const SCN_KEPT: u32 = SCN_CNT_CODE | SCN_CNT_INIT | SCN_CNT_UNINIT | SCN_DISCARDABLE | SCN_NOT_PAGED | SCN_EXECUTE | SCN_READ | SCN_WRITE
 
 const OUT_TEXT: u32 = 0
 const OUT_RDATA: u32 = 1
@@ -70,8 +74,29 @@ const OUT_TLS: u32 = 3
 // it fills the table (VirtualProtect), so no other data may share it.
 const OUT_FPTABLE: u32 = 4
 const OUT_PDATA: u32 = 5
-const OUT_RELOC: u32 = 6
-const NOUT: u32 = 7
+/// The result of `outOf` for a section with a name of its own; those come after `.pdata`, `.reloc` after them.
+const OUT_OWN: u32 = 6
+
+/// A section of the image.
+class PeOutput {
+    name: String
+    chars: u32          ///< its characteristics
+    rva: u64
+    size: u64
+    raw: u64            ///< its bytes in the file
+    fileOff: u64
+
+    fn init(self, name: str, chars: u32) {
+        self.name = String(name)
+        self.chars = chars
+        self.rva = 0
+        self.size = 0
+        self.raw = 0
+        self.fileOff = 0
+    }
+
+    fn holds(self, rva: u64) -> bool { return rva >= self.rva && rva < self.rva + self.size }
+}
 
 // A linker-defined name (`PeGlobal.synth`): an RVA, or an absolute value (no base relocation).
 const SYNTH_RVA: u32 = 1
@@ -158,11 +183,8 @@ export class PeLinker {
     impThunk: Vec<bool>
     impByName: HashMap<String, u32>
     localSlots: Vec<i64>        // the flat definition each local slot points at
-    // Output sections.
-    outRva: Vec<u64>
-    outSize: Vec<u64>
-    outRaw: Vec<u64>
-    outFileOff: Vec<u64>
+    // Output sections: OUT_TEXT to OUT_PDATA, the ones with a name of their own and, from `layout` on, `.reloc`.
+    outs: Vec<PeOutput>
     // Synthesized parts (RVAs).
     thunkRva: u64
     thunkSize: u64
@@ -252,16 +274,13 @@ export class PeLinker {
         self.impThunk = Vec<bool>()
         self.impByName = HashMap<String, u32>()
         self.localSlots = Vec<i64>()
-        self.outRva = Vec<u64>()
-        self.outSize = Vec<u64>()
-        self.outRaw = Vec<u64>()
-        self.outFileOff = Vec<u64>()
-        for i in 0..NOUT {
-            self.outRva.push(0)
-            self.outSize.push(0)
-            self.outRaw.push(0)
-            self.outFileOff.push(0)
-        }
+        self.outs = Vec<PeOutput>()
+        self.outs.push(PeOutput(".text", SCN_CNT_CODE | SCN_EXECUTE | SCN_READ))
+        self.outs.push(PeOutput(".rdata", SCN_CNT_INIT | SCN_READ))
+        self.outs.push(PeOutput(".data", SCN_CNT_INIT | SCN_READ | SCN_WRITE))
+        self.outs.push(PeOutput(".tls", SCN_CNT_INIT | SCN_READ | SCN_WRITE))
+        self.outs.push(PeOutput(".fptable", SCN_CNT_INIT | SCN_READ | SCN_WRITE))
+        self.outs.push(PeOutput(".pdata", SCN_CNT_INIT | SCN_READ))
         self.thunkRva = 0
         self.thunkSize = 0
         self.idtRva = 0
@@ -560,6 +579,11 @@ export class PeLinker {
                 continue
             }
             local out: u32 = outOf(name.asStr(), chars)
+            if out == OUT_OWN { out = self.ownOutput(name.asStr(), chars) }
+            if self.isDriver && (chars & SCN_EXECUTE) != 0 && (chars & SCN_WRITE) != 0 {
+                return self.fail(format("{}: section `{}` is writable and executable, which Windows does not load in the kernel",
+                    self.fileName.get(f).asStr(), name.asStr()))
+            }
             local alignBits: u32 = (chars >> 20) & 0xf
             local align: u64 = alignBits == 0 ? 16 : (1 as u64) << ((alignBits - 1) as u64)
             local id: i64 = self.isFile.length() as i64
@@ -620,6 +644,45 @@ export class PeLinker {
         }
         return true
     }
+
+    /// The output section that input section `name`, one with a name of its own, goes to. It holds what its inputs
+    /// hold, so its flags are theirs together. The image keeps 8 bytes of the name.
+    fn ownOutput(self, name: str, chars: u32) -> u32 {
+        local base = groupOf(name)
+        for out, i in self.outs {
+            if i < OUT_OWN as usize || !out.name.equals(base) { continue }
+            out.chars |= chars & SCN_KEPT
+            return i as u32
+        }
+        self.outs.push(PeOutput(base, chars & SCN_KEPT))
+        return (self.outs.length() - 1) as u32
+    }
+
+    /// The flags link.exe /DRIVER gives the sections: `INIT` goes after the start, `PAGE...` may be paged out,
+    /// the rest stays in memory. An error for code and writable data under one name.
+    /// See https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/locking-pageable-code-or-data
+    fn driverFlags(self) -> bool {
+        for out in self.outs {
+            if (out.chars & SCN_EXECUTE) != 0 && (out.chars & SCN_WRITE) != 0 {
+                return self.fail(format("section `{}` holds code and writable data: Windows does not load a section that is both in the kernel; give the data another name",
+                    out.name.asStr()))
+            }
+            local name = out.name.asStr()
+            if name == "INIT" { out.chars |= SCN_DISCARDABLE }
+            else if name.len < 4 || name[0..4] != "PAGE" { out.chars |= SCN_NOT_PAGED }
+        }
+        return true
+    }
+
+#if test
+    /// The flags of the output section `name` after `driverFlags`.
+    fn flagsOf(self, name: str) -> u32 {
+        for out in self.outs {
+            if out.name.equals(name) { return out.chars & (SCN_DISCARDABLE | SCN_NOT_PAGED) }
+        }
+        return 0
+    }
+#endif
 
     // -------------------------------------------------------------------------------------------
     // Resolution.
@@ -840,12 +903,10 @@ export class PeLinker {
 
     fn layout(self) -> bool {
         // Input sections of each output section in name order (stable).
-        local headers: u64 = 0
-        local nsec: u64 = 0
+        if self.isDriver && !self.driverFlags() { return false }
         local addr: u64 = SECTION_ALIGN
         local w: u64 = self.ptrSize()
-        for o in 0..NOUT {
-            if o == OUT_RELOC { continue }
+        for o in 0..self.outs.length() as u32 {
             local order = self.sorted(o)
             local size: u64 = 0
             local rva: u64 = addr
@@ -910,12 +971,17 @@ export class PeLinker {
                     size += gl.common
                 }
             }
-            self.outRva.set(o as usize, rva)
-            self.outSize.set(o as usize, size)
+            local out = self.outs.get(o as usize)
+            out.rva = rva
+            out.size = size
             if size > 0 { addr = alignUp(rva + size, SECTION_ALIGN) }
         }
+        self.outs.push(PeOutput(".reloc", SCN_CNT_INIT | SCN_READ | SCN_DISCARDABLE))
         return true
     }
+
+    /// `.reloc`, the last section (after `layout`).
+    fn relocOutput(self) -> *PeOutput { return self.outs.get(self.outs.length() - 1) }
 
     /// The input sections of output section `o`, sorted by name (stable).
     fn sorted(self, o: u32) -> Vec<u32> {
@@ -998,21 +1064,17 @@ export class PeLinker {
     /// The output section index (1-based) holding `rva`.
     fn sectionOf(self, rva: u64) -> u32 {
         local n: u32 = 0
-        for o in 0..NOUT {
-            if *self.outSize.get(o as usize) == 0 { continue }
+        for out in self.outs {
+            if out.size == 0 { continue }
             n += 1
-            local start: u64 = *self.outRva.get(o as usize)
-            if rva >= start && rva < start + *self.outSize.get(o as usize) { return n }
+            if out.holds(rva) { return n }
         }
         return 0
     }
 
     fn fileOff(self, rva: u64) -> usize {
-        for o in 0..NOUT {
-            local start: u64 = *self.outRva.get(o as usize)
-            if *self.outSize.get(o as usize) > 0 && rva >= start && rva < start + alignUp(*self.outSize.get(o as usize), SECTION_ALIGN) {
-                return (*self.outFileOff.get(o as usize) + (rva - start)) as usize
-            }
+        for out in self.outs {
+            if rva >= out.rva && rva < out.rva + alignUp(out.size, SECTION_ALIGN) { return (out.fileOff + (rva - out.rva)) as usize }
         }
         return 0
     }
@@ -1176,12 +1238,7 @@ export class PeLinker {
     }
 
     fn secrel(self, s: u64) -> i64 {
-        for o in 0..NOUT {
-            local start: u64 = *self.outRva.get(o as usize)
-            if *self.outSize.get(o as usize) > 0 && s >= start && s < start + *self.outSize.get(o as usize) {
-                return (s - start) as i64
-            }
-        }
+        for out in self.outs { if out.holds(s) { return (s - out.rva) as i64 } }
         return 0
     }
 
@@ -1232,26 +1289,27 @@ export class PeLinker {
         local entryRva: u64 = eg.def >= 0 ? self.defRva(eg.def as usize) : self.symRva(eg.weakAlias as usize)
         // File offsets: headers, then each non-empty section (the reloc section's size is known
         // only after the relocations, so it is last and sized afterwards).
-        local nout: u64 = 0
-        for o in 0..NOUT { if *self.outSize.get(o as usize) > 0 || o == OUT_RELOC { nout += 1 } }
+        local nout: u64 = 1
+        for out in self.outs { if out.size > 0 { nout += 1 } }
         local optSize: u64 = self.wide ? 240 : 224
         local headerBytes: u64 = 0x40 + 4 + 20 + optSize + nout * 40
         local fileAt: u64 = alignUp(headerBytes, FILE_ALIGN)
         local sizeOfHeaders: u64 = fileAt
-        for o in 0..NOUT {
-            if o == OUT_RELOC || *self.outSize.get(o as usize) == 0 { continue }
-            self.outFileOff.set(o as usize, fileAt)
-            local raw: u64 = alignUp(*self.outSize.get(o as usize), FILE_ALIGN)
-            self.outRaw.set(o as usize, raw)
-            fileAt += raw
+        for out in self.outs {
+            if out.size == 0 { continue }
+            out.fileOff = fileAt
+            out.raw = alignUp(out.size, FILE_ALIGN)
+            fileAt += out.raw
         }
         local image = String()
         fill(&image, fileAt as usize, 0)
         local p: *u8 = image.asStr().ptr
         // x86 code pads with int3.
         if self.machine != PE_ARM64 {
-            local t: usize = *self.outFileOff.get(OUT_TEXT as usize) as usize
-            for k in 0..*self.outSize.get(OUT_TEXT as usize) as usize { p[t + k] = 0xcc }
+            for out in self.outs {
+                if (out.chars & SCN_EXECUTE) == 0 { continue }
+                for k in 0..out.size as usize { p[out.fileOff as usize + k] = 0xcc }
+            }
         }
         // Contents.
         for is in 0..self.isFile.length() {
@@ -1280,17 +1338,14 @@ export class PeLinker {
         // The base relocation section.
         local relocs = self.baseRelocTable()
         local relocRva: u64 = SECTION_ALIGN
-        for o in 0..NOUT {
-            if o == OUT_RELOC || *self.outSize.get(o as usize) == 0 { continue }
-            relocRva = alignUp(*self.outRva.get(o as usize) + *self.outSize.get(o as usize), SECTION_ALIGN)
-        }
-        self.outRva.set(OUT_RELOC as usize, relocRva)
-        self.outSize.set(OUT_RELOC as usize, relocs.length() as u64)
-        self.outFileOff.set(OUT_RELOC as usize, fileAt)
-        local relocRaw: u64 = alignUp(relocs.length() as u64, FILE_ALIGN)
-        self.outRaw.set(OUT_RELOC as usize, relocRaw)
+        for out in self.outs { if out.size > 0 { relocRva = alignUp(out.rva + out.size, SECTION_ALIGN) } }
+        local relocOut = self.relocOutput()
+        relocOut.rva = relocRva
+        relocOut.size = relocs.length() as u64
+        relocOut.fileOff = fileAt
+        relocOut.raw = alignUp(relocOut.size, FILE_ALIGN)
         image.append(relocs.asStr())
-        fill(&image, (relocRaw - relocs.length() as u64) as usize, 0)
+        fill(&image, (relocOut.raw - relocOut.size) as usize, 0)
         local sizeOfImage: u64 = alignUp(relocRva + (relocs.length() as u64 > 0 ? relocs.length() as u64 : 1), SECTION_ALIGN)
         // Headers.
         local head = String()
@@ -1323,10 +1378,10 @@ export class PeLinker {
     /// Sorts the function table (`.pdata`) by address: the system searches it by halves, and the
     /// objects' sections need not come in the order of their code.
     fn sortFunctions(self, p: *u8) {
-        local size = *self.outSize.get(OUT_PDATA as usize) as usize
+        local size = self.outs.get(OUT_PDATA as usize).size as usize
         if size == 0 || self.machine == PE_I386 { return }
         local entry: usize = self.machine == PE_ARM64 ? 8 : 12
-        local at = *self.outFileOff.get(OUT_PDATA as usize) as usize
+        local at = self.outs.get(OUT_PDATA as usize).fileOff as usize
         local n = size / entry
         local old = String(fromParts(&p[at], size))
         local keys = Vec<u64>()
@@ -1378,7 +1433,7 @@ export class PeLinker {
             }
         }
         local names = Vec<String>()             // of the input section of each contribution
-        for o in 0..NOUT {
+        for o in 0..self.outs.length() as u32 {
             for k in self.sorted(o) {
                 local is = *k as usize
                 if *self.isSize.get(is) == 0 { continue }
@@ -1396,7 +1451,9 @@ export class PeLinker {
             local rva = self.globalRva(g, 0)
             local section = self.sectionOf(rva)
             if section == 0 { continue }
-            w.addPublic(gl.name.asStr(), section, self.secrel(rva) as u32, rva < *self.outRva.get(OUT_RDATA as usize))
+            local code = false
+            for out in self.outs { if out.holds(rva) { code = (out.chars & SCN_EXECUTE) != 0 } }
+            w.addPublic(gl.name.asStr(), section, self.secrel(rva) as u32, code)
         }
         self.pdb = w.finish()
     }
@@ -1677,11 +1734,9 @@ export class PeLinker {
         // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE, or | 32BIT_MACHINE; | DLL.
         put16(out, (wide ? 0x22 : 0x102) | (self.isDll ? 0x2000 : 0))
         // Optional header.
-        local code: u64 = *self.outRaw.get(OUT_TEXT as usize)
-        local data: u64 = *self.outRaw.get(OUT_RDATA as usize) + *self.outRaw.get(OUT_DATA as usize) +
-            *self.outRaw.get(OUT_TLS as usize) + *self.outRaw.get(OUT_FPTABLE as usize) +
-            *self.outRaw.get(OUT_PDATA as usize) +
-            *self.outRaw.get(OUT_RELOC as usize)
+        local code: u64 = 0
+        local data: u64 = 0
+        for o in self.outs { if (o.chars & SCN_EXECUTE) != 0 { code += o.raw } else { data += o.raw } }
         put16(out, wide ? 0x20b : 0x10b)
         out.push(14)
         out.push(0)
@@ -1689,11 +1744,11 @@ export class PeLinker {
         put32(out, data as u32)
         put32(out, 0)
         put32(out, entry as u32)
-        put32(out, *self.outRva.get(OUT_TEXT as usize) as u32)
+        put32(out, self.outs.get(OUT_TEXT as usize).rva as u32)
         if wide {
             put64(out, self.imageBase)
         } else {
-            put32(out, *self.outRva.get(OUT_RDATA as usize) as u32)
+            put32(out, self.outs.get(OUT_RDATA as usize).rva as u32)
             put32(out, self.imageBase as u32)
         }
         put32(out, SECTION_ALIGN as u32)
@@ -1750,13 +1805,12 @@ export class PeLinker {
                 rva = self.idtRva
                 size = self.idtSize
             }
-            if d == 3 && *self.outSize.get(OUT_PDATA as usize) > 0 {
-                rva = *self.outRva.get(OUT_PDATA as usize)
-                size = *self.outSize.get(OUT_PDATA as usize)
-            }
-            if d == 5 && *self.outSize.get(OUT_RELOC as usize) > 0 {
-                rva = *self.outRva.get(OUT_RELOC as usize)
-                size = *self.outSize.get(OUT_RELOC as usize)
+            if d == 3 || d == 5 {
+                local table = d == 3 ? self.outs.get(OUT_PDATA as usize) : self.relocOutput()
+                if table.size > 0 {
+                    rva = table.rva
+                    size = table.size
+                }
             }
             if d == 6 && self.debug {
                 rva = self.debugRva
@@ -1778,32 +1832,51 @@ export class PeLinker {
             put32(out, size as u32)
         }
         // Section headers.
-        local names: [str; 7] = [".text", ".rdata", ".data", ".tls", ".fptable", ".pdata", ".reloc"]
-        local chars: [u32; 7] = [SCN_CNT_CODE | SCN_EXECUTE | SCN_READ, SCN_CNT_INIT | SCN_READ,
-            SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ | SCN_WRITE,
-            SCN_CNT_INIT | SCN_READ | SCN_WRITE, SCN_CNT_INIT | SCN_READ,
-            SCN_CNT_INIT | SCN_READ | SCN_DISCARDABLE]
-        for o in 0..NOUT {
-            if *self.outSize.get(o as usize) == 0 && o != OUT_RELOC { continue }
-            putField(out, names[o as usize], 8, 0)
-            put32(out, *self.outSize.get(o as usize) as u32)
-            put32(out, *self.outRva.get(o as usize) as u32)
-            put32(out, *self.outRaw.get(o as usize) as u32)
-            put32(out, *self.outFileOff.get(o as usize) as u32)
+        for o, i in self.outs {
+            if o.size == 0 && i + 1 != self.outs.length() { continue }
+            putField(out, o.name.asStr(), 8, 0)
+            put32(out, o.size as u32)
+            put32(out, o.rva as u32)
+            put32(out, o.raw as u32)
+            put32(out, o.fileOff as u32)
             put32(out, 0)
             put32(out, 0)
             put16(out, 0)
             put16(out, 0)
-            put32(out, chars[o as usize])
+            put32(out, o.chars)
         }
     }
 }
 
-/// The output section of an input section: by the name before `$`, else by its flags.
-export fn outOf(name: str, chars: u32) -> u32 {
+/// The part of a section name before `$`: sections that share it go together.
+fn groupOf(name: str) -> str {
     local e: usize = 0
     while e < name.len && name.ptr[e] != b'$' { e += 1 }
-    local base = sliceAt(name, 0, e)
+    return sliceAt(name, 0, e)
+}
+
+#if test
+@test fn aDriverKeepsItsNamedSectionsApart() {
+    local l = PeLinker()
+    local code = SCN_CNT_CODE | SCN_EXECUTE | SCN_READ
+    assert!(outOf("INIT$a", code) == OUT_OWN && outOf("PAGE", code) == OUT_OWN && outOf(".text$mn", code) == OUT_TEXT)
+    local init = l.ownOutput("INIT$a", code)
+    assert!(l.ownOutput("INIT$b", code) == init && l.ownOutput("PAGE", code) != init)
+    l.ownOutput("LOCKED", code)
+    assert!(l.driverFlags())
+    assert!(l.flagsOf("INIT") == SCN_DISCARDABLE && l.flagsOf("PAGE") == 0 && l.flagsOf("LOCKED") == SCN_NOT_PAGED)
+    assert!(l.flagsOf(".text") == SCN_NOT_PAGED)
+    // Code and writable data under one name.
+    l.ownOutput("PAGE", SCN_CNT_INIT | SCN_READ | SCN_WRITE)
+    assert!(!l.driverFlags())
+}
+#endif
+
+/// The output section of an input section: by the name before `$`, else by its flags. A name without the `.`
+/// or `_` that compilers and runtimes put before theirs is one the author chose (`PAGE`, `INIT`): OUT_OWN, a
+/// section of the image, as link.exe makes it.
+export fn outOf(name: str, chars: u32) -> u32 {
+    local base = groupOf(name)
     if base == ".text" { return OUT_TEXT }
     // `.CRT` (the C runtime's initializer tables) is read-only whatever its flags, as in lld-link,
     // so `.CRT$XCA` .. `$XCZ` never split across sections.
@@ -1812,6 +1885,7 @@ export fn outOf(name: str, chars: u32) -> u32 {
     if base == ".pdata" { return OUT_PDATA }
     if base == ".tls" { return OUT_TLS }
     if base == ".fptable" { return OUT_FPTABLE }
+    if base.len > 0 && base[0] != b'.' && base[0] != b'_' { return OUT_OWN }
     if (chars & SCN_EXECUTE) != 0 { return OUT_TEXT }
     if (chars & SCN_WRITE) != 0 { return OUT_DATA }
     return OUT_RDATA

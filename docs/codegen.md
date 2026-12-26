@@ -650,9 +650,15 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
     through x28, which holds the sp of the body; an `asm` in it that changes x28 is refused.
 - `--emit=driver` (x86-64 and arm64; data.xl `emitWinDriver`): the object defines `GsDriverEntry`, which
   runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
-  its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then; a
-  driver that is unloaded later runs no `@fini`. A `syscall`, a `--cpu` with AVX and a frame over
-  12288 bytes (`KERNEL_STACK`) are errors. A driver is built without `--import std`: the roles of xl-std
+  its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then.
+  After a success it keeps the DriverUnload the program set and puts `xl$driverStop` in its place, which
+  calls the kept routine, then `_xl_finiAll`. Without a DriverUnload it sets none: such a driver cannot be
+  unloaded. `@entry` and `@init` functions without a `@section` go into `INIT`.
+- The rules of the kernel (`target.kernel`: a driver, and `--kernel` with `--emit=obj|static|unit`): a
+  `syscall`, a `@threadLocal`, a `--cpu` with AVX and a frame over 12288 bytes (`KERNEL_STACK`) are errors.
+  Where other targets trap (a failed check without a `panic` role, code that must not run) the code is a fast
+  fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The object holds the absolute
+  symbol `@feat.00` with the bit 0x40000000. A driver is built without `--import std`: the roles of xl-std
   allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and

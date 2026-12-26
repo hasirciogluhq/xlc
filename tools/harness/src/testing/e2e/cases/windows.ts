@@ -441,12 +441,40 @@ function driver(target: string): E2eCase {
     if (image.getUint16(optional + 70, true) !== 0x160) return bad("wrong DllCharacteristics");
     const sections = image.getUint16(optional - 18, true);
     const table = optional + image.getUint16(optional - 4, true);
+    const code: { rva: number; size: number }[] = [];
+    const paging: Record<string, string> = {};
+    let functions = { at: 0, count: 0 };
     for (let i = 0; i < sections; i++) {
-      const flags = image.getUint32(table + i * 40 + 36, true);
+      const at = table + i * 40;
+      const name = String.fromCharCode(...new Uint8Array(image.buffer, at, 8)).replace(/\0+$/, "");
+      const [size, rva, , file] = [8, 12, 16, 20].map((o) => image.getUint32(at + o, true));
+      const flags = image.getUint32(at + 36, true);
+      if ((flags & 0x20000000) !== 0) code.push({ rva, size });
       if ((flags & 0x20000000) !== 0 && flags >>> 31 === 1) return bad("a section both writable and executable");
+      paging[name] = (flags & 0x02000000) !== 0 ? "discardable" : (flags & 0x08000000) !== 0 ? "kept" : "pageable";
+      if (name === ".pdata") functions = { at: file, count: size / (target === ARM64 ? 8 : 12) };
     }
+    const wanted = { ".text": "kept", ".rdata": "kept", ".data": "kept", ".pdata": "kept", PAGE: "pageable", INIT: "discardable", ".reloc": "discardable" };
+    if (JSON.stringify(Object.entries(paging).sort()) !== JSON.stringify(Object.entries(wanted).sort())) return bad("wrong sections", JSON.stringify(paging));
+    // Every function of every section is in the function table, in the order of the addresses.
+    let last = 0;
+    const seen = new Set<number>();
+    for (let i = 0; i < functions.count; i++) {
+      const start = image.getUint32(functions.at + i * (target === ARM64 ? 8 : 12), true);
+      const home = code.findIndex((s) => start >= s.rva && start < s.rva + s.size);
+      if (start <= last || home < 0) return bad(`entry ${i} of the function table is out of order or outside the code`);
+      last = start;
+      seen.add(home);
+    }
+    if (seen.size !== 3) return bad("a code section without unwind data");
     const imports = await readobj(["--coff-imports"], sys);
     if (!/Name: ntoskrnl\.exe/.test(imports) || /kernel32/i.test(imports)) return bad("wrong imports", head(imports, 20));
+    const obj = join(dir, "kernel.obj");
+    const k = await env.build([env.src("win_driver_part.xl"), "--emit=obj", "--kernel", "--target", target, "-o", obj]);
+    if (k.code !== 0 || !/@feat\.00\s+Value: 1073741824/.test(await readobj(["--symbols"], obj))) return bad("--kernel does not mark the object", k.output);
+    // Without a `panic` role a failed check is a fast fail: `int 0x29`, `brk #0xf003`.
+    const stop = await objdump(["-d", "-j", "PAGE"], obj);
+    if (!/int\s+\$0x29|brk\s+#0xf003/.test(stop)) return bad("a failed check is no fast fail", stop);
     const refused: [string, string[], string][] = [
       ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
       ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
