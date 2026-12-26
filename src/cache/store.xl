@@ -1,166 +1,187 @@
-// The files of the build cache (docs/units.md, "Object cache"), all in one directory:
+// A directory of files that several processes read and write at once: the lower part of the two cache
+// roots (objects.xl, units.xl), which decide what is kept there and under which key.
 //
-//   <module>-<hash>-<sum><ext>    the object of a module: `hash` is its object hash (hashes.xl),
-//                                 `sum` the hash of the bytes of the file
-//   <stem>-<output>.objects       the manifest of an output: the names of the objects its last
-//                                 build used, one per line. A tool that keeps the cache deletes
-//                                 the objects no manifest names; nothing here reads it
-//   <stem>-<output>.expansions    what the attribute functions and function macros of that build
-//                                 generated
-//   <process>-<time>-<n>.tmp      a file being written; one a killed process left is never read
+//   <name>-<key>-<sum><ext>   an entry: `key` is what it was made of, `sum` the hash of its bytes, 16
+//                             hex digits each; a `/` of the name is written as `.`
+//   <name>-<key>.<ext>        a file written again and again under one name; its reader checks it
+//   <process>-<time>-<n>.tmp  a file being written; one a killed process left is never read
+//   swept                     its time says when old files were last looked for
 //
-// `output` is the hash of the output path. Every file is written under a scratch name of its own
-// and renamed into place, so several processes may use one directory, and a name always holds a
-// whole file. What is read is checked against its sum: a file that is cut short, changed or
-// cannot be read is a miss, and the caller makes it again.
+// Every file is written under a scratch name of its own and renamed into place, so a name always holds
+// a whole file. An entry is checked against its sum: one that is cut short, changed or cannot be read
+// is not found, and the caller makes it again.
+//
+// The time of a file says when it was last used, to a day. An entry unused for KEEP_DAYS is no longer
+// found, and it is deleted only a day after that: a build that found one gave it a new time first, so
+// no other process deletes it under that build.
 from "std" import String, Vec, Option, format
 from "std/io/dir" import fsListDir, DirEntry
-from "std/io/files" import exists, makeDirAll, removeFile, rename
+from "std/io/files" import exists, makeDirAll, removeFile, rename, setTimes
 from "std/io/fs" import fsReadAllString, fsWrite
+from "std/io/stat" import fsStat
 from "std/os/process" import id as processId
-from "std/str" import startsWith
+from "std/str" import startsWith, endsWith
 from "std/sys" import sysClockNanos
-from "../util/path" import dirOf, joinPath
+from "std/testing" import assert
+from "../util/path" import joinPath
 from "../util/rapidhash" import hashText
-from "hashes" import mix, FNV_BASIS
 
-/// The extensions of the two files of an output.
-const MANIFEST: str = "objects"
-const EXPANSIONS: str = "expansions"
+const DAY: i64 = 86400
+/// The days an entry is kept after its last use.
+const KEEP_DAYS: i64 = 30
+/// The file whose time says when `sweep` last looked for old files.
+const SWEPT: str = "swept"
 
-/// The first bytes of a file of expansions: the hash of the configuration and the sum of the
-/// entries, 16 hex digits each, and a line end.
-const HEAD: usize = 33
-
-/// The cache directory of a program written to `output` when none is named: next to it.
-export fn defaultRoot(output: str) -> String {
-    return joinPath(dirOf(output).asStr(), ".xlc-cache")
+/// An entry of a store and its bytes, which had the sum its name says.
+export struct Entry {
+    leaf: String
+    path: String
+    bytes: String
 }
 
-/// The cache of one output in the directory `root`.
-export class BuildCache {
+/// The files of the directory `root`, which need not exist yet.
+export class Store {
     root: String
-    stem: String        ///< the file stem of the root module: its object's name
-    output: String
-    ext: String         ///< the extension of an object, with the dot
+    now: i64            ///< the time of the build in seconds since 1970
     listed: bool
     names: Vec<String>  ///< the files of the directory at the first lookup
-    used: Vec<String>   ///< the objects found or kept so far, for the manifest
     scratches: u32      ///< scratch names given out
 
-    fn init(self, root: str, stem: str, output: str, ext: str) {
+    fn init(self, root: str, now: i64) {
         self.root = String(root)
-        self.stem = String(stem)
-        self.output = String(output)
-        self.ext = String(ext)
+        self.now = now
         self.listed = false
         self.names = Vec<String>()
-        self.used = Vec<String>()
         self.scratches = 0
     }
 
-    /// The path of the object of module `key` with the object hash `hash`, or None when the cache
-    /// holds no undamaged one.
-    fn object(self, key: str, hash: u64) -> Option<String> {
+    /// The entry `name` with the key `key` and the extension `ext` (with its dot), or None when there
+    /// is no undamaged one.
+    fn find(self, name: str, key: u64, ext: str) -> Option<Entry> {
         if !self.listed {
             self.names = filesOf(&self.root)
             self.listed = true
         }
-        local prefix = self.objectPrefix(key, hash)
+        local prefix = entryPrefix(name, key)
         for leaf in self.names {
-            if !startsWith(leaf.asStr(), prefix.asStr()) { continue }
-            local path = joinPath(self.root.asStr(), leaf.asStr())
+            if !startsWith(leaf.asStr(), prefix.asStr()) || !endsWith(leaf.asStr(), ext) { continue }
+            local path = self.pathOf(leaf.asStr())
+            local age = self.ageOf(&path)
+            if age.isNone() || age.unwrap() > KEEP_DAYS * DAY { continue }
             local bytes = fsReadAllString(path.cstr())
-            if bytes.length() == 0 || self.objectLeaf(&prefix, bytes.asStr()).asStr() != leaf.asStr() { continue }
-            self.used.push(leaf.clone())
-            return Option.Some(path)
+            if bytes.length() == 0 || entryLeaf(&prefix, bytes.asStr(), ext).asStr() != leaf.asStr() { continue }
+            if age.unwrap() > DAY { setTimes(&path, self.now, self.now) }
+            return Option.Some(Entry { leaf: leaf.clone(), path: path, bytes: bytes })
         }
         return Option.None
     }
 
-    /// Keeps `bytes` as the object of module `key` with the object hash `hash`: its path, or None
-    /// when it cannot be written.
-    fn keepObject(self, key: str, hash: u64, bytes: str) -> Option<String> {
-        local prefix = self.objectPrefix(key, hash)
-        local leaf = self.objectLeaf(&prefix, bytes)
-        local path = joinPath(self.root.asStr(), leaf.asStr())
-        if !self.put(&path, bytes) { return Option.None }
-        self.used.push(leaf)
-        return Option.Some(path)
+    /// Keeps `bytes` as the entry `name` with the key `key`: its file name, or None when it cannot be
+    /// written.
+    fn keep(self, name: str, key: u64, ext: str, bytes: str) -> Option<String> {
+        local prefix = entryPrefix(name, key)
+        local leaf = entryLeaf(&prefix, bytes, ext)
+        if !self.write(leaf.asStr(), bytes) { return Option.None }
+        return Option.Some(leaf)
     }
 
-    /// Writes the manifest: the objects found or kept, in that order. A module of the build the
-    /// caller never asked for is not in it. Called once all objects of the build are in place.
-    /// False when it cannot be written.
-    fn writeManifest(self) -> bool {
-        local text = String()
-        for leaf in self.used {
-            text.append(leaf)
-            text.push(b'\n')
-        }
-        local path = self.outputFile(MANIFEST)
-        return self.put(&path, text.asStr())
-    }
-
-    /// The entries the last build of the output kept with `keepExpansions` under the configuration
-    /// `config`; "" when there are none or the file is damaged.
-    fn expansions(self, config: str) -> String {
-        local path = self.outputFile(EXPANSIONS)
-        local bytes = fsReadAllString(path.cstr())
-        if bytes.length() < HEAD { return String() }
-        local entries = bytes.asStr()[HEAD..bytes.length()]
-        if expansionsHead(config, entries).asStr() != bytes.asStr()[0..HEAD] { return String() }
-        return String(entries)
-    }
-
-    /// Keeps `entries` for the next build of the output; "" leaves no file. False when they cannot
-    /// be written.
-    fn keepExpansions(self, config: str, entries: str) -> bool {
-        local path = self.outputFile(EXPANSIONS)
-        if entries.len == 0 { return !exists(&path) || removeFile(&path) }
-        local text = expansionsHead(config, entries)
-        text.append(entries)
-        return self.put(&path, text.asStr())
-    }
-
-    /// `<module>-<hash>-`: the name of an object up to its sum. A `/` of the key is written as `.`.
-    fn objectPrefix(self, key: str, hash: u64) -> String {
-        local out = String()
-        for c in key { out.push(c == b'/' ? b'.' : c) }
-        if key.len == 0 { out.append(&self.stem) }
-        out.append(format("-{:016x}-", hash).asStr())
-        return out
-    }
-
-    fn objectLeaf(self, prefix: *String, bytes: str) -> String {
-        return format("{}{:016x}{}", prefix.asStr(), hashText(bytes), self.ext.asStr())
-    }
-
-    /// The path of `<stem>-<hash of the output path>.<kind>`.
-    fn outputFile(self, kind: str) -> String {
-        local leaf = format("{}-{:016x}.{}", self.stem.asStr(), mix(FNV_BASIS, self.output.asStr()), kind)
-        return joinPath(self.root.asStr(), leaf.asStr())
-    }
-
-    /// Writes `bytes` under a scratch name and renames it to `path`. True when `path` then holds
-    /// them, also when another process put the same bytes there first and the rename failed.
-    fn put(self, path: *String, bytes: str) -> bool {
+    /// Writes `bytes` under a scratch name and renames it to `leaf`. True when `leaf` then holds them,
+    /// also when another process put the same bytes there first and the rename failed.
+    fn write(self, leaf: str, bytes: str) -> bool {
         makeDirAll(&self.root)
         self.scratches += 1
-        local leaf = format("{}-{}-{}.tmp", processId(), sysClockNanos(), self.scratches)
-        local scratch = joinPath(self.root.asStr(), leaf.asStr())
-        if fsWrite(scratch.cstr(), bytes) && rename(&scratch, path) { return true }
+        local path = self.pathOf(leaf)
+        local scratch = self.pathOf(format("{}-{}-{}.tmp", processId(), sysClockNanos(), self.scratches).asStr())
+        if fsWrite(scratch.cstr(), bytes) && rename(&scratch, &path) { return true }
         removeFile(&scratch)
-        return exists(path) && fsReadAllString(path.cstr()).asStr() == bytes
+        return exists(&path) && fsReadAllString(path.cstr()).asStr() == bytes
+    }
+
+    /// The path of the file `leaf`.
+    fn pathOf(self, leaf: str) -> String {
+        return joinPath(self.root.asStr(), leaf)
+    }
+
+    /// Deletes the files nothing used for more than KEEP_DAYS and a day, when nobody looked for them
+    /// today. A file whose name is not one of a store stays.
+    fn sweep(self) {
+        local mark = self.pathOf(SWEPT)
+        local since = self.ageOf(&mark)
+        if since.isSome() && since.unwrap() < DAY { return }
+        // No directory, or one that cannot be written: nothing to delete.
+        if !fsWrite(mark.cstr(), SWEPT) { return }
+        for leaf in filesOf(&self.root) {
+            if !isStoreFile(leaf.asStr()) { continue }
+            local path = self.pathOf(leaf.asStr())
+            local age = self.ageOf(&path)
+            if age.isSome() && age.unwrap() > (KEEP_DAYS + 1) * DAY { removeFile(&path) }
+        }
+    }
+
+    /// The seconds since the file at `path` was written or used, or None when there is none.
+    fn ageOf(self, path: *String) -> Option<i64> {
+        local st = fsStat(path.cstr())
+        return st.ok ? Option.Some(self.now - st.mtimeSec) : Option.None
     }
 }
 
-fn expansionsHead(config: str, entries: str) -> String {
-    return format("{:016x}{:016x}\n", mix(FNV_BASIS, config), mix(FNV_BASIS, entries))
+/// `<name>-<key>`: the name of an entry up to its sum, and of a file without one up to its extension.
+export fn keyedName(name: str, key: u64) -> String {
+    local out = String()
+    for c in name { out.push(c == b'/' ? b'.' : c) }
+    out.append(format("-{:016x}", key))
+    return out
+}
+
+fn entryPrefix(name: str, key: u64) -> String {
+    local out = keyedName(name, key)
+    out.push(b'-')
+    return out
+}
+
+fn entryLeaf(prefix: *String, bytes: str, ext: str) -> String {
+    return format("{}{:016x}{}", prefix.asStr(), hashText(bytes), ext)
+}
+
+/// True for the name of an entry, of a file with a key and of a scratch file (see the header).
+fn isStoreFile(leaf: str) -> bool {
+    local dot = leaf.len
+    while dot > 0 && leaf[dot - 1] != b'.' { dot-- }
+    if dot < 2 { return false }
+    local stem = leaf[0..dot - 1]
+    if leaf[dot..] == "tmp" {
+        for c in stem { if !(c >= b'0' && c <= b'9') && c != b'-' { return false } }
+        return true
+    }
+    if stem.len < 18 || stem[stem.len - 17] != b'-' { return false }
+    for c in stem[stem.len - 16..] {
+        if !(c >= b'0' && c <= b'9') && !(c >= b'a' && c <= b'f') { return false }
+    }
+    return true
+}
+
+@test fn theFilesOfAStoreAreKnownByTheirNames() {
+    assert!(isStoreFile("lib.a-0123456789abcdef-0123456789abcdef.o"))
+    assert!(isStoreFile("main-0123456789abcdef.objects"))
+    assert!(isStoreFile("4711-1766700000000000000-3.tmp"))
+}
+
+@test fn otherFilesAreNoneOfAStore() {
+    for leaf in ["", "main.o", "swept", "notes.tmp", "-0123456789abcdef.o", "a-0123456789ABCDEF.o",
+        "0123456789abcdef.o", "a-0123456789abcdef"] {
+        assert!(!isStoreFile(*leaf))
+    }
 }
 
 /// The names of all entries of the directory `dir`; none when it cannot be read.
 fn filesOf(dir: *String) -> Vec<String> {
+    local names = Vec<String>()
+    for e in entriesOf(dir) { names.push(nameOf(e)) }
+    return names
+}
+
+/// The entries of the directory `dir`, however many; none when it cannot be read.
+export fn entriesOf(dir: *String) -> Vec<DirEntry> {
     local room: usize = 1024
     local batch = Vec<DirEntry>()
     batch.reserve(room)
@@ -171,14 +192,16 @@ fn filesOf(dir: *String) -> Vec<String> {
         batch.reserve(room)
         count = fsListDir(dir.cstr(), batch.data, room)
     }
-    local names = Vec<String>()
-    for i in 0..count {
-        local name = String()
-        for c in batch.data[i].name {
-            if *c == 0 { break }
-            name.push(*c)
-        }
-        names.push(name)
+    batch.len = count
+    return batch
+}
+
+/// The name of the directory entry `e`.
+export fn nameOf(e: *DirEntry) -> String {
+    local name = String()
+    for c in e.name {
+        if *c == 0 { break }
+        name.push(*c)
     }
-    return names
+    return name
 }

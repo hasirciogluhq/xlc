@@ -18,21 +18,25 @@ async function filesBelow(dir: string): Promise<string[]> {
   return all.filter((p): p is string => p !== null);
 }
 
-/** The manifest of an output (`<stem>-<hash>.objects`, src/cache/store.xl) ends in this. */
+/** The manifest of an output (`<stem>-<hash>.objects`, src/cache/objects.xl) ends in this. */
 const MANIFEST = ".objects";
 
 /** What attribute functions and function macros generated for an output (`<stem>-<hash>.expansions`). */
 const EXPANSIONS = ".expansions";
 
-/** The objects below `dir`: every file but the manifests and the expansions. */
+/** The file whose time says when old entries were last looked for. */
+const SWEPT = "swept";
+
+/** The objects below `dir`: every file but the manifests, the expansions and the mark of the sweep. */
 async function objectsBelow(dir: string): Promise<string[]> {
-  return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST) && !f.endsWith(EXPANSIONS));
+  return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST) && !f.endsWith(EXPANSIONS) && basename(f) !== SWEPT);
 }
 
-/** 2000-01-01: the time stamp `touch -t 200001010000` gives. */
-const OLD = new Date(2000, 0, 1, 0, 0);
+const HOUR = 3600 * 1000;
+/** Older than the run of a test, and young enough that a hit gives an entry no new time. */
+const OLD = new Date(Date.now() - 12 * HOUR);
 /** A file written after this was written again by the build. */
-const SINCE = new Date(2001, 0, 1);
+const SINCE = new Date(Date.now() - 6 * HOUR);
 
 async function touchOld(dir: string): Promise<void> {
   await Promise.all((await filesBelow(dir)).map((f) => utimes(f, OLD, OLD)));

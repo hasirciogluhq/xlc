@@ -134,7 +134,12 @@ it for each object and generates the missing ones.
   `<stem>-<hash of the output path>.objects`: the file names of the objects that build took from
   the cache or put there, one per line. A tool that keeps the cache between builds (the CI action
   in actions/build) deletes the objects that no manifest of its latest builds names. xlc itself
-  reads no manifest and deletes no object from the cache.
+  reads no manifest.
+- xlc deletes what no build used for 30 days. The time of a file says when it was last used, to a day:
+  a hit on an older one gives it the time of the build. An entry older than 30 days is a miss, and
+  it is deleted a day later, so never one that a running build found. A build looks for such files
+  at most once a day; the time of the file `swept` says when. Files whose names xlc does not
+  write stay.
 - Next to the manifest, `<stem>-<hash of the output path>.expansions` keeps what the attribute
   functions and function macros of that build generated (see "Expansions"), after a line with the
   hash of the build configuration and the FNV-1a sum of the entries, 16 hex digits each. A file
