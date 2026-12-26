@@ -1,15 +1,20 @@
-// The server's order of work: what the client asks for goes into a queue, checks come before the filling of
-// the cache, and what nobody needs any more is stopped. It reads and writes lines through a `Channel` and
-// compiles through a `Compiler`, and knows neither files nor sessions.
+// The server's order of work: what the client asks for goes into a queue, questions about a place come before
+// checks and checks before the filling of the cache, and what nobody needs any more is stopped. It reads and
+// writes lines through a `Channel` and compiles through a `Compiler`, and knows neither files nor sessions.
 //
-// Everything runs on one thread. During a check or a build the compiler asks the `Watch` it was given, and
-// there the lines that have come meanwhile are read (`pump`).
+// Everything runs on one thread. While it works the compiler asks the `Watch` it was given, and there the
+// lines that have come meanwhile are read (`pump`).
 from "std" import String, Vec, Option, Result, format
 from "std/testing" import assert
+from "../query/index" import Question, Row
 from "../session/compilation" import Watch
-from "answer" import Report, doneLine, errorLine, cancelledLine, failedLine, unitsLine, unitLine
+from "answer" import Report, doneLine, errorLine, cancelledLine, failedLine, rowsLine, unitsLine, unitLine
 from "documents" import Documents
-from "request" import Request, Refusal, Asked, readRequest, refuse
+from "filling" import Filling, Clock
+from "request" import Request, Refusal, Asked, Cursor, readRequest, refuse
+
+/// A check that made room for a question so many times is not stopped for another one.
+const CHECK_STOPS: u32 = 2
 
 /// Lines to and from the client.
 export interface Channel {
@@ -30,15 +35,27 @@ export enum Checked {
     Failed(String, String)
 }
 
+/// What came out of a question about a place.
+export enum Answered {
+    Rows(Vec<Row>)
+    /// The `Watch` was over.
+    Stopped
+    /// The code and the message of an error answer.
+    Failed(String, String)
+}
+
 /// What came out of one step of the filling.
 export enum Filled {
-    /// So many units are still missing.
+    /// So many units are still missing; nothing was built when there is none.
     Step(usize)
+    /// The unit cannot be made and is not tried again, for the panic with this message or, with "", for a
+    /// cache that cannot be written. The others can be.
+    GivenUp(String)
     /// Units are missing and cannot be made now.
     Nothing
     /// The `Watch` was over.
     Stopped
-    /// The compiler panicked.
+    /// The compiler panicked before it came to a unit.
     Failed(String)
 }
 
@@ -54,30 +71,61 @@ export interface Builds {
 /// to `watch` may change `docs`: the texts that count are those before the first one.
 export interface Compiler {
     fn check(self, root: str, docs: *Documents, watch: *Watch) -> Checked
+    fn answer(self, ask: *Question, docs: *Documents, watch: *Watch) -> Answered
     /// Builds one unit the program lacks and keeps it in the shared cache.
     fn fill(self, root: str, docs: *Documents, builds: Builds, watch: *Watch) -> Filled
 }
 
-/// A check that is asked for and not answered.
-struct Check {
+/// What the compiler is needed for.
+enum Kind {
+    Check
+    Symbol
+    Complete
+}
+
+/// A request that is asked for and not answered.
+struct Ask {
     id: String
+    kind: Kind
     path: String
     full: String
     version: Option<i64>        // the one of the root file when asked for, None when it was not open
+    line: u32                   // the place of a question
+    column: u32
+    stops: u32                  // how often it made room for another one
 }
 
-impl Check {
-    fn clone(self: *Check) -> Check {
-        return Check { id: self.id.clone(), path: self.path.clone(), full: self.full.clone(), version: self.version }
+impl Ask {
+    fn clone(self: *Ask) -> Ask {
+        return Ask { id: self.id.clone(), kind: self.kind, path: self.path.clone(), full: self.full.clone(),
+            version: self.version, line: self.line, column: self.column, stops: self.stops }
     }
 
-    fn cancelled(self: *Check) -> String {
+    fn cancelled(self: *Ask) -> String {
         return cancelledLine(&self.id, self.path.asStr(), self.version)
     }
 
-    /// Whether it is the check with the id `id` ("": any) of the root file `full` ("": any).
-    fn isMeant(self: *Check, id: str, full: str) -> bool {
-        return (id.len == 0 || self.id.asStr() == id) && (full.len == 0 || self.full.asStr() == full)
+    fn isQuestion(self: *Ask) -> bool {
+        return self.kind != Kind.Check
+    }
+}
+
+/// Requests that are not needed any more; "" and None stand for each one.
+struct Doomed {
+    id: str
+    full: str                   // the root file
+    kind: Option<Kind>
+}
+
+impl Doomed {
+    fn has(self: *Doomed, a: *Ask) -> bool {
+        return (self.id.len == 0 || a.id.asStr() == self.id) && (self.full.len == 0 || a.full.asStr() == self.full) &&
+            (self.kind.isNone() || self.kind.unwrap() == a.kind)
+    }
+
+    /// The answer to `a` when it is one of them, else "".
+    fn answerTo(self: *Doomed, a: *Ask) -> String {
+        return self.has(a) ? a.cancelled() : String()
     }
 }
 
@@ -91,28 +139,27 @@ export class Server {
     channel: Channel
     compiler: Compiler
     docs: Documents
-    queue: Vec<Check>           ///< the oldest first
-    current: Option<Check>      ///< the running check; None once it is answered
-    over: bool                  ///< the running check or build is not needed any more
+    queue: Vec<Ask>             ///< the oldest first
+    current: Option<Ask>        ///< the running one; None once it is answered
+    over: bool                  ///< what runs is not needed any more
+    yields: bool                ///< the running check makes room for a question
     shown: Vec<Shown>
-    wants: String               ///< the root file whose packages lack units, "" for none
-    done: usize                 ///< of the filling for `wants`
-    total: usize
+    filling: Filling
     reading: bool               ///< the input has not ended
     leaving: bool               ///< a shutdown was asked for, or nobody reads the answers
 
-    /// `cwd`: the directory a relative path starts from. The channel and the compiler MUST outlive the server.
-    fn init(self, channel: Channel, compiler: Compiler, cwd: str) {
+    /// `cwd`: the directory a relative path starts from. The channel, the compiler and the clock MUST outlive
+    /// the server.
+    fn init(self, channel: Channel, compiler: Compiler, clock: Clock, cwd: str) {
         self.channel = channel
         self.compiler = compiler
         self.docs = Documents(cwd)
-        self.queue = Vec<Check>()
+        self.queue = Vec<Ask>()
         self.current = Option.None
         self.over = false
+        self.yields = false
         self.shown = Vec<Shown>()
-        self.wants = String()
-        self.done = 0
-        self.total = 0
+        self.filling = Filling(clock)
         self.reading = true
         self.leaving = false
     }
@@ -120,13 +167,13 @@ export class Server {
     /// Serves until a shutdown or the end of the input. What was asked for before the end is still answered.
     fn run(self) {
         while true {
-            self.pump(self.queue.length() == 0 && self.wants.length() == 0)
+            self.pump(self.queue.length() == 0 && !self.filling.isWanted())
             if self.leaving { return }
             if self.queue.length() > 0 {
-                self.checkNext()
+                self.answerNext()
             } else if !self.reading {
                 return
-            } else if self.wants.length() > 0 {
+            } else if self.filling.isWanted() {
                 self.fillStep()
             }
         }
@@ -167,19 +214,31 @@ export class Server {
             }
             case Asked.Check(path) {
                 // The answer to this one is newer than those that are still due.
-                self.cancelOf(path.asStr())
-                local full = self.docs.fullOf(path.asStr())
-                local version = self.docs.versionOf(&full)
-                self.queue.push(Check { id: r.id.clone(), path: path.clone(), full: full, version: version })
-                return
+                self.cancel(Doomed { id: "", full: self.docs.fullOf(path.asStr()).asStr(), kind: Option.Some(Kind.Check) })
+                return self.enqueue(r, Kind.Check, Cursor { path: path.clone(), line: 1, column: 1 })
             }
-            case Asked.Cancel(id) { self.cancel(id.asStr(), "") }
+            // Two symbols are two questions: an editor asks for a hover and a definition at once.
+            case Asked.Symbol(at) {
+                return self.enqueue(r, Kind.Symbol, Cursor { path: at.path.clone(), line: at.line, column: at.column })
+            }
+            case Asked.Complete(at) {
+                self.cancel(Doomed { id: "", full: self.docs.fullOf(at.path.asStr()).asStr(), kind: Option.Some(Kind.Complete) })
+                return self.enqueue(r, Kind.Complete, Cursor { path: at.path.clone(), line: at.line, column: at.column })
+            }
+            case Asked.Cancel(id) { self.cancel(Doomed { id: id.asStr(), full: "", kind: Option.None }) }
             case Asked.Shutdown {
-                self.cancel("", "")
+                self.cancel(Doomed { id: "", full: "", kind: Option.None })
                 self.leaving = true
             }
         }
         if r.id.length() > 0 { self.send(doneLine(&r.id)) }
+    }
+
+    fn enqueue(self, r: *Request, kind: Kind, at: Cursor) {
+        local full = self.docs.fullOf(at.path.asStr())
+        local version = self.docs.versionOf(&full)
+        self.queue.push(Ask { id: r.id.clone(), kind: kind, path: at.path.clone(), full: full, version: version,
+            line: at.line, column: at.column, stops: 0 })
     }
 
     fn refuseClosed(self, r: *Request, path: str) {
@@ -188,24 +247,24 @@ export class Server {
 
     /// The text of `path` is a new one: answers for the old one are not needed.
     fn cancelOf(self, path: str) {
-        self.cancel("", self.docs.fullOf(path).asStr())
+        self.cancel(Doomed { id: "", full: self.docs.fullOf(path).asStr(), kind: Option.None })
     }
 
-    /// Answers the checks with the id `id` and the root file `full` as cancelled; "" stands for every one.
-    fn cancel(self, id: str, full: str) {
+    /// Answers the requests of `which` as cancelled.
+    fn cancel(self, which: Doomed) {
+        local running = String()
         switch self.current {
-            case Option.Some(c) {
-                if c.isMeant(id, full) {
-                    self.send(c.cancelled())
-                    self.over = true
-                }
-            }
+            case Option.Some(a) { running = which.answerTo(&a) }
             case Option.None { }
         }
-        if self.over { self.current = Option.None }
+        if running.length() > 0 {
+            self.over = true
+            self.current = Option.None
+            self.send(running)
+        }
         local i: usize = 0
         while i < self.queue.length() {
-            if !self.queue.get(i).isMeant(id, full) {
+            if !which.has(self.queue.get(i)) {
                 i++
                 continue
             }
@@ -219,15 +278,53 @@ export class Server {
 
     // ---- the work ----
 
-    fn checkNext(self) {
-        local c = self.queue.remove(0)
-        local files = self.docs.files()
+    /// The place of the first question in the queue; its length when there is none.
+    fn firstQuestion(self) -> usize {
+        for a, i in self.queue { if a.isQuestion() { return i } }
+        return self.queue.length()
+    }
+
+    /// Does the first question, else the oldest check.
+    fn answerNext(self) {
+        local first = self.firstQuestion()
+        local a = self.queue.remove(first < self.queue.length() ? first : 0)
         self.over = false
-        self.current = Option.Some(c.clone())
+        self.yields = false
+        self.current = Option.Some(a.clone())
+        if a.isQuestion() { self.answer(&a) } else { self.check(&a) }
+        self.current = Option.None
+    }
+
+    /// Whether the client has the answer to what ran, or does not wait for it.
+    fn isSettled(self) -> bool {
+        return self.over || self.leaving
+    }
+
+    fn answer(self, a: *Ask) {
+        local files = self.docs.files()
+        local watch = Watch { ctx: self as *void, over: answerIsOver }
+        local question = Question { root: a.path.clone(), complete: a.kind == Kind.Complete, line: a.line, column: a.column }
+        local result = self.compiler.answer(&question, &self.docs, &watch)
+        if self.isSettled() { return }
+        switch result {
+            case Answered.Rows(rows) {
+                self.send(rowsLine(&a.id, a.path.asStr(), a.version, &rows, &files, self.docs.cwd.asStr()))
+            }
+            case Answered.Failed(code, message) { self.sendFailed(a, code.asStr(), message.asStr()) }
+            // The compiler stops only when `over` or `leaving` is set.
+            case Answered.Stopped { panic("serve: a question stopped by itself") }
+        }
+    }
+
+    fn sendFailed(self, a: *Ask, code: str, message: str) {
+        self.send(failedLine(&a.id, a.path.asStr(), a.version, code, message))
+    }
+
+    fn check(self, c: *Ask) {
+        local files = self.docs.files()
         local watch = Watch { ctx: self as *void, over: checkIsOver }
         local result = self.compiler.check(c.path.asStr(), &self.docs, &watch)
-        self.current = Option.None
-        if self.over || self.leaving { return }
+        if self.isSettled() { return }
         switch result {
             case Checked.Done(rows, missing) {
                 local report = Report(self.docs.cwd.asStr(), &c.full)
@@ -235,13 +332,16 @@ export class Server {
                 local shown = self.shownFor(&c.full)
                 self.send(report.line(&c.id, c.path.asStr(), &files, &shown))
                 self.show(&c.full, shown)
-                if missing > 0 { self.wants = c.path.clone() } else { self.endFill(0) }
+                if missing > 0 { self.filling.root = c.path.clone() } else { self.noneIsMissing() }
             }
-            case Checked.Failed(code, message) {
-                self.send(failedLine(&c.id, c.path.asStr(), c.version, code.asStr(), message.asStr()))
+            case Checked.Failed(code, message) { self.sendFailed(c, code.asStr(), message.asStr()) }
+            case Checked.Stopped {
+                if !self.yields { panic("serve: a check stopped by itself") }
+                // It made room; until it is done it is the oldest check.
+                local again = c.clone()
+                again.stops++
+                self.queue.insert(0, again)
             }
-            // The compiler stops only when `over` or `leaving` is set.
-            case Checked.Stopped { panic("serve: a check stopped by itself") }
         }
     }
 
@@ -263,32 +363,44 @@ export class Server {
     fn fillStep(self) {
         self.over = false
         local watch = Watch { ctx: self as *void, over: fillIsOver }
-        switch self.compiler.fill(self.wants.asStr(), &self.docs, self, &watch) {
-            case Filled.Step(left) { if left == 0 { self.endFill(0) } }
-            case Filled.Stopped { }
-            case Filled.Nothing { self.endFill(self.total - self.done) }
+        switch self.compiler.fill(self.filling.root.asStr(), &self.docs, self, &watch) {
+            case Filled.Step(left) {
+                self.filling.finished()
+                if left == 0 { self.noneIsMissing() }
+            }
+            case Filled.GivenUp(message) {
+                self.filling.giveUp()
+                if message.length() > 0 { self.sendPanic(message.asStr()) }
+            }
+            case Filled.Stopped { self.filling.stopped() }
+            case Filled.Nothing { self.endFill() }
             case Filled.Failed(message) {
-                self.send(errorLine(&refuse("", "panic", format("a unit was not built: {}", message))))
-                self.endFill(self.total - self.done)
+                self.sendPanic(message.asStr())
+                self.endFill()
             }
         }
     }
 
-    /// No unit is made any more, `left` are missing: the client is told when it was told of the filling.
-    fn endFill(self, left: usize) {
-        self.wants = String()
-        if self.total > 0 { self.send(unitsLine(self.total - left, self.total, "")) }
-        self.done = 0
-        self.total = 0
+    fn sendPanic(self, message: str) {
+        self.send(errorLine(&refuse("", "panic", format("a unit was not built: {}", message))))
+    }
+
+    fn noneIsMissing(self) {
+        self.filling.count(0)
+        self.endFill()
+    }
+
+    /// No unit is made any more: the client is told when it was told of the filling.
+    fn endFill(self) {
+        if self.filling.total > 0 { self.send(unitsLine(self.filling.done, self.filling.total, "")) }
+        self.filling.end()
     }
 }
 
 impl Builds for Server {
     fn building(self, package: str, left: usize) {
-        // Another program, or a changed import, can need more than was known.
-        if self.total < self.done + left { self.total = self.done + left }
-        self.done = self.total - left
-        self.send(unitsLine(self.done, self.total, package))
+        self.filling.count(left)
+        self.send(unitsLine(self.filling.done, self.filling.total, package))
     }
 
     fn counted(self, package: str, done: usize) {
@@ -296,18 +408,28 @@ impl Builds for Server {
     }
 }
 
+fn answerIsOver(p: *void) -> bool {
+    local s = p as *Server
+    s.pump(false)
+    return s.isSettled()
+}
+
 fn checkIsOver(p: *void) -> bool {
     local s = p as *Server
     s.pump(false)
-    return s.over || s.leaving
+    switch s.current {
+        // What once was over stays so, also when the question is cancelled.
+        case Option.Some(c) { s.yields = s.yields || (c.stops < CHECK_STOPS && s.firstQuestion() < s.queue.length()) }
+        case Option.None { }
+    }
+    return s.yields || s.isSettled()
 }
 
-/// A build waits for nobody: a check that is asked for comes first.
 fn fillIsOver(p: *void) -> bool {
     local s = p as *Server
     s.pump(false)
-    s.over = s.over || s.queue.length() > 0 || !s.reading
-    return s.over || s.leaving
+    s.over = s.over || !s.reading || s.filling.mustStop(s.queue.length() > 0)
+    return s.isSettled()
 }
 
 #if test
@@ -342,14 +464,25 @@ impl Channel for Script {
     }
 }
 
-/// Reports a diagnostic for each open text that says `bad`, panics on `panic`, and lacks `missing` units.
+/// A clock that stands still.
+class Stopped {
+}
+
+impl Clock for Stopped {
+    fn millis(self) -> i64 { return 0 }
+}
+
+/// Reports a diagnostic for each open text that says `bad`, panics on `panic`, and lacks `missing` units. A
+/// question is answered with a row named after it.
 class Fake {
     missing: usize
     builds: usize       ///< builds that were started
+    broken: bool        ///< the next build panics, and a second unit needs its unit
 
     fn init(self, missing: usize) {
         self.missing = missing
         self.builds = 0
+        self.broken = false
     }
 }
 
@@ -364,10 +497,24 @@ impl Compiler for Fake {
         return Checked.Done(rows, self.missing)
     }
 
+    fn answer(self, ask: *Question, docs: *Documents, watch: *Watch) -> Answered {
+        for _ in 0..2 { if watch.over(watch.ctx) { return Answered.Stopped } }
+        local rows = Vec<Row>()
+        rows.push(Row { kind: String(ask.complete ? "complete" : "symbol"), name: format("{}:{}", ask.line, ask.column),
+            signature: String(), type_: String(), module: String(), doc: String(), at: Option.None })
+        return Answered.Rows(rows)
+    }
+
     fn fill(self, root: str, docs: *Documents, builds: Builds, watch: *Watch) -> Filled {
+        if self.missing == 0 { return Filled.Step(0) }
         self.builds++
         builds.building("std", self.missing)
         if watch.over(watch.ctx) { return Filled.Stopped }
+        if self.broken {
+            self.broken = false
+            self.missing -= 2
+            return Filled.GivenUp(String("told to"))
+        }
         self.missing--
         return Filled.Step(self.missing)
     }
@@ -379,13 +526,16 @@ struct Said {
     line: str
 }
 
-const LINES: [Said; 12] = [
+const LINES: [Said; 15] = [
     Said { word: "open", line: "{\"request\":\"open\",\"path\":\"a.xl\",\"version\":1,\"text\":\"bad\"}" },
     Said { word: "doomed", line: "{\"request\":\"open\",\"path\":\"a.xl\",\"version\":1,\"text\":\"panic\"}" },
     Said { word: "fix", line: "{\"request\":\"change\",\"path\":\"/p/a.xl\",\"version\":2,\"text\":\"good\"}" },
     Said { word: "check", line: "{\"id\":1,\"request\":\"check\",\"path\":\"a.xl\"}" },
     Said { word: "again", line: "{\"id\":2,\"request\":\"check\",\"path\":\"a.xl\"}" },
     Said { word: "cancel", line: "{\"id\":9,\"request\":\"cancel\",\"cancels\":1}" },
+    Said { word: "hover", line: "{\"id\":3,\"request\":\"symbol\",\"path\":\"a.xl\",\"line\":3,\"column\":7}" },
+    Said { word: "goto", line: "{\"id\":4,\"request\":\"symbol\",\"path\":\"a.xl\",\"line\":4,\"column\":7}" },
+    Said { word: "names", line: "{\"id\":5,\"request\":\"complete\",\"path\":\"a.xl\",\"line\":5,\"column\":7}" },
     Said { word: "quit", line: "{\"id\":9,\"request\":\"shutdown\"}" },
     Said { word: "ERROR", line: "{\"id\":1,\"path\":\"a.xl\",\"version\":1,\"files\":[{\"path\":\"a.xl\",\"version\":1,\"diagnostics\":[{\"labels\":[{\"file\":\"/p/a.xl\"}]}]}]}" },
     Said { word: "CLEAN", line: "{\"id\":2,\"path\":\"a.xl\",\"version\":2,\"files\":[{\"path\":\"a.xl\",\"version\":2,\"diagnostics\":[]}]}" },
@@ -394,10 +544,11 @@ const LINES: [Said; 12] = [
     Said { word: "OK", line: "{\"id\":9,\"ok\":true}" }]
 
 /// What the server says to `script`: the words of the client, each `.` a time the server looks. An event is
-/// told as `DONE/TOTAL`, a line with no word as its last member.
+/// told as `DONE/TOTAL`, an answer to a question as `ID=NAME`, one that is cancelled as `-ID`, and a line with no
+/// word as its last member.
 fn talk(script: str, compiler: *Fake) -> String {
     local client = Script(script)
-    Server(&client, compiler, "/p").run()
+    Server(&client, compiler, &Stopped(), "/p").run()
     local out = String()
     for line in client.sent { out.append(format("{}{}", out.length() > 0 ? " " : "", &wordOf(line))) }
     return out
@@ -405,6 +556,10 @@ fn talk(script: str, compiler: *Fake) -> String {
 
 fn wordOf(line: *String) -> String {
     for s in LINES { if line.asStr() == s.line { return String(s.word) } }
+    local id = line.slice(6, 1)
+    if line.contains("\"cancelled\"") { return format("-{}", &id) }
+    local name = line.find("\"name\":")
+    if name >= 0 { return format("{}={}", &id, &line.slice(name as usize + 8, 3)) }
     local at = line.find("\"done\":")
     if at < 0 { return line.slice(line.findLast(":") as usize, line.length() - line.findLast(":") as usize) }
     return format("{}/{}", &line.slice(at as usize + 7, 1), &line.slice(at as usize + 17, 1))
@@ -426,6 +581,51 @@ fn wordOf(line: *String) -> String {
 
 @test fn aShutdownCancelsAndNothingAfterItIsRead() {
     assert!(talk("open check . quit check", &Fake(0)).equals("DROPPED OK"))
+}
+
+@test fn aQuestionGoesBeforeACheck() {
+    assert!(talk("open check hover names . . . . . . . .", &Fake(0)).equals("3=3:7 5=5:7 ERROR"))
+    // Also before one that runs, which has one answer all the same.
+    assert!(talk("open check . hover . . . . . . .", &Fake(0)).equals("3=3:7 ERROR"))
+    // But not for ever.
+    assert!(talk("open check . hover . . . . . goto . . . . . hover . . . . .", &Fake(0)).equals("3=3:7 4=4:7 ERROR 3=3:7"))
+}
+
+@test fn aChangeCancelsTheQuestionsAboutItsFile() {
+    assert!(talk("open hover . fix hover . . .", &Fake(0)).equals("-3 3=3:7"))
+    assert!(talk("open check . hover fix again . . .", &Fake(0)).equals("DROPPED -3 CLEAN"))
+}
+
+@test fn aNewerCompleteCancelsTheOlderOneAndASymbolNone() {
+    assert!(talk("open names . names . . . .", &Fake(0)).equals("-5 5=5:7"))
+    assert!(talk("open hover goto names . . . . . . .", &Fake(0)).equals("3=3:7 4=4:7 5=5:7"))
+    // A check and the questions leave each other alone.
+    assert!(talk("open names check . . . . . . .", &Fake(0)).equals("5=5:7 ERROR"))
+}
+
+@test fn aCheckThatMakesRoomCanBeCancelled() {
+    assert!(talk("open check . hover . cancel . . .", &Fake(0)).equals("DROPPED OK 3=3:7"))
+}
+
+@test fn aUnitThatIsGivenUpDoesNotEndTheFilling() {
+    local fake = Fake(4)
+    fake.broken = true
+    assert!(talk("open check . . . . . . . . .", &fake).equals("ERROR 0/4 : told to\"}} 0/4 1/4 2/4"))
+    assert!(fake.builds == 3)
+    // Nothing is left to be made.
+    fake = Fake(2)
+    fake.broken = true
+    assert!(talk("open check . . . . . . .", &fake).equals("ERROR 0/2 : told to\"}} 0/2"))
+}
+
+@test fn aClientThatAsksAllTheTimeGetsItsUnits() {
+    // The clock stands still: a unit that is stopped a few times is then never stopped again.
+    local script = String("open check . . . . fix again")
+    for _ in 0..3 { script.append(" . . . . . fix again") }
+    script.append(" . . . . . .")
+    local fake = Fake(1)
+    local said = talk(script.asStr(), &fake)
+    assert!(fake.missing == 0 && fake.builds == 4 && said.contains("1/1"))
 }
 
 @test fn whatWasAskedBeforeTheEndIsAnswered() {

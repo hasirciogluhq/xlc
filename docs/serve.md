@@ -1,7 +1,8 @@
 # `xlc --serve`
 
-A process that stays and checks the files an editor has open. The client is the language server,
-https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
+A process that stays, checks the files an editor has open and answers about the names in them. The client is
+the language server, https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve, the answers about names
+in src/query.
 
     xlc --serve [the options of the build]
 
@@ -9,10 +10,9 @@ https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
   `--own-root`, `--unit`, `--import`, `-D`, `-U`, `--edition`, `--target`, `--cpu`, `-O`, `-g`, `--allow`,
   `--deny`, `--shared-cache-dir` and the others that change what a program is. With the same options a
   check and a build use the same units. An option that only concerns the link has no effect.
-- There is no INPUT; the root file is named by each `check`. An INPUT, `--check`, `--verify`, `--query`,
-  `--overlay`, a dump, `--print-cfg`, `--emit`, `-o`, `--time-passes`, `--log`, `--diag-log` and `--progress`
-  are refused. The exit status is then 2, and 1 for a module root or a unit that cannot be used. The reason is
-  on stderr.
+- There is no INPUT; the root file is named by each request. An INPUT, `--check`, `--verify`, a dump, `--print-cfg`,
+  `--emit`, `-o`, `--time-passes`, `--log`, `--diag-log` and `--progress` are refused. The exit status is then 2, and
+  1 for a module root or a unit that cannot be used. The reason is on stderr.
 - A relative path starts from the current directory of the server. A client SHOULD send absolute paths.
 
 ## Lines
@@ -21,8 +21,11 @@ https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
   LF; CR LF is taken too. Empty lines are skipped.
 - stdout carries nothing else. What is on stderr is for a person.
 - A client MUST ignore a member and an event it does not know.
-- Requests are taken in their order. A `check` is answered when it is done; every other request when it is read,
-  also while a check runs.
+- Requests are read in their order. A `check`, a `symbol` and a `complete` are answered when they are done; every
+  other request when it is read, also while one of these runs.
+- A `symbol` or `complete` is done before a `check` that waits, and a check before the units of the packages. So
+  answers MAY come in another order than their requests: the client goes by the `id`.
+- A check that runs stops for them and starts again after them, at most twice. It has one answer all the same.
 
 ## Requests
 
@@ -32,17 +35,24 @@ https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
 | `change` | `path`, `version`, `text` | The whole new text of an open file |
 | `close` | `path` | The text on disk counts again |
 | `check` | `id`, `path` | The diagnostics of the program with the root file `path` |
-| `cancel` | `cancels` | The answer to the check with this id is not needed |
+| `symbol` | `id`, `path`, `line`, `column` | What the name at the place is: for a hover and a definition |
+| `complete` | `id`, `path`, `line`, `column` | The names that can stand at the place |
+| `cancel` | `cancels` | The answer to the `check`, `symbol` or `complete` with this id is not needed |
 | `shutdown` | `id` | Ends the server |
 
-- `id` is a number or a string that is not empty. The answer has it as it was written. `check` and `shutdown` need
-  one. The others MAY have one; without it only a failure is answered. An id SHOULD be used once.
+- `id` is a number or a string that is not empty. The answer has it as it was written. `check`, `symbol`,
+  `complete` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
+  be used once.
 - `version` is an integer of the client. The server gives it back and does not compare it.
 - `open` on an open file is a `change`. The file need not exist on disk.
 - Two spellings of one path are one file (`/p/./a.xl`, and `a.xl` from `/p`). Symbolic links are not followed: a
   client SHOULD name a file the way the module roots do.
 - `path` of `check` is a root file, the one a build is given. It need not be open. For a file that is only
   imported, the client checks the program it belongs to. A file checked as a root file is a program of its own.
+- `path` of `symbol` and `complete` is the file the place is in, which counts as the root file. It need not be open.
+- `line` and `column` are integers from 1; the column counts bytes of UTF-8, not UTF-16 units as LSP does. A column
+  past the end of its line is the end of the line, a line past the last one the end of the text. No place ends the
+  server.
 - After `shutdown` nothing is read. The end of the input ends the server too; the checks asked for before it
   are still answered. The exit status is 0 for both.
 
@@ -53,7 +63,12 @@ https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
 - To a `check`, one of these. A failed one has `path` and `version` beside `error`, as the others:
   - `{"id":ID,"path":PATH,"version":N,"files":[FILE...]}`: the result.
   - `{"id":ID,"path":PATH,"version":N,"cancelled":true}`: nobody needs it any more.
-- Each `check` has exactly one answer.
+- To a `symbol` or a `complete`, one of these; a failed one has `path` and `version` as that of a `check`:
+  - `{"id":ID,"path":PATH,"version":N,"rows":[ROW...]}`: the result. Without an answer the list is empty; that is
+    no error.
+  - `{"id":ID,"path":PATH,"version":N,"cancelled":true}`.
+- Each `check`, `symbol` and `complete` has exactly one answer. Its `version` is that of the file in `path`; the
+  answer is about the text of that version.
 
 FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
 
@@ -70,10 +85,58 @@ FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
   without a label is in the root file.
 - Warnings in a package are there only while the package has no unit (docs/units.md).
 
+## Symbols and completion
+
+ROW is an object:
+
+- `kind`: module, function, method, struct, class, interface, enum, enumMember, field, variable, constant, type,
+  typeParameter, macro, attribute, parameter or keyword.
+- `name`: the name; in `complete`, the name it has at the place.
+- `signature`: the declaration on one line, without its attributes and its body. Default values are in it:
+  `fn scaled(x: i32, by: i32 = 3) -> i32`.
+- `type`: the type of a variable, a field or a parameter when it is known, else "".
+- `module`: the key of the module that declares it, "" for the file in `path`.
+- `doc`: the `///` lines above the declaration, or the comment after a field.
+- `file`, `line`, `column`, `endLine`, `endColumn`: the place of the name in its declaration. `file` is spelled as
+  the `path` of FILE. They are absent when it has none, like `len` of a `str`.
+
+`symbol`:
+
+- The place MAY be in the name or right after it.
+- There are several rows when the name is overloaded and no call chooses.
+- On the NAME of `@NAME`, or of `@derive(NAME)`, it is the attribute function with its comment; an attribute of the
+  compiler has a row without a place. On the key of `@NAME(key = 1)` it is the parameter, of the kind `parameter`:
+  `level: i64 = 1`.
+- On the NAME of `NAME!(...)` it is the `macro` or the `@macro fn`. A name in the arguments is what it would be
+  without the call around it. In the input of an `@macro fn` that holds only while the input is xlang code.
+
+`complete`:
+
+- The word at the place is not used to filter the rows; that is the work of the client.
+- After `@`: the attribute functions in scope and the attributes of the compiler. In `@derive(...)`: the
+  attribute functions.
+- In `@NAME(...)`: the parameters that no other argument is for, of the kind `parameter`, with their types and default
+  values. The client inserts `name = `. For the value of a `bool` parameter: `true` and `false`.
+- In `NAME!(...)`: the parameters of the macro from the place on (`a: expr`, `items: expr...`, `input: str`) beside
+  the names in scope, when nothing else is in the argument. The arguments of a macro have no names, so the client
+  shows these rows and MUST NOT insert them.
+- A `macro` is offered by its name alone; the client adds `!`.
+- Code that does not parse gets the best answer there is. In a comment there is none.
+
+Limits:
+
+- Code that `#if` leaves out has no answer.
+- In a function that takes an argument pack the pack has no type.
+- The code a macro expands to has no answer. A declaration that an attribute generated has a place after the last line
+  of its file: the client SHOULD go to the end of the file then.
+- A builtin function (`__builtin_*`) is not offered.
+
 ## Cancelling
 
-- `open`, `change` and `close` of a file cancel the checks of that root file that are not answered.
-- A new `check` of a root file cancels the older ones.
+- `open`, `change` and `close` of a file cancel the checks of that root file and the questions about that file that
+  are not answered.
+- A new `check` of a root file cancels the older ones, and a new `complete` in a file the older ones. A new `symbol`
+  cancels nothing, because an editor asks for a hover and a definition at once; the client sends `cancel`.
 - A change to another file cancels nothing: the answer names the versions it read, and the client asks again.
 - The input is read between two steps of a compilation. There the answer `cancelled` is sent and the work stops:
   within 10 ms for a small program, up to 0.7 s for one as large as xlc on a loaded machine. The answers to the
@@ -87,7 +150,7 @@ FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
 | `bad-request` | A member is missing or has another type |
 | `unknown-request` | The server does not know the `request` |
 | `not-open` | `change` or `close` of a file that is not open |
-| `unreadable` | The root file of a `check` is neither open nor on disk |
+| `unreadable` | The file in `path` is neither open nor on disk |
 | `panic` | The compiler has a bug; `message` is that of the panic. The server goes on |
 
 An error in a program is a diagnostic, never one of these. A crash that is no panic, such as a stack that is
@@ -99,12 +162,16 @@ full, ends the process. The client SHOULD start it again, and SHOULD NOT send th
   `--incremental` (docs/units.md "Ready units"). `--no-cache` turns that off.
 - A check never waits for a unit. While one is missing the package is compiled from its sources, so the first
   answers are slower.
+- `symbol` and `complete` use the units that are there. They start no building of units; only a check does.
 - When there is nothing to answer, the server makes the missing units of the last program it checked, one at a
-  time. A check that comes stops that; the build of a unit that was stopped starts again from its beginning.
+  time. A request that comes stops that; the build of a unit that was stopped starts again from its beginning.
+- A unit that was stopped three times may go on for 250 ms after a request has come, and twice as long after each
+  further stop, up to 4 s. So a client that never pauses gets its units too. The next unit starts without that time.
 - A file whose open text is not the one on disk makes its package a part of the program until both are the same.
   No text of the editor is ever written to disk, neither to a file nor to the cache.
-- After a panic while a unit is made, or when a unit cannot be written, no unit is made any more until the
-  server is started again. The checks go on without it.
+- After a panic while a unit is made, or when a unit cannot be written, that package and those that import it are
+  compiled from their sources, until one of their files changes or the server is started again. The other units are
+  made. A panic is told as an error without an id.
 - `--cache-dir` is taken and not used: a check writes no objects.
 
 Events tell of it. They have no `id`:
@@ -132,23 +199,37 @@ Events tell of it. They have no `id`:
 < {"event":"progress","stage":"units","done":0,"total":1,"percent":0,"package":"std"}
 < {"event":"progress","stage":"units","done":1,"total":1,"percent":100}
 > {"id":3,"request":"check","path":"/p/main.xl"}
-> {"request":"change","path":"/p/main.xl","version":3,"text":"@entry fn main() -> i32 {\n    return 1\n}\n"}
+> {"request":"change","path":"/p/main.xl","version":3,"text":"/// Doubles it.\nfn twice(x: i32, times: i32 = 1) -> i32 { return x * 2 }\n\n@entry fn main() -> i32 {\n    local p = 1\n    return tw\n}\n"}
 < {"id":3,"path":"/p/main.xl","version":2,"cancelled":true}
+> {"id":4,"request":"complete","path":"/p/main.xl","line":6,"column":14}
+< {"id":4,"path":"/p/main.xl","version":3,"rows":[{"kind":"variable","name":"p","signature":"p: i32","type":"i32","module":"","doc":"","file":"/p/main.xl","line":5,"column":11,"endLine":5,"endColumn":12},{"kind":"function","name":"twice",... },... ]}
+> {"request":"change","path":"/p/main.xl","version":4,"text":"/// Doubles it.\nfn twice(x: i32, times: i32 = 1) -> i32 { return x * 2 }\n\n@entry fn main() -> i32 {\n    local p = 1\n    return twice(p)\n}\n"}
+> {"id":5,"request":"symbol","path":"/p/main.xl","line":6,"column":14}
+< {"id":5,"path":"/p/main.xl","version":4,"rows":[{"kind":"function","name":"twice","signature":"fn twice(x: i32, times: i32 = 1) -> i32","type":"","module":"","doc":"Doubles it.","file":"/p/main.xl","line":2,"column":4,"endLine":2,"endColumn":9}]}
 > {"id":"bye","request":"shutdown"}
 < {"id":"bye","ok":true}
 ```
 
 ## How it works
 
-- src/serve/server.xl decides what is done next. It has the open texts, the queue of checks and what was shown.
+- src/serve/server.xl decides what is done next. It has the open texts, the queue of requests and what was shown.
   It reads and writes lines through a `Channel` and compiles through a `Compiler`, so its tests need neither stdin
   nor a program.
 - Everything runs on the main thread and its workers. A second thread reads stdin into a ring of 4 MiB
   (src/serve/stdio.xl). The compilation asks a `Watch` between two steps: after the load, after each
   round of lowering, before each analysis, before each module of a unit. The new lines are read there.
-- xlc frees little of what a compilation makes. Each check, and each unit, runs in a region (src/util/region.xl)
+- src/query answers about names. Only the function around the place is lowered: a `Probe` (src/lower/state.xl) is told
+  of each statement and expression before it is lowered, and the answer is made there, with the scopes of that moment,
+  by the functions that lower a name or a call. The innermost node that holds the place wins. A generic function
+  is lowered with its type parameters as opaque types of the same name.
+- For `complete` a placeholder name replaces the word at the place. A few endings are tried (closing brackets, an
+  empty body) and the one with the fewest syntax errors is used.
+- The names of attributes and macros and their arguments are found in the tokens (src/query/place.xl), so they
+  answer also where nothing parses. When a macro call leaves nothing of the argument with the place, the file is parsed
+  again with that argument in place of the call.
+- xlc frees little of what a compilation makes. Each check, question and unit runs in a region (src/util/region.xl)
   that is dropped after it, with the table of interned text (src/util/sym.xl).
 - A panic of a worker is raised again on the main thread once all workers have stopped (src/util/parallel.xl
   `guardPanics`) and becomes the answer.
 
-Tests: the `@test` functions of src/serve, and the e2e cases `serve-*`.
+Tests: the `@test` functions of src/serve and src/query, and the e2e cases `serve-*`.

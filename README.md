@@ -42,8 +42,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Windows C runtime | `--crt=static\|dynamic --sysroot DIR` (an xwin splat or a copy of the kits) |
 | Type-check only | `xlc main.xl --check` |
 | Prove the `@proof` functions | `xlc main.xl --verify` |
-| Ask about a place, for editors | `xlc main.xl --query symbol\|complete --at LINE:COLUMN`, `--overlay PATH=FILE` for unsaved text ([docs/query.md](docs/query.md)) |
-| Check the open files of an editor again and again | `xlc --serve` with the options of the build: JSON lines on stdin and stdout ([docs/serve.md](docs/serve.md)) |
+| Check the open files of an editor, tell what a name is and complete it | `xlc --serve` with the options of the build: JSON lines on stdin and stdout ([docs/serve.md](docs/serve.md)) |
 | Optimization level | `-O0` (default: cleanups only, no register allocation), `-O1`, `-O2`, `-O3` |
 | Dumps | `--dump-ast`, `--dump-expanded`, `--dump-hir`, `--dump-mir[=PASS]`, `--dump-layout[=Type]`, `--print-cfg` |
 | Optimizer checks | `--verify-mir` (validate after every pass), `--time-passes` |

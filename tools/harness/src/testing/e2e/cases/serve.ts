@@ -1,6 +1,6 @@
 // xlc --serve (docs/serve.md): the process an editor talks to, driven over its stdin and stdout. Every
 // server names a shared root below the directory of its case, so the cache of the user is never touched.
-import { chmod } from "node:fs/promises";
+import { chmod, mkdir, rm } from "node:fs/promises";
 import { basename, join } from "pathe";
 import { readText, write } from "../../../lib/fs";
 import { bad, type E2eCase, ok, single, type Verdict } from "../check";
@@ -42,12 +42,25 @@ interface FileReport {
   diagnostics: { code: string }[];
 }
 
+interface Row {
+  kind: string;
+  name: string;
+  signature: string;
+  type: string;
+  module: string;
+  doc: string;
+  file?: string;
+  line?: number;
+  column?: number;
+}
+
 interface Message {
   id?: number | string | null;
   ok?: boolean;
   path?: string;
   version?: number;
   files?: FileReport[];
+  rows?: Row[];
   cancelled?: boolean;
   error?: { code: string; message: string };
   event?: string;
@@ -95,11 +108,11 @@ class Program {
     return ["-M", `pkg=${join(this.dir, "pkg")}`, "-M", `dep=${join(this.dir, "dep")}`];
   }
 
-  /** The diagnostics of `xlc --check` of `name` with `text` in it, one JSON text each. */
+  /** The diagnostics of `xlc --check` of `name` while the disk has `text` in it, one JSON text each. */
   async fresh(name: Name, text: string): Promise<string[]> {
-    const other = join(this.dir, "text.xl");
-    await write(other, text);
-    const r = await this.env.build([this.file(name), "--check", "--diag-format", "json", "--overlay", `${this.file(name)}=${other}`, ...this.roots]);
+    await write(this.file(name), text);
+    const r = await this.env.build([this.file(name), "--check", "--diag-format", "json", ...this.roots]);
+    await write(this.file(name), SOURCES[name]);
     return r.output.split("\n").filter((l) => l.startsWith("{"));
   }
 }
@@ -156,6 +169,23 @@ class Client {
 
   check(name: Name): { id: number; line: string } {
     return this.request("check", { path: this.program.file(name) });
+  }
+
+  /** A question about the place of `^` in `marked`, and the edit that gives the editor that text. */
+  ask(request: "symbol" | "complete", name: Name, marked: string): { id: number; line: string; edit: string } {
+    const before = marked.slice(0, marked.indexOf("^")).split("\n");
+    const column = Buffer.byteLength(before.at(-1)!) + 1;
+    const edit = this.edit(name, marked.replace("^", ""));
+    return { ...this.request(request, { path: this.program.file(name), line: before.length, column }), edit };
+  }
+
+  /** The rows of the answer to `ask`, which has to be that of the text. */
+  async rows(request: "symbol" | "complete", name: Name, marked: string): Promise<Row[]> {
+    const q = this.ask(request, name, marked);
+    this.raw(q.edit, q.line);
+    const a = await this.answer(q.id);
+    expect(a.path === this.program.file(name) && a.version === this.program.versions.get(name) && a.rows !== undefined, `no answer to ${marked}`, a);
+    return a.rows!;
   }
 
   /** The first message that `fits`, once it is there. */
@@ -320,6 +350,206 @@ async function errors(env: E2eEnv): Promise<void> {
   expect(a.version === undefined && all(a).length === 0, "the check after the errors is wrong", a);
 }
 
+const MAIN = `from "pkg" import one
+from "./part" import part, Animal, level, sql, larger
+
+/// Of this file.
+fn scaled(x: i32, by: i32 = 3) -> i32 { return x * by }
+
+@entry fn main() -> i32 {
+    local pet = Animal()
+    return part() + one()
+}
+`;
+const PART = `/// The answer.
+export fn part() -> i32 { return 41 }
+
+export class Animal {
+    age: i32 ///< in years
+    fn init(self) { self.age = 1 }
+    /// Counted from birth.
+    fn years(self) -> i32 { return self.age }
+}
+
+/// How loud.
+@attribute export fn level(decl: str, amount: i64 = 1, loud: bool = false) -> str { return "" }
+
+@macro export fn sql(input: str) -> str { return input }
+
+/// The larger one.
+export macro larger(a: expr, b: expr) { a > b ? a : b }
+`;
+
+/** The editor has other texts than the disk, which has none of the names asked for. */
+async function editor(env: E2eEnv, name: string): Promise<{ p: Program; c: Client; main: (code: string) => string }> {
+  const p = await Program.create(env, name);
+  const c = new Client(p);
+  c.raw(c.edit("app/part.xl", PART));
+  return { p, c, main: (code) => MAIN.replace("return part() + one()", code) };
+}
+
+const brief = (rows: Row[]): string => rows.map((r) => `${r.kind} ${r.signature || r.name}`).join("; ");
+const isName = (r: Row): boolean => r.kind !== "keyword";
+
+/** What a name is, in the text of the editor and in a unit. */
+async function symbols(env: E2eEnv): Promise<void> {
+  const { p, c, main } = await editor(env, "serve-symbol");
+  const part = p.file("app/part.xl");
+  const cases: [code: string, wanted: string, file: string, place: string][] = [
+    ["return pa^rt()", "function export fn part() -> i32", part, "2:11"],
+    ["return ^scaled(1)", "function fn scaled(x: i32, by: i32 = 3) -> i32", p.file("app/main.xl"), "5:4"],
+    ["return pet^.age", "variable pet: Animal", p.file("app/main.xl"), "8:11"],
+    ["return pet.^age", "field age: i32", part, "5:5"],
+    ["return pet.years^()", "method fn years(self) -> i32", part, "8:8"],
+    ["return larger!(pet.^age, 2)", "field age: i32", part, "5:5"],
+    ["return sql!(pe^t.age + 1)", "variable pet: Animal", p.file("app/main.xl"), "8:11"],
+    ["return ^larger!(1, 2)", "macro export macro larger(a: expr, b: expr)", part, "17:14"],
+    ["return s^ql!(1)", "macro export fn sql(input: str) -> str", part, "14:18"],
+    // The rest of the line does not parse.
+    ["return o^ne() +", "function export fn one() -> i32", p.file("pkg/index.xl"), "3:11"],
+  ];
+  const run = async () => {
+    for (const [code, wanted, file, place] of cases) {
+      const rows = await c.rows("symbol", "app/main.xl", main(code));
+      const at = rows.map((r) => `${r.file} ${r.line}:${r.column}`).join();
+      expect(brief(rows) === wanted && at === `${file} ${place}`, `${code} is not ${wanted} at ${file} ${place}`, rows);
+    }
+  };
+  await run();
+  const used = await c.rows("symbol", "app/main.xl", `${MAIN}@level(amount = 2, lo^ud = true) fn f() { }\n`);
+  expect(brief(used) === "parameter loud: bool = false" && used[0]!.type === "bool", "the key of an attribute is not its parameter", used);
+  const attribute = await c.rows("symbol", "app/main.xl", `${MAIN}@le^vel(2) fn f() { }\n`);
+  expect(attribute[0]?.kind === "attribute" && attribute[0].doc === "How loud." && attribute[0].module !== "", "an attribute is not its function", attribute);
+  expect((await c.rows("symbol", "app/main.xl", main("return 1 ^ + 2"))).length === 0, "there is a name in a blank");
+  // The same with the packages in units: a place in one is that of its file.
+  await c.checked("app/main.xl", c.edit("app/main.xl", MAIN));
+  await c.until("end of the filling", (m) => m.stage === "units" && m.percent === 100);
+  await run();
+  // A name is where the client says it is, also under another name of the file.
+  const other = join(p.dir, "app") + "/../app/part.xl";
+  c.raw(JSON.stringify({ request: "change", path: other, version: 9, text: PART }));
+  const rows = await c.rows("symbol", "app/main.xl", main("return pa^rt()"));
+  expect(rows[0]?.file === other, "the file has not the name the client gave it", rows);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+/** What can stand at a place, in code that is being written. */
+async function completes(env: E2eEnv): Promise<void> {
+  const { p, c, main } = await editor(env, "serve-complete");
+  const names = async (marked: string) => (await c.rows("complete", "app/main.xl", marked)).filter(isName).map((r) => r.name);
+  const has = async (marked: string, ...wanted: string[]) => {
+    const got = await names(marked);
+    for (const w of wanted) expect(got.includes(w), `${w} is not offered`, got);
+    return got;
+  };
+  for (const code of ["pet.^", "return scaled(pet.^", "return larger!(pet.^, 1)", "return larger!(1, pet.^", "if pet.^"]) {
+    expect((await names(main(code))).join() === "age,years", `not the members of a value: ${code}`);
+  }
+  const all = await has(main("return ^"), "pet", "scaled", "part", "one", "larger", "sql");
+  expect(new Set(all).size === all.length, "a name is offered twice", all);
+  await has(MAIN.replace("part, Animal", "part, ^Animal"), "part", "Animal", "level", "sql");
+  await has(`${MAIN}@^\nfn f() { }\n`, "level", "inline", "derive");
+  await has(`${MAIN}@derive(^) struct A { a: i32 }\n`, "level");
+  for (const use of ["@level(^) fn f() { }\n", "@level(^\nfn f() { }\n", "@level(^"]) {
+    const rows = await c.rows("complete", "app/main.xl", MAIN + use);
+    expect(brief(rows) === "parameter amount: i64 = 1; parameter loud: bool = false", `not the parameters of the attribute: ${use}`, rows);
+  }
+  expect((await names(`${MAIN}@level(amount = 2, ^) fn f() { }\n`)).join() === "loud", "a parameter that is given is offered");
+  const rows = await c.rows("complete", "app/main.xl", main("return larger!(^)"));
+  expect(brief(rows.filter((r) => r.kind === "parameter")) === "parameter a: expr; parameter b: expr" && rows.some((r) => r.name === "pet"), "not the parameters of the macro", rows);
+  expect((await names(main("// pet.^"))).length === 0, "there are names in a comment");
+  // Lines that end in CR LF, and a column that counts bytes.
+  await has(main("local \u00fc = 1; pet.^").replaceAll("\n", "\r\n"));
+
+  // Outside of the text, at its end, in an empty one, in a file that is no source.
+  const main_ = { path: p.file("app/main.xl") };
+  const texts = [MAIN, MAIN.trimEnd(), "", "\n", "\u0000\ufffd(((", "@", "x!("];
+  for (const text of texts) {
+    c.raw(c.edit("app/main.xl", text));
+    const last = text.split("\n");
+    for (const [line, column] of [[1, 1], [1, 1e6], [last.length, last.at(-1)!.length + 1], [last.length + 1, 1], [2 ** 40, 2 ** 40]] as const) {
+      for (const request of ["symbol", "complete"]) {
+        const q = c.request(request, { ...main_, line, column });
+        c.raw(q.line);
+        expect((await c.answer(q.id)).rows !== undefined, `no answer to ${request} ${line}:${column} of ${JSON.stringify(text)}`, c.messages.at(-1));
+      }
+    }
+  }
+  const absent = c.request("symbol", { path: join(p.dir, "absent.xl"), line: 1, column: 1 });
+  const zero = c.request("complete", { ...main_, line: 0, column: 1 });
+  c.raw(absent.line, zero.line);
+  expect((await c.answer(absent.id)).error?.code === "unreadable", "a file that is not there is no error");
+  const directory = { path: join(p.dir, "app"), line: 1, column: 1 };
+  for (const request of ["symbol", "complete", "check"]) {
+    const q = c.request(request, directory);
+    c.raw(q.line);
+    expect((await c.answer(q.id)).error?.code === "unreadable", `${request} of a directory is no error`, c.messages.at(-1));
+  }
+  expect((await c.answer(zero.id)).error?.code === "bad-request", "line 0 is no error");
+  expect(!c.messages.some((m) => m.error?.code === "panic"), "a panic", c.messages);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+/** Questions go before checks and checks before units, and an edit cancels the questions about its file. */
+async function orders(env: E2eEnv): Promise<void> {
+  const { c, main } = await editor(env, "serve-order");
+  const check = c.check("app/main.xl");
+  const old = c.ask("complete", "app/main.xl", main("pet.^"));
+  const now = c.ask("complete", "app/main.xl", main("return pet.a^"));
+  const hover = c.request("symbol", { path: c.program.file("app/part.xl"), line: 2, column: 12 });
+  // One write: the server has all of it when it looks.
+  c.raw(old.edit, old.line, now.edit, check.line, now.line, hover.line);
+  const place = (m: Message) => c.messages.indexOf(m);
+  const [a, b, h, k] = [await c.answer(old.id), await c.answer(now.id), await c.answer(hover.id), await c.answer(check.id)];
+  expect(a.cancelled === true && a.version === 1 && a.rows === undefined, "the question about the old text was answered", a);
+  expect(b.version === 2 && b.rows?.length === 2, "the question about the new text was not answered", b);
+  expect(h.rows?.[0]?.name === "part" && k.files !== undefined, "an answer is missing", [h, k]);
+  expect(place(b) < place(h) && place(h) < place(k), "the check went before a question", c.messages);
+
+  const one = c.request("symbol", { path: c.program.file("app/main.xl"), line: 5, column: 5 });
+  const two = c.request("symbol", { path: c.program.file("app/main.xl"), line: 5, column: 5 });
+  const cancel = c.request("cancel", { cancels: two.id });
+  c.raw(one.line, two.line, cancel.line);
+  expect((await c.answer(one.id)).rows?.[0]?.name === "scaled" && (await c.answer(two.id)).cancelled === true, "not the cancelled one was cancelled", c.messages);
+
+  // A client that never pauses gets its units all the same.
+  const end = Date.now() + ANSWER_MS;
+  const full = (m: Message) => m.stage === "units" && m.percent === 100;
+  const asked: number[] = [];
+  for (let i = 0; Date.now() < end && !c.messages.some(full); i++) {
+    const next = i % 2 ? c.check("app/main.xl") : c.ask("complete", "app/main.xl", main(`return ${i} + pet.^`));
+    c.raw(..."edit" in next ? [next.edit, next.line] : [next.line]);
+    asked.push(next.id);
+    await c.answer(next.id);
+  }
+  expect(c.messages.some(full), "the units were never made", c.messages.slice(-5));
+  for (const id of asked) expect(c.messages.filter((m) => m.id === id).length === 1, `${id} has not one answer`);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+/** A unit that cannot be written is left out; the others are made. */
+async function skips(env: E2eEnv): Promise<void> {
+  const p = await Program.create(env, "serve-skip");
+  const over = (m: Message) => m.stage === "units" && m.package === undefined;
+  const first = new Client(p);
+  await first.checked("app/main.xl");
+  await first.until("end of the filling", over);
+  expect((await first.end()) === 0, "the server did not end well");
+  // A directory that is not empty stands where the unit of `pkg` belongs.
+  const file = (await filesBelow(p.shared)).find((f) => f.endsWith(".xlu") && f.includes("pkg"))!;
+  for (const f of await filesBelow(p.shared)) if (f.endsWith(".xlu")) await rm(f);
+  await mkdir(join(file, "in-the-way"), { recursive: true });
+  const c = new Client(p);
+  const a = await c.checked("app/main.xl");
+  const done = await c.until("end of the filling", over);
+  expect(done.done === 1 && done.total === 2 && all(a).length === 0, "not all but one unit was made", c.messages);
+  const events = c.messages.filter((m) => m.event).length;
+  const again = await c.checked("app/main.xl");
+  await c.checked("app/main.xl");
+  expect(all(again).length === 0 && c.messages.filter((m) => m.event).length === events, "the unit is tried again", c.messages);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
 /** An empty shared root is filled between the checks, and no text of the editor gets there. */
 async function fills(env: E2eEnv): Promise<void> {
   const p = await Program.create(env, "serve-fill");
@@ -374,4 +604,4 @@ async function shares(env: E2eEnv): Promise<void> {
   expect((await third.end()) === 0 && !third.messages.some((m) => m.event), "the root was not full", third.messages);
 }
 
-export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];
+export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];

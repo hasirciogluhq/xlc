@@ -77,10 +77,8 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 - 13.3 Ready stdlib and packages, the part of `xl` (docs/units.md "The two roots of the cache"): `xl build`
   passes the roots and `--own-root` for each dependency given by a path, and is incremental by default,
   `xl env --json` prints the roots, `xl clean` empties them.
-- 13.4 `check` of `xlc --serve`, the part of xl-lsp (docs/serve.md): it keeps one server per project and shows
-  its diagnostics and progress.
-- 13.5 `symbol` and `complete` in `--serve`, also for the names and arguments of meta functions. xl-lsp
-  uses them; then `--query` and `--overlay` are deleted.
+- 13.4 `xlc --serve`, the part of xl-lsp (docs/serve.md): it keeps one server per project, shows its diagnostics
+  and progress, and asks `symbol` and `complete` instead of `--query` and `--overlay`, which are gone.
 - 13.6 Speed of `--serve`. Unchanged modules are not parsed again, in memory and on disk, under a key
   without the optimization level and `-g`. Memory does not grow over thousands of edits.
 - 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code

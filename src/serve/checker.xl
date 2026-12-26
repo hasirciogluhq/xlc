@@ -1,11 +1,13 @@
-// The compiler behind the server: one check, or the build of one unit, per call. xlc keeps what a compilation
-// makes until the process ends, so each call runs in a region (src/util/region.xl) that is dropped after it:
-// nothing of a session is left but the answer. A panic ends the call, not the process.
+// The compiler behind the server: one check, one question about a place, or the build of one unit, per call.
+// xlc keeps what a compilation makes until the process ends, so each call runs in a region
+// (src/util/region.xl) that is dropped after it: nothing of a session is left but the answer. A panic ends the
+// call, not the process.
 from "std" import String, Vec, format
-from "std/io/files" import exists
+from "std/io/files" import exists, isDir
 from "std/io/fs" import fsReadAllString
 from "std/str" import fromC
 from "std/sys" import sysClockSeconds
+from "../query/index" import Question, Row, prepare, answer
 from "../session/compilation" import Watch
 from "../session/config" import BuildConfig
 from "../session/session" import Session, DiagSettings
@@ -15,7 +17,7 @@ from "../util/progress" import StepCounter, countSteps
 from "../util/region" import beginRegion, pauseRegion, endRegion
 from "../util/sym" import forgetSyms
 from "documents" import Documents
-from "server" import Checked, Filled, Builds, Compiler
+from "server" import Checked, Answered, Filled, Builds, Compiler
 
 /// The options of the server that a program is compiled with; the same for every request.
 export class Project {
@@ -36,12 +38,14 @@ export class Project {
 
 export class Checker {
     project: *Project
-    canBuild: bool          ///< false once a unit could not be kept or its build panicked
+    givenUp: Vec<String>    ///< the units that could not be kept or whose build panicked (`ReadyUnits.nextUnit`)
+    building: String        ///< the one that is built, "" for none
 
     /// `project` MUST outlive the checker.
     fn init(self, project: *Project) {
         self.project = project
-        self.canBuild = project.sharedDir.length() > 0
+        self.givenUp = Vec<String>()
+        self.building = String()
         guardPanics(true)
     }
 
@@ -52,7 +56,7 @@ export class Checker {
         local session = self.open(docs, watch)
         if !isThere(session, root) {
             pauseRegion(true)
-            *out = Checked.Failed(String("unreadable"), format("cannot read `{}`", root))
+            *out = Checked.Failed(String("unreadable"), unreadable(root))
             return
         }
         local missing: usize = 0
@@ -60,7 +64,7 @@ export class Checker {
         if self.project.sharedDir.length() > 0 {
             local ready = self.readyUnits(root, docs, watch)
             given = ready.give(session)
-            if self.canBuild { missing = ready.missing() }
+            missing = ready.missing()
         }
         session.loadRoot(root)
         if given && !session.stopped() && !session.comp.units.agreesOn(session.comp.registeredText().asStr()) {
@@ -78,6 +82,28 @@ export class Checker {
         *out = Checked.Done(rows, missing)
     }
 
+    fn answerIn(self, ask: *Question, open: *Documents, watch: *Watch, out: *Answered) {
+        // A question to the watch may change `open`.
+        local texts = open.clone()
+        local root = ask.root.asStr()
+        local session = self.open(&texts, watch)
+        if !isThere(session, root) {
+            pauseRegion(true)
+            *out = Answered.Failed(String("unreadable"), unreadable(root))
+            return
+        }
+        local rows = Vec<Row>()
+        if prepare(session, ask) {
+            // A function the program registers in place of one the units call changes no name, so such a
+            // program needs no second load here.
+            if self.project.sharedDir.length() > 0 { self.readyUnits(root, &texts, watch).give(session) }
+            rows = answer(session, ask)
+        }
+        if session.stopped() { return }
+        pauseRegion(true)
+        *out = Answered.Rows(rows.clone())
+    }
+
     fn fillIn(self, root: str, docs: *Documents, builds: Builds, watch: *Watch, out: *Filled) {
         local session = self.open(docs, watch)
         if !isThere(session, root) {
@@ -92,14 +118,30 @@ export class Checker {
             *out = Filled.Step(0)
             return
         }
+        pauseRegion(true)
+        self.building = ready.nextUnit().clone()
+        pauseRegion(false)
         local build = Build { builds: builds, package: ready.nextName() }
         builds.building(build.package, missing)
         countSteps(&StepCounter { ctx: &build as *void, count: countBuild })
         local made = ready.buildNext()
         countSteps(nil)
         if watch.over(watch.ctx) { return }
-        self.canBuild = ready.writable
-        *out = made ? Filled.Step(missing - 1) : Filled.Nothing
+        if made {
+            *out = Filled.Step(missing - 1)
+        } else if ready.writable {
+            // Its sources have changed meanwhile.
+            *out = Filled.Nothing
+        } else {
+            pauseRegion(true)
+            *out = self.giveUp("")
+        }
+    }
+
+    /// The unit that is built is not tried again. Called outside of the region.
+    fn giveUp(self, message: str) -> Filled {
+        self.givenUp.push(self.building.clone())
+        return Filled.GivenUp(String(message))
     }
 
     /// A session with the options and the open texts, before its first module.
@@ -121,6 +163,7 @@ export class Checker {
         args.ownRoots = p.ownRoots.clone()
         args.units = p.units.clone()
         args.imports = p.imports.clone()
+        args.givenUp = self.givenUp.clone()
         for d in docs.list {
             if !fsReadAllString(d.file.full.cstr()).equals(&d.text) { args.edited.push(d.file.full.clone()) }
         }
@@ -145,14 +188,27 @@ impl Compiler for Checker {
         return out
     }
 
+    fn answer(self, ask: *Question, docs: *Documents, watch: *Watch) -> Answered {
+        local out = Answered.Stopped
+        local outside = Watch { ctx: watch as *void, over: askOutside }
+        enter()
+        try { self.answerIn(ask, docs, &outside, &out) } catch message {
+            pauseRegion(true)
+            out = Answered.Failed(String("panic"), String(fromC(message)))
+        }
+        leave()
+        return out
+    }
+
     fn fill(self, root: str, docs: *Documents, builds: Builds, watch: *Watch) -> Filled {
         local out = Filled.Stopped
         local outside = Watch { ctx: watch as *void, over: askOutside }
+        self.building = String()
         enter()
         try { self.fillIn(root, docs, builds, &outside, &out) } catch message {
             pauseRegion(true)
-            self.canBuild = false
-            out = Filled.Failed(String(fromC(message)))
+            local said = String(fromC(message))
+            out = self.building.length() > 0 ? self.giveUp(said.asStr()) : Filled.Failed(said)
         }
         leave()
         countSteps(nil)
@@ -160,9 +216,15 @@ impl Compiler for Checker {
     }
 }
 
-/// Whether the root file is open or on disk.
+fn unreadable(root: str) -> String {
+    return format("cannot read `{}`", root)
+}
+
+/// Whether the root file is open or on disk. A directory is no file, and some Linux file systems give one a
+/// size no buffer can hold.
 fn isThere(session: *Session, root: str) -> bool {
-    return session.comp.overlayOf(root) >= 0 || exists(&String(root))
+    local path = String(root)
+    return session.comp.overlayOf(root) >= 0 || (exists(&path) && !isDir(&path))
 }
 
 /// The unit that is built and who is told of it.
