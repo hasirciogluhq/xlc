@@ -5,7 +5,7 @@ import { SUITE_NAMES } from "./suites";
 
 export const unit = defineCommand<UnitOptions>({
   name: "unit [xlc-and-patterns...]",
-  summary: "the unit tests (test/unit) of a compiler",
+  summary: "the unit tests (src, test/unit) of a compiler",
   group: groups.tests,
   details:
     "The compiler is the first operand that is a file, else --xlc, else $XLC, else build/xlc. " +
@@ -15,6 +15,7 @@ export const unit = defineCommand<UnitOptions>({
     "is given; --verify-mir is passed when the compiler has it.",
   notes: [
     "Suites:",
+    "  source    the `@test` functions in src, built from src/main.xl with --test",
     "  mir       test/unit/mir: the MIR after a pass (`// pass:`), FileCheck-style `// check:` lines",
     "  diag      test/unit/diag: programs xlc must refuse or warn about (`// expect:` comments)",
     "  programs  test/unit/**/*.test.xl: programs on std/testing, built with the stdlib and run",

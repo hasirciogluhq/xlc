@@ -5,4 +5,5 @@ export { NativeSuite } from "./native";
 export { ProgramSuite } from "./programs";
 export { slowestTable, summaryLine, tally } from "./report";
 export { runSuites } from "./runner";
+export { SourceSuite } from "./source";
 export type { Outcome, Suite, SuiteRun } from "./types";
