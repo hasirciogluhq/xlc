@@ -1,4 +1,28 @@
-# Static functions and base constructors
+# Default values, static functions and base constructors
+
+## Default values of parameters
+
+```
+fn open(path: str, mode: i32 = READ, limit: usize = 1 << 20) -> i32 { ... }
+
+open("a")    open("a", WRITE)    open("a", WRITE, 0)
+```
+
+- A call MAY leave out the last arguments whose parameters have a default value. It is as if the value
+  were written there. Any other count of arguments is E0710.
+- The value is a constant (docs/constants.md) that the type holds unchanged, or `nil` for a pointer or a
+  `fn(...)`. It is evaluated in the module that declares the function: a caller needs no import for it.
+- Only the last parameters have one (E0769). A parameter pack counts as one without.
+- Functions, `export(c)` and `declare fn`, methods, `init`, static functions and methods of an inherent
+  `impl` MAY have them. Closures, operators, interfaces and their `impl`s MUST NOT, nor a
+  parameter whose type names a type parameter (E0769).
+- An `override` has the default values of the method it replaces and MUST NOT write its own. The class of
+  the object makes no difference.
+- The type of a function has every parameter: a call through a function value leaves out none.
+- An overload that takes the arguments as written wins, also by lending a view (docs/ownership.md). Only
+  when there is none, the ones that fill in default values are weighed by the arguments given; a tie
+  is E0403.
+- A base `init` that runs without `super.init` still needs one without parameters.
 
 ## Static functions
 

@@ -1,0 +1,245 @@
+// Default values of parameters: `fn open(path: str, mode: i32 = 0)`. A call may leave out the last
+// arguments whose parameters have one.
+//
+// A default value is a constant or `nil`. It is evaluated in the module that declares the function,
+// outside any function, so a call in another module needs no import for a name in it, and the call
+// passes the value as if it were written there. The function itself takes every parameter: its type,
+// its symbol and a call through a function value know no default.
+//
+// The overload choice (typing.xl) looks at declarations with more parameters than arguments only
+// when no other one takes the call, so a default value added to a function changes no choice.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../lang/ast/ast" import XE_NAME, XD_FN, XD_INTERFACE, XD_IMPL
+from "../sema/sema" import Sema
+from "../sema/item" import SDecl, SParam
+from "../sema/types" import T_INT, T_FLOAT, T_BOOL, T_ENUM, T_STR, T_POINTER, T_FN_PTR, T_SLICE
+from "../sema/resolve" import resolve
+from "../sema/const_eval" import evalOutside, evalOutsideAs
+from "../sema/const_value" import CV_INT, CV_FLOAT, CV_BOOL, CV_STRING, CV_AGGREGATE
+from "../sema/int128" import I128, i128Of, i128Negate, i128Wrap
+from "./state" import Lowerer
+from "./typing" import exprType, typeNameOf, specsOf, pointerLiteral
+from "./overload" import callCost
+from "./generics" import mentions
+from "./methods" import baseLoc, methodsNamed, ClassLoc
+from "./function" import constValueHir
+
+/// The declaration a call takes its default values from; `decl` is -1 when it has none to take (a
+/// call through a function value).
+export struct Callee {
+    owner: *Sema
+    decl: i32
+}
+
+export fn noDefaults(s: *Sema) -> Callee { return Callee { owner: s, decl: -1 } }
+
+/// The number of parameters at the end of `d` that have a default value.
+export fn trailingDefaults(s: *Sema, d: *SDecl) -> usize {
+    local count: usize = 0
+    while count < d.paramsCount as usize &&
+            s.paramAt((d.paramsFirst + d.paramsCount) as usize - 1 - count).init != 0 {
+        count++
+    }
+    return count
+}
+
+/// `trailingDefaults` of the declaration `callee`.
+export fn omittable(callee: Callee) -> usize {
+    return callee.decl < 0 ? 0 : trailingDefaults(callee.owner, callee.owner.declAt(callee.decl as usize))
+}
+
+/// The number of parameters of `d` without its `self`.
+export fn valueParams(s: *Sema, d: *SDecl) -> usize {
+    local count: usize = 0
+    for i in 0..d.paramsCount {
+        if s.paramAt((d.paramsFirst + i) as usize).isSelf == 0 { count++ }
+    }
+    return count
+}
+
+/// Whether a call of `d` with `count` arguments leaves out parameters that all have a default value,
+/// at least one.
+export fn fillsFrom(s: *Sema, d: *SDecl, count: usize) -> bool {
+    local all = valueParams(s, d)
+    return count < all && all - count <= trailingDefaults(s, d)
+}
+
+/// Cuts the last parameter types `params` of `d` to the `count` arguments of a call that leaves out
+/// default values. False, with `params` as it was, when it leaves out none or more than `d` has.
+export fn cutParams(s: *Sema, d: *SDecl, params: *Vec<i32>, count: usize) -> bool {
+    if count >= params.length() || params.length() - count > trailingDefaults(s, d) { return false }
+    params.truncate(count)
+    return true
+}
+
+/// `cutParams` of each of `decls`, whose parameter types are in `cands` from the index `first` on.
+/// False when that cut none, so a choice among them would not differ.
+export fn cutCandidates(s: *Sema, decls: *Vec<i32>, cands: *Vec<Vec<i32>>, first: usize, count: usize) -> bool {
+    local any = false
+    for d, i in decls {
+        if cutParams(s, s.declAt(*d as usize), cands.get(first + i), count) { any = true }
+    }
+    return any
+}
+
+/// The declaration with the default values of method `method` of the class at `at`: itself or, for
+/// an `override`, the method it replaces, which may be in another module.
+export fn defaultsOf(at: ClassLoc, method: i32) -> Callee {
+    local out = Callee { owner: at.owner, decl: method }
+    local name = at.owner.text(at.owner.declAt(method as usize).name)
+    local class_ = at
+    // The bound ends a class that is its own base, which is reported elsewhere.
+    for depth in 0..64 {
+        if out.owner.declAt(out.decl as usize).isOverride == 0 { break }
+        class_ = baseLoc(class_.owner, class_.decl)
+        if class_.decl < 0 { break }
+        local same = methodsNamed(class_.owner, class_.decl, name)
+        if same.length() > 0 { out = Callee { owner: class_.owner, decl: *same.get(0) } }
+    }
+    return out
+}
+
+/// The default value of the parameter of `callee` that has `after` parameters behind it, as the type
+/// `want` of this module. -1 when it is no valid one, which its declaration reports.
+export fn lowerDefault(l: *Lowerer, callee: Callee, after: usize, want: i32) -> i32 {
+    local owner = callee.owner
+    local d = owner.declAt(callee.decl as usize)
+    local p: SParam = *owner.paramAt((d.paramsFirst + d.paramsCount) as usize - 1 - after)
+    if isNil(owner, p.init - 1) { return l.b.nil(typeNameOf(l, want)) }
+    return constValueHir(l, evalOutsideAs(l.s, owner, p.init - 1, p.ty), want)
+}
+
+fn isNil(s: *Sema, idx: i32) -> bool {
+    return s.exprAt(idx).kind == XE_NAME && s.exprTextAt(idx) == "nil"
+}
+
+/// Checks the default values of the declaration `declared`, a function of `item` or `item` itself
+/// (E0769, and E0707 for a value that is no constant). `outer` is the range of the type parameters
+/// of `item`.
+export fn checkDefaults(l: *Lowerer, declared: *SDecl, item: *SDecl, outer: (u32, u32)) {
+    if declared.kind != XD_FN { return }
+    // Copies: typing an expression can move the arenas.
+    local d: SDecl = *declared
+    local itemKind = item.kind
+    local last = SParam { }
+    for i in 0..d.paramsCount {
+        local p: SParam = *l.s.paramAt((d.paramsFirst + i) as usize)
+        if p.init == 0 {
+            if last.init == 0 || takesRest(l, &d, i, p.ty) { continue }
+            l.err("E0769", last.span, "a parameter with a default value has one without behind it",
+                format("a call gives its arguments by position: write it behind `{}`", l.s.text(p.name)).asStr())
+            return
+        }
+        last = p
+        local why = whyNoDefault(l, &d, itemKind, i, p.ty, outer)
+        if why.len > 0 {
+            l.err("E0769", p.span,
+                format("the parameter `{}` cannot have a default value", l.s.text(p.name)).asStr(), why)
+            continue
+        }
+        checkValue(l, &p)
+    }
+}
+
+/// Whether the parameter `i` of `d`, of the written type `ty`, is the last `[]str` of an attribute
+/// function: it takes the arguments left over, so none is missing for it.
+fn takesRest(l: *Lowerer, d: *SDecl, i: u32, ty: i32) -> bool {
+    if i + 1 != d.paramsCount || l.s.findAttr(d.attrsFirst, d.attrsCount, "attribute") < 0 { return false }
+    local t = resolve(l.s, ty)
+    return t >= 0 && l.s.types.get(t).kind == T_SLICE
+}
+
+/// Why the parameter `i` of `d`, of the written type `ty`, cannot have a default value; "" when it
+/// can.
+fn whyNoDefault(l: *Lowerer, d: *SDecl, itemKind: i32, i: u32, ty: i32, outer: (u32, u32)) -> str {
+    local name = l.s.text(d.name)
+    if name.len >= 8 && name[0..8] == "operator" && isSymbol(name[8..]) {
+        return "an operator is given every operand"
+    }
+    if itemKind == XD_INTERFACE { return "a call through an interface gives every argument" }
+    if itemKind == XD_IMPL { return "the interface declares this method, and its parameters have none" }
+    if d.isOverride != 0 { return "an `override` has the default values of the method it replaces" }
+    if i == 0 && (l.s.findAttr(d.attrsFirst, d.attrsCount, "attribute") >= 0 ||
+            l.s.findAttr(d.attrsFirst, d.attrsCount, "macro") >= 0) {
+        return "the compiler gives this argument"
+    }
+    local names = Vec<String>()
+    for k in 0..d.genericCount { names.push(String(l.s.text(*l.s.types.strs.get(d.genericFirst + k)))) }
+    for k in 0..outer.1 { names.push(String(l.s.text(*l.s.types.strs.get(outer.0 + k)))) }
+    return mentions(l, ty, &names) ? "its type names a type parameter, which only a call decides" : ""
+}
+
+/// Whether `rest`, what follows `operator` in a function name, is the symbol of an operator.
+fn isSymbol(rest: str) -> bool {
+    if rest.len == 0 { return false }
+    local c = rest[0]
+    return !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9'))
+}
+
+#if test
+@test fn anOperatorNameEndsInASymbol() {
+    assert!(isSymbol("+") && isSymbol("[]="))
+    assert!(!isSymbol("") && !isSymbol("Name") && !isSymbol("_of") && !isSymbol("2"))
+}
+#endif
+
+/// E0769 when the parameter `p` cannot hold its default value.
+fn checkValue(l: *Lowerer, p: *SParam) {
+    local at = p.init - 1
+    local want = resolve(l.s, p.ty)
+    if want < 0 { return }
+    if isNil(l.s, at) {
+        local k = l.s.types.get(want).kind
+        if k == T_POINTER || k == T_FN_PTR { return }
+    } else {
+        local v = evalOutside(l.s, at)
+        if v < 0 || holds(l, at, v, want) { return }
+    }
+    l.err("E0769", l.s.exprAt(at).span,
+        format("the default value of `{}` does not fit its type", l.s.text(p.name)).asStr(),
+        format("expected a constant that `{}` can hold", l.s.types.text(p.ty)).asStr())
+}
+
+/// Whether an integer type of `bits` bits holds the constant `v`. The value of a 64-bit `const` is its
+/// 64 bits without the sign (`i128Wrap`), so a number from 2^63 on counts as an `i64` too.
+fn fitsBits(v: I128, bits: u32, isSigned: bool) -> bool {
+    if bits > 64 { return true }
+    if bits == 64 { return isSigned || v.hi == 0 || v.lo >> 63 == 0 }
+    return i128Wrap(v, bits, isSigned).lo == v.lo
+}
+
+#if test
+@test fn aConstantFitsTheBitsOfItsType() {
+    local minusOne = i128Negate(i128Of(1))
+    assert!(fitsBits(i128Of(255), 8, false) && !fitsBits(i128Of(256), 8, false))
+    assert!(fitsBits(i128Of(127), 8, true) && !fitsBits(i128Of(128), 8, true))
+    assert!(fitsBits(minusOne, 8, true) && !fitsBits(minusOne, 8, false) && !fitsBits(minusOne, 32, false))
+    assert!(fitsBits(minusOne, 64, true) && !fitsBits(minusOne, 64, false) && fitsBits(minusOne, 128, true))
+    // `const L: i64 = -1`.
+    assert!(fitsBits(i128Wrap(minusOne, 64, true), 64, true) && fitsBits(i128Wrap(minusOne, 64, true), 8, true))
+}
+#endif
+
+/// Whether the type `want` holds the constant `v`, the value of the expression `at`, unchanged.
+fn holds(l: *Lowerer, at: i32, v: i32, want: i32) -> bool {
+    local exprs = Vec<i32>()
+    exprs.push(at)
+    local params = Vec<i32>()
+    params.push(want)
+    local specs = specsOf(l, &exprs, false)
+    if callCost(l.s, &params, &specs.kinds, &specs.types, nil) < 0 { return false }
+    local kind = l.s.types.get(want).kind
+    local cv = *l.s.consts.get(v as usize)
+    if cv.kind == CV_INT {
+        if kind == T_INT {
+            local t = l.s.types.get(want)
+            return fitsBits(cv.intValue, t.bits != 0 ? t.bits : l.s.pointerBits, t.isSigned != 0)
+        }
+        return kind == T_FLOAT || kind == T_ENUM
+    }
+    if cv.kind == CV_FLOAT { return kind == T_FLOAT }
+    if cv.kind == CV_BOOL { return kind == T_BOOL }
+    if cv.kind == CV_STRING { return kind == T_STR || pointerLiteral(l, at, want) }
+    return cv.kind == CV_AGGREGATE && l.s.types.same(resolve(l.s, exprType(l, at)), want)
+}
