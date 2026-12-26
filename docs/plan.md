@@ -7,7 +7,7 @@ deleted from this file. No other document holds steps, tasks or progress.
   (docs/harness.md).
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
-- The stdlib is not changed for now: what steps 8 and 9 name in xl-std waits.
+- What steps 8 and 9 name in xl-std waits. What step 2 names there goes into its v2.0.0.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
   Rosetta, Windows x86-64 with `kr`. Linux MAY be checked in the local container (CLAUDE.md, "Tests").
@@ -34,6 +34,61 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   vec/struct-vec 2.0x. Target: none over 2x.
 
 ## Steps
+
+### 1. Two bugs, before all other steps
+
+- xlc crashes (SIGSEGV, no message; `xl` shows exit 255) when a type that is not imported stands in the methods of an
+  interface and its `impl`. Expected: E0706, as in a plain function. rc.22 and rc.23 have it.
+
+  ```
+  interface Stream {
+      fn write(self, data: str) -> Result<usize, i32>
+  }
+  class Secured { }
+  impl Stream for Secured {
+      fn write(self, data: str) -> Result<usize, i32> { return Result.Ok(data.len) }
+  }
+  @entry fn main() -> i32 { return 0 }
+  ```
+
+- The call of a value that is no function is accepted: `lowerValueCall` (src/lower) does not refuse it. `n("text")` with
+  `n` an `i32`, and `m.keys()` on a `HashMap`, whose `keys` is a field of type `*K`: the program jumps into the data and
+  ends in SIGBUS. Expected: a compile error.
+
+### 2. Speed of generated code
+
+One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
+"C" were measured on C code with the same instructions, not on output of xlc.
+
+- 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
+  is not measured, and test/unit/opt_unborrow.test.xl exits 255 on Windows i686 under `kr`, with rc.22 and `-O0` too.
+- 2.2 A zero fill at `-O3` goes through a stack slot in every turn of the loop; the value is made once before the loop.
+  35 to 7 (C). arm64 selector; x86-64 is not checked yet. Small.
+- 2.3 Bit idioms become one instruction: popcount 52 to 24, count of trailing zeros 60 to 23, byte swap 43 to 23 (C), count
+  of leading zeros, or-not, `eor` with a shifted operand. A rotate by a variable only when the count is proven to be at
+  most the width: a shift by the width or more gives 0 in xlang. On x86-64 `popcnt`, `lzcnt` and `tzcnt` need `--cpu`.
+- 2.4 Known bits and value ranges: guards of shifts, bounds checks of table reads (`u8` into 256 entries, `x % 10` into 10)
+  and extensions that cannot matter go away. 31 to 27 (C).
+- 2.5 Byte loads and stores that are joined into one: 86 to 23 (C). It needs the full unroll of small constant loops with
+  the indexes folded. `loadLe64` of the std hash gains too. No store that may alias, no volatile or atomic access between.
+- 2.6 The inliner takes `siphash13` into `hashU64`.
+- 2.7 Search loops with an early exit compare 16 bytes per turn: 21 to 5. The reads are aligned, so that none crosses into
+  a page that is not mapped. Large.
+- 2.8 A struct field or the cell before stays in a register over a loop: vec/pop-all 45 to 14, dp/levenshtein 25 to 13,
+  vec/reverse 36 to 22, sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
+- 2.9 A comparison given as a function is called directly in a copy of the callee: sort10/std-sort 88 to 59, Rust 13.
+- 2.10 Smaller: a loop with no effect is removed; float constants leave the loop (numeric/mandelbrot 44 to 37); a
+  conditional count is vectorized; iterator options live in registers (hashmap/iterate 154 to 113); unswitching.
+- Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort.
+
+In xl-std, for v2.0.0:
+
+- `Vec.truncate` walks all elements also when `T` needs no drop: vec/clone 217 to 68.
+- The heap keeps a bounded number of free blocks above 8 MiB instead of `munmap` and `mmap` each time: vec/clone 68 to 27.
+- `HashMap` gets one table with a control byte per slot. The default hash stays safe against chosen keys (HashDoS) and
+  gets fast; a weak hash is no default. Prototype with SipHash: lookup-hit 86, Rust 60.
+- `Allocator.realloc` for a `Vec` that grows (vec/push-grow 58, C 15; not tried).
+- A faster stable sort (not proven to be the cause of what 2.9 leaves).
 
 ### 8. Metaprogramming (docs/metaprogramming.md)
 
@@ -70,7 +125,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 13. Build cache and `--serve`
 
-Built now with step 14, before steps 8 to 12. The slices of both steps are built in the order of their
+Built with step 14 after steps 1 and 2, before steps 8 to 12. The slices of both steps are built in the order of their
 numbers. Each works from end to end and lands with its tests and documents. What a slice names in `xl`
 or xl-lsp is done in their repositories and needs a release of xlc.
 
@@ -80,7 +135,6 @@ or xl-lsp is done in their repositories and needs a release of xlc.
   (src/lower/lent.xl `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and
   is split.
 - xl-lsp for `--serve` is released right after xlc 1.0.0-rc.23.
-- `n("text")` with `n` an `i32` is accepted: `lowerValueCall` does not refuse the call of a value that is no function.
 - `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
 - 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code
   nothing reaches is left out at link time. The program is not slower or larger than without the cache.
