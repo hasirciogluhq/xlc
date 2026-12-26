@@ -21,7 +21,15 @@ const unit = single("unit", async (env) => {
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([main]);
   if (r.code !== 0) return bad(`exit ${r.code}, want 0`, r.output);
-  const other = await env.build([env.src("unit_main.xl"), "--unit", `unitlib=${xlu}`, "-DunitOther=1", "-o", join(dir, `other${env.exe}`)]);
+  // With the cache: the program's own object and the part of the unit it reaches, made and then found.
+  for (const state of ["cold", "warm"]) {
+    const kept = join(dir, `kept${env.exe}`);
+    const i = await env.build([env.src("unit_main.xl"), "--unit", `unitlib=${xlu}`, "--incremental", "--cache-dir", join(dir, "cache"), "-o", kept]);
+    if (i.code !== 0) return bad(`${state} build`, i.output);
+    const k = await runProgram([kept]);
+    if (k.code !== 0) return bad(`${state} build: exit ${k.code}, want 0`, k.output);
+  }
+  const other =await env.build([env.src("unit_main.xl"), "--unit", `unitlib=${xlu}`, "-DunitOther=1", "-o", join(dir, `other${env.exe}`)]);
   if (other.code === 0) return bad("a unit of another configuration was accepted");
   if (!other.output.includes("another configuration")) return bad("no configuration error", other.output);
   return ok();

@@ -1,115 +1,201 @@
-// `--incremental`: one object per source module, taken from the build cache (src/cache) or generated
-// and kept there. The cache names an object by the hash of the module, of what it uses of the
-// modules it imports, of the build configuration and of what the object says of the place of its
-// source (src/cache/hashes.xl).
+// `--incremental`: one object per source module, taken from the project root of the build cache
+// (src/cache) or generated and kept there. The cache names an object by the hash of the module, of
+// what it uses of the modules it imports, of the build configuration and of what the object says of the
+// place of its source (src/cache/hashes.xl).
 //
 // A module's object defines exactly that module's functions and globals (the prune keeps them
 // all, xlcHirPrune), and only the vtables and itables its code names.
 //
+// The modules of a unit have their objects there. An executable takes the part of the units its own
+// objects reach (src/unit/parts.xl); their symbol tables say what they leave to others, so an object from
+// the cache is as good as one just made. A library takes the units' objects one by one.
+//
 // Each object is kept as soon as it is generated, so a build that stops part way (an error in a
 // later module, a killed process) leaves the ones it finished to the next build. Once all are in
 // place, the manifest of the output and its expansions are written.
-from "std" import String, Vec, format
+from "std" import String, Vec, Option, format
 from "std/io/files" import currentDir
 from "std/sys" import sysClockSeconds
 from "../hir/abi" import XlcHirModule, hasCode
 from "../unit/set" import compilerId
+from "../unit/parts" import UnitPart, HeldInstances, unitParts, decodePart, reachedParts, finishedObject
 from "../util/progress" import work, step
 from "../session/session" import Session
 from "console" import printError
-from "../cache" import BuildCache, moduleHashes, defaultRoot
+from "../cache" import BuildCache, ModuleRow, moduleHashes, defaultRoot, mix, FNV_BASIS
 from "../codegen/native" import nativeObjBytes
+from "../codegen/obj" import ObjectFile
+from "../link/symbols" import undefinedSymbols
 from "../util/source" import spanNone
+from "../util/algo/sort" import sortStrings
 from "../interp/expansions" import Expansions
 
-/// The configuration part of every key of the cache: the configuration, the editions (a module
-/// parsed under another edition may mean other code) and the compiler build `id`.
-fn cacheConfig(session: *Session, emit: *String, id: *String) -> String {
-    local cfg = session.configKey(emit.asStr())
-    cfg.append(session.config.editionKey().asStr())
-    cfg.append("|xlc:")
-    cfg.append(id.asStr())
-    return cfg
-}
+/// The key of the object that holds what an executable reaches of the units.
+const REACHED: str = "units"
 
-/// The cache of the program with the root file stem `stem` written to `output`, in `cacheDir`
-/// or, when that is "", the default directory.
-fn openCache(session: *Session, stem: *String, output: *String, cacheDir: *String) -> BuildCache {
-    local root = cacheDir.length() > 0 ? cacheDir.clone() : defaultRoot(output.asStr())
-    local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
-    return BuildCache(root.asStr(), stem.asStr(), output.asStr(), ext, sysClockSeconds())
-}
+/// The incremental build of one output: the session, and the cache of the output.
+export class IncrementalBuild {
+    session: *Session
+    cache: BuildCache
+    stem: String
+    config: String      ///< the part every key of the cache shares
+    reuse: bool         ///< the compiler build is known, so its objects may be used again
 
-/// Sets up the expansions of attribute functions and function macros
-/// (src/interp/expansions.xl), before the program is loaded: those the last build of `output` left
-/// in the cache.
-export fn loadExpansions(session: *Session, emit: *String, stem: *String, output: *String, cacheDir: *String) {
-    local id = compilerId()
-    if id.length() == 0 { return }
-    session.comp.expansions = new Expansions()
-    local cache = openCache(session, stem, output, cacheDir)
-    local entries = cache.expansions(cacheConfig(session, emit, &id).asStr())
-    if entries.length() > 0 { session.comp.expansions.load(entries.asStr()) }
-}
+    /// `emit` is the output kind (it is part of the keys), `stem` the root file stem, `output` the final
+    /// output. The cache sits next to it unless `cacheDir` names a directory.
+    fn init(self, session: *Session, emit: *String, stem: *String, output: *String, cacheDir: *String) {
+        self.session = session
+        local root = cacheDir.length() > 0 ? cacheDir.clone() : defaultRoot(output.asStr())
+        local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
+        self.cache = BuildCache(root.asStr(), stem.asStr(), output.asStr(), ext, sysClockSeconds())
+        self.stem = stem.clone()
+        // An object is reused only when the same compiler build wrote it; without a way to tell the
+        // build, every object is written again. A module parsed under another edition may mean other
+        // code.
+        local id = compilerId()
+        self.reuse = id.length() > 0
+        self.config = format("{}{}|xlc:{}", &session.configKey(emit.asStr()), &session.config.editionKey(), &id)
+    }
 
-/// Generates and caches one object per module of the program, and returns the object paths in
-/// link order. `emit` is the output kind (it is part of the key), `output` the final output (the
-/// cache sits next to it unless `cacheDir` names one), `stem` the root file stem. False after a
-/// reported failure; `objects` then holds nothing usable.
-export fn emitIncremental(session: *Session, m: *XlcHirModule, emit: *String, stem: *String, output: *String,
-                          cacheDir: *String, objects: *Vec<String>) -> bool {
-    local cache = openCache(session, stem, output, cacheDir)
-    // An object is reused only when the same compiler build wrote it; without a way to tell the
-    // build, every object is written again.
-    local id = compilerId()
-    local reuse = id.length() > 0
-    local cfg = cacheConfig(session, emit, &id)
+    /// Sets up the expansions of attribute functions and function macros
+    /// (src/interp/expansions.xl), before the program is loaded: those the last build of the output left
+    /// in the cache.
+    fn loadExpansions(self) {
+        if !self.reuse { return }
+        self.session.comp.expansions = new Expansions()
+        local entries = self.cache.expansions(self.config.asStr())
+        if entries.length() > 0 { self.session.comp.expansions.load(entries.asStr()) }
+    }
 
-    // The module table of the session, in dependency order, and the hash of each. Debug data names
-    // the current directory (src/codegen/native/debug.xl), so it belongs to every object.
-    local mods = session.modules()
-    local objectConfig = cfg.clone()
-    if session.config.debug > 0 { objectConfig.append(format("|in:{}", &currentDir())) }
-    local hashes = moduleHashes(&mods, objectConfig.asStr())
-    work(mods.length())
-    for i in 0..mods.length() {
-        step(1)
-        local key = mods.get(i).key.asStr()
-        if !hasCode(m, key) { continue }
-        local hash = *hashes.get(i)
-        if reuse {
-            local found = cache.object(key, hash)
-            if found.isSome() {
-                objects.push(found.unwrap().path.clone())
-                continue
-            }
+    /// Generates the objects of the program `m` the cache does not have, keeps them, and returns the paths
+    /// of all objects in link order. `reached`: an executable no prebuilt input calls into, which takes
+    /// only what it reaches of the units. False after a reported failure; `objects` then holds nothing
+    /// usable.
+    fn emit(self, m: *XlcHirModule, reached: bool, objects: *Vec<String>) -> bool {
+        local held = HeldInstances(self.session, m)
+        local needed = Vec<String>()
+        local ok = self.emitModules(m, objects, &needed)
+        held.release()
+        if !ok || self.session.hasErrors() { return false }
+        if self.session.comp.units.count() > 0 {
+            local parts = unitParts(self.session, m)
+            if !(reached ? self.emitReached(&parts, &needed, objects) : self.emitParts(&parts, objects)) { return false }
         }
-        local name = key.len == 0 ? stem.asStr() : key
+        // A cache whose manifest or expansions cannot be written is still right: it is not pruned, or
+        // the functions run again.
+        self.cache.writeManifest()
+        local e = self.session.comp.expansions
+        if e != nil {
+            local entries = e.keys.length() > 0 ? e.section() : String()
+            self.cache.keepExpansions(self.config.asStr(), entries.asStr())
+        }
+        self.cache.store.sweep()
+        return true
+    }
+
+    /// The objects of the modules no unit holds; `needed` receives the names they leave undefined when
+    /// the program reads units.
+    fn emitModules(self, m: *XlcHirModule, objects: *Vec<String>, needed: *Vec<String>) -> bool {
+        local comp = self.session.comp
+        local mods = self.session.modules()
+        local hashes = self.objectHashes(&mods)
+        work(mods.length())
+        for row, i in mods {
+            step(1)
+            if (*comp.order.get(i)).unitRoot.length() > 0 || !hasCode(m, row.key.asStr()) { continue }
+            local bytes = self.moduleObject(m, row.key.asStr(), *hashes.get(i), objects)
+            if bytes.isNone() { return false }
+            if comp.units.count() > 0 { undefinedSymbols(bytes.unwrap().asStr(), needed) }
+        }
+        return true
+    }
+
+    /// The object hash of every module. Debug data names the current directory
+    /// (src/codegen/native/debug.xl), so it belongs to every object. The root object leaves out the
+    /// instances the units have, loaded or not, and may hold any body they lend: it depends on all of them.
+    fn objectHashes(self, mods: *Vec<ModuleRow>) -> Vec<u64> {
+        local config = self.config.clone()
+        if self.session.config.debug > 0 { config.append(format("|in:{}", &currentDir())) }
+        for row in mods {
+            if row.key.length() > 0 { continue }
+            for sum in self.session.comp.units.sums { row.place.append(format("|unit:{}", sum)) }
+        }
+        return moduleHashes(mods, config.asStr())
+    }
+
+    /// The object of module `key` ("" for the root module) from the cache, else a generated one: its path
+    /// in `objects` and its bytes, or None after a reported failure.
+    fn moduleObject(self, m: *XlcHirModule, key: str, hash: u64, objects: *Vec<String>) -> Option<String> {
+        local known = self.lookup(key, hash, objects)
+        if known.isSome() { return known }
+        local session = self.session
         local bytes = String()
         if !nativeObjBytes(m, session.mirModule(), &session.config.target, true, key, &session.sources,
             session.config.debug > 0, session.config.backtrace, &bytes) {
             if !session.hasErrors() {
-                local message = format("code generation for module `{}` failed without a diagnostic", name)
+                local message = format("code generation for module `{}` failed without a diagnostic", self.shownName(key))
                 session.diagnose("E0714", spanNone(), message.asStr(), "internal error: the back end returned no object")
             }
-            return false
+            return Option.None
         }
-        local kept = cache.keepObject(key, hash, bytes.asStr())
+        return self.keep(key, hash, &bytes, objects) ? Option.Some(bytes) : Option.None
+    }
+
+    /// What the program reaches of the units, as one object.
+    fn emitReached(self, parts: *Vec<UnitPart>, needed: *Vec<String>, objects: *Vec<String>) -> bool {
+        sortStrings(needed)
+        needed.dedup()
+        local hash = mix(FNV_BASIS, self.config.asStr())
+        for p in parts { hash = mix(mix(hash, self.sumOf(p)), p.key.asStr()) }
+        for name in needed { hash = mix(hash, name.asStr()) }
+        if self.lookup(REACHED, hash, objects).isSome() { return true }
+        local merged = ObjectFile()
+        if !reachedParts(self.session, parts, needed, &merged) { return false }
+        return self.keep(REACHED, hash, &finishedObject(self.session, &merged), objects)
+    }
+
+    /// The objects of the units, each on its own.
+    fn emitParts(self, parts: *Vec<UnitPart>, objects: *Vec<String>) -> bool {
+        for p in parts {
+            // A key in `<>` names no module; the characters are not for file names.
+            local key = String(p.key.asStr()[0] == b'<' ? REACHED : p.key.asStr())
+            local hash = mix(mix(mix(FNV_BASIS, self.config.asStr()), self.sumOf(p)), p.key.asStr())
+            if self.lookup(key.asStr(), hash, objects).isSome() { continue }
+            local o = ObjectFile()
+            if !decodePart(self.session, p, &o) { return false }
+            if !self.keep(key.asStr(), hash, &finishedObject(self.session, &o), objects) { return false }
+        }
+        return true
+    }
+
+    fn sumOf(self, part: *UnitPart) -> str {
+        return self.session.comp.units.sums.get(part.unit).asStr()
+    }
+
+    /// The object `key` with the hash `hash` when the cache has it: its path in `objects`, its bytes.
+    fn lookup(self, key: str, hash: u64, objects: *Vec<String>) -> Option<String> {
+        if !self.reuse { return Option.None }
+        switch self.cache.object(key, hash) {
+            case Option.Some(e) {
+                objects.push(e.path.clone())
+                return Option.Some(e.bytes.clone())
+            }
+            case Option.None { return Option.None }
+        }
+    }
+
+    /// Keeps `bytes` as the object `key`: its path in `objects`; false after a reported failure.
+    fn keep(self, key: str, hash: u64, bytes: *String, objects: *Vec<String>) -> bool {
+        local kept = self.cache.keepObject(key, hash, bytes.asStr())
         if kept.isNone() {
-            printError(&format("cannot write the object of module `{}` in `{}`", name, cache.store.root.asStr()))
+            printError(&format("cannot write the object of module `{}` in `{}`", self.shownName(key), &self.cache.store.root))
             return false
         }
         objects.push(kept.unwrap())
+        return true
     }
-    if session.hasErrors() { return false }
-    // A cache whose manifest or expansions cannot be written is still right: it is not pruned, or
-    // the functions run again.
-    cache.writeManifest()
-    local e = session.comp.expansions
-    if e != nil {
-        local entries = e.keys.length() > 0 ? e.section() : String()
-        cache.keepExpansions(cfg.asStr(), entries.asStr())
+
+    fn shownName(self, key: str) -> str {
+        return key.len == 0 ? self.stem.asStr() : key
     }
-    cache.store.sweep()
-    return true
 }

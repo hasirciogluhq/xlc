@@ -1,0 +1,195 @@
+// The objects of a program that reads units (docs/units.md): which objects the units give, the part of
+// them the program reaches, and what the program's own root object leaves to them.
+//
+// With `--incremental` the program has one object per module, some of them from the cache, and
+// src/cli/incremental.xl puts it together from the functions here. Without it `unitProgramObjects`
+// makes one object of everything no unit holds.
+from "std" import String, Vec, HashMap, format
+from "std/io/fs" import fsWrite
+from "std/io/files" import removeFile
+from "../session/session" import Session
+from "../hir/abi" import XlcHirModule, XlcHirFunction, XlcHirStr, view, hasCode
+from "../codegen/native" import buildNativeObj, objectBytes, objectSymbol
+from "../codegen/native/debug" import addDebug, describePositions
+from "../codegen/native/backtrace" import addBacktrace
+from "../codegen/native/pads" import addPadBounds
+from "../codegen/obj" import ObjectFile, BIND_LOCAL
+from "../codegen/obj/store" import decodeObject
+from "../codegen/obj/reach" import keepReached
+from "../util/source" import spanNone
+from "format" import Section
+from "set" import INSTANCES
+
+/// The object of one module of a unit, or its instance object (`key` is INSTANCES then).
+export struct UnitPart {
+    unit: usize         ///< its index in the units of the compilation
+    key: String
+    section: *Section   ///< the object as the unit stores it; the unit owns it
+}
+
+/// The objects of the units the program links: of a unit whose instance object is used all of them (the
+/// instances name functions of modules the program may not load), else one per module of it the program
+/// loaded that has code.
+export fn unitParts(session: *Session, module: *XlcHirModule) -> Vec<UnitPart> {
+    local set = session.comp.units
+    local parts = Vec<UnitPart>()
+    for u in 0..set.count() {
+        local name = (*set.names.get(u)).asStr()
+        local whole = set.hasInstances(name)
+        local c = *set.containers.get(u)
+        for sec in c.sections {
+            local sname = (*sec).name.asStr()
+            if sname.len <= 4 || sname[0..4] != "obj:" { continue }
+            local key = sname[4..]
+            if !whole && (key == INSTANCES || session.comp.unitRootOf(key).asStr() != name || !hasCode(module, key)) { continue }
+            parts.push(UnitPart { unit: u, key: String(key), section: *sec })
+        }
+    }
+    return parts
+}
+
+/// Decodes the object of `part` into `o` (empty); false after a reported failure.
+export fn decodePart(session: *Session, part: *UnitPart, o: *ObjectFile) -> bool {
+    if decodeObject((*part.section).bytes(), o) { return true }
+    session.diagnose("E0714", spanNone(), format("the object of module `{}` in the unit `{}` is malformed", &part.key,
+        session.comp.units.names.get(part.unit)).asStr(), "build the unit again with this compiler")
+    return false
+}
+
+/// The part of the objects `parts` that `needed` reaches, as one object in `out` (empty). `needed`: names
+/// the program's own objects leave undefined, as those objects spell them. False after a reported failure.
+export fn reachedParts(session: *Session, parts: *Vec<UnitPart>, needed: *Vec<String>, out: *ObjectFile) -> bool {
+    local target = &session.config.target
+    local wanted = HashMap<String, bool>()
+    for n in needed { wanted.put(n.clone(), true) }
+    local objects = Vec<ObjectFile>()
+    local roots = Vec<String>()
+    for p in parts {
+        objects.push(ObjectFile())
+        if !decodePart(session, p, objects.last()) { return false }
+        for s in objects.last().syms {
+            if s.defined && s.bind != BIND_LOCAL && wanted.containsKey(objectSymbol(&s.name, target)) { roots.push(s.name.clone()) }
+        }
+    }
+    keepReached(&objects, &roots, target.pointerWidth == 64, out)
+    return true
+}
+
+/// The generic instances and the drop glue of the program's root module that the instance object of a used
+/// unit defines. While they are held they belong to INSTANCES, so the root object refers to them and does
+/// not define them.
+export class HeldInstances {
+    module: *XlcHirModule
+    functions: Vec<usize>
+
+    fn init(self, session: *Session, module: *XlcHirModule) {
+        self.module = module
+        self.functions = Vec<usize>()
+        if session.comp.units.count() == 0 { return }
+        for i in 0..module.functionCount as usize {
+            local f = &module.functions[i]
+            if f.module.len > 0 || session.comp.units.instanceUnit(symbolOf(f)) < 0 { continue }
+            self.functions.push(i)
+            f.module = XlcHirStr { bytes: INSTANCES.ptr, len: INSTANCES.len as u32 }
+        }
+    }
+
+    /// Gives them back to the root module.
+    fn release(self) {
+        for i in self.functions { self.module.functions[*i].module = XlcHirStr { bytes: nil, len: 0 } }
+        self.functions.clear()
+    }
+}
+
+/// The symbol of function `f` in an object: its symbol, else its name (codegen `fnSymbol`).
+export fn symbolOf(f: *XlcHirFunction) -> str {
+    return view(f.symbol).len > 0 ? view(f.symbol) : view(f.name)
+}
+
+/// The bytes of `o` in the target's format, with the tables and the debug data the configuration asks for.
+export fn finishedObject(session: *Session, o: *ObjectFile) -> String {
+    local target = &session.config.target
+    addPadBounds(o, target, false)
+    if session.config.backtrace { addBacktrace(o, target, false) }
+    if session.config.debug > 0 { addDebug(o, target) }
+    return objectBytes(o, target)
+}
+
+/// The objects of a program that reads units, without `--incremental`: one of all the modules no unit
+/// holds, with the generic instances and drop glue, and those of the units. With `reached` (an executable
+/// with no prebuilt input) the units' objects are cut to what the program reaches and merged into one.
+/// Every object is a scratch file next to `output`; none is left after a failure, which is reported.
+export fn unitProgramObjects(session: *Session, module: *XlcHirModule, output: *String, reached: bool,
+                             objects: *Vec<String>) -> bool {
+    if writeProgramObjects(session, module, output, reached, objects) { return true }
+    for path in objects { removeFile(path) }
+    return false
+}
+
+fn writeProgramObjects(session: *Session, module: *XlcHirModule, output: *String, reached: bool,
+                       objects: *Vec<String>) -> bool {
+    local ext: str = session.config.target.os.asStr() == "windows" ? ".obj" : ".o"
+    local parts = unitParts(session, module)
+    local root = ObjectFile()
+    if !rootObject(session, module, &root) { return false }
+    if session.config.positions() { describePositions(&root, module, &session.config.target, &session.sources, false) }
+    if reached && parts.length() > 0 {
+        local needed = Vec<String>()
+        for s in root.syms { if !s.defined { needed.push(objectSymbol(&s.name, &session.config.target)) } }
+        local merged = ObjectFile()
+        if !reachedParts(session, &parts, &needed, &merged) { return false }
+        if !writeObject(session, format("{}.u{}", output, ext), &merged, objects) { return false }
+    } else {
+        for p, k in parts {
+            local o = ObjectFile()
+            if !decodePart(session, p, &o) { return false }
+            if !writeObject(session, format("{}.u{}{}", output, k, ext), &o, objects) { return false }
+        }
+    }
+    return writeObject(session, format("{}.tmp{}", output, ext), &root, objects)
+}
+
+/// Writes `o` to `path` in the target's format and lists it; false after a reported failure.
+fn writeObject(session: *Session, path: String, o: *ObjectFile, objects: *Vec<String>) -> bool {
+    if !fsWrite(path.cstr(), finishedObject(session, o).asStr()) {
+        session.diagnose("E0714", spanNone(), format("cannot write `{}`", &path).asStr(), "check the directory and its permissions")
+        return false
+    }
+    objects.push(path)
+    return true
+}
+
+/// The object of everything no unit holds; false after a reported failure. The functions and globals of
+/// those modules belong to the root module for the call. Those of the units' modules stay outside it and
+/// are referenced like any other module's (not `declare`d: that would give their calls the C convention).
+fn rootObject(session: *Session, module: *XlcHirModule, root: *ObjectFile) -> bool {
+    local fns = Vec<usize>()
+    local fnKeys = Vec<XlcHirStr>()
+    local globs = Vec<usize>()
+    local globKeys = Vec<XlcHirStr>()
+    local none = XlcHirStr { bytes: nil, len: 0 }
+    local held = HeldInstances(session, module)
+    for i in 0..module.functionCount as usize {
+        local f = &module.functions[i]
+        if f.module.len == 0 || view(f.module) == INSTANCES || session.comp.unitRootOf(view(f.module)).length() > 0 { continue }
+        fns.push(i)
+        fnKeys.push(f.module)
+        f.module = none
+    }
+    for i in 0..module.globalCount as usize {
+        local g = &module.globals[i]
+        if g.module.len == 0 || session.comp.unitRootOf(view(g.module)).length() > 0 { continue }
+        globs.push(i)
+        globKeys.push(g.module)
+        g.module = none
+    }
+    local ok = buildNativeObj(module, session.mirModule(), &session.config.target, true, "", root)
+    for k in 0..fns.length() { module.functions[*fns.get(k)].module = *fnKeys.get(k) }
+    for k in 0..globs.length() { module.globals[*globs.get(k)].module = *globKeys.get(k) }
+    held.release()
+    if !ok && !session.hasErrors() {
+        session.diagnose("E0714", spanNone(), "code generation failed without a diagnostic",
+            "internal error: the back end returned no object")
+    }
+    return ok
+}

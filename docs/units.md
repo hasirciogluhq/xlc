@@ -70,6 +70,8 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   sections and the inliner's work in `mir:KEY`, the std v1.6.5 unit is 9.8 MB (8.3 MB without).
 - `ct`: the results of the compile-time calls the unit build evaluated (see "Compile-time
   results").
+- `registered`: the module that registered each role and each name the unit's modules saw, a line
+  `role ROLE KEY` or `name NAME KEY`.
 - `expand`: what the attribute functions and function macros of the unit generated (see
   "Expansions"). A unit without any has no such section.
 
@@ -119,9 +121,15 @@ the same hashes.
 `--incremental` keeps one object per module with code in the cache directory (`--cache-dir`,
 default `.xlc-cache` next to the output) as `<module>-<fingerprint>-<sum>.o` (`.obj` for Windows).
 The sum is the hash of the bytes of the file, 16 hex digits. An object with the module's name and
-fingerprint is reused when its bytes have the sum its name says. A program that reads units does
-not use the cache: it goes into one object. src/cache owns the files; src/cli/incremental.xl asks
-it for each object and generates the missing ones.
+fingerprint is reused when its bytes have the sum its name says. src/cache owns the files;
+src/cli/incremental.xl asks it for each object and generates the missing ones.
+- A module of a unit has its object in the unit. For the hashes its text and its signature are the
+  hash of the file of the unit, so a module that imports it, and the root, are compiled again when the
+  unit changes. The hash of the root also takes in the units the program loads nothing of: the root
+  object leaves out the instances they define.
+- An executable with no prebuilt input takes the part of the units it reaches as one object,
+  `units-<hash>-<sum>.o`. The hash covers the units and the names the program's objects leave
+  undefined, read from their symbol tables. Another output takes the objects of the units one by one.
 - A file that is cut short, changed or cannot be read is a miss: the object is generated again and
   replaces it. A damaged entry never fails a build.
 - Several processes may use one cache directory. Each file is written under a scratch name of its
@@ -173,7 +181,8 @@ the unit's modules again (the unit build ran them with the same compiler and con
 still collects their declarations and lowers them. It lowers
 no body of their functions (a generic instance still gets one, from the template), builds no MIR
 for them, runs no flow analysis on them and generates no code for them; their objects come from
-the unit. The rest of the program goes into one object (the root's); an instance or drop glue
+the unit. The rest of the program goes into one object (the root's), or with `--incremental` into one
+per module; an instance or drop glue
 the unit's instance object defines stays out of it. The objects of the unit's loaded modules
 are taken (all of them when its instance object is used: the instances may call functions of
 modules the program did not load). An executable with no prebuilt input takes only what its
