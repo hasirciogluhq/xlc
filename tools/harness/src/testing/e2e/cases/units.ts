@@ -53,6 +53,27 @@ const unitPrevious = single("unit-previous", async (env) => {
   return same ? ok() : bad("differs from a unit built without --previous");
 });
 
+/**
+ * The same sources in another directory: the objects of the old unit hold the paths of the first one,
+ * so none may be taken. The unit is the same file as one built without `--previous`.
+ */
+const unitMoved = single("unit-previous-moved", async (env) => {
+  const dir = await env.dir("unit-previous-moved");
+  const build = async (place: string, out: string, more: string[] = []) => {
+    const lib = join(dir, place);
+    await cp(env.src("unitlib"), lib, { recursive: true });
+    return env.build(["--emit=unit", "unitlib", "--module-root", `unitlib=${lib}`, ...more, "-o", join(dir, out)]);
+  };
+  const old = await build("one", "old.xlu");
+  if (old.code !== 0) return bad("build", old.output);
+  const fresh = await build("two", "fresh.xlu");
+  if (fresh.code !== 0) return bad("build", fresh.output);
+  const next = await build("two", "new.xlu", ["--previous", join(dir, "old.xlu")]);
+  if (next.code !== 0) return bad("build", next.output);
+  const [a, b] = await Promise.all([readBytes(join(dir, "fresh.xlu")), readBytes(join(dir, "new.xlu"))]);
+  return Buffer.from(a).equals(Buffer.from(b)) ? ok() : bad("differs from a unit built without --previous");
+});
+
 /** A module imported by a relative path and through a module root, one named in full, one from the current directory. */
 const oneModule = single("one-module", async (env) => {
   const exe = join(await env.dir("one-module"), `main${env.exe}`);
@@ -63,4 +84,4 @@ const oneModule = single("one-module", async (env) => {
   return r.code === 0 ? ok() : bad(`exit ${r.code}, want 0`, r.output);
 });
 
-export const unitCases = (): E2eCase[] => [unit, unitPrevious, oneModule];
+export const unitCases = (): E2eCase[] => [unit, unitPrevious, unitMoved, oneModule];

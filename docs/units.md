@@ -44,9 +44,9 @@ The container is src/unit/format.xl: the magic `XLU1`, a format version, and nam
   incremental build generates them, in the format-neutral form (src/codegen/obj/store.xl); the
   importer writes it in the target's object format.
 - `fp:PATH`: the fingerprint of each module, 16 hex digits: the hash the incremental build names
-  the module's object by (src/cache/hashes.xl `moduleHashes`). It covers the module's text,
-  the configuration, the compiler, and the signature hashes of what it imports and of the
-  modules that register names, so a change to the body of a plain function leaves the
+  the module's object by (src/cache/hashes.xl `moduleHashes`). It covers the module's text, the path
+  its object holds, the configuration, the compiler, and the signature hashes of what it imports and
+  of the modules that register names, so a change to the body of a plain function leaves the
   fingerprints of the importers as they were (see "Fingerprints").
 - `obj:<instances>`: the generic instances and drop glue the unit's modules use, and
   `instances`: their symbols, one per line. A unit built while reading other units leaves out
@@ -96,6 +96,18 @@ A module the interpreter ran for (a compile-time call or an attribute use) takes
 for both its signature and its object: a `const` it holds may come from any body the call
 reached. The root module's object holds the generic instances and drop glue of the program, so
 its hash takes in the deep hash of every module.
+
+The object hash also takes in what the object says of the place of its source, `ModuleRow.place`:
+- the path of the source file, as the command line and the imports spell it, when the object may hold
+  it: with the backtrace table (`--backtrace on`), with contracts (`--contracts check`, whose messages
+  name the file) and with `-g`. An object holds no path but that of its own module; the root's holds
+  the instances of all modules, so its hash takes in every path;
+- in a unit, also the full path when the object has positions (a program reads them in another
+  directory). So `--previous` copies nothing from a unit built of sources elsewhere;
+- in the object cache with `-g`, the current directory, as a part of the configuration.
+
+With `--backtrace off --contracts off` and no `-g` an object holds no path, and the same sources in
+two directories share it. Deep and signature hashes never hold a path.
 
 So a change to a plain body regenerates the object of its own module (and the root's, or the
 unit's instance object), not the objects of the modules that import it; a change to a

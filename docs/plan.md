@@ -76,8 +76,6 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 
 - 13.1 A parameter of a meta function (docs/metaprogramming.md) MAY have a default. The language has no
   parameter defaults yet.
-- 13.2 Paths in objects. An object holds source paths (backtrace table, contract messages, `-g`) and its
-  key does not, so a cache used from two directories links the paths of the other one.
 - 13.3 Ready stdlib and packages. A shared cache root and a project cache root, given by the caller, with
   documented defaults. Units work together with `--incremental`: only changed modules of the program are
   compiled at `-O0`. `--no-cache` turns the cache off. Old entries are deleted by age. `xl build` passes

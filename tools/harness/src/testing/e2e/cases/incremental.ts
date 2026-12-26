@@ -1,6 +1,6 @@
 // --incremental: one object per module, reused while its module and the compiler are the same.
 // Each sequence builds one program again and again, so its checks run in order in one case.
-import { appendFile, chmod, copyFile, readdir, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "pathe";
 import { readBytes, readText, write } from "../../../lib/fs";
 import { bad, check, type E2eCase, ok, single, type Verdict } from "../check";
@@ -240,6 +240,59 @@ const expansions = single("incremental/expansions", async (env) => {
   return (await exits(42)) ?? ok();
 });
 
+/**
+ * One cache for the same sources in two directories, `one` and `two`: the program built second is the
+ * one a cache of its own gives, so it holds no path of the first. What puts a path into an object is
+ * tried alone. The sources are named in full, but for `-g` from the current directory: the paths are
+ * then the same text and only that directory tells the objects apart. An object that holds no path is
+ * shared.
+ */
+const paths: E2eCase = {
+  key: "incremental/paths",
+  async run(env) {
+    const kinds: { id: string; flags: string[]; relative?: boolean; shared?: boolean }[] = [
+      { id: "backtrace", flags: ["--contracts", "off"] },
+      { id: "contracts", flags: ["--backtrace", "off"] },
+      { id: "debug", flags: ["-g", "--backtrace", "off", "--contracts", "off"], relative: true },
+      { id: "none", flags: ["--backtrace", "off", "--contracts", "off"], shared: true },
+    ];
+    const outcomes = [];
+    for (const kind of kinds) {
+      outcomes.push(
+        await check(`incremental/paths-${kind.id}`, async () => {
+          const top = await env.dir(`incpaths-${kind.id}`);
+          const build = async (place: string, cache: string): Promise<Verdict | Buffer> => {
+            const src = await env.dir(`incpaths-${kind.id}/${place}`);
+            const lib = await env.dir(`incpaths-${kind.id}/${place}/lib`);
+            await copyFile(env.src("inc_paths.xl"), join(src, "inc_paths.xl"));
+            await copyFile(env.src("lib", "checked.xl"), join(lib, "checked.xl"));
+            const main = kind.relative ? "inc_paths.xl" : join(src, "inc_paths.xl");
+            const out = join(src, `p${env.exe}`);
+            const b = await env.build([main, ...kind.flags, "--incremental", "--cache-dir", join(top, cache), "-o", out], { cwd: src });
+            if (b.code !== 0) return bad("build", b.output);
+            const r = await runProgram([out]);
+            return r.code === 42 ? Buffer.from(await readBytes(out)) : bad(`exit ${r.code}, want 42`, r.output);
+          };
+          // The debug map of a Mach-O program names the objects, so the cache has one path in all builds.
+          const own = await build("two", "cache");
+          if (!Buffer.isBuffer(own)) return own;
+          await rm(join(top, "cache"), { recursive: true });
+          const first = await build("one", "cache");
+          if (!Buffer.isBuffer(first)) return first;
+          const before = (await objectsBelow(join(top, "cache"))).length;
+          const second = await build("two", "cache");
+          if (!Buffer.isBuffer(second)) return second;
+          if (!second.equals(own)) return bad("the program differs from the one of a cache of its own");
+          const added = (await objectsBelow(join(top, "cache"))).length - before;
+          const want = kind.shared ? 0 : before;
+          return added === want ? ok() : bad(`the second directory added ${added} objects, want ${want}`);
+        }),
+      );
+    }
+    return outcomes;
+  },
+};
+
 /** A panic runs the cleanups of the functions of every object (unwind_objects.xl). */
 const unwind = single("incremental/unwind", async (env) => {
   if (!env.std) return { kind: "skip", why: "no stdlib (XLANG_STD; run through `harness e2e`)" };
@@ -267,4 +320,4 @@ const cross = single("incremental/cross", async (env) => {
   return ok();
 });
 
-export const incrementalCases = (): E2eCase[] => [modules, body, expansions, unwind, cross];
+export const incrementalCases = (): E2eCase[] => [modules, body, expansions, paths, unwind, cross];
