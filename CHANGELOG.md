@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.0.0-rc.23](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.22...v1.0.0-rc.23) (2026-12-26)
+
+
+### Features
+
+* **cache:** delete what no build used for 30 days ([cec5e4a](https://github.com/hasirciogluhq/xlc/commit/cec5e4aee2f2120aa114810ae928c1fe66ca4b0e))
+* **cache:** keep the stdlib and packages ready for all programs ([4d0e618](https://github.com/hasirciogluhq/xlc/commit/4d0e618ca6237f26b57945e83d55304114d65539))
+* **cache:** units and --incremental work together ([ced68e2](https://github.com/hasirciogluhq/xlc/commit/ced68e24aeaa1fedaf5bf266bff7abdf0a65a0a3))
+* **driver:** unload, INIT and PAGE sections, fast fail, --kernel ([2af76e0](https://github.com/hasirciogluhq/xlc/commit/2af76e076b1d484f8f499cdb4539c49f197d0280))
+* **interp:** default values for the parameters of attribute functions ([21bcea5](https://github.com/hasirciogluhq/xlc/commit/21bcea579cacf409aa08852d30192f5edf4204df))
+* **link:** export lists check Windows imports, imports by ordinal ([ff76c43](https://github.com/hasirciogluhq/xlc/commit/ff76c43e4fa969c4c477bf9071c20e60ec40b9b5))
+* **lower:** [@library](https://github.com/library) on a declared global imports data ([f2c96da](https://github.com/hasirciogluhq/xlc/commit/f2c96da974e34ad3dd75049feb9c2780a69a6f2d))
+* **lower:** a pointer lends the view its type declares ([62e1862](https://github.com/hasirciogluhq/xlc/commit/62e18620ca134505fb7ea4b11a2bcc407ac4783d))
+* **lower:** default values of parameters ([788e473](https://github.com/hasirciogluhq/xlc/commit/788e4733a9aa8aec4e8d65380740c614334fb0c4))
+* **serve:** symbol and complete in --serve, in place of --query and --overlay ([72f6dfb](https://github.com/hasirciogluhq/xlc/commit/72f6dfbf6063ddb3605c16432fd21ee5033b64f5))
+* **serve:** xlc --serve checks the open files of an editor ([f633367](https://github.com/hasirciogluhq/xlc/commit/f6333672ca192353c84fbc4b50f66596a9b8a1a0))
+* **session:** a compilation nobody waits for stops, ready units one at a time ([6aca377](https://github.com/hasirciogluhq/xlc/commit/6aca37708817af46254c0a017fdeec51d302c832))
+* **unit:** units a caller has given up are not looked for again ([5667ade](https://github.com/hasirciogluhq/xlc/commit/5667adeb62b2c3de9d5f916d085c1db2e3211296))
+* **util:** memory regions and guarded panics for a process that compiles again ([079b2f9](https://github.com/hasirciogluhq/xlc/commit/079b2f945d26becef1f51a686c28462fd95a4a78))
+
+
+### Bug Fixes
+
+* **cache:** a directory in the place of a cache file is a miss ([38e11b6](https://github.com/hasirciogluhq/xlc/commit/38e11b69b25a06734d2308fdcb4b39d5f59a3e0b))
+* **cache:** a module's hash holds its whole import cycle and the impls of modules it does not import ([dd1f98d](https://github.com/hasirciogluhq/xlc/commit/dd1f98d23a65ec708395163e71856d84d8bf7984))
+* **cache:** check cached objects and write them under unique names ([b0b22b3](https://github.com/hasirciogluhq/xlc/commit/b0b22b300aa40998fde3b14114d8292f321f81a3))
+* **cache:** name an object also by the source path it holds ([1e65f3e](https://github.com/hasirciogluhq/xlc/commit/1e65f3edd51b9e5bb6f025df66c4897e0026831a))
+* **lower:** a syscall argument is one register ([da065db](https://github.com/hasirciogluhq/xlc/commit/da065db219812de64b59fa227ae672142e505665))
+* **lower:** an error in a loop condition no longer crashes the check for a missing return ([4e61f7c](https://github.com/hasirciogluhq/xlc/commit/4e61f7c1282abd5358d09714ac00063930a93241))
+* **lower:** give both branches of a ternary one type ([6378956](https://github.com/hasirciogluhq/xlc/commit/6378956958467c3c81c65099f9b8b2e1f6b71759))
+* **lower:** with only a personality, a try is left and operands are owned ([3b668d2](https://github.com/hasirciogluhq/xlc/commit/3b668d269916428c539898a17edd658203806508))
+* **meta:** bind the arguments of an attribute by name, index and type ([b54a1ef](https://github.com/hasirciogluhq/xlc/commit/b54a1ef92bccd01bb916430a5ce91361aea3b455))
+
+
+### Performance
+
+* **lower:** follow each change once in the check of lent payloads ([af3ca0c](https://github.com/hasirciogluhq/xlc/commit/af3ca0c7465a4410254c438978cee640483c9c9b))
+* **serve:** a check does the work of the modules that changed ([1539cc2](https://github.com/hasirciogluhq/xlc/commit/1539cc2234acb10d2120f27adf3c712e0aecb07c))
+* **serve:** a source file whose text is as before is not parsed again ([9fbaa27](https://github.com/hasirciogluhq/xlc/commit/9fbaa2758b09315855f3b83216ef51393d8c0a58))
+
 ## [1.0.0-rc.22](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.21...v1.0.0-rc.22) (2026-12-25)
 
 
