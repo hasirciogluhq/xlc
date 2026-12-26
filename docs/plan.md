@@ -142,6 +142,17 @@ E2e tests of 14.1 to 14.5: the changed program gives the same result as the plai
 unwinding, `-O0` and `-O3`, a cold and a warm cache; an unmarked function is unchanged; a failing tool and
 a pass that returns bad MIR stop the build with a clear error. The examples live in test/.
 
+### 15. Shorter compiler source
+
+No change of behavior. One commit per directory, each proven by a self-build and the same output.
+
+- src/codegen, src/link, src/driver, src/query, src/serve, src/cli and src/cli.xl: delete the initial
+  values in `init` that repeat zero bytes ("Values not given", docs/ownership.md).
+- The same directories: `for x in v` for a loop over `0..v.length()` that starts with `v.get(i)`. A loop
+  that may change the length of its list stays.
+- Move the option parsing of src/cli.xl to a class in src/cli/args.xl. An option with an empty value,
+  such as `--dump-layout ""`, still says that it needs a value.
+
 ## On hold
 
 Each starts only when the user says so.
