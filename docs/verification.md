@@ -151,3 +151,7 @@ directly below what it proves, as a test does.
   `requires` and `ensures` MUST NOT stand on a function of a hot loop.
 - One proof SHOULD take less than about 5 seconds. A loop over constant divisors, shifts or factors is
   decided where two unknown ones are not.
+- A rule buried in a pass is moved into a pure function first: src/util/bits/arith.xl computes constants for
+  the optimizer and the interpreter, src/mir/opt/ranges.xl holds the bounds bce.xl works with. The proof covers the
+  rule, not the walk over the MIR that applies it.
+- Not decided: `popcount64` for every input, and the multipliers of src/mir/opt/divide.xl. Tests cover them.
