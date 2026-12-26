@@ -1,0 +1,403 @@
+// What the last whole check of a program leaves for the next one (src/serve). A module whose check hash
+// (src/cache/hashes.xl) is as before stands: it is loaded and its declarations are lowered, but its own checks do
+// not run and its bodies are not lowered or analyzed again; what was reported about them is reported again.
+//
+// Kept per program, by its root file (`KeptChecks`), of the last check that found no error before the analyses:
+//   per module      its check hash, and what each stage reported about it
+//   per function    its summary and whom it calls (src/analysis/known.xl)
+//   per function    the changes it makes through pointers, once a lent `switch` asks (src/lower/lent_known.xl)
+// It lives outside of the region of a check (src/util/region.xl) and changes only at the end of one that
+// came through; one that stops or panics leaves it as it was, or marked as not whole.
+//
+// Always checked: the root module, whose object holds what several modules ask for; the modules of units, which cost
+// no body anyway; a module with a report that names a place in another file. The generic instances are lowered
+// as the bodies that are lowered ask for them; a report about one belongs to no module, and the next check of such a
+// program is a whole one.
+//
+// A check that stands on the last one may find that the kept facts do not fit (`Recheck.fits`): then the
+// answer is that of a check of the whole program, made after it.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../analysis/analysis" import Analysis
+from "../analysis/findings" import Finding, Findings
+from "../analysis/known" import KnownFunctions, HOME_MANY
+from "../cache" import ModuleRow, checkHashes
+from "../hir/abi" import XlcHirModule, view
+from "../lower/builder" import HirBuilder
+from "../lower/lent" import LentCheck, checkLentWhole, recheckLent
+from "../lower/lent_known" import KnownChanges
+from "../mir/model" import Module as MirModule
+from "../util/collections/textmap" import TextMap
+from "../util/diagnostics" import Diagnostic, DiagnosticEngine, REPORTER_PROGRAM, REPORTER_MANY
+from "../util/region" import pauseRegion
+from "../util/strindex" import StrIndex
+from "./compilation" import Compilation
+
+/// The stages that report about single modules, in their order.
+export const STAGE_SEMA: usize = 0
+export const STAGE_LOWERING: usize = 1
+const STAGE_ANALYSIS: usize = 2
+const STAGES: usize = 3
+
+/// How many programs are kept: an editor asks about one root, seldom about a few.
+const PROGRAMS: usize = 4
+/// The modules that may have gone before a program is kept anew, beside twice those it has.
+const SPARE_MODULES: usize = 64
+
+/// What was reported about one module, per stage.
+class Reports {
+    stages: Vec<Findings>
+
+    fn init(self) {
+        for _ in 0..STAGES { self.stages.push(Findings()) }
+    }
+
+    fn add(self, stage: usize, f: *Finding) {
+        self.stages.get(stage).add(f)
+    }
+
+    /// A copy with every place in the file `file`.
+    fn inFile(self, file: u32) -> *Reports {
+        local copy = new Reports()
+        for found, stage in self.stages {
+            for f in found.items { copy.add(stage, (*f).inFile(file)) }
+        }
+        return copy
+    }
+}
+
+class KeptModule {
+    hash: u64
+    compileTime: bool       ///< the interpreter ran for it in some check: its hash is made so
+    usable: bool            ///< it is of the program, and all that was reported about it is in `reports`
+    reports: *Reports
+
+    fn init(self) {
+        self.hash = 0
+        self.compileTime = false
+        self.usable = false
+        self.reports = new Reports()
+    }
+
+    fn drop(self) {
+        if self.reports != nil { delete self.reports }
+    }
+}
+
+export class KeptCheck {
+    root: String
+    whole: bool             ///< false: nothing here may be used
+    outside: String         ///< `outsideOf`
+    modules: Vec<*KeptModule>
+    numbers: StrIndex       ///< the key of a module -> its index in `modules`, its home in `functions`
+    functions: *KnownFunctions
+    lent: *KnownChanges     ///< nil: the program had no lent use
+    turn: u64
+
+    fn init(self, root: str) {
+        self.root = String(root)
+        self.functions = new KnownFunctions()
+        self.lent = nil
+        self.whole = false
+        self.turn = 0
+    }
+
+    fn drop(self) {
+        for m in self.modules { delete *m }
+        if self.functions != nil { delete self.functions }
+        if self.lent != nil { delete self.lent }
+    }
+
+    /// Starts anew. Called outside of a region.
+    fn clear(self) {
+        self.whole = false
+        for m in self.modules { delete *m }
+        self.modules.clear()
+        self.numbers = StrIndex()
+        delete self.functions
+        self.functions = new KnownFunctions()
+        if self.lent != nil { delete self.lent }
+        self.lent = nil
+    }
+
+    fn moduleOf(self, key: str) -> *KeptModule {
+        local at = self.numbers.find(key)
+        return at < 0 ? nil as *KeptModule : *self.modules.get(at as usize)
+    }
+
+    /// Whether so much came and went that a check of `modules` modules starts anew.
+    fn isFull(self, modules: usize) -> bool {
+        return self.functions.isFull() || (self.lent != nil && self.lent.isFull()) ||
+            self.modules.length() > modules * 2 + SPARE_MODULES
+    }
+}
+
+/// The programs a server checks.
+export class KeptChecks {
+    all: Vec<*KeptCheck>
+    turn: u64
+
+    fn init(self) {
+        self.turn = 0
+    }
+
+    fn drop(self) {
+        for c in self.all { delete *c }
+    }
+
+    /// What is kept of the program with the root file `root`, made when there is nothing. Above the limit the
+    /// program that was not asked for the longest time goes. Called outside of a region.
+    fn of(self, root: str) -> *KeptCheck {
+        self.turn += 1
+        local oldest: usize = 0
+        for c, i in self.all {
+            if (*c).root.asStr() == root {
+                (*c).turn = self.turn
+                return *c
+            }
+            if (*c).turn < (*self.all.get(oldest)).turn { oldest = i }
+        }
+        local made = new KeptCheck(root)
+        made.turn = self.turn
+        if self.all.length() == PROGRAMS {
+            delete *self.all.get(oldest)
+            self.all.set(oldest, made)
+        } else {
+            self.all.push(made)
+        }
+        return made
+    }
+}
+
+@test fn theProgramAskedForLongestAgoGoes() {
+    local all = KeptChecks()
+    local first = all.of("0")
+    for root in ["1", "2", "3"] { all.of(*root) }
+    assert!(all.of("0") == first)
+    all.of("4")
+    assert!(all.all.length() == PROGRAMS && all.of("0") == first)
+    for c in all.all { assert!(!(*c).root.equals("1")) }
+}
+
+/// One check of a program that is kept. It belongs to the compilation.
+export class Recheck {
+    kept: *KeptCheck
+    comp: *Compilation
+    rows: Vec<ModuleRow>        ///< parallel to `comp.order`
+    outside: String
+    standing: StrIndex          ///< the keys of the modules that stand
+    keepable: bool              ///< the next check can stand on this one
+    fits: bool                  ///< false: the program needs a check of its own that stands on nothing
+    lent: *LentCheck
+    byFile: Vec<i64>            ///< per file id: the index in `rows` of its module, -1 for none
+    seen: usize                 ///< the queued diagnostics of earlier stages
+    reports: Vec<*Reports>      ///< per module that does not stand
+    complete: Vec<bool>         ///< per module: `reports` can stand for all that was reported about it
+    homes: Vec<u32>             ///< per body of the MIR: the index in `rows` of its module, or HOME_MANY
+
+    /// `rows`: the modules of `comp` (`Session.digests`) after they are loaded and before any check. `layouts`: the
+    /// text of the layout history (src/sema/layout.xl).
+    fn init(self, kept: *KeptCheck, comp: *Compilation, rows: Vec<ModuleRow>, layouts: *String) {
+        self.kept = kept
+        self.comp = comp
+        self.rows = rows
+        self.outside = outsideOf(comp, layouts)
+        self.keepable = true
+        self.fits = true
+        self.lent = nil
+        self.seen = comp.diag.pending.length()
+        for m, i in comp.order {
+            local file = (*m).file as usize
+            while self.byFile.length() <= file { self.byFile.push(-1) }
+            self.byFile.set(file, i as i64)
+            self.reports.push(new Reports())
+            self.complete.push(true)
+            // What a module takes from the root is in no hash of it: the root keeps no home for its functions.
+            for dep in (*m).deps { if *dep == comp.root { self.keepable = false } }
+        }
+        for row in self.rows {
+            local was = kept.moduleOf(row.key.asStr())
+            row.compileTime = row.compileTime || (was != nil && was.compileTime)
+        }
+        if !kept.whole || !self.keepable { return }
+        if kept.isFull(self.rows.length()) || !kept.outside.equals(self.outside.asStr()) { return }
+        self.findStanding()
+    }
+
+    fn findStanding(self) {
+        local hashes = checkHashes(&self.rows, "")
+        local standing = Vec<bool>()
+        for _ in self.kept.modules { standing.push(false) }
+        for row, i in self.rows {
+            if row.key.length() == 0 || (*self.comp.order.get(i)).unitRoot.length() > 0 { continue }
+            local at = self.kept.numbers.find(row.key.asStr())
+            if at < 0 { continue }
+            local m = *self.kept.modules.get(at as usize)
+            if m.usable && m.hash == *hashes.get(i) { standing.set(at as usize, true) }
+        }
+        pauseRegion(true)
+        self.kept.functions.setStanding(&standing)
+        pauseRegion(false)
+        for row in self.rows {
+            local at = self.kept.numbers.find(row.key.asStr())
+            if at >= 0 && *self.kept.functions.standing.get(at as usize) { self.standing.put(row.key.asStr(), 0) }
+        }
+    }
+
+    fn stands(self, key: str) -> bool {
+        return self.standing.find(key) >= 0
+    }
+
+    /// Whether the function `name`, which has no body here, has one in a module that stands.
+    fn hasBody(self, name: str) -> bool {
+        if self.standing.count() == 0 { return false }
+        local id = self.kept.functions.names.find(name)
+        return id >= 0 && self.kept.functions.hasBody(id as usize) && self.kept.functions.stands(id as usize)
+    }
+
+    /// After a stage: takes what it reported, and reports what it did about the modules that stand.
+    fn endStage(self, stage: usize, diag: *DiagnosticEngine) {
+        for i in 0..diag.pending.length() {
+            local d = diag.pending.get(i)
+            // One of an earlier stage may be one of many by now.
+            if d.reporter == REPORTER_MANY { self.keepable = false }
+            if i < self.seen || d.reporter == REPORTER_PROGRAM || d.reporter == REPORTER_MANY { continue }
+            local at = *self.byFile.get(d.reporter as usize) as usize
+            local report = reportOf(diag, d)
+            if d.notesCount > 0 || !report.isIn(d.reporter) { *self.complete.get(at) = false }
+            (*self.reports.get(at)).add(stage, report)
+        }
+        local before = Findings()
+        self.reportsBefore(stage, &before.items)
+        before.reportTo(diag)
+        self.seen = diag.pending.length()
+    }
+
+    /// Adds copies of what `stage` reported about the modules that stand to `out`.
+    fn reportsBefore(self, stage: usize, out: *Vec<*Finding>) {
+        for row, i in self.rows {
+            if !self.stands(row.key.asStr()) { continue }
+            local file = (*self.comp.order.get(i)).file
+            for f in self.kept.moduleOf(row.key.asStr()).reports.stages.get(stage).items { out.push((*f).inFile(file)) }
+        }
+    }
+
+    /// `checkLent` (src/lower/lent.xl) with what the last check knows.
+    fn checkLent(self, m: *XlcHirModule, b: *HirBuilder) {
+        if self.standing.count() == 0 {
+            self.lent = checkLentWhole(m, &b.lentEvents, &b.lentUses, &b.lentReported)
+            return
+        }
+        if self.kept.lent == nil {
+            self.fits = b.lentUses.length() == 0
+            return
+        }
+        self.lent = recheckLent(m, &b.lentEvents, &b.lentUses, self.kept.lent, &self.standing)
+        self.fits = self.lent != nil
+    }
+
+    /// Notes whose the functions of `m` with a body are: those the MIR is built of, in the same order.
+    fn noteBodies(self, m: *XlcHirModule) {
+        local index = StrIndex()
+        for row, i in self.rows { index.put(row.key.asStr(), i as u32) }
+        for i in 0..m.functionCount as usize {
+            local f = &m.functions[i]
+            if f.hasBody == 0 { continue }
+            local at = f.module.len == 0 ? -1 as i64 : index.find(view(f.module))
+            self.homes.push(at < 0 ? HOME_MANY : at as u32)
+        }
+    }
+
+    /// Runs the analyses over the bodies that were lowered. They are not reported when the check does not fit.
+    fn analyze(self, mir: *MirModule, diag: *DiagnosticEngine) {
+        local analysis = Analysis(mir)
+        self.fits = analysis.run(self.standing.count() > 0 ? self.kept.functions : nil)
+        if !self.fits { return }
+        self.takeFindings(&analysis)
+        local before = Vec<*Finding>()
+        self.reportsBefore(STAGE_ANALYSIS, &before)
+        self.keep(mir, &analysis)
+        analysis.report(&before, diag)
+    }
+
+    fn takeFindings(self, analysis: *Analysis) {
+        for home, i in self.homes {
+            for f in (*analysis.each.get(i)).items {
+                if *home == HOME_MANY {
+                    // One in the root file is found again: the root does not stand.
+                    if !(*f).isIn(self.comp.root.file) { self.keepable = false }
+                    continue
+                }
+                local file = (*self.comp.order.get(*home as usize)).file
+                if !(*f).isIn(file) { *self.complete.get(*home as usize) = false }
+                (*self.reports.get(*home as usize)).add(STAGE_ANALYSIS, (*f).inFile(file))
+            }
+        }
+    }
+
+    /// Puts what this check found in place of what is kept of the last one.
+    fn keep(self, mir: *MirModule, analysis: *Analysis) {
+        local kept = self.kept
+        kept.whole = false
+        if !self.keepable || analysis.sums.names.count() != mir.bodies.length() { return } // two bodies of one name
+        // The checks or the lowering of a body may have run the interpreter.
+        for row, i in self.rows { row.compileTime = row.compileTime || (*self.comp.order.get(i)).sema.ranCompileTime }
+        local hashes = checkHashes(&self.rows, "")
+        local anew = self.standing.count() == 0
+        pauseRegion(true)
+        if anew { kept.clear() }
+        kept.outside = self.outside.clone()
+        for m in kept.modules { (*m).usable = false } // those of the program are set again
+        for row, i in self.rows { self.keepModule(row, i, *hashes.get(i)) }
+        for home, i in self.homes {
+            if *home != HOME_MANY { self.homes.set(i, kept.numbers.find(self.rows.get(*home as usize).key.asStr()) as u32) }
+        }
+        analysis.sums.teach(mir, &self.homes, kept.functions)
+        if anew { kept.functions.first = kept.functions.names.count() }
+        if self.lent != nil {
+            if kept.lent == nil { kept.lent = new KnownChanges() }
+            self.lent.teach(kept.lent)
+        }
+        kept.whole = true
+        pauseRegion(false)
+    }
+
+    fn keepModule(self, row: *ModuleRow, i: usize, hash: u64) {
+        local kept = self.kept
+        local m = kept.moduleOf(row.key.asStr())
+        if m == nil {
+            m = new KeptModule()
+            kept.numbers.put(row.key.asStr(), kept.modules.length() as u32)
+            kept.modules.push(m)
+        }
+        m.hash = hash
+        m.compileTime = row.compileTime
+        m.usable = true
+        if self.stands(row.key.asStr()) { return }
+        m.usable = *self.complete.get(i)
+        delete m.reports
+        m.reports = (*self.reports.get(i)).inFile((*self.comp.order.get(i)).file)
+    }
+}
+
+/// What a check depends on beside its modules and the configuration: the units `comp` reads, with the hash of
+/// each, and the layout history.
+fn outsideOf(comp: *Compilation, layouts: *String) -> String {
+    local out = layouts.clone()
+    for name, i in comp.units.names { out.append(format(" {}={}", name.asStr(), comp.units.sums.get(i).asStr()).asStr()) }
+    return out
+}
+
+/// The queued diagnostic `d` as a finding.
+fn reportOf(diag: *DiagnosticEngine, d: *Diagnostic) -> *Finding {
+    local f = new Finding(diag.strOf(d.code), String(diag.strOf(d.message)))
+    f.severity = d.severity
+    f.detail = String(diag.strOf(d.detail))
+    f.reason = String(diag.strOf(d.reason))
+    f.fix = String(diag.strOf(d.fix))
+    for i in 0..d.labelsCount {
+        local l = diag.labels.get((d.labelsFirst as u32 + i) as usize)
+        f.label(l.span, diag.strOf(l.text))
+    }
+    return f
+}

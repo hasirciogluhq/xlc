@@ -160,6 +160,8 @@ full, ends the process. The client SHOULD start it again, and SHOULD NOT send th
 
 - The stdlib and the packages come from their units in the shared root of the cache, as in a build with
   `--incremental` (docs/units.md "Ready units"). `--no-cache` turns that off.
+- A unit does not say what the bodies in it do. So an error that needs that, such as E0787 for an object a function
+  of the package has deleted, is there only while the package is compiled from its sources.
 - A check never waits for a unit. While one is missing the package is compiled from its sources, so the first
   answers are slower.
 - `symbol` and `complete` use the units that are there. They start no building of units; only a check does.
@@ -235,9 +237,20 @@ Events tell of it. They have no `id`:
   edition and its text; a file on disk is read again for each request and compared, because its time and its size do
   not say for sure that it is the same. The limit is 512 MiB; above it the files that were not read for the longest
   time go.
+- What a check found stays for the next one (src/session/checked.xl), for the last four root files. A module stands
+  while its check hash is as before (src/cache/hashes.xl): its own text, and the signatures of what it imports. Its
+  declarations are lowered, its bodies are not, and what was reported about it is reported again. The hash does not
+  see all: what the analyses know of a function follows from its body (src/analysis/known.xl), and so does what a
+  lent `switch` asks (src/lower/lent_known.xl). When one of these is not as the modules that stand need it, the
+  whole program is checked, and the answer is that of this check.
+- The next check is a whole one also after a report about a generic instance, when a module imports the root, and
+  when a unit or the layout history has changed. The root module, and modules that call each other in a circle with
+  a changed one, are checked each time. An answer to an error before the analyses changes nothing that is kept.
+- `symbol` and `complete` do not check: they load the program and lower the one function around the place.
+- Nothing of this is on disk: a new process checks the whole program.
 - A panic of a worker is raised again on the main thread once all workers have stopped (src/util/parallel.xl
   `guardPanics`) and becomes the answer.
 
-Tests: the `@test` functions of src/serve, src/query and src/session/kept.xl, and the e2e cases `serve-*`.
-`serve-random` changes a program at random and compares each answer with that of a new process; XLC_RANDOM_EDITS and
-XLC_RANDOM_SEED make a longer or another run.
+Tests: the `@test` functions of src/serve, src/query, src/session and the `known` files, and the e2e cases
+`serve-*`. `serve-random` changes a program at random and compares each answer with that of a new process, and
+`serve-random-units` does so with units; XLC_RANDOM_EDITS and XLC_RANDOM_SEED make a longer or another run.

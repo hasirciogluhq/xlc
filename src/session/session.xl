@@ -34,9 +34,12 @@ from "../util/path" import dirOf
 from "../cache" import ModuleRow
 from "./config" import BuildConfig
 from "./compilation" import Compilation, Module
+from "../util/strindex" import StrIndex
+from "./checked" import KeptCheck, Recheck, STAGE_SEMA
 from "./program" import Program, lowerProgram
 from "../unit/set" import compilerId
-from "./signature" import Visible, visibleText, countsEverywhere
+from "./kept" import SourceDigest
+from "./signature" import visibleText, countsEverywhere
 from "../interp/cache" import CtCache
 
 // x-release-please-start-version
@@ -130,9 +133,13 @@ export class Session {
     opt: OptOptions   ///< the optimization pipeline's options (src/mir/opt)
     times: Timings    ///< `--time-passes`
     mayShare: bool    ///< the code may end up in a shared library (`--emit=shared`, `--emit=unit`)
+    kept: *KeptCheck  ///< what the last check of the program left (checked.xl); nil: `lower` lowers every body
+    again: *Recheck   ///< the check that uses it, once `lower` ran
 
     fn init(self, config: *BuildConfig, settings: *DiagSettings) {
         self.mayShare = false
+        self.kept = nil
+        self.again = nil
         self.optimized = false
         self.opt = OptOptions()
         self.opt.level = config.optLevel
@@ -250,7 +257,14 @@ export class Session {
 
     /// The checks of every module; they run only on a program without errors so far.
     fn analyze(self) -> bool {
-        if !self.diag.hasErrors() && !self.stopped() { self.comp.analyzeAll() }
+        if self.diag.hasErrors() || self.stopped() { return true }
+        if self.kept == nil {
+            self.comp.analyzeAll(nil)
+            return true
+        }
+        self.again = new Recheck(self.kept, self.comp, self.digests(), &fsReadAllString(self.historyPath.cstr()))
+        self.comp.analyzeAll(&self.again.standing)
+        self.again.endStage(STAGE_SEMA, &self.diag)
         return true
     }
 
@@ -258,8 +272,9 @@ export class Session {
     fn lower(self) -> bool {
         if self.lowered || self.diag.hasErrors() || self.stopped() { return true }
         local t = self.times.start("hir")
-        self.program = lowerProgram(self.comp)
+        self.program = lowerProgram(self.comp, self.again)
         self.times.stop("hir", t)
+        if self.outdated() { return true }
         // A body that failed to lower leaves holes (index -1) in the HIR: no MIR from it.
         if !self.diag.hasErrors() && !self.stopped() {
             // The functions of a module a unit holds were analyzed when the unit was built, and
@@ -281,13 +296,26 @@ export class Session {
                 : self.mayShare && self.config.target.elf() ? TLS_GENERAL : TLS_DIRECT
             self.mir = xlcMirBuild(m)
             self.times.stop("mir", t)
+            if self.again != nil { self.again.noteBodies(m) }
             for k in 0..hidden.length() { m.functions[*hidden.get(k)].hasBody = 1 }
             t = self.times.start("analysis")
-            if !self.diag.hasErrors() && !self.stopped() { xlcAnalysisRun(self.mir, &self.diag as *u8) }
+            if !self.diag.hasErrors() && !self.stopped() {
+                if self.again != nil {
+                    self.again.analyze(self.mir, &self.diag)
+                } else {
+                    xlcAnalysisRun(self.mir, &self.diag as *u8)
+                }
+            }
             self.times.stop("analysis", t)
         }
         self.lowered = true
         return true
+    }
+
+    /// Whether what the last check left does not fit the program (`Recheck.fits`): the diagnostics are not whole, and
+    /// a new session MUST check it with nothing kept.
+    fn outdated(self) -> bool {
+        return self.again != nil && !self.again.fits
     }
 
     /// Runs the optimization pipeline (src/mir/opt) once on the MIR of the functions the HIR
@@ -360,23 +388,58 @@ export class Session {
     /// and the signature of a module of a unit are the hash of that unit, all the program takes from it.
     fn modules(self) -> Vec<ModuleRow> {
         local out = Vec<ModuleRow>()
-        for i in 0..self.comp.order.length() {
-            local m = *self.comp.order.get(i)
-            local unit = m.unitRoot.length() > 0 ? self.comp.units.unitOf(m.unitRoot.asStr()) : -1
-            local text = unit >= 0 ? self.comp.units.sums.get(unit as usize).asStr() : self.sources.file(m.file).text.asStr()
-            local seen = unit < 0 ? visibleText(text, m.parsed)
-                : Visible { signature: String(text), outline: String(countsEverywhere(m.parsed) ? text : "") }
-            local row = ModuleRow { key: m.key.clone(), text: text, signature: seen.signature.clone(), outline: seen.outline.clone(),
-                compileTime: m.sema.ranCompileTime, registered: m.hasRegistered(), deps: Vec<u32>(),
-                place: self.config.namesSources() ? self.sources.file(m.file).path.clone() : String() }
-            for d in 0..m.deps.length() {
-                for k in 0..self.comp.order.length() {
-                    if *self.comp.order.get(k) == *m.deps.get(d) { row.deps.push(k as u32) }
-                }
+        for each in self.comp.order {
+            local m = *each
+            local row = self.rowOf(m)
+            if m.unitRoot.length() == 0 {
+                row.text = self.sources.file(m.file).text.asStr()
+                local seen = visibleText(row.text, m.parsed)
+                row.signature = seen.signature.clone()
+                row.outline = seen.outline.clone()
+            }
+            if self.config.namesSources() { row.place = self.sources.file(m.file).path.clone() }
+            out.push(row)
+        }
+        self.linkRows(&out)
+        return out
+    }
+
+    /// `modules` with the digest of each text in its place, and without the places: enough for hashes that are
+    /// only compared with others made so, and quick when the parse of a module is kept.
+    fn digests(self) -> Vec<ModuleRow> {
+        local out = Vec<ModuleRow>()
+        for each in self.comp.order {
+            local m = *each
+            local row = self.rowOf(m)
+            if m.unitRoot.length() == 0 {
+                local digest = m.source != nil ? m.source.digestOf(m.parsed)
+                    : new SourceDigest(self.sources.file(m.file).text.asStr(), m.parsed)
+                row.text = digest.text.asStr()
+                row.signature = digest.signature.clone()
+                row.outline = digest.outline.clone()
             }
             out.push(row)
         }
+        self.linkRows(&out)
         return out
+    }
+
+    /// The row of `m` without its imports, and without its text when it is no module of a unit.
+    fn rowOf(self, m: *Module) -> ModuleRow {
+        local unit = m.unitRoot.length() > 0 ? self.comp.units.unitOf(m.unitRoot.asStr()) : -1
+        local sum = unit < 0 ? "" : self.comp.units.sums.get(unit as usize).asStr()
+        return ModuleRow { key: m.key.clone(), text: sum, signature: String(sum),
+            outline: String(unit >= 0 && countsEverywhere(m.parsed) ? sum : ""),
+            compileTime: m.sema.ranCompileTime, registered: m.hasRegistered(), deps: Vec<u32>(), place: String() }
+    }
+
+    /// Fills in the imports of `rows`, which are parallel to the modules.
+    fn linkRows(self, rows: *Vec<ModuleRow>) {
+        local index = StrIndex()
+        for m, i in self.comp.order { index.put((*m).key.asStr(), i as u32) }
+        for m, i in self.comp.order {
+            for dep in (*m).deps { rows.get(i).deps.push(index.find((*dep).key.asStr()) as u32) }
+        }
     }
 
     /// The size of the aggregate `name` in the root module, or false when it is not a struct or

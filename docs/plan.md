@@ -76,8 +76,9 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 
 - 13.4 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
   and `xl build` give xlc the same options (xlang repository).
-- 13.6 Speed of `--serve`. Unchanged modules are not parsed again, in memory and on disk, under a key
-  without the optimization level and `-g`. Memory does not grow over thousands of edits.
+- 13.6 Left of the speed of `--serve`: the first check of a program with a lent `switch` sums up all its functions
+  (src/lower/lent.xl `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and
+  is split.
 - The next release: its last commit moves the std pin of tools/harness/toolchain.json to v1.11.0. With v1.6.6 an
   idle `xlc --serve` spins on macOS. rc.22 needs about a minute for src with v1.11.0, so the pin does not move
   before. xl-lsp for `--serve` is released right after xlc.

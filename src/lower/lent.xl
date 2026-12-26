@@ -40,16 +40,17 @@ from "std" import String, Vec, format
 from "../util/collections/bitset" import BitSet
 from "../util/collections/sparse" import Worklist
 from "../util/collections/textmap" import TextMap
-from "std/str" import compare, startsWith, endsWith
+from "std/str" import startsWith, endsWith, find, findLast
 from "std/testing" import assert
-from "../hir/abi" import XlcHirModule, XlcHirExpr, XlcHirStmt, XlcHirFunction, view,
+from "../hir/abi" import XlcHirModule, XlcHirAggregate, XlcHirExpr, XlcHirStmt, XlcHirFunction, view,
     E_LOCAL_REF, E_GLOBAL_REF, E_FUNC_REF, E_BINARY, E_SELECT, E_CAST, E_CALL, E_CALL_INDIRECT,
     E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL, E_FIELD, E_INDEX, E_DEREF, E_ADDR_OF,
     E_ARRAY_LIST, E_TUPLE_LIT, E_STRUCT_LIT, E_NEW, E_TO_INTERFACE, E_CONSTRUCT, E_MOVE,
     E_MATERIALIZE, E_RAW_READ, S_LOCAL, S_ASSIGN
 from "../util/source" import Span
 from "../util/diagnostics" import DiagnosticEngine
-from "../util/algo/sort" import sortByText
+from "../util/strindex" import StrIndex
+from "./lent_known" import KnownChanges, KnownKey, KnownSum
 
 /// One event in an arm of a lent `switch` (see the file comment).
 export class LentEvent {
@@ -130,31 +131,6 @@ fn stripPointer(t: str) -> str {
     return startsWith(t, "*") ? t[1..t.len] : t
 }
 
-struct NameEntry {
-    name: str
-    idx: u32
-}
-
-fn entryName(e: *NameEntry) -> str {
-    return e.name
-}
-
-fn lookupName(entries: *Vec<NameEntry>, name: str) -> i32 {
-    local lo: usize = 0
-    local hi: usize = entries.length()
-    while lo < hi {
-        local mid = lo + (hi - lo) / 2
-        local c = compare(entries.get(mid).name, name)
-        if c == 0 { return entries.get(mid).idx as i32 }
-        if c < 0 {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    return -1
-}
-
 /// Adds `v` to the set `set`; true when it was not in it.
 fn addTo(set: *Vec<i32>, v: i32) -> bool {
     for i in 0..set.length() {
@@ -231,10 +207,18 @@ class FnInfo {
     }
 }
 
-class LentCheck {
+/// The earlier check of a program that is checked again, and the keys of the modules whose bodies are as they were
+/// then and are not here.
+struct Before {
+    known: *KnownChanges
+    standing: *StrIndex
+}
+
+/// It lives as long as the compilation, which is dropped as a whole.
+export class LentCheck {
     m: *XlcHirModule
-    fnIndex: Vec<NameEntry>
-    aggrIndex: Vec<NameEntry>
+    functions: StrIndex  ///< by name: the index in `m.functions`
+    aggregates: StrIndex ///< ... and in `m.aggregates`
     nodes: Vec<*FnInfo>  ///< per function, nil until `info` makes it; the groups come after them
     groups: TextMap<i32> ///< the node of the functions a dynamic call may run, by what it names
     typeIds: TextMap<i32>
@@ -245,18 +229,19 @@ class LentCheck {
     glueFns: Vec<i32>    ///< the drop glue functions
     glueTypes: Vec<i32>  ///< the type each one drops, parallel
     owner: Vec<i32>      ///< per expression: the function whose body holds it, -1 = none
+    before: *Before      ///< nil: every body is here
+    unsure: bool         ///< a group is needed that the earlier check did not have
 
-    fn init(self, m: *XlcHirModule) {
+    fn init(self, m: *XlcHirModule, before: *Before) {
         self.m = m
+        self.before = nil
+        if before != nil { self.before = new Before { known: before.known, standing: before.standing } }
+        self.unsure = false
         for i in 0..m.functionCount as usize {
-            self.fnIndex.push(NameEntry { name: view(m.functions[i].name), idx: i as u32 })
+            self.functions.put(view(m.functions[i].name), i as u32)
             self.nodes.push(nil as *FnInfo)
         }
-        sortByText(&self.fnIndex, entryName)
-        for i in 0..m.aggregateCount as usize {
-            self.aggrIndex.push(NameEntry { name: view(m.aggregates[i].name), idx: i as u32 })
-        }
-        sortByText(&self.aggrIndex, entryName)
+        for i in 0..m.aggregateCount as usize { self.aggregates.put(view(m.aggregates[i].name), i as u32) }
         for i in 0..m.exprCount as usize { self.owner.push(-1) }
         for i in 0..m.functionCount as usize {
             local f = &m.functions[i]
@@ -274,10 +259,21 @@ class LentCheck {
         taken.resize(m.functionCount as usize)
         for i in 0..m.exprCount as usize {
             if m.exprs[i].kind == E_FUNC_REF {
-                local f = lookupName(&self.fnIndex, view(m.exprs[i].text))
+                local f = self.functionOf(view(m.exprs[i].text))
                 if f >= 0 && taken.insert(f as usize) { self.addressTaken.push(f) }
             }
         }
+        self.takeKnown()
+    }
+
+    /// The index of the function `name` in the module, or -1.
+    fn functionOf(self, name: str) -> i32 {
+        return self.functions.find(name) as i32
+    }
+
+    /// The index of the aggregate `name` in the module, or -1.
+    fn aggregateOf(self, name: str) -> i32 {
+        return self.aggregates.find(name) as i32
     }
 
     fn typeId(self, name: str) -> i32 {
@@ -427,6 +423,11 @@ class LentCheck {
     fn info(self, f: i32) -> *FnInfo {
         local have = *self.nodes.get(f as usize)
         if have != nil { return have }
+        local sum = self.knownSum(f as usize)
+        if sum != nil {
+            self.nodes.set(f as usize, self.fromKnown(sum))
+            return *self.nodes.get(f as usize)
+        }
         local info = new FnInfo()
         self.nodes.set(f as usize, info)
         local func = &self.m.functions[f as usize]
@@ -553,7 +554,7 @@ class LentCheck {
             first = self.valueRoot(info, e.lhs)
         }
         local named = k == E_CALL || k == E_CONSTRUCT || k == E_NEW
-        local target = named ? lookupName(&self.fnIndex, view(e.text)) : self.groupOf(e)
+        local target = named ? self.functionOf(view(e.text)): self.groupOf(e)
         local site = new CallSite(idx, target)
         if target < 0 { return site }
         for p in 0..self.paramCount(target) {
@@ -584,6 +585,16 @@ class LentCheck {
         local name = format("{}|{}|{}", e.kind, head, slot)
         local have = self.groups.get(name.asStr())
         if have != nil { return *have }
+        if self.before != nil {
+            // Its members in the other modules are in the sum the earlier check has of it.
+            local sum = self.before.known.sums.get(name.asStr())
+            if sum != nil {
+                self.groups.put(name.asStr(), self.nodes.length() as i32)
+                self.nodes.push(self.fromKnown(sum))
+                return self.nodes.length() as i32 - 1
+            }
+            self.unsure = true
+        }
         local members = Vec<i32>()
         if virtually {
             self.slotTargets(head, e.index as usize, &members)
@@ -612,7 +623,7 @@ class LentCheck {
         for i in 0..self.m.implCount as usize {
             local im = &self.m.impls[i]
             if view(im.interfaceName) != iface || index >= im.methodCount { continue }
-            local f = lookupName(&self.fnIndex, view(self.m.strings[(im.methodFirst + index) as usize]))
+            local f = self.functionOf(view(self.m.strings[(im.methodFirst + index) as usize]))
             if f >= 0 { addTo(out, f) }
         }
     }
@@ -630,7 +641,7 @@ class LentCheck {
             local a = &self.m.aggregates[i]
             if slot >= a.vtableCount as usize { continue }
             if view(a.vtable[slot].method) != method.asStr() && view(a.vtable[slot].function) != func { continue }
-            local f = lookupName(&self.fnIndex, view(a.vtable[slot].function))
+            local f = self.functionOf(view(a.vtable[slot].function))
             if f >= 0 { addTo(out, f) }
         }
     }
@@ -725,8 +736,13 @@ class LentCheck {
             }
             return false
         }
-        local a = lookupName(&self.aggrIndex, t)
-        if a < 0 { return false }
+        local a = self.aggregateOf(t)
+        if a < 0 {
+            local parts = self.knownParts(t)
+            if parts == nil { return false }
+            for part in parts { if part.length() > 0 && self.holds(part.asStr(), s, depth + 1) { return true } }
+            return false
+        }
         local rec = &self.m.aggregates[a as usize]
         if rec.base.len > 0 && self.holds(view(rec.base), s, depth + 1) { return true }
         for i in 0..rec.fieldCount as usize {
@@ -760,14 +776,20 @@ class LentCheck {
     fn derives(self, a: str, base: str) -> bool {
         local at = String(a)
         for depth in 0..32 {
-            local i = lookupName(&self.aggrIndex, at.asStr())
-            if i < 0 { return false }
-            local b = view(self.m.aggregates[i as usize].base)
+            local i = self.aggregateOf(at.asStr())
+            local parts = i < 0 ? self.knownParts(at.asStr()) : nil as *Vec<String>
+            if i < 0 && parts == nil { return false }
+            local b = i < 0 ? parts.get(0).asStr() : view(self.m.aggregates[i as usize].base)
             if b.len == 0 { return false }
             if b == base { return true }
             at = String(b)
         }
         return false
+    }
+
+    /// What the earlier check knows of the aggregate `name`, which is not here; nil for nothing.
+    fn knownParts(self, name: str) -> *Vec<String> {
+        return self.before == nil ? nil as *Vec<String> : self.before.known.aggregates.get(name)
     }
 
     /// True when the change `key` may change the place of the event `ev`. A place that is a field
@@ -892,8 +914,8 @@ class LentCheck {
         local bodiless = e.kind == E_CALL_EXTERNAL
         local glue = false
         if e.kind == E_CALL {
-            local f = lookupName(&self.fnIndex, view(e.text))
-            bodiless = f < 0 || self.m.functions[f as usize].hasBody == 0
+            local f = self.functionOf(view(e.text))
+            bodiless = f < 0 || (self.m.functions[f as usize].hasBody == 0 && self.knownSum(f as usize) == nil)
             glue = endsWith(view(e.text), "$dropGlue")
         }
         if !bodiless && !glue { return }
@@ -906,6 +928,208 @@ class LentCheck {
             if glue { break }
         }
     }
+
+    /// The nodes the calls among `events` may run.
+    fn calledBy(self, events: *Vec<*LentEvent>) -> Vec<i32> {
+        local out = Vec<i32>()
+        for e in events {
+            local ev = *e
+            if !ev.isCall || ev.anchor < 0 || ev.anchor as usize >= self.owner.length() { continue }
+            local f = *self.owner.get(ev.anchor as usize)
+            if f < 0 { continue }
+            for site in self.info(f).calls {
+                if (*site).expr == ev.expr && (*site).target >= 0 { out.push((*site).target) }
+            }
+        }
+        return out
+    }
+
+    /// Reports E0780 at every use that follows an event that may change its place.
+    fn report(self, events: *Vec<*LentEvent>, uses: *Vec<*LentUse>, reported: *Vec<Span>) {
+        for use in uses {
+            local u = *use
+            // A use seen again (several events in one loop) is reported once.
+            if isAmong(reported, u.at) { continue }
+            for k in u.events {
+                local ev = *events.get(*k as usize)
+                if ev.result < 0 { ev.result = self.decide(ev) ? 1 : 0 }
+                if ev.result == 0 { continue }
+                local label = ev.isCall ? "this call may assign, move or drop the place, which drops the payload"
+                    : "this write may change the place through another pointer, which drops the payload"
+                if u.again {
+                    ev.diag.twoSites("E0780",
+                        format("`{}` is used again on the next pass of the loop, after the place it views may have been changed",
+                            u.name.asStr()).asStr(),
+                        u.at, "used here on every pass", ev.at, label,
+                        "leave the loop after the change, or read what is needed before the loop")
+                } else {
+                    ev.diag.twoSites("E0780",
+                        format("use of `{}` after the place it views may have been changed", u.name.asStr()).asStr(),
+                        u.at, "used here", ev.at, label,
+                        "use the binding before the call or write, or switch on a value the function owns")
+                }
+                reported.push(u.at)
+                break
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ from check to check
+
+    /// Every function with a body here.
+    fn withBody(self) -> Vec<i32> {
+        local out = Vec<i32>()
+        for i in 0..self.m.functionCount as usize { if self.m.functions[i].hasBody != 0 { out.push(i as i32) } }
+        return out
+    }
+
+    /// Takes over the keys of the earlier check under the same ids, and the drop glue that is not here.
+    fn takeKnown(self) {
+        if self.before == nil { return }
+        local known = self.before.known
+        for key in known.keys { self.keyId(key.ty.asStr(), key.owner.asStr(), key.field.asStr()) }
+        for i in 0..known.sums.count() {
+            local sum = known.sums.valueAt(i)
+            if sum.glue.length() == 0 || self.functionOf(known.sums.textAt(i)) >= 0 { continue }
+            self.glueFns.push(self.nodes.length() as i32)
+            self.glueTypes.push(self.typeId(sum.glue.asStr()))
+            self.nodes.push(self.fromKnown(sum))
+        }
+    }
+
+    /// The node of a function or a group with the sum `sum` of the earlier check, which calls nothing more.
+    fn fromKnown(self, sum: *KnownSum) -> *FnInfo {
+        local info = new FnInfo()
+        local known = self.before.known
+        local ids = Vec<i32>()
+        known.membersOf(sum.abs, &ids)
+        for id in ids { info.abs.add(*id) }
+        for set in sum.par {
+            ids.clear()
+            known.membersOf(*set, &ids)
+            local par = KeySet()
+            for id in ids { par.add(*id) }
+            info.par.push(par)
+        }
+        return info
+    }
+
+    /// The sum the earlier check has of the function `f`, whose body is not here because its module is as it
+    /// was; else nil.
+    fn knownSum(self, f: usize) -> *KnownSum {
+        if self.before == nil { return nil }
+        local func = &self.m.functions[f]
+        if func.hasBody != 0 || func.declared != 0 || self.before.standing.find(view(func.module)) < 0 { return nil }
+        return self.before.known.sums.get(view(func.name))
+    }
+
+    /// Whether the kept sums are still right for every body (lent_known.xl).
+    fn agrees(self) -> bool {
+        local known = self.before.known
+        for i in 0..self.m.aggregateCount as usize {
+            local was = known.aggregates.get(view(self.m.aggregates[i].name))
+            if was != nil && !sameTexts(was, &partsOf(&self.m.aggregates[i])) { return false }
+        }
+        for i in 0..self.m.functionCount as usize {
+            if self.m.functions[i].hasBody == 0 { continue }
+            local was = known.sums.get(view(self.m.functions[i].name))
+            if was != nil && !self.within(i as i32, was) { return false }
+        }
+        for i in 0..known.sums.count() {
+            local name = known.sums.textAt(i)
+            local members = self.membersOf(name)
+            for f in members { if !self.within(*f, known.sums.valueAt(i)) { return false } }
+        }
+        return !self.unsure
+    }
+
+    /// Whether the sum of the function `f` lies within `sum`.
+    fn within(self, f: i32, sum: *KnownSum) -> bool {
+        local info = self.info(f)
+        local known = self.before.known
+        if !known.holdsAll(sum.abs, &info.abs.items) { return false }
+        for par, p in info.par {
+            if par.items.length() == 0 { continue }
+            if p >= sum.par.length() || !known.holdsAll(*sum.par.get(p), &par.items) { return false }
+        }
+        return true
+    }
+
+    /// The functions of this module in the group `name` (`groupName`); none when it is the name of a function.
+    fn membersOf(self, name: str) -> Vec<i32> {
+        local out = Vec<i32>()
+        if find(name, "|") < 0 { return out }
+        local first = find(name, "|") as usize
+        local last = findLast(name, "|") as usize
+        local head = name[first + 1..last]
+        local index = numberIn(name[last + 1..name.len])
+        for kind in [E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_INDIRECT] {
+            if name[0..first] != format("{}", *kind).asStr() { continue }
+            if *kind == E_CALL_VIRTUAL { self.slotTargets(head, index as usize, &out) }
+            if *kind == E_CALL_ITABLE { self.implTargets(head, index, &out) }
+            if *kind == E_CALL_INDIRECT { out = self.addressTaken.clone() }
+        }
+        return out
+    }
+
+    /// Tells `known` what this check found. The keys of an earlier one keep their ids.
+    fn teach(self, known: *KnownChanges) {
+        for i in known.keys.length()..self.keys.length() {
+            local key = *self.keys.get(i)
+            known.keys.push(KnownKey { ty: self.typeNames.get(key.ty as usize).clone(), owner: key.owner.clone(),
+                field: key.field.clone() })
+        }
+        for i in 0..self.m.functionCount as usize {
+            if self.m.functions[i].hasBody == 0 { continue }
+            known.sums.put(view(self.m.functions[i].name), sumOf(self.info(i as i32), String(), known))
+        }
+        for f, k in self.glueFns {
+            if *f as usize >= self.m.functionCount as usize { continue } // known from before
+            local sum = known.sums.get(view(self.m.functions[*f as usize].name))
+            if sum != nil { sum.glue = self.typeNames.get(*self.glueTypes.get(k) as usize).clone() }
+        }
+        if self.before == nil {
+            for i in 0..self.groups.count() {
+                known.sums.put(self.groups.textAt(i), sumOf(self.info(*self.groups.valueAt(i)), String(), known))
+            }
+            known.first = known.sets.used
+        }
+        for i in 0..self.m.aggregateCount as usize {
+            local a = &self.m.aggregates[i]
+            known.aggregates.put(view(a.name), partsOf(a))
+        }
+    }
+}
+
+/// The base of `a`, then the types of its fields.
+fn partsOf(a: *XlcHirAggregate) -> Vec<String> {
+    local out = Vec<String>()
+    out.push(String(view(a.base)))
+    for i in 0..a.fieldCount as usize { out.push(String(view(a.fields[i].typeName))) }
+    return out
+}
+
+fn sameTexts(a: *Vec<String>, b: *Vec<String>) -> bool {
+    if a.length() != b.length() { return false }
+    for s, i in a { if !s.equals(b.get(i).asStr()) { return false } }
+    return true
+}
+
+fn sumOf(info: *FnInfo, glue: String, known: *KnownChanges) -> KnownSum {
+    local par = Vec<u32>()
+    for set in info.par { par.push(known.setOf(&set.items)) }
+    return KnownSum { abs: known.setOf(&info.abs.items), par: par, glue: glue }
+}
+
+fn numberIn(text: str) -> u32 {
+    local n: u32 = 0
+    for i in 0..text.len { n = n * 10 + (text[i] - b'0') as u32 }
+    return n
+}
+
+fn isAmong(places: *Vec<Span>, at: Span) -> bool {
+    for s in places { if s.file == at.file && s.line == at.line && s.column == at.column { return true } }
+    return false
 }
 
 /// Decides the lent events of the lowered module `m` and reports E0780 at every use that follows
@@ -913,50 +1137,35 @@ class LentCheck {
 /// at a use in `reported` (the lowering's own reports).
 export fn checkLent(m: *XlcHirModule, events: *Vec<*LentEvent>, uses: *Vec<*LentUse>, reported: *Vec<Span>) {
     if uses.length() == 0 { return }
-    local c = new LentCheck(m)
-    // The functions the calls may run.
-    local roots = Vec<i32>()
-    for i in 0..events.length() {
-        local ev = *events.get(i)
-        if !ev.isCall || ev.anchor < 0 || ev.anchor as usize >= c.owner.length() { continue }
-        local f = *c.owner.get(ev.anchor as usize)
-        if f < 0 { continue }
-        local info = c.info(f)
-        for k in 0..info.calls.length() {
-            local site = *info.calls.get(k)
-            if site.expr == ev.expr && site.target >= 0 { roots.push(site.target) }
+    local c = LentCheck(m, nil)
+    c.solve(&c.calledBy(events))
+    c.report(events, uses, reported)
+}
+
+/// `checkLent` for a program that will be checked again (src/serve): the sums of all its functions, or nil when it
+/// has no lent use.
+export fn checkLentWhole(m: *XlcHirModule, events: *Vec<*LentEvent>, uses: *Vec<*LentUse>,
+        reported: *Vec<Span>) -> *LentCheck {
+    if uses.length() == 0 { return nil }
+    local c = new LentCheck(m, nil)
+    c.solve(&c.withBody())
+    c.report(events, uses, reported)
+    return c
+}
+
+/// `checkLent` for a module `m` that has only the bodies which may have changed; those of the modules `standing`
+/// (HIR module keys) are as `known` says. Nil when that does not tell whether every use is fine: the program needs
+/// a check with all bodies.
+export fn recheckLent(m: *XlcHirModule, events: *Vec<*LentEvent>, uses: *Vec<*LentUse>, known: *KnownChanges,
+        standing: *StrIndex) -> *LentCheck {
+    local c = new LentCheck(m, &Before { known: known, standing: standing })
+    c.solve(&c.withBody())
+    if !c.agrees() { return nil }
+    for u in uses {
+        for k in (*u).events {
+            if c.decide(*events.get(*k as usize)) { return nil }
         }
     }
-    c.solve(&roots)
-    // A use seen again (several events in one loop) is reported once.
-    for i in 0..uses.length() {
-        local u = *uses.get(i)
-        local seen = false
-        for s in reported {
-            if s.file == u.at.file && s.line == u.at.line && s.column == u.at.column { seen = true }
-        }
-        if seen { continue }
-        for k in 0..u.events.length() {
-            local ev = *events.get(*u.events.get(k) as usize)
-            if ev.result < 0 { ev.result = c.decide(ev) ? 1 : 0 }
-            if ev.result == 0 { continue }
-            local label = ev.isCall ? "this call may assign, move or drop the place, which drops the payload"
-                : "this write may change the place through another pointer, which drops the payload"
-            if u.again {
-                ev.diag.twoSites("E0780",
-                    format("`{}` is used again on the next pass of the loop, after the place it views may have been changed",
-                        u.name.asStr()).asStr(),
-                    u.at, "used here on every pass", ev.at, label,
-                    "leave the loop after the change, or read what is needed before the loop")
-            } else {
-                ev.diag.twoSites("E0780",
-                    format("use of `{}` after the place it views may have been changed", u.name.asStr()).asStr(),
-                    u.at, "used here", ev.at, label,
-                    "use the binding before the call or write, or switch on a value the function owns")
-            }
-            reported.push(u.at)
-            break
-        }
-    }
-    delete c
+    if c.unsure { return nil }
+    return c
 }
