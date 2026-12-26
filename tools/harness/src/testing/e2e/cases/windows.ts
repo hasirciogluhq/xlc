@@ -469,6 +469,12 @@ function driver(target: string): E2eCase {
     if (seen.size !== 3) return bad("a code section without unwind data");
     const imports = await readobj(["--coff-imports"], sys);
     if (!/Name: ntoskrnl\.exe/.test(imports) || /kernel32/i.test(imports)) return bad("wrong imports", head(imports, 20));
+    // An export list: a function without a name goes by its ordinal, a name it does not hold is an error.
+    const list = join(dir, "kernel.def");
+    await Bun.write(list, "LIBRARY ntoskrnl.exe\nEXPORTS\n  RtlWriteRegistryValue\n  RtlCreateRegistryKey @1234 NONAME\n");
+    const listed = await env.build([env.src("win_driver.xl"), list, "--emit=driver", "--target", target, "-o", sys]);
+    if (listed.code !== 0 || !/Symbol:\s+\(1234\)/.test(await readobj(["--coff-imports"], sys))) return bad("no import by ordinal", listed.output);
+    await Bun.write(list, "LIBRARY ntoskrnl.exe\nEXPORTS\n  RtlWriteRegistryValues\n  RtlCreateRegistryKey\n");
     const obj = join(dir, "kernel.obj");
     const k = await env.build([env.src("win_driver_part.xl"), "--emit=obj", "--kernel", "--target", target, "-o", obj]);
     if (k.code !== 0 || !/@feat\.00\s+Value: 1073741824/.test(await readobj(["--symbols"], obj))) return bad("--kernel does not mark the object", k.output);
@@ -479,6 +485,7 @@ function driver(target: string): E2eCase {
       ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
       ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
       ["win_api.xl", ["--target", target], "a driver cannot import"],
+      ["win_driver.xl", [list, "--target", target], "does not export `RtlWriteRegistryValue`; did you mean `RtlWriteRegistryValues`?"],
       ["win_driver.xl", ["--target", X86], "builds for Windows on x86_64 and aarch64"],
       ["entry_args.xl", ["--target", target], "error[E0752]"],
     ];

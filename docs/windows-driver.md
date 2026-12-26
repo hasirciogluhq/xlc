@@ -18,7 +18,9 @@ What was missing at the start, and the form each part takes.
 - **User memory.** `try` runs on the exception handling of the system when the program registers a
   `personality`. The kernel exports what it needs, so a driver needs no new form.
 - **Imports.** A wrong name was found by Windows, which does not say which one. The linker checks the
-  names against the exports of the kernel.
+  names against an export list, a `.def` file given as an input. The names of the kernel are not in
+  the compiler: the list belongs to the library that declares the functions, and a new Windows needs no
+  new compiler.
 - **Objects.** `--kernel` holds an object to the code rules of a driver and marks it.
 - **Kernel structures** are library code. test/e2e/driver/kernel is the package the tests use; it is
   written to move to xl-std.

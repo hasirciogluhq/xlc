@@ -38,13 +38,14 @@
 // and control flow guard tables, anonymous (/bigobj, /GL) objects.
 // See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
-from "std/str" import toLowerAscii, fromParts
+from "std/str" import toLowerAscii, fromParts, join
 from "std/testing" import assert
 from "../util/algo/sort" import sortIdsByString, argsortU64
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, patch16, patch32, fill, putField
 from "pdb" import PdbWriter, PdbContribution, pdbSign, linkerModule
 from "pdbtypes" import PdbModule, noPdb
 from "symbols" import coffName, definedSymbols, coffDefined
+from "imports" import PeImports
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
@@ -176,12 +177,7 @@ export class PeLinker {
     globals: Vec<PeGlobal>
     globalIds: HashMap<String, u32>
     comdats: HashMap<String, u32>
-    // Imports: DLL and C name, in declaration order.
-    impLib: Vec<String>
-    impName: Vec<String>
-    impUsed: Vec<bool>
-    impThunk: Vec<bool>
-    impByName: HashMap<String, u32>
+    imports: PeImports
     localSlots: Vec<i64>        // the flat definition each local slot points at
     // Output sections: OUT_TEXT to OUT_PDATA, the ones with a name of their own and, from `layout` on, `.reloc`.
     outs: Vec<PeOutput>
@@ -268,11 +264,7 @@ export class PeLinker {
         self.globals = Vec<PeGlobal>()
         self.globalIds = HashMap<String, u32>()
         self.comdats = HashMap<String, u32>()
-        self.impLib = Vec<String>()
-        self.impName = Vec<String>()
-        self.impUsed = Vec<bool>()
-        self.impThunk = Vec<bool>()
-        self.impByName = HashMap<String, u32>()
+        self.imports = PeImports()
         self.localSlots = Vec<i64>()
         self.outs = Vec<PeOutput>()
         self.outs.push(PeOutput(".text", SCN_CNT_CODE | SCN_EXECUTE | SCN_READ))
@@ -331,24 +323,7 @@ export class PeLinker {
     /// Declares the import of the C function or data `name` from `dll` (lowercase; `.dll` is added when the
     /// name has no extension: a driver imports from `ntoskrnl.exe`, `hal.dll` and `fltmgr.sys`).
     fn addImport(self, dll: str, name: str) {
-        self.addImportFrom(withExtension(dll, ".dll").asStr(), name)
-    }
-
-    /// The same with the DLL's full file name (an import library's member names it).
-    fn addImportFrom(self, dll: str, name: str) {
-        if self.impByName.containsKey(String(name)) { return }
-        self.impByName.put(String(name), self.impName.length() as u32)
-        self.impLib.push(String(dll))
-        self.impName.push(String(name))
-        self.impUsed.push(false)
-        self.impThunk.push(false)
-    }
-
-    /// Lets the C name `alias` (the import's symbol) name the import of `name` too.
-    fn importAlias(self, alias: str, name: str) {
-        local k = self.impByName.get(String(name))
-        if k.isNone() || self.impByName.containsKey(String(alias)) { return }
-        self.impByName.put(String(alias), *k.unwrap())
+        self.imports.add(withExtension(dll, ".dll").asStr(), name, 0)
     }
 
     fn global(self, name: str) -> u32 {
@@ -406,6 +381,10 @@ export class PeLinker {
     /// other object member is read on demand (`pullMembers`).
     fn addFile(self, name: str, data: String) -> bool {
         local b = data.asStr()
+        if toLowerAscii(name).endsWith(".def") {
+            local err = self.imports.readList(b)
+            return err.length() == 0 || self.fail(format("{}: {}", name, err.asStr()))
+        }
         if isArchive(b) {
             local members = Vec<ArEntry>()
             if !readArchive(b, &members) { return self.fail(format("{}: malformed archive", name)) }
@@ -415,15 +394,14 @@ export class PeLinker {
                     // An import of another machine (ARM64EC in an arm64 kernel32.lib) is not read.
                     if self.machine != 0 && le16(m, 6) != self.machine { continue }
                     if !self.setMachine(name, le16(m, 6)) { return false }
-                    local imp = shortImportName(m)
-                    if imp.length() == 0 {
-                        return self.fail(format("{}: an import by ordinal is not supported", name))
-                    }
                     local sym = cstrAt(m, 20)
-                    self.addImportFrom(cstrAt(m, 20 + sym.len + 1), imp.asStr())
+                    local dll = cstrAt(m, 20 + sym.len + 1)
+                    local ordinal = shortImportOrdinal(m)
+                    local imp = ordinal != 0 ? self.cName(sym) : shortImportName(m)
+                    self.imports.add(dll, imp.asStr(), ordinal)
                     // The objects name the import by its symbol, which may differ from the name
                     // the DLL exports: i386 `_Sleep@4` (`__imp__Sleep@4`) imports `Sleep`.
-                    self.importAlias(self.cName(sym).asStr(), imp.asStr())
+                    self.imports.alias(self.cName(sym).asStr(), imp.asStr())
                 } else if !isImportDescriptor(m) {
                     // An object member: read later, when it defines a name still undefined. A
                     // member that is no object of the link's machine is not read: an anonymous
@@ -467,7 +445,7 @@ export class PeLinker {
                     local prefix: str = self.machine == PE_I386 ? "__imp__" : "__imp_"
                     if !name.startsWith(prefix) { continue }
                     local c = String(sliceAt(name.asStr(), prefix.len, name.length() - prefix.len))
-                    if self.impByName.containsKey(c.clone()) { continue }
+                    if self.imports.find(&c) >= 0 { continue }
                     local d = self.machine == PE_I386 ? format("_{}", c.asStr()) : c
                     m = self.lazyByName.get(d)
                     if m.isNone() { continue }
@@ -823,12 +801,10 @@ export class PeLinker {
             local prefix: str = self.machine == PE_I386 ? "__imp__" : "__imp_"
             if name.startsWith(prefix) {
                 local c = String(sliceAt(name.asStr(), prefix.len, name.length() - prefix.len))
-                local imp = self.impByName.get(c.clone())
-                if imp.isSome() {
-                    local k: u32 = *imp.unwrap()
-                    gl.imp = k as i64
+                gl.imp = self.imports.find(&c)
+                if gl.imp >= 0 {
                     gl.impSlot = true
-                    self.impUsed.set(k as usize, true)
+                    self.imports.all.get(gl.imp as usize).used = true
                     continue
                 }
                 // `__imp_X` of a symbol of the image: a local slot.
@@ -844,12 +820,11 @@ export class PeLinker {
                     }
                 }
             } else {
-                local imp = self.impByName.get(self.cName(name.asStr()))
-                if imp.isSome() {
-                    local k: u32 = *imp.unwrap()
-                    gl.imp = k as i64
-                    self.impUsed.set(k as usize, true)
-                    self.impThunk.set(k as usize, true)
+                gl.imp = self.imports.find(&self.cName(name.asStr()))
+                if gl.imp >= 0 {
+                    local imp = self.imports.all.get(gl.imp as usize)
+                    imp.used = true
+                    imp.thunk = true
                     continue
                 }
             }
@@ -862,13 +837,12 @@ export class PeLinker {
         }
         if count > 0 { return self.fail(format("{} undefined symbol(s):{}", count, missing.asStr())) }
         self.importForThreads()
-        if self.isDriver {
-            for k in 0..self.impName.length() {
-                if !*self.impUsed.get(k) || !isUserMode(self.impLib.get(k)) { continue }
-                return self.fail(format("a driver cannot import `{}` of {}: Windows does not load that library in the kernel", self.impName.get(k).asStr(), self.impLib.get(k).asStr()))
-            }
+        for imp in self.imports.all {
+            if !self.isDriver || !imp.used || !isUserMode(&imp.dll) { continue }
+            return self.fail(format("a driver cannot import `{}` of {}: Windows does not load that library in the kernel", imp.name.asStr(), imp.dll.asStr()))
         }
-        return true
+        local unknown = self.imports.unknown()
+        return unknown.length() == 0 || self.fail(join(&unknown, "\n  "))
     }
 
     /// Gives a DLL with a TLS directory an import when it has none. The Windows loader sets the thread-locals of
@@ -877,9 +851,9 @@ export class PeLinker {
     /// the same DLL works with one import; Wine does not do it.)
     fn importForThreads(self) {
         if !self.isDll || self.globalIds.get(String(self.machine == PE_I386 ? "__tls_used" : "_tls_used")).isNone() { return }
-        for used in self.impUsed { if *used { return } }
+        for imp in self.imports.all { if imp.used { return } }
         self.addImport("kernel32", "GetCurrentThreadId")
-        self.impUsed.set(*self.impByName.get(String("GetCurrentThreadId")).unwrap() as usize, true)
+        self.imports.all.get(self.imports.find(&String("GetCurrentThreadId")) as usize).used = true
     }
 
     // -------------------------------------------------------------------------------------------
@@ -888,18 +862,6 @@ export class PeLinker {
     fn ptrSize(self) -> u64 { return self.wide ? 8 : 4 }
 
     fn thunkBytes(self) -> u64 { return self.machine == PE_ARM64 ? 12 : 8 }
-
-    /// The DLLs in first-use order and, per DLL, the used imports.
-    fn dlls(self) -> Vec<String> {
-        local v = Vec<String>()
-        for k in 0..self.impName.length() {
-            if !*self.impUsed.get(k) { continue }
-            local seen = false
-            for d in v { if d.equals(self.impLib.get(k)) { seen = true } }
-            if !seen { v.push(self.impLib.get(k).clone()) }
-        }
-        return v
-    }
 
     fn layout(self) -> bool {
         // Input sections of each output section in name order (stable).
@@ -918,7 +880,7 @@ export class PeLinker {
             }
             if o == OUT_TEXT {
                 local n: u64 = 0
-                for k in 0..self.impName.length() { if *self.impThunk.get(k) { n += 1 } }
+                for imp in self.imports.all { if imp.thunk { n += 1 } }
                 if n > 0 { size = alignUp(size, 16) }
                 self.thunkRva = rva + size
                 self.thunkSize = n * self.thunkBytes()
@@ -927,9 +889,9 @@ export class PeLinker {
             if o == OUT_RDATA {
                 size = alignUp(size, 8)
                 self.impRva = rva + size
-                local dl = self.dlls()
+                local dl = self.imports.dlls()
                 local used: u64 = 0
-                for k in 0..self.impName.length() { if *self.impUsed.get(k) { used += 1 } }
+                for imp in self.imports.all { if imp.used { used += 1 } }
                 local nd: u64 = dl.length() as u64
                 // IDT (20 bytes per DLL and a null entry), lookup tables, address tables (one
                 // slot per import and a null slot per DLL), hint/name entries, DLL names.
@@ -940,10 +902,7 @@ export class PeLinker {
                 self.iatRva = ilt + tables
                 self.iatSize = tables
                 local names: u64 = self.iatRva + tables
-                for k in 0..self.impName.length() {
-                    if !*self.impUsed.get(k) { continue }
-                    names += alignUp(2 + self.impName.get(k).length() as u64 + 1, 2)
-                }
+                for imp in self.imports.all { if imp.used { names += imp.nameBytes() } }
                 for d in dl { names += d.length() as u64 + 1 }
                 self.localRva = alignUp(names, w)
                 size = (self.localRva + (self.localSlots.length() as u64) * w) - rva
@@ -1042,7 +1001,7 @@ export class PeLinker {
 
     fn thunkOf(self, k: usize) -> u64 {
         local n: u64 = 0
-        for i in 0..k { if *self.impThunk.get(i) { n += 1 } }
+        for i in 0..k { if self.imports.all.get(i).thunk { n += 1 } }
         return self.thunkRva + n * self.thunkBytes()
     }
 
@@ -1050,10 +1009,9 @@ export class PeLinker {
     fn iatSlotRva(self, k: usize) -> u64 {
         local w: u64 = self.ptrSize()
         local at: u64 = self.iatRva
-        for d in self.dlls() {
-            for i in 0..self.impName.length() {
-                if !*self.impUsed.get(i) || !self.impLib.get(i).equals(d) { continue }
-                if i == k { return at }
+        for d in self.imports.dlls() {
+            for i in self.imports.usedOf(d) {
+                if *i == k { return at }
                 at += w
             }
             at += w
@@ -1527,24 +1485,23 @@ export class PeLinker {
     /// slots into the image.
     fn writeImports(self, p: *u8) {
         local w: u64 = self.ptrSize()
-        local dl = self.dlls()
-        local nd: u64 = dl.length() as u64
-        local used: u64 = 0
-        for k in 0..self.impName.length() { if *self.impUsed.get(k) { used += 1 } }
+        local dl = self.imports.dlls()
         local ilt: u64 = alignUp(self.idtRva + self.idtSize, w)
-        local names: u64 = self.iatRva + self.iatSize
+        // What the tables hold of each used import: the RVA of its hint/name entry, or its ordinal under the high bit.
+        local entry = Vec<u64>()
         // Hint/name entries first (in table order), then the DLL names.
-        local hint = Vec<u64>()
-        for k in 0..self.impName.length() { hint.push(0) }
-        local at: u64 = names
+        local at: u64 = self.iatRva + self.iatSize
         for d in dl {
-            for k in 0..self.impName.length() {
-                if !*self.impUsed.get(k) || !self.impLib.get(k).equals(d) { continue }
-                hint.set(k, at)
+            for k in self.imports.usedOf(d) {
+                local imp = self.imports.all.get(*k)
+                if imp.ordinal != 0 {
+                    entry.push(((1 as u64) << (w * 8 - 1)) | imp.ordinal as u64)
+                    continue
+                }
+                entry.push(at)
                 local o: usize = self.fileOff(at)
-                local nm = self.impName.get(k).asStr()
-                for i in 0..nm.len { p[o + 2 + i] = nm.ptr[i] }
-                at += alignUp(2 + nm.len as u64 + 1, 2)
+                for i in 0..imp.name.length() { p[o + 2 + i] = imp.name.at(i) }
+                at += imp.nameBytes()
             }
         }
         local dllName = Vec<u64>()
@@ -1556,15 +1513,15 @@ export class PeLinker {
         }
         // The tables: per DLL one IDT entry, its lookup table run and its address table run.
         local slot: u64 = 0
-        for di in 0..dl.length() {
-            local d = dl.get(di)
+        local next: usize = 0
+        for d, di in dl {
             local runStart: u64 = slot
-            for k in 0..self.impName.length() {
-                if !*self.impUsed.get(k) || !self.impLib.get(k).equals(d) { continue }
-                local v: u64 = *hint.get(k)
+            for _ in self.imports.usedOf(d) {
+                local v: u64 = *entry.get(next)
                 self.putPtr(p, ilt + slot * w, v)
                 self.putPtr(p, self.iatRva + slot * w, v)
                 slot += 1
+                next += 1
             }
             slot += 1   // the null slot
             local e: usize = self.fileOff(self.idtRva + (di as u64) * 20)
@@ -1573,8 +1530,8 @@ export class PeLinker {
             wr32(&p[e + 16], (self.iatRva + runStart * w) as u32)
         }
         // Thunks.
-        for k in 0..self.impName.length() {
-            if !*self.impThunk.get(k) { continue }
+        for imp, k in self.imports.all {
+            if !imp.thunk { continue }
             local t: u64 = self.thunkOf(k)
             local o: usize = self.fileOff(t)
             local slotRva: u64 = self.iatSlotRva(k)
@@ -2034,12 +1991,19 @@ fn isShortImport(m: str) -> bool {
     return m.len >= 20 && le16(m, 0) == 0 && le16(m, 2) == 0xffff && le16(m, 4) == 0
 }
 
-/// The name a short import member imports by, from its name type; empty for an import by
-/// ordinal. https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-name-type
+/// The ordinal a short import member imports by; 0 for an import by name.
+/// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-header
+fn shortImportOrdinal(m: str) -> u32 {
+    return shortImportType(m) == 0 ? le16(m, 16) : 0
+}
+
+fn shortImportType(m: str) -> u32 { return (le16(m, 18) >> 2) & 7 }
+
+/// The name a short import member imports by, from its name type (not for an import by ordinal).
+/// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-name-type
 fn shortImportName(m: str) -> String {
     local sym = cstrAt(m, 20)
-    local nameType: u32 = (le16(m, 18) >> 2) & 7
-    if nameType == 0 { return String() }
+    local nameType = shortImportType(m)
     if nameType == 1 { return String(sym) }
     if nameType == 4 {
         // NAME_EXPORTAS: the name follows the DLL name.

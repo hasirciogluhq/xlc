@@ -283,9 +283,14 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   object of another machine (ARM64EC in an arm64 library) or another kind of file; a name only
   it defines stays undefined. A short import of another machine is not read either. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
-  NOPREFIX, UNDECORATE, NAME_EXPORTAS; by ordinal is refused); the objects may name it by its
+  NOPREFIX, UNDECORATE, NAME_EXPORTAS) or by ordinal; the objects may name it by its
   symbol too (i686 `_Sleep@4`, so `__imp__Sleep@4`, imports `Sleep`). Its `.idata$` objects
-  are not read, the linker writes the tables.
+  are not read, the linker writes the tables (src/link/imports.xl holds the imports).
+- An export list is a module-definition file (`.def` with `LIBRARY file` and `EXPORTS`) of another library,
+  given as an input. It stands for that library's import library: its names resolve, `NAME @N NONAME` is
+  imported by the ordinal N, and an `@library` import it does not hold is an error that names the function and
+  the export one typing slip away. A library without a list is not checked: Windows finds a wrong name when it
+  loads the image, and does not say which one it is. It is not the list of what the output exports (`/DEF`).
 - Directives (`.drectve`, options separated by blanks, an argument maybe quoted, a UTF-8 BOM
   skipped): `/EXPORT:sym` and `/EXPORT:sym,DATA` (other export forms are refused);
   `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; `defaultLibs`);
