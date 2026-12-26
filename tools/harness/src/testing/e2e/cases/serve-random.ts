@@ -111,7 +111,72 @@ const PIECES: Record<string, string[][]> = {
     ["export fn far() -> i32 {\n    local n = 1\n    return n\n}", "export fn far() -> i32 {\n    local n: i32\n    return n\n}", "export fn far() -> i32 {\n    local p: *i32 = nil\n    return *p\n}", "export fn far() {\n}"],
     ["", "declare fn outside(n: i32) -> i32", '@allow(W0772)\nexport fn quiet() -> i32 {\n    local n: i32\n    return n\n}', "impl Late for i32 {\n    fn late(self) -> i32 { return 1 }\n}\nexport interface Late {\n    fn late(self) -> i32\n}"],
   ],
+  // What a `switch` lends of a value stays right only while nothing it calls changes the value: a question about the
+  // bodies of the whole program.
+  "lib/word.xl": [
+    [
+      "export class Name {\n    n: i32\n    fn init(self, n: i32) { self.n = n }\n    fn drop(self) { }\n}",
+      "export class Name {\n    n: i32\n    fn init(self, n: i32) { self.n = n }\n    fn drop(self) {\n        self.n = 0\n    }\n}",
+      "export class Name {\n    m: i32\n    n: i32\n    fn init(self, n: i32) {\n        self.m = 0\n        self.n = n\n    }\n    fn drop(self) { }\n}",
+    ],
+    ["export enum Word {\n    Empty\n    Say(Name)\n}", "export enum Word {\n    Say(Name)\n    Empty\n}"],
+    ["export struct Held {\n    n: i32\n}", "export struct Held {\n    n: i32\n    w: Word\n}"],
+    ["export fn measure(n: *Name) -> i32 {\n    return n.n\n}", "export fn measure(n: *Name) -> i32 {\n    local x = n.n\n    return x + 1\n}", "export fn measure(n: *Name) -> i32 {\n    n.n = 1\n    return 2\n}"],
+    ["export fn touch(w: *Word) { }", "export fn touch(w: *Word) {\n    *w = Word.Empty\n}", "export fn touch(w: *Word) {\n    local x = 1\n}"],
+    ["export fn hold(h: *Held) { }", "export fn hold(h: *Held) {\n    *h = Held { n: 1 }\n}"],
+  ],
+  "app/act.xl": [
+    ['from "../lib/word" import Word, touch'],
+    [
+      "export class Actor {\n    fn init(self) { }\n    virtual fn act(self, w: *Word) { }\n}",
+      "export class Actor {\n    fn init(self) { }\n    virtual fn act(self, w: *Word) {\n        touch(w)\n    }\n}",
+    ],
+    ["export interface Act {\n    fn go(self, w: *Word)\n}"],
+    ["global hook: fn(*Word) = quiet", "global hook: fn(*Word) = loud"],
+    ["fn quiet(w: *Word) { }", "fn quiet(w: *Word) {\n    local n = 2\n}"],
+    ["fn loud(w: *Word) {\n    touch(w)\n}", "fn loud(w: *Word) {\n    *w = Word.Empty\n}"],
+    ["export fn call(w: *Word) {\n    hook(w)\n}", "export fn call(w: *Word) { }", "export fn call(w: *Word) {\n    touch(w)\n}"],
+  ],
+  // Nobody but the root imports it, and its class and its impl count for the others all the same.
+  "app/aside.xl": [
+    ['from "../lib/word" import Word, touch\nfrom "./act" import Actor, Act'],
+    [
+      "class Quiet : Actor {\n    fn init(self) { }\n    override fn act(self, w: *Word) { }\n}",
+      "class Quiet : Actor {\n    fn init(self) { }\n    override fn act(self, w: *Word) {\n        *w = Word.Empty\n    }\n}",
+      "class Quiet : Actor {\n    fn init(self) { }\n    fn drop(self) { }\n}",
+    ],
+    ["impl Act for i32 {\n    fn go(self, w: *Word) { }\n}", "impl Act for i32 {\n    fn go(self, w: *Word) {\n        touch(w)\n    }\n}", ""],
+    ["impl Act for i64 {\n    fn go(self, w: *Word) { }\n}", ""],
+    ["export fn step(n: i32) -> i32 {\n    return n + 1\n}", "export fn step(n: i32) -> i32 {\n    local unset: i32\n    return n\n}", "export fn step(n: i32) -> i32 {\n    return n\n    return 2\n}"],
+  ],
+  "app/say.xl": [
+    ['from "../lib/word" import Word, Name, Held, measure, touch, hold\nfrom "./act" import Actor, Act, call'],
+    [
+      "export fn say(w: *Word) -> i32 {\n    switch *w {\n        case Word.Say(n) {\n            touch(w)\n            return measure(&n)\n        }\n        default { return 0 }\n    }\n}",
+      "export fn say(w: *Word) -> i32 {\n    switch *w {\n        case Word.Say(n) { return measure(&n) }\n        default { return 0 }\n    }\n}",
+      "export fn say(w: *Word) -> i32 {\n    switch *w {\n        case Word.Say(n) {\n            call(w)\n            return measure(&n)\n        }\n        default { return 0 }\n    }\n}",
+    ],
+    [
+      "export fn told(w: *Word, a: *Actor) -> i32 {\n    switch *w {\n        case Word.Say(n) {\n            a.act(w)\n            return measure(&n)\n        }\n        default { return 0 }\n    }\n}",
+      "export fn told(w: *Word, a: *Actor) -> i32 {\n    a.act(w)\n    return 1\n}",
+    ],
+    [
+      "export fn gone(w: *Word, a: Act) -> i32 {\n    switch *w {\n        case Word.Say(n) {\n            a.go(w)\n            return measure(&n)\n        }\n        default { return 0 }\n    }\n}",
+      "export fn gone(w: *Word, a: Act) -> i32 {\n    a.go(w)\n    return 1\n}",
+    ],
+    [
+      "export fn held(w: *Word, h: *Held) -> i32 {\n    switch *w {\n        case Word.Say(n) {\n            hold(h)\n            return measure(&n)\n        }\n        default { return 0 }\n    }\n}",
+      "export fn held(w: *Word, h: *Held) -> i32 { return 1 }",
+    ],
+  ],
+  // Bodies that are right in every form, and some that get a warning.
+  "app/easy.xl": [
+    ['from "./aside" import step'],
+    ["export fn first(n: i32) -> i32 {\n    return step(n)\n}", "export fn first(n: i32) -> i32 {\n    local m = step(n)\n    return m * 2\n}", "export fn first(n: i32) -> i32 {\n    return n > 0 ? second(n - 1) : 0\n}"],
+    ["export fn second(n: i32) -> i32 {\n    return 3\n}", "export fn second(n: i32) -> i32 {\n    return first(n)\n}", "export fn second(n: i32) -> i32 {\n    return 3\n    return 4\n}"],
+  ],
   "app/main.xl": [
+    ['from "./say" import say, told, gone, held\nfrom "./aside" import step\nfrom "./easy" import first', 'from "./say" import say\nfrom "./easy" import first', 'from "./say" import say'],
     ['from "./a" import Point, sum, bagged, shown', 'from "./a" import Point, sum, bagged'],
     ['from "./b" import useItem, address, choose', "// b"],
     ['from "./c" import picked, two, mode', "// c", 'from "./c" import *'],
@@ -172,6 +237,13 @@ export class RandomProgram {
 
   /** Changes one thing; returns the file it is in and says what it was. */
   edit(): { name: string; what: string } {
+    // Most programs an editor sees are nearly right, and only a right one is checked to the end and kept.
+    const away = this.#away();
+    if (away.length > this.dice.below(4)) {
+      const { name, back } = this.dice.one(away);
+      back();
+      return { name, what: "put right" };
+    }
     const name = this.dice.one(RandomProgram.names);
     if (this.#gone.delete(name)) return { name, what: "restored" };
     if (this.#slips.delete(name)) return { name, what: "slip taken back" };
@@ -191,8 +263,20 @@ export class RandomProgram {
     }
     const forms = this.#forms.get(name)!;
     const piece = this.dice.below(forms.length);
-    // Back to the clean form as often as away from it: most programs an editor sees are nearly right.
-    forms[piece] = forms[piece] !== 0 && this.dice.below(4) !== 0 ? 0 : this.dice.below(PIECES[name]![piece]!.length);
+    forms[piece] = this.dice.below(PIECES[name]![piece]!.length);
     return { name, what: `piece ${piece} form ${forms[piece]}` };
+  }
+
+  /** What is not as in the clean program, each with the way back. */
+  #away(): { name: string; back: () => void }[] {
+    const out: { name: string; back: () => void }[] = [];
+    for (const name of this.#gone) out.push({ name, back: () => this.#gone.delete(name) });
+    for (const name of this.#slips.keys()) out.push({ name, back: () => this.#slips.delete(name) });
+    for (const [name, forms] of this.#forms) {
+      forms.forEach((form, piece) => {
+        if (form !== 0) out.push({ name, back: () => void (forms[piece] = 0) });
+      });
+    }
+    return out;
   }
 }

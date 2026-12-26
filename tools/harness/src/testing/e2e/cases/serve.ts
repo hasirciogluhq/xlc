@@ -1,6 +1,6 @@
 // xlc --serve (docs/serve.md): the process an editor talks to, driven over its stdin and stdout. Every
 // server names a shared root below the directory of its case, so the cache of the user is never touched.
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { basename, join } from "pathe";
 import { readText, write } from "../../../lib/fs";
 import { bad, type E2eCase, ok, single, type Verdict } from "../check";
@@ -100,17 +100,24 @@ class Program {
     return p;
   }
 
-  /** The same files for an editor that has opened none of them, with a cache root of its own. */
-  again(): Program {
-    return new Program(this.env, this.dir, this.packages, `${this.shared}-again`);
-  }
-
   file(name: string): string {
     return join(this.dir, name);
   }
 
   get roots(): string[] {
     return this.packages.flatMap((p) => ["-M", `${p}=${join(this.dir, p)}`]);
+  }
+
+  /** Waits until the shared cache root holds a unit of each of `packages`. */
+  async unitsOf(...packages: string[]): Promise<void> {
+    const end = Date.now() + ANSWER_MS;
+    for (;;) {
+      const files = await readdir(this.shared, { recursive: true }).catch(() => [] as string[]);
+      const missing = packages.filter((name) => !files.some((f) => basename(f).startsWith(`${name}-`) && f.endsWith(".xlu")));
+      if (missing.length === 0) return;
+      if (Date.now() > end) throw new Unmet(`no unit of ${missing.join(", ")} in the shared root\n${files.join("\n")}`);
+      await Bun.sleep(20);
+    }
   }
 
   /** The diagnostics of `xlc --check` of `name` on the texts of the disk, one JSON text each. */
@@ -211,7 +218,8 @@ class Client {
     for (;;) {
       const m = this.messages.find(fits);
       if (m) return m;
-      if (Date.now() > end || this.#process.exitCode !== null) throw new Unmet(`no ${what}\n${JSON.stringify(this.messages)}\n${this.#process.exitCode} ${await this.#stderrNow()}`);
+      const ended = this.#process.exitCode ?? this.#process.signalCode;
+      if (Date.now() > end || ended !== null) throw new Unmet(`no ${what}\n${JSON.stringify(this.messages)}\n${ended} ${await this.#stderrNow()}`);
       await new Promise<void>((done) => {
         this.#wake = done;
         setTimeout(done, 100);
@@ -604,17 +612,17 @@ async function fills(env: E2eEnv): Promise<void> {
 async function shares(env: E2eEnv): Promise<void> {
   const p = await Program.create(env, "serve-two");
   const two = [new Client(p), new Client(p)];
-  const full = (m: Message) => m.stage === "units" && m.percent === 100;
   await Promise.all(
     two.map(async (c) => {
       const a = await c.checked("app/main.xl");
       expect(all(a).length === 0, "a server sees an error", a);
-      // The other one may have filled the root before this one looked.
       const again = await c.checked("app/main.xl");
-      if (c.messages.some((m) => m.event === "progress")) await c.until("end of the filling", full);
       expect(all(again).length === 0, "a server sees an error", again);
     }),
   );
+  // An answer says nothing of a filling that has not begun, and a server that finds the root filled by the other one
+  // tells of none. So both stay until the units are there: one that ends stops its filling.
+  await p.unitsOf("pkg", "dep");
   for (const c of two) expect((await c.end()) === 0, "a server did not end well");
   const third = new Client(p);
   await third.checked("app/main.xl");
@@ -631,15 +639,16 @@ function said(m: Message): string {
 }
 
 /** After many random edits a server says what a new one says that gets the same texts. XLC_RANDOM_EDITS and
- *  XLC_RANDOM_SEED make a longer or another run. */
-async function randomEdits(env: E2eEnv): Promise<void> {
-  const count = Number(Bun.env.XLC_RANDOM_EDITS ?? 60);
+ *  XLC_RANDOM_SEED make a longer or another run. `units`: both read the packages from units, and share a cache root. */
+async function randomEdits(env: E2eEnv, units: boolean): Promise<void> {
+  const args = units ? [] : ["--no-cache"];
+  const count = Number(Bun.env.XLC_RANDOM_EDITS ?? (units ? 20 : 60));
   const seed = Number(Bun.env.XLC_RANDOM_SEED ?? 1);
   const dice = new Dice(seed);
   const random = new RandomProgram(dice);
   const texts = Object.fromEntries(RandomProgram.names.map((n) => [n, random.text(n)!]));
-  const p = await Program.create(env, "serve-random", texts, ["lib"]);
-  const c = new Client(p);
+  const p = await Program.create(env, units ? "serve-random-units" : "serve-random", texts, ["lib"]);
+  const c = new Client(p, args);
   const open = new Map<string, string>();
   const done: string[] = [];
   let wrong = 0;
@@ -668,25 +677,41 @@ async function randomEdits(env: E2eEnv): Promise<void> {
       lines.length = 0;
       lines.push(c.request("cancel", { cancels: early.id }).line);
     }
-    const asked: { id: number; line: string }[] = [];
-    if (dice.below(3) !== 0) asked.push(c.check(dice.below(5) === 0 ? dice.one(RandomProgram.names) : RandomProgram.root));
+    const asked: { id: number; line: string; request: string; more: object }[] = [];
+    const ask = (request: string, more: object) => asked.push({ ...c.request(request, more), request, more });
+    if (dice.below(3) !== 0) ask("check", { path: p.file(dice.below(5) === 0 ? dice.one(RandomProgram.names) : RandomProgram.root) });
     const name = dice.one(RandomProgram.names);
     const before = (random.text(name) ?? "").split("\n");
     const line = dice.below(before.length);
     const place = { path: p.file(name), line: line + 1, column: dice.below(before[line]!.length + 1) + 1 };
-    asked.push(c.request(dice.below(2) === 0 ? "symbol" : "complete", place));
+    ask(dice.below(2) === 0 ? "symbol" : "complete", place);
     c.raw(...lines, ...asked.map((a) => a.line));
-    const other = new Client(p.again());
+    const other = new Client(p, args);
     const opens = [...open].map(([file, text]) => JSON.stringify({ request: "open", path: p.file(file), version: p.versions.get(file), text }));
     other.raw(...opens, ...asked.map((a) => a.line));
     for (const a of asked) {
-      const [got, want] = [said(await c.answer(a.id)), said(await other.answer(a.id))];
+      const both = async (id: number) => {
+        try {
+          return [said(await c.answer(id)), said(await other.answer(id))];
+        } catch (e) {
+          throw new Unmet(`seed ${seed}, edit ${i}: ${a.line}\n${(e as Error).message}\n${random.text(name)}\n${done.slice(-12).join("\n")}`);
+        }
+      };
+      let [got, want] = await both(a.id);
+      // One of the two may have found a unit the other did not have yet: a unit does not say all its sources do.
+      for (let more = 0; units && got !== want && more < 20; more++) {
+        await Bun.sleep(100);
+        const again = c.request(a.request, a.more);
+        c.raw(again.line);
+        other.raw(again.line);
+        [got, want] = await both(again.id);
+      }
       if (got !== want) throw new Unmet(`seed ${seed}, edit ${i}: the answer to ${a.line} is not that of a new process\n${got}\n${want}\n${done.slice(-12).join("\n")}`);
-      if (got.includes("diagnostics")) wrong++;
+      if (got!.includes("diagnostics")) wrong++;
     }
     expect((await other.end()) === 0, "a new server did not end well");
     c.messages.length = 0;
-    if (open.size === 0 || i % 10 === 9) {
+    if (!units && (open.size === 0 || i % 10 === 9)) {
       for (const [file, text] of open) await write(p.file(file), text);
       const a = await c.checked(RandomProgram.root);
       const plain = (lines: string[]) => JSON.stringify(lines.map((l) => l.replaceAll("/./", "/")).sort());
@@ -698,4 +723,4 @@ async function randomEdits(env: E2eEnv): Promise<void> {
   expect(wrong > 0, "no answer had a diagnostic");
 }
 
-export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("random", randomEdits),talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];
+export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("random", (env) => randomEdits(env, false)), talk("random-units", (env) => randomEdits(env, true)), talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];
