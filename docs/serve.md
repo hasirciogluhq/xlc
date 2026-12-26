@@ -21,7 +21,7 @@ https://github.com/hasirciogluhq/xl-lsp. The code is in src/serve.
   LF; CR LF is taken too. Empty lines are skipped.
 - stdout carries nothing else. What is on stderr is for a person.
 - A client MUST ignore a member and an event it does not know.
-- Requests are taken in their order. A `check` is answered when it is done; every other request at once,
+- Requests are taken in their order. A `check` is answered when it is done; every other request when it is read,
   also while a check runs.
 
 ## Requests
@@ -60,8 +60,9 @@ FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
 - `version` is the one whose text was read. A file that is not open has none, also in the answer itself.
 - The first FILE is the root file, always. Each other file with a diagnostic follows.
 - A PATH that had a diagnostic in the last answer for the same root file and has none now is there with an empty
-  list; also when the file has another PATH now, because it was opened or closed. So a client keeps one list per root file and file, and replaces it by what an answer has. When it
-  closes the root file it drops the lists of that root file; the server forgets them too.
+  list; also when the file has another PATH now, because it was opened or closed.
+- So a client keeps one list per root file and PATH, and replaces it by what an answer has. When it closes the
+  root file it drops the lists of that root file; the server forgets them too.
 - `path` of an open file is spelled as the client opened it, of another file it is the full path.
 - DIAGNOSTIC is the object `xlc --check --diag-format json` prints for the same texts: `code`, `severity`,
   `message`, `labels` with `file`, `line`, `column`, `endLine`, `endColumn` and `text`, `notes`, `fix` and others.
@@ -74,8 +75,9 @@ FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
 - `open`, `change` and `close` of a file cancel the checks of that root file that are not answered.
 - A new `check` of a root file cancels the older ones.
 - A change to another file cancels nothing: the answer names the versions it read, and the client asks again.
-- The answer `cancelled` comes at once. The work stops at the next step of the compilation, so the next check can
-  start later.
+- The input is read between two steps of a compilation. There the answer `cancelled` is sent and the work stops:
+  within 10 ms for a small program, up to 0.7 s for one as large as xlc on a loaded machine. The answers to the
+  other requests wait for the same moment.
 
 ## Errors
 
