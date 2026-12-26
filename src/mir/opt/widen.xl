@@ -20,9 +20,14 @@
 // Only for 64-bit targets: their selectors read all 32 bytes of a `WIDE` copy before they write one, and
 // an access may have any alignment there.
 from "std" import String, Vec, format
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
 from "../../util/sym" import sym, Sym
 from "../../codegen/common/layout" import K_INT, K_ARRAY, K_SLICE
 from "../../codegen/common/repeat" import WIDE, WIDE_BYTES
+from "../../codegen/common/vector" import isVector, V_SPLAT
 from "../../codegen/common/types" import Scalar, KIND_INT, KIND_BOOL, KIND_PTR, KIND_FLOAT, canonical
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Local, Projection,
     Constant, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, RK_USE, RK_ADDRESS_OF,
@@ -35,6 +40,10 @@ from "rewrite" import mapPlace, mapRvalue
 
 /// The most values a widened loop may read again each turn.
 const LOAD_LIMIT: usize = 4
+
+/// What a wide turn of a fill stores: one vector, twice.
+const FILL_VECTOR: str = "<2 x u64>"
+const WIDE_VECTORS: str = "(<2 x u64>, <2 x u64>)"
 
 /// What a local of the block holds, from one turn to the next.
 export const V_UNSEEN: u8 = 0  ///< defined in the block, further down
@@ -581,10 +590,22 @@ export fn endType(b: *Body, p: *Place) -> Sym {
     return n > 0 ? p.projections.get(n - 1).typeName.clone() : b.locals.get(p.localId as usize).typeName.clone()
 }
 
+/// Vector `i` of the `WIDE_VECTORS` at `pointer`.
+fn half(pointer: u32, i: u32) -> Place {
+    local p = deref(pointer, WIDE_VECTORS)
+    local pr = Projection()
+    pr.kind = PK_FIELD
+    pr.field = i
+    pr.typeName = sym(FILL_VECTOR)
+    p.projections.push(pr)
+    return p
+}
+
 /// A loop over units of `bytes` bytes of type `ty`, `turns` of them: the words `dst` and `src` hold the
 /// address of the next element and are left at the one after the units; `turns` counts down to 0. `value`
-/// is what a fill stores (a local of type `ty`), -1 for a copy. The writer is left in the block after the
-/// loop. It writes the locals it is given in place: each new one would take a register from the function.
+/// is what a fill stores, -1 for a copy: a local of type `ty`, or for `WIDE_VECTORS` one of the vector that
+/// goes to both halves. The writer is left in the block after the loop. It writes the locals it is given in
+/// place: each new one would take a register from the function.
 fn unitLoop(w: *Writer, up: bool, size: u64, bytes: u64, ty: str, turns: u32, dst: u32, src: i64, value: i64) {
     // Going down the unit ends with the next element, so it starts below it.
     local back = up ? 0 as u64 : bytes - size
@@ -598,8 +619,13 @@ fn unitLoop(w: *Writer, up: bool, size: u64, bytes: u64, ty: str, turns: u32, ds
     w.goto_(before, top)
     local pointer = format("*{}", ty)
     local step: str = up ? "+" : "-"
-    local item = value >= 0 ? copyOf(value as u32) : placeOperand(OK_COPY, deref(w.cast(s, pointer.asStr()), ty))
-    w.push(deref(w.cast(dst, pointer.asStr()), ty), use_(ty, item))
+    if value >= 0 && isVector(w.typeOf(value as u32).asStr()) {
+        // A pointer for each store: one that is read once goes into the address of the store.
+        for i in 0..2 as u32 { w.push(half(w.cast(dst, pointer.asStr()), i), use_(FILL_VECTOR, copyOf(value as u32))) }
+    } else {
+        local item = value >= 0 ? copyOf(value as u32) : placeOperand(OK_COPY, deref(w.cast(s, pointer.asStr()), ty))
+        w.push(deref(w.cast(dst, pointer.asStr()), ty), use_(ty, item))
+    }
     if src >= 0 { w.binaryInto(s, "usize", s, step, w.constant("usize", bytes)) }
     w.binaryInto(dst, "usize", dst, step, w.constant("usize", bytes))
     w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
@@ -716,19 +742,16 @@ fn rewrite(sh: *Shape, end: *Ending) {
     local word: i64 = -1
     if fill >= 0 {
         word = pattern(&w, sh.cx, fill as u32, w.typeOf(fill as u32).asStr(), size) as i64
-        wide = w.temp(WIDE) as i64
-        for i in 0..4 as u32 {
-            local p = placeOf(wide as u32)
-            local pr = Projection()
-            pr.kind = PK_FIELD
-            pr.field = i
-            pr.typeName = sym("u64")
-            p.projections.push(pr)
-            w.push(p, use_("u64", copyOf(word as u32)))
-        }
+        wide = w.temp(FILL_VECTOR) as i64
+        local r = Rvalue()
+        r.kind = RK_UNARY
+        r.op = sym(V_SPLAT)
+        r.typeName = sym(FILL_VECTOR)
+        r.operands.push(copyOf(word as u32))
+        w.set(wide as u32, r)
     }
     local done = w.word(turns, "<<", perWide)
-    unitLoop(&w, up, size, WIDE_BYTES, WIDE, turns, dst, src, wide)
+    unitLoop(&w, up, size, WIDE_BYTES, fill >= 0 ? WIDE_VECTORS : WIDE, turns, dst, src, wide)
     if size < 8 {
         local perWord = log2(8 / size)
         local rest = w.word(w.binary("usize", more, "-", copyOf(done)), ">>", perWord)
@@ -765,6 +788,29 @@ fn rewrite(sh: *Shape, end: *Ending) {
         }
     }
 }
+
+#if test
+@test fn aFillStoresOneVectorTwiceInAWideTurn() {
+    local mir = mirAfter("""
+export fn fill(p: *u32, n: usize) {
+    for i in 0..n { p[i] = 7 }
+}
+@entry fn main() -> i32 { return 0 }
+""", "widen")
+    // Made once, in a local, and not a value of four words in the frame.
+    assert!(mir.contains("splat ") && mir.contains(WIDE_VECTORS) && !mir.contains(WIDE))
+}
+
+@test fn aCopyStillMovesFourWordsInAWideTurn() {
+    local mir = mirAfter("""
+export fn copy(q: *u8, p: *u8, n: usize) {
+    for i in 0..n { q[i] = p[i] }
+}
+@entry fn main() -> i32 { return 0 }
+""", "widen")
+    assert!(mir.contains(WIDE) && !mir.contains(WIDE_VECTORS))
+}
+#endif
 
 /// Whether block `i` jumps back to itself, or on, and has a store through a pointer.
 fn candidate(b: *Body, i: u32) -> bool {

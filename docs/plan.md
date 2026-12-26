@@ -35,26 +35,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
-### 1. Two bugs, before all other steps
-
-- xlc crashes (SIGSEGV, no message; `xl` shows exit 255) when a type that is not imported stands in the methods of an
-  interface and its `impl`. Expected: E0706, as in a plain function. rc.22 and rc.23 have it.
-
-  ```
-  interface Stream {
-      fn write(self, data: str) -> Result<usize, i32>
-  }
-  class Secured { }
-  impl Stream for Secured {
-      fn write(self, data: str) -> Result<usize, i32> { return Result.Ok(data.len) }
-  }
-  @entry fn main() -> i32 { return 0 }
-  ```
-
-- The call of a value that is no function is accepted: `lowerValueCall` (src/lower) does not refuse it. `n("text")` with
-  `n` an `i32`, and `m.keys()` on a `HashMap`, whose `keys` is a field of type `*K`: the program jumps into the data and
-  ends in SIGBUS. Expected: a compile error.
-
 ### 2. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
@@ -62,8 +42,6 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 
 - 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
   is not measured, and test/unit/opt_unborrow.test.xl exits 255 on Windows i686 under `kr`, with rc.22 and `-O0` too.
-- 2.2 A zero fill at `-O3` goes through a stack slot in every turn of the loop; the value is made once before the loop.
-  35 to 7 (C). arm64 selector; x86-64 is not checked yet. Small.
 - 2.3 Bit idioms become one instruction: popcount 52 to 24, count of trailing zeros 60 to 23, byte swap 43 to 23 (C), count
   of leading zeros, or-not, `eor` with a shifted operand. A rotate by a variable only when the count is proven to be at
   most the width: a shift by the width or more gives 0 in xlang. On x86-64 `popcnt`, `lzcnt` and `tzcnt` need `--cpu`.
