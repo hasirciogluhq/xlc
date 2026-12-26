@@ -84,7 +84,7 @@ rapidhash of the compiler's executable, made once per process.
 
 ## Fingerprints
 
-Per module, src/cache/hashes.xl computes three hashes:
+Per module, src/cache/hashes.xl computes these hashes:
 - deep: the text and the deep hashes of the imports, everything the module depends on;
 - signature: the signature text (src/session/signature.xl) and the signature hashes of the
   imports. The signature text is the module text with the bodies of its plain functions cut out:
@@ -93,6 +93,14 @@ Per module, src/cache/hashes.xl computes three hashes:
   instantiates or copies them), and a module that defines or calls a macro keeps its whole text.
   A CRLF line end is written as LF, so a change of the line ends alone keeps the signature;
 - object (the fingerprint): the text and the signature hashes of the imports.
+
+The modules of an import cycle depend on each other, so the deep and the signature hash of each hold
+those of all of them.
+
+Some of a module counts in modules that do not import it, and salts every object hash: the names it
+registers, its impls (a method is looked up in every impl of the program) and its classes with a base. For
+the last two this is the outline of the module: the signature text, also without the bodies of the plain
+methods of its impls.
 
 A module the interpreter ran for (a compile-time call or an attribute use) takes deep hashes
 for both its signature and its object: a `const` it holds may come from any body the call
