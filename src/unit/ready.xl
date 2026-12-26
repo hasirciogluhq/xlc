@@ -14,13 +14,16 @@
 // A package without `index.xl`, one that imports a package without a unit or one that imports it back,
 // and one whose unit cannot be built are compiled from their sources, module by module, as part of the
 // program. Nothing is reported for them here: the program's own compilation says what is wrong.
+//
+// A long-lived process (src/serve) only takes the units that are there (`mayBuild` false) and makes the
+// missing ones later, one at a time (`buildNext`).
 from "std" import String, Vec, Option, HashMap, format
 from "std/io/files" import currentDir, exists, isDir
 from "std/io/fs" import fsReadAllString
 from "std/str" import endsWith, startsWith
 from "../cache" import UnitCache, mix, FNV_BASIS
 from "../lang/edition" import editionName
-from "../session/compilation" import Module, fullPath, normalize
+from "../session/compilation" import Module, Watch, fullPath, normalize
 from "../session/config" import BuildConfig
 from "../session/session" import Session, DiagSettings
 from "../util/algo/sort" import sortStrings
@@ -38,6 +41,7 @@ export class PackageArgs {
     ownRoots: Vec<String>       ///< the names of module roots that belong to the program
     units: Vec<String>          ///< `NAME=PATH`: the units given ready
     imports: Vec<String>        ///< the modules loaded though nothing imports them
+    edited: Vec<String>         ///< the files whose text is not the one on disk: their packages are the program's
 
     fn init(self, root: str) {
         self.root = String(root)
@@ -45,11 +49,22 @@ export class PackageArgs {
         self.ownRoots = Vec<String>()
         self.units = Vec<String>()
         self.imports = Vec<String>()
+        self.edited = Vec<String>()
     }
 }
 
 /// How far a package is.
-enum State { New, Busy, Usable, Source }
+enum State {
+    New
+    /// Its unit is looked for.
+    Busy
+    /// Its unit is there.
+    Usable
+    /// It gets no unit.
+    Source
+    /// Its unit, or one it is built with, is not there and was not to be built.
+    Missing
+}
 
 /// The result of the build of a unit.
 enum Built {
@@ -57,8 +72,8 @@ enum Built {
     Unit(String)
     /// The sources do not compile as a unit.
     Failed
-    /// A source file is not what the key was made of: it changed during the build.
-    Changed
+    /// Nothing: a source file changed during the build, or nobody wants the unit any more (`watch`).
+    Dropped
 }
 
 /// The source files below a directory, each with the hash of its text.
@@ -175,6 +190,9 @@ export class ReadyUnits {
     imports: Vec<String>
     root: String
     packages: Vec<Package>      ///< all there from `init` on, so a pointer to one stays good
+    mayBuild: bool              ///< a unit that is not there is built at once
+    next: i64                   ///< without `mayBuild`: the first package whose unit can be built now, or -1
+    watch: *Watch               ///< asked during a build; nil: the unit is wanted
 
     /// `settings`: those of the program. `sharedDir`: the shared root of the cache; `now`: the time in
     /// seconds since 1970.
@@ -187,29 +205,22 @@ export class ReadyUnits {
         self.root = args.root.clone()
         self.packages = Vec<Package>()
         self.base = 0
+        self.mayBuild = true
+        self.next = -1
+        self.watch = nil
         local cwd = currentDir()
         for spec in args.moduleRoots { self.addRoot(spec, cwd.asStr()) }
         for spec in args.units { self.addGiven(spec) }
         for name in args.ownRoots { self.markOwn(name) }
         self.markNear(cwd.asStr())
+        for file in args.edited { self.markEdited(fullPath(cwd.asStr(), file.asStr()).asStr(), cwd.asStr()) }
         self.base = self.baseKey(settings)
     }
 
     /// Gives `session`, which has its module roots, given units and `--import`s but no module yet, the
     /// units of the packages its program imports. False when it needs none.
     fn give(self, session: *Session) -> bool {
-        if self.packages.length() == 0 || compilerId().length() == 0 { return false }
-        local taken = Vec<usize>()
-        local open = true
-        // A package without a unit is a part of the program: what it imports counts too.
-        while open {
-            open = false
-            local outside = session.comp.importsOutside(self.root.asStr(), &self.closedDirs(self.packages.length()))
-            for entered, i in outside.entered {
-                if !*entered || taken.contains(&i) { continue }
-                if self.resolve(i) { self.closure(i, &taken) } else { open = true }
-            }
-        }
+        local taken = self.findAll(session)
         local some = false
         for i in taken {
             local p = self.packages.get(*i)
@@ -220,6 +231,44 @@ export class ReadyUnits {
         }
         if some { self.cache.store.sweep() }
         return some
+    }
+
+    /// The packages the program of `session` (as for `give`) imports that have a unit now, each after those
+    /// it was built with.
+    fn findAll(self, session: *Session) -> Vec<usize> {
+        local taken = Vec<usize>()
+        // A package without a unit is a part of the program: what it imports counts too.
+        local open = self.packages.length() > 0 && compilerId().length() > 0
+        while open {
+            open = false
+            local outside = session.comp.importsOutside(self.root.asStr(), &self.closedDirs(self.packages.length()))
+            for entered, i in outside.entered {
+                if !*entered || taken.contains(&i) { continue }
+                switch self.resolve(i) {
+                    case State.Usable { self.closure(i, &taken) }
+                    default { open = true }
+                }
+            }
+        }
+        return taken
+    }
+
+    /// After `findAll` or `give` without `mayBuild`: how many units are missing.
+    fn missing(self) -> usize {
+        local count: usize = 0
+        for p in self.packages { if p.state == State.Missing { count++ } }
+        return count
+    }
+
+    /// The name of the unit `buildNext` builds; there MUST be one (`next`).
+    fn nextName(self) -> str {
+        return self.packages.get(self.next as usize).names.get(0).asStr()
+    }
+
+    /// Builds the unit `next`. False when it is missing as before: nobody wanted it any more, its sources
+    /// changed, or the cache cannot be written.
+    fn buildNext(self) -> bool {
+        return self.make(self.next as usize) != State.Missing && self.writable
     }
 
     // ---- the packages ----
@@ -262,6 +311,13 @@ export class ReadyUnits {
         }
     }
 
+    /// The unit of the package of `file` is not what the program sees: the package is compiled with it.
+    fn markEdited(self, file: str, cwd: str) {
+        for p in self.packages {
+            if p.dir.length() > 0 && nested(fullPath(cwd, p.dir.asStr()).asStr(), file) { p.own = true }
+        }
+    }
+
     /// Marks the packages whose directory holds the root file or lies beside or below it, and those with
     /// a directory in another's: a file then has two packages.
     fn markNear(self, cwd: str) {
@@ -298,7 +354,8 @@ export class ReadyUnits {
     fn closedDirs(self, from_: usize) -> Vec<String> {
         local dirs = Vec<String>()
         for p, i in self.packages {
-            local open = from_ == self.packages.length() ? p.own || p.state == State.Source : i == from_
+            local compiled = p.own || p.state == State.Source || p.state == State.Missing
+            local open = from_ == self.packages.length() ? compiled : i == from_
             dirs.push(open ? String() : p.dir.clone())
         }
         return dirs
@@ -364,60 +421,79 @@ export class ReadyUnits {
 
     // ---- the units ----
 
-    /// Whether package `i` has a unit now, found or built.
-    fn resolve(self, i: usize) -> bool {
+    /// Finds the unit of package `i`, or builds it with `mayBuild`: Usable, Source or Missing, and Busy for a
+    /// package that imports itself through others.
+    fn resolve(self, i: usize) -> State {
         local p = self.packages.get(i)
-        // Busy: it imports itself through others.
-        if p.state != State.New { return p.state == State.Usable }
+        if p.state != State.New { return p.state }
         p.state = State.Busy
-        p.state = self.findUnit(i) ? State.Usable : State.Source
-        return p.state == State.Usable
+        p.state = self.findUnit(i)
+        return p.state
     }
 
-    fn findUnit(self, i: usize) -> bool {
+    fn findUnit(self, i: usize) -> State {
         local p = self.packages.get(i)
         if p.given.length() > 0 {
             local path = String(p.given.asStr()[p.given.find("=") as usize + 1..])
             p.key = hashText(fsReadAllString(path.cstr()).asStr())
-            return true
+            return State.Usable
         }
-        if !self.describe(i) { return false }
+        if !self.describe(i) { return State.Source }
         p.key = p.sources
+        local waits = false
         for spec in p.needs {
             local at = self.packageOf(spec.asStr())
             // A path of a file elsewhere says nothing to the key; a name no root has may get one.
-            if spec.asStr()[0] == b'.' || spec.asStr()[0] == b'/' { return false }
-            if at >= 0 && !self.resolve(at as usize) { return false }
+            if spec.asStr()[0] == b'.' || spec.asStr()[0] == b'/' { return State.Source }
+            local state = at < 0 ? State.Usable : self.resolve(at as usize)
+            if state == State.Missing { waits = true } else if state != State.Usable { return State.Source }
             self.dependOn(p, spec, at)
         }
         for spec, k in self.imports {
             local at = self.packageOf(spec.asStr())
             if at < 0 || !self.isBefore(at as usize, i, k) { continue }
             local seen = Vec<usize>()
-            if self.reaches(at as usize, i, &seen) || !self.resolve(at as usize) { continue }
+            if self.reaches(at as usize, i, &seen) { continue }
+            local state = self.resolve(at as usize)
+            if state == State.Missing { waits = true }
+            if state != State.Usable { continue }
             p.implicit.push(spec.clone())
             p.key = mix(p.key, "import")
             self.dependOn(p, spec, at)
         }
+        // The key is made of the keys of what it needs, which are not known before those are built.
+        if waits { return State.Missing }
         local name = p.names.get(0).asStr()
         switch self.cache.unit(name, p.key) {
             case Option.Some(bytes) {
                 p.bytes = bytes
-                return true
+                return State.Usable
             }
             case Option.None { }
         }
-        if !self.writable || self.cache.hasFailed(name, p.key) { return false }
+        if !self.writable || self.cache.hasFailed(name, p.key) { return State.Source }
+        if self.mayBuild { return self.make(i) }
+        if self.next < 0 { self.next = i as i64 }
+        return State.Missing
+    }
+
+    /// Builds the unit of package `i`, whose key is known, and keeps it: Usable, or Source when its sources
+    /// make none, or Missing when nothing came out of it.
+    fn make(self, i: usize) -> State {
+        local p = self.packages.get(i)
+        local name = p.names.get(0).asStr()
         switch self.build(i) {
             case Built.Unit(bytes) {
                 p.bytes = bytes
-                self.cache.keepUnit(name, p.key, p.bytes.asStr())
-                return true
+                self.writable = self.cache.keepUnit(name, p.key, p.bytes.asStr())
+                return State.Usable
             }
-            case Built.Failed { self.cache.keepFailed(name, p.key) }
-            case Built.Changed { }
+            case Built.Failed {
+                self.writable = self.cache.keepFailed(name, p.key)
+                return State.Source
+            }
+            case Built.Dropped { return State.Missing }
         }
-        return false
     }
 
     /// Two packages of `--import` do not both see each other: the unit of package `i` is built with
@@ -471,12 +547,14 @@ export class ReadyUnits {
         for spec in p.implicit { session.addImplicitImport(spec.asStr()) }
         installExpansions(session, name, &none)
         session.loadUnitRoot(name)
-        if !self.isWhatWasHashed(session, with_) { return Built.Changed }
+        if !self.isWhatWasHashed(session, with_) { return Built.Dropped }
         if session.hasErrors() { return Built.Failed }
         installCtCache(session, name, &none)
         session.analyze()
         local bytes = String()
-        if session.hasErrors() || !unitBytes(session, name, &none, &bytes) || session.hasErrors() { return Built.Failed }
+        local made = unitBytes(session, name, &none, &bytes)
+        if session.stopped() { return Built.Dropped }
+        if !made || session.hasErrors() { return Built.Failed }
         return self.isInside(session, with_) ? Built.Unit(bytes) : Built.Failed
     }
 
@@ -512,6 +590,7 @@ export class ReadyUnits {
     /// A session with the module roots of the packages `with_`, whose diagnostics nobody sees.
     fn sessionWith(self, with_: *Vec<usize>) -> *Session {
         local session = new Session(self.config, &self.settings)
+        session.comp.watch = self.watch
         session.mayShare = true
         session.times.inner = true
         for i in with_ { self.addRoots(session, *i) }
@@ -587,6 +666,12 @@ fn isOwn(ready: *ReadyUnits, name: str) -> bool {
 @test fn aPackageNearTheRootFileOrNamedAsOwnIsTheProgramsOwn() {
     local ready = packages("/app/src/main.xl", "below=/app/src/lib above=/app far=/lib/far mine=/lib/mine")
     assert!(isOwn(&ready, "below") && isOwn(&ready, "above") && isOwn(&ready, "mine") && !isOwn(&ready, "far"))
+}
+
+@test fn aPackageWithAnEditedFileIsTheProgramsOwn() {
+    local ready = packages("/app/main.xl", "a=/lib/a ab=/lib/ab")
+    ready.markEdited("/lib/a/io/file.xl", "/app")
+    assert!(isOwn(&ready, "a") && !isOwn(&ready, "ab"))
 }
 
 @test fn packagesInEachOtherAreCompiledFromTheirSources() {
