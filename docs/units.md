@@ -146,6 +146,8 @@ of `--module-root`; the names of one directory are one package.
   program, when a module of it lies outside its directory, in a directory whose name starts with `.` or
   behind a link to a directory, and when its unit cannot be built. The last is remembered as
   `<name>-<key>.failed`; the errors are those of the program's build.
+- The unit holds what `index.xl` reaches. Another module of the package is compiled with the program, and so
+  is a package only such a module imports.
 - With `--overlay` there are no ready units. `--unit NAME=PATH` wins over a ready one.
 - The key of a unit is the hash of the compiler, the target, the configuration, the diagnostics that are
   errors (`--deny`), the names, the directory as given and in full, the editions, the names and texts of

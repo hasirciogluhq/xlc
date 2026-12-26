@@ -336,7 +336,6 @@ const stdlib: E2eCase = {
       await write(join(copy, "probe.xl"), "export fn probe() -> i32 {\n    return 42\n}\n");
       const w = await build(42);
       if (w) return w;
-      // The module is not one the index reaches: it is compiled with the program, or the unit was made again.
       return (await units()) === 2 ? ok() : bad(`${await units()} units, want one for each state of the stdlib`);
     });
     const registers = await check("ready/registers", async () => {
