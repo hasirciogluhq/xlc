@@ -28,6 +28,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - src/link/archive.xl: the `ar` writer and reader.
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
+- src/link/arm64.xl: the arm64 instruction fields the ELF, Mach-O and PE linkers fill in the same way
+  (`adrp` pages, page offsets, branch distances).
 - src/link/elf.xl: the ELF linker of static and dynamic programs and shared libraries
   (`ElfLinker`: `addFile` per object or archive, `addShared` per shared object, `addLast` for
   crtend.o and crtn.o, then `link`).
@@ -106,11 +108,11 @@ long-name members; the linkers read each member's own symbol table.
 - Relocations (reloc.xl): x86-64 64, PC32, PLT32, GOTPCREL(X), REX_GOTPCRELX, 32, 32S, PC64,
   GOT32, GOTPC32; i386 32, PC32, PLT32, GOT32(X), GOTOFF, GOTPC; aarch64 ABS64/32, PREL64/32,
   ADR_PREL_PG_HI21, ADR_PREL_LO21, ADD_ABS_LO12_NC, LDST8..128_ABS_LO12_NC, ADR_GOT_PAGE,
-  LD64_GOT_LO12_NC, JUMP26, CALL26, CONDBR19, TSTBR14, LD_PREL_LO19, MOVW_UABS_G0..G3; arm ABS32,
+  LD64_GOT_LO12_NC, JUMP26, CALL26, CONDBR19, TSTBR14, LD_PREL_LO19, MOVW_UABS_G0..G3, MOVW_SABS_G0..G2; arm ABS32,
   REL32, TARGET1/2, PREL31, CALL, JUMP24, PC24, the A32 and T32 MOVW/MOVT (absolute and
   pc-relative), THM_CALL, THM_JUMP24, GOT_PREL, GOT_BREL, V4BX. A call between Arm and Thumb code
   becomes `blx`; a plain branch between them would need a veneer and is an error, as is a branch
-  out of range. Relaxations are not done (a GOT access stays a GOT access).
+  out of range, and a target whose low bits the field cannot hold. Relaxations are not done (a GOT access stays a GOT access).
 - Shared library (`shared`): what `ld.lld -shared -Bsymbolic` makes of our objects. ET_DYN at
   base 0. The library's own symbols bind inside it: RELATIVE relocations (R_X86_64_RELATIVE,
   R_386_RELATIVE, R_AARCH64_RELATIVE, R_ARM_RELATIVE), one per absolute pointer-sized field and

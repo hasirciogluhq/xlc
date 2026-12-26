@@ -10,6 +10,8 @@
 // See https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (AArch64 relocations)
 // See https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst (Arm relocations)
 from "std" import String, format
+from "../util/bits/bits" import signExtend, fitsSigned, fitsUnsigned
+from "arm64" import pagesBetween, withAdr, withImm12, withWords, reaches, isScaled, withPageOffset
 
 export const EM_386: u32 = 3
 export const EM_ARM: u32 = 40
@@ -62,18 +64,6 @@ fn wr16(f: *u8, v: u32) {
 fn wr64(f: *u8, v: u64) {
     wr32(f, (v & 0xffffffff) as u32)
     wr32(&f[4], (v >> 32) as u32)
-}
-
-/// `v` of `bits` bits, sign-extended.
-export fn signExtend(v: u64, bits: u32) -> i64 {
-    local shift: u64 = (64 - bits) as u64
-    return ((v << shift) as i64) >> (shift as i64)
-}
-
-/// True when `v` fits a signed field of `bits` bits.
-fn fitsSigned(v: i64, bits: u32) -> bool {
-    local lim: i64 = (1 as i64) << ((bits - 1) as i64)
-    return v >= -lim && v < lim
 }
 
 /// The 16-bit immediate of an A32 `movw`/`movt`.
@@ -177,6 +167,10 @@ fn outOfRange(r: *RelocSite, v: i64) -> String {
     return format("relocation type {} out of range: {}", r.rtype, v)
 }
 
+fn misaligned(r: *RelocSite, v: i64) -> String {
+    return format("relocation type {} to a misaligned target: {}", r.rtype, v)
+}
+
 fn applyX64(r: *RelocSite, f: *u8) -> String {
     local t: u32 = r.rtype
     local sa: i64 = (r.s as i64) + r.a
@@ -241,23 +235,46 @@ fn applyI386(r: *RelocSite, f: *u8) -> String {
     return String()
 }
 
-fn page(x: u64) -> i64 {
-    return (x & ~(0xfff as u64)) as i64
+/// Sets the page offset of `target` at `f`, in units of 2^`scale` bytes.
+fn setPageOffset(r: *RelocSite, f: *u8, target: i64, scale: u32) -> String {
+    if !isScaled(target as u64, scale) { return misaligned(r, target) }
+    wr32(f, withPageOffset(rd32(f), target as u64, scale))
+    return String()
 }
 
-/// Writes the 21-bit immediate of an `adr`/`adrp` at `f`.
-fn setAdr(f: *u8, v: i64) {
-    local w: u32 = rd32(f)
-    local u: u32 = (v as u64 & 0x1fffff) as u32
-    w = (w & 0x9f00001f) | ((u & 3) << 29) | (((u >> 2) & 0x7ffff) << 5)
-    wr32(f, w)
+/// Sets the distance `v` in the field of `bits` bits at bit `at` of the branch or literal load at `f`.
+fn setWords(r: *RelocSite, f: *u8, v: i64, bits: u32, at: u32) -> String {
+    if !reaches(v, bits) { return (v & 3) == 0 ? outOfRange(r, v) : misaligned(r, v) }
+    wr32(f, withWords(rd32(f), v, bits, at))
+    return String()
 }
 
-/// Writes the 12-bit immediate (bits 10..21) of an `add`/`ldr`/`str` at `f`.
-fn setImm12(f: *u8, v: u64) {
-    local w: u32 = rd32(f)
-    w = (w & 0xffc003ff) | (((v & 0xfff) as u32) << 10)
-    wr32(f, w)
+/// `w`, a `movz`, `movn` or `movk`, with bits 16k to 16k + 15 of `v`.
+fn withPart(w: u32, v: u64, k: u32) -> u32 {
+    return (w & 0xffe0001f) | ((((v >> ((16 * k) as u64)) & 0xffff) as u32) << 5)
+}
+
+/// `w`, a `movz` or `movn`, made the one of the two that loads part `k` of `v` with the sign of `v`.
+fn withSignedPart(w: u32, v: i64, k: u32) -> u32 {
+    return v < 0 ? withPart(w & ~(0x40000000 as u32), ~(v as u64), k) : withPart(w | 0x40000000, v as u64, k)
+}
+
+/// The CPU shifts the immediate to its part, and `movn` turns every bit over. The bits from part `k` up are those of
+/// `v`; the `movk`s after it fill the parts below.
+@proof fn aSignedMoveLoadsItsPart() {
+    local w = __builtin_any<u32>()
+    local v = __builtin_any<i64>()
+    for i in 0..3 {
+        local k = i as u32
+        local shift = (16 * k) as u64
+        if fitsSigned(v, 16 * k + 17) {
+            local done = withSignedPart(w, v, k)
+            local moved = (((done >> 5) & 0xffff) as u64) << shift
+            local loaded = (done & 0x40000000) != 0 ? moved : ~moved
+            assert!((loaded ^ (v as u64)) >> shift == 0)
+            assert!((done & 0xbfe0001f) == (w & 0xbfe0001f))
+        }
+    }
 }
 
 fn applyA64(r: *RelocSite, f: *u8) -> String {
@@ -287,73 +304,49 @@ fn applyA64(r: *RelocSite, f: *u8) -> String {
     if t == 275 || t == 311 || t == 513 || t == 541 {
         // ADR_PREL_PG_HI21, ADR_GOT_PAGE, TLSGD_ADR_PAGE21, TLSIE_ADR_GOTTPREL_PAGE21
         local target: u64 = t != 275 ? (r.g as i64 + r.a) as u64 : x as u64
-        local v: i64 = (page(target) - page(p as u64)) >> 12
+        local v: i64 = pagesBetween(target, p as u64)
         if !fitsSigned(v, 21) { return outOfRange(r, v) }
-        setAdr(f, v)
+        wr32(f, withAdr(rd32(f), v))
         return String()
     }
     if t == 274 {                                 // ADR_PREL_LO21
         local v: i64 = x - p
         if !fitsSigned(v, 21) { return outOfRange(r, v) }
-        setAdr(f, v)
+        wr32(f, withAdr(rd32(f), v))
         return String()
     }
-    if t == 277 || t == 278 {                     // ADD_ABS_LO12_NC, LDST8_ABS_LO12_NC
-        setImm12(f, x as u64)
-        return String()
-    }
+    if t == 277 || t == 278 { return setPageOffset(r, f, x, 0) }   // ADD_ABS_LO12_NC, LDST8_ABS_LO12_NC
     if t == 284 || t == 285 || t == 286 || t == 299 {   // LDST16/32/64/128_ABS_LO12_NC
-        local sh: u64 = t == 284 ? 1 : t == 285 ? 2 : t == 286 ? 3 : 4
-        setImm12(f, (x as u64 & 0xfff) >> sh)
-        return String()
+        return setPageOffset(r, f, x, t == 299 ? 4 : t - 283)
     }
-    if t == 312 || t == 542 {                     // LD64_GOT_LO12_NC, TLSIE_LD64_GOTTPREL_LO12_NC
-        setImm12(f, ((r.g as i64 + r.a) as u64 & 0xfff) >> 3)
-        return String()
-    }
-    if t == 514 {                                 // TLSGD_ADD_LO12_NC
-        setImm12(f, (r.g as i64 + r.a) as u64)
-        return String()
-    }
+    // LD64_GOT_LO12_NC, TLSIE_LD64_GOTTPREL_LO12_NC
+    if t == 312 || t == 542 { return setPageOffset(r, f, r.g as i64 + r.a, 3) }
+    if t == 514 { return setPageOffset(r, f, r.g as i64 + r.a, 0) }   // TLSGD_ADD_LO12_NC
     if t == 549 {                                 // TLSLE_ADD_TPREL_HI12
         if x < 0 || x >= 0x1000000 { return outOfRange(r, x) }
-        setImm12(f, x as u64 >> 12)
+        wr32(f, withImm12(rd32(f), (x >> 12) as u32))
         return String()
     }
     if (t >= 550 && t <= 559) || t == 570 || t == 571 {
         // TLSLE_ADD_TPREL_LO12 and its _NC, then a pair (checked, _NC) for LDST8, 16, 32, 64, 128
         local checked: bool = t == 550 || (t >= 552 && t % 2 == 0)
         if checked && (x < 0 || x >= 0x1000) { return outOfRange(r, x) }
-        local sh: u64 = t < 552 ? 0 : t >= 570 ? 4 : ((t - 552) / 2) as u64
-        setImm12(f, (x as u64 & 0xfff) >> sh)
+        return setPageOffset(r, f, x, t < 552 ? 0 : t >= 570 ? 4 : (t - 552) / 2)
+    }
+    if t == 282 || t == 283 { return setWords(r, f, x - p, 26, 0) }   // JUMP26, CALL26
+    if t == 280 || t == 273 { return setWords(r, f, x - p, 19, 5) }   // CONDBR19, LD_PREL_LO19
+    if t == 279 { return setWords(r, f, x - p, 14, 5) }               // TSTBR14
+    if t >= 263 && t <= 269 {
+        // MOVW_UABS_G0, _G0_NC, _G1, _G1_NC, _G2, _G2_NC, _G3: only a type without _NC checks the parts above its own.
+        local k: u32 = (t - 263) / 2
+        if t % 2 == 1 && !fitsUnsigned(x as u64, 16 * k + 16) { return outOfRange(r, x) }
+        wr32(f, withPart(rd32(f), x as u64, k))
         return String()
     }
-    if t == 282 || t == 283 {                     // JUMP26, CALL26
-        local v: i64 = x - p
-        if !fitsSigned(v, 28) { return outOfRange(r, v) }
-        local w: u32 = rd32(f)
-        wr32(f, (w & 0xfc000000) | (((v >> 2) as u64 & 0x3ffffff) as u32))
-        return String()
-    }
-    if t == 280 || t == 273 {                     // CONDBR19, LD_PREL_LO19
-        local v: i64 = x - p
-        if !fitsSigned(v, 21) { return outOfRange(r, v) }
-        local w: u32 = rd32(f)
-        wr32(f, (w & 0xff00001f) | ((((v >> 2) as u64 & 0x7ffff) as u32) << 5))
-        return String()
-    }
-    if t == 279 {                                 // TSTBR14
-        local v: i64 = x - p
-        if !fitsSigned(v, 16) { return outOfRange(r, v) }
-        local w: u32 = rd32(f)
-        wr32(f, (w & 0xfff8001f) | ((((v >> 2) as u64 & 0x3fff) as u32) << 5))
-        return String()
-    }
-    if t >= 263 && t <= 270 {                     // MOVW_UABS_G0 .. G3
-        local k: u64 = ((t - 263) / 2) as u64
-        local w: u32 = rd32(f)
-        local imm: u32 = ((x as u64 >> (16 * k)) & 0xffff) as u32
-        wr32(f, (w & 0xffe0001f) | (imm << 5))
+    if t >= 270 && t <= 272 {                     // MOVW_SABS_G0 .. G2
+        local k: u32 = t - 270
+        if !fitsSigned(x, 16 * k + 17) { return outOfRange(r, x) }
+        wr32(f, withSignedPart(rd32(f), x, k))
         return String()
     }
     return unsupported(r)
@@ -416,16 +409,6 @@ fn setArmMov(f: *u8, imm: u32) {
     assert!(thmMovImm(rd16(&thumb[0]), rd16(&thumb[2])) == imm)
 }
 
-/// An `adr` holds a distance of 21 bits: the CPU puts immhi:immlo together and extends the sign.
-@proof fn anAdrKeepsItsDistance() {
-    local f = __builtin_any<[u8; 4]>()
-    local v = __builtin_any<i64>()
-    assume(fitsSigned(v, 21))
-    setAdr(&f[0], v)
-    local w = rd32(&f[0])
-    assert!(signExtend((((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3) as u64, 21) == v)
-}
-
 fn applyArm(r: *RelocSite, f: *u8) -> String {
     local t: u32 = r.rtype
     local sa: i64 = (r.s as i64) + r.a
@@ -445,6 +428,7 @@ fn applyArm(r: *RelocSite, f: *u8) -> String {
     }
     if t == 42 {                                  // PREL31
         local v: i64 = sa - p
+        if !fitsSigned(v, 31) { return outOfRange(r, v) }
         local w: u32 = rd32(f)
         wr32(f, (w & 0x80000000) | ((v as u64 & 0x7fffffff) as u32))
         return String()
@@ -470,6 +454,7 @@ fn applyArm(r: *RelocSite, f: *u8) -> String {
         if thumbTarget { return String("a branch from Arm to Thumb code needs a veneer") }
         local v: i64 = dest - p
         if !fitsSigned(v, 26) { return outOfRange(r, v) }
+        if (v & 3) != 0 { return misaligned(r, v) }
         if blx { w = 0xeb000000 }                 // `blx` to Arm code becomes `bl`
         wr32(f, (w & 0xff000000) | (((v >> 2) as u64 & 0xffffff) as u32))
         return String()

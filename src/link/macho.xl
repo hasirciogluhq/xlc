@@ -46,6 +46,9 @@ from "../util/collections/idmap" import IdMap
 from "std/str" import fromParts, startsWith
 from "std/mem" import memcpy
 from "../util/algo/sort" import sortIndicesByKey
+from "../util/bytes/bytebuf" import ulebSize
+from "../util/bits/bits" import alignUp, signExtend, fitsSigned
+from "arm64" import pagesBetween, withAdr, withWords, reaches, accessScale, isScaled, withPageOffset
 from "../util/parallel" import parallelFor
 from "../util/hash/sha256" import sha256
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, putBe32, fill, putField,
@@ -342,11 +345,6 @@ export fn dylibIdentity(data: str, cpu: u32, name: *String, current: *u32, compa
     return false
 }
 
-export fn alignUp(v: u64, a: u64) -> u64 {
-    if a <= 1 { return v }
-    return (v + a - 1) / a * a
-}
-
 /// The FDEs (records whose CIE pointer is not 0) in the `.eh_frame` bytes `b[at, at + size)`.
 fn countRecords(b: str, at: usize, size: u64) -> u64 {
     local n: u64 = 0
@@ -429,21 +427,6 @@ fn listFdes(b: str, at: usize, size: usize, addr: u64, starts: *Vec<u64>, lens: 
         }
         p += 4 + len
     }
-}
-
-fn signExtend(v: u64, bits: u32) -> i64 {
-    local shift: u64 = (64 - bits) as u64
-    return ((v << shift) as i64) >> shift
-}
-
-fn ulebSize(v: u64) -> u64 {
-    local n: u64 = 1
-    local x = v >> 7
-    while x != 0 {
-        n += 1
-        x = x >> 7
-    }
-    return n
 }
 
 /// One node of an export trie: its edges (label, child) and, for a terminal, the exported
@@ -537,10 +520,10 @@ export fn exportTrie(names: *Vec<String>, values: *Vec<u64>, flags: *Vec<u8>) ->
                 changed = true
             }
             local node = nodes.get(*n)
-            local size: u64 = node.terminal ? 1 + (1 + ulebSize(node.value)) : 1
+            local size: u64 = node.terminal ? 1 + (1 + ulebSize(node.value) as u64) : 1
             size += 1
             for j in 0..node.labels.length() {
-                size += node.labels.get(j).length() as u64 + 1 + ulebSize(*offset.get(*node.children.get(j)))
+                size += node.labels.get(j).length() as u64 + 1 + ulebSize(*offset.get(*node.children.get(j))) as u64
             }
             at += size
         }
@@ -549,7 +532,7 @@ export fn exportTrie(names: *Vec<String>, values: *Vec<u64>, flags: *Vec<u8>) ->
     for n in order {
         local node = nodes.get(*n)
         if node.terminal {
-            uleb(&b, 1 + ulebSize(node.value))
+            uleb(&b, 1 + ulebSize(node.value) as u64)
             b.push(node.flags)
             uleb(&b, node.value)
         } else {
@@ -1691,18 +1674,17 @@ export class MachoLinker {
         if t == ARM64_BRANCH26 {
             local T = imp >= 0 ? self.stubAddr(flat) : S + A as u64
             local delta = (T - P) as i64
-            if delta < -134217728 || delta >= 134217728 { return self.fail(format("{}: branch out of range", name)) }
-            patch32(out, at, (word & 0xfc000000) | (((delta >> 2) as u64 as u32) & 0x03ffffff))
+            if !reaches(delta, 26) { return self.fail(format("{}: branch out of range", name)) }
+            patch32(out, at, withWords(word, delta, 26, 0))
             return true
         }
         local viaGot = self.viaGot(t, flat)
         if t == ARM64_PAGE21 || t == ARM64_GOT_PAGE21 || t == ARM64_TLVP_PAGE21 {
             if t == ARM64_PAGE21 && imp >= 0 { return self.fail(format("{}: adrp of an imported symbol needs the GOT", name)) }
             local T = viaGot ? self.gotAddr(f, w) : S + A as u64
-            local pages = (((T & 0xfffffffffffff000) - (P & 0xfffffffffffff000)) as i64) >> 12
-            if pages < -1048576 || pages >= 1048576 { return self.fail(format("{}: adrp out of range", name)) }
-            local imm = pages as u64 as u32
-            patch32(out, at, (word & 0x9f00001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5))
+            local pages = pagesBetween(T, P)
+            if !fitsSigned(pages, 21) { return self.fail(format("{}: adrp out of range", name)) }
+            patch32(out, at, withAdr(word, pages))
             return true
         }
         if t == ARM64_PAGEOFF12 || t == ARM64_GOT_PAGEOFF12 || t == ARM64_TLVP_PAGEOFF12 {
@@ -1713,15 +1695,10 @@ export class MachoLinker {
                 if (word & 0xffc00000) != 0xf9400000 { return self.fail(format("{}: unexpected instruction at a thread-local relocation", name)) }
                 word = 0x91000000 | (word & 0x3ff)
             }
-            local off: u32 = (T & 0xfff) as u32
-            if (word & 0x3b000000) == 0x39000000 {
-                // A load or store with an unsigned offset: the offset counts units of its size.
-                local size: u32 = word >> 30
-                if (word & 0x04000000) != 0 && (word & 0x00800000) != 0 { size = 4 }
-                if (off & ((1 << size) - 1)) != 0 { return self.fail(format("{}: misaligned page offset", name)) }
-                off = off >> size
-            }
-            patch32(out, at, (word & 0xffc003ff) | ((off & 0xfff) << 10))
+            // The offset of a load or store counts units of its size, that of an `add` bytes.
+            local scale: u32 = (word & 0x3b000000) == 0x39000000 ? accessScale(word) : 0
+            if !isScaled(T, scale) { return self.fail(format("{}: misaligned page offset", name)) }
+            patch32(out, at, withPageOffset(word, T, scale))
             return true
         }
         if t == ARM64_POINTER_TO_GOT {
@@ -1778,10 +1755,10 @@ export class MachoLinker {
                 local got = self.outs.get(self.gotOut as usize).addr + 8 * (*self.gotKeys.get(key) as u64)
                 local at = self.offOf(addr) as usize
                 if self.arm() {
-                    local pages = (((got & 0xfffffffffffff000) - (addr & 0xfffffffffffff000)) as i64) >> 12
-                    local imm = pages as u64 as u32
-                    patch32(out, at, 0x90000010 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5))
-                    patch32(out, at + 4, 0xf9400210 | ((((got & 0xfff) >> 3) as u32) << 10))
+                    local pages = pagesBetween(got, addr)
+                    if !fitsSigned(pages, 21) { return self.fail(format("{}: adrp out of range", g.name.asStr())) }
+                    patch32(out, at, withAdr(0x90000010, pages))
+                    patch32(out, at + 4, withPageOffset(0xf9400210, got, 3))
                     patch32(out, at + 8, 0xd61f0200)
                 } else {
                     local p: *u8 = out.asStr().ptr
