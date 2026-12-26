@@ -231,8 +231,9 @@ value, and the modules the evaluation used, each with its deep hash. Those are t
 the call and every module whose function, global or type the interpreter used. The next unit
 build of the same root, compiler, target and configuration reads the section `ct` of its
 `--previous` unit and takes a recorded value instead of running the call again, while every
-module of the entry has the same deep hash. A deep hash covers a module's text and all it
-imports, so a taken value is the value the call would compute. A call made while the
+module of the entry has the same deep hash. A deep hash covers the configuration, a module's
+text and all it imports, so a taken value is the value the call would compute. It does not name
+the compiler, so two builds of one compiler source write the same section. A call made while the
 attributes of a module are expanded is neither taken nor recorded.
 
 ## Expansions
