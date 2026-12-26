@@ -49,16 +49,25 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   - Imports between compiler units MUST NOT form a cycle.
   - A compiler unit MUST take its input and return its result through that entry, and MUST NOT
     share mutable global state with another unit.
-  - A compiler unit MUST be testable without the CLI and MUST have its own tests in test/unit.
+  - A compiler unit MUST be testable without the CLI and MUST have its own `@test` functions.
+- The skill `xl-code-quality` MUST be loaded before .xl code is written or reviewed, by subagents too.
+  Its rules are the least that is asked; this file wins where they differ.
+- Comments MUST NOT carry tags such as @grammar, @invariant or @spec; the fact stands in plain words.
+- A change MUST leave the code it touches better: what the skill's review list finds in the touched
+  functions and types is fixed, and the touched part moves toward a compiler unit. A refactoring that
+  goes beyond the touched files MUST be a commit of its own that changes no behavior.
 
 ## Tests
 
 - Tests MUST be written in xlang. The harness and shell scripts MAY drive them.
-- A unit test checks a result that is the same on every OS and CPU. It lives in test/unit: a
-  `*.test.xl` program on std/testing, or a program in test/unit/diag the compiler must refuse or
-  warn about. Such a program names each diagnostic it expects on the line that gets it, as
-  `// expect: error[E0716]` or `// expect: warning[W0770]`; a diagnostic it does not name fails
-  the test. `bun tools/harness/main.ts unit <xlc>` runs both. Unit tests SHOULD be the bulk.
+- A unit test checks a function or type of the compiler. It MUST be a `@test fn` in the source file,
+  directly below what it tests. A test file of its own MUST NOT be added for it. Unit tests SHOULD
+  be the bulk.
+- A program the compiler has to translate or refuse is input, not compiler source, and stays a file:
+  it may use forms the pinned xlc does not know, or must not compile. A `*.test.xl` program in
+  test/unit checks what the language does; one in test/unit/diag names each diagnostic it expects on
+  the line that gets it, as `// expect: error[E0716]` or `// expect: warning[W0770]`; a diagnostic
+  it does not name fails the test. `bun tools/harness/main.ts unit <xlc>` runs both.
 - An e2e test checks what depends on the OS, the CPU or a real toolchain. The e2e set SHOULD stay
   small.
 - Every compiler bug fix MUST add a test that fails without it. A bug seen on one OS only MUST
@@ -79,17 +88,6 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
   folder to the bottle.
 - Checks while working SHOULD use the MCP server `xlc-quick`, or `bun tools/quick/main.ts`.
 - CI is the last check of finished work. Work MUST NOT wait for a CI run.
-
-## Grammar and tags
-
-- Every form the parser accepts MUST carry a @grammar comment on the function that accepts it, so
-  `grep -rn "@grammar" src/` lists the whole grammar. Lexical forms are tagged in the lexer.
-  @grammar MUST NOT appear anywhere else.
-- One tag per form. The text after the tag is the form itself in xlang syntax. A changed form
-  MUST change its tag in the same edit.
-- COMPILER-TAGS.md defines the tag vocabulary. A new tag MUST be defined there before use. The
-  tag tooling MUST cover every compiler source file.
-- A tag MUST be true and useful.
 
 ## Editing
 

@@ -106,16 +106,16 @@ export const selfhost = define({
   run: (ctx, a) => suite(ctx, a, (xlc) => ["selfhost", "--only", "chain", "-j", String(a.jobs), xlc]),
 });
 
-const STEPS = ["tags", "levels", "hosts", "cross", "determinism", "fixpoint", "unit", "e2e"] as const;
+const STEPS = ["levels", "hosts", "cross", "determinism", "fixpoint", "unit", "e2e"] as const;
 
 export const smoke = define({
   name: "smoke",
   summary:
-    "A little of everything, one after the other, before a commit: the comment tags, a build, the mini program at every level with the MIR verifier and on macOS arm64, macOS x64 and Windows x64, " +
+    "A little of everything, one after the other, before a commit: a build, the mini program at every level with the MIR verifier and on macOS arm64, macOS x64 and Windows x64, " +
     "objects for every target, thread determinism and the self-host fixpoint. steps chooses among them and adds the whole unit suite (unit) and the e2e tests of patterns (e2e): one call for the end of the work.",
   schema: {
     compiler: compilerSpec.default("current"),
-    steps: z.array(z.enum(STEPS)).min(1).default(["tags", "levels", "hosts", "cross", "determinism", "fixpoint"]),
+    steps: z.array(z.enum(STEPS)).min(1).default(["levels", "hosts", "cross", "determinism", "fixpoint"]),
     cpu: cpu.describe("for fixpoint, unit and e2e; x64 runs under Rosetta"),
     jobs,
     patterns: z.array(z.string()).default([]).describe("the e2e tests to run"),
@@ -140,10 +140,6 @@ export const smoke = define({
     if (wants("e2e") && a.patterns.length === 0) throw new CheckError("e2e needs patterns: the whole suite runs in CI only");
     const own = { compiler: a.compiler, cpu: a.cpu, timeout_s: 900 };
     const j = String(a.jobs);
-    if (wants("tags")) await one("tags", async () => {
-      const r = await ctx.exec(["sh", "scripts/tags.sh", "check"], { cwd: root });
-      return { ok: passed(r), summary: `${r.stdout}${r.stderr}`.trim().slice(-600) };
-    });
     // Without a compiler the rest says nothing.
     if (await one("build", async () => ({ ok: true, summary: (await compiler(ctx, a.compiler)).what }))) {
       const windows = a.windows && !("skip" in runner("windows-x64", "x.exe", []));

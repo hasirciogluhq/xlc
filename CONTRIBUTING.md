@@ -48,13 +48,11 @@ the [xlang](https://github.com/hasirciogluhq/xlang) repository for a language ch
    change.
 5. Update the documentation for user-visible changes: this repository (`README.md`,
    `docs/codegen.md`) and [xlang-docs](https://github.com/hasirciogluhq/xlang-docs).
-6. Install the git hooks once per clone: `scripts/install-hooks.sh`. The pre-commit hook checks
-   the compiler comment tags (`COMPILER-TAGS.md`); `scripts/tags.sh check` runs it by hand.
-7. Write commit messages as [Conventional Commits](https://www.conventionalcommits.org/) with
+6. Write commit messages as [Conventional Commits](https://www.conventionalcommits.org/) with
    the area as the scope: `fix(codegen): ...`, `feat(cli): ...`, `perf(optimizer): ...`,
    `docs: ...`. release-please builds the version and `CHANGELOG.md` from them (README.md,
    "Releases").
-8. Open a pull request against `main` and fill in the template.
+7. Open a pull request against `main` and fill in the template.
 
 ## Code
 
