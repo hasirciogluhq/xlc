@@ -35,10 +35,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
-### 1. Compiler bugs
-
-- `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
-
 ### 2. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
