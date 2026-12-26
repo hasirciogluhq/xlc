@@ -53,4 +53,36 @@ struct User { name: String
   `g` drops the value of `make()`, and a local that was moved in. The unfinished object of
   a `new` leaks, with the fields of `new T { ... }` stored in it so far.
 
+## Lent views
+
+A type lends a view of itself with the operator `&` of one operand:
+
+```
+class Name {
+    text: String
+    fn &(self) -> str { return self.text.asStr() }
+}
+fn &(b: *Bytes) -> []u8 { return b.data[..] }    // beside a type, or in its `impl`
+
+size(&name)    &name == "x"    local s: str = &name    c ? &name : "none"
+```
+
+- Where a `str` or a slice is expected, a pointer to such a type is the call of that operator: `&name`,
+  and a `p: *Name` too. This holds for arguments, `return`, typed locals, assignments, fields, payloads,
+  elements, each branch of `c ? a : b`, `as`, and one side of a comparison when the other is the view.
+- Everywhere else `&x` is the address. `&a == &b` compares two addresses. `p.len` and `p[i]` do not
+  lend.
+- It is one step: a value, a `**Name` and a view of another type do not fit. Lending binds no type
+  parameter.
+- An overload that takes the arguments as they are wins. Only when there is none, the one that lends the
+  fewest arguments is taken; a tie is E0403.
+- The operand is a pointer and the result `str`, `[]T` or `[]mut T` (E0768).
+- The view points into the operand, whatever the operator does, and MUST NOT outlive it (E0767): it is
+  not returned from the function of a local or a temporary, not stored in a global, and not assigned
+  to a variable of an outer block. Not followed: a view that a called function stores in other memory
+  (`list.push(&name)`), a pointer kept in a variable first (`p := &name`, then `s = p` in an outer
+  block), and a view that a method returns (`asStr()`).
+
+`src/lower/lend.xl` rewrites the pointer into the call.
+
 The drop functions are built by `src/lower/own.xl` (`ensureGlue`).

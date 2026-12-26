@@ -1,0 +1,171 @@
+// Lending: a pointer where a view is expected. A type says that it lends a view of itself with the
+// operator `&` of one operand:
+//
+//   fn &(self) -> str            in a class
+//   fn &(v: *Bytes) -> []u8      beside a type, or in its `impl` (`self: *Bytes`)
+//
+// Where a `str` or a slice is expected and the value is a pointer to such a type, the value is the
+// call of that operator: with it on a string class, `f(&name)` passes the text of `name`. No type
+// is known here by name. Everywhere else `&x` stays the address.
+//
+// One step only: what the operator gives must be the expected type itself. The expression is
+// rewritten into a call, as the other operators are (operators.xl), so moves, drops of temporaries
+// and lazily lowered methods work as for a written call.
+//
+// An overload that takes the arguments as they are always wins (typing.xl `pickLending`), so a type
+// that starts to lend changes no choice.
+//
+// A view must not outlive what it views. One that leaves the function is found on the MIR
+// (analysis/escapes.xl); one that is assigned to a variable of an outer block is found here.
+from "std" import Vec, format
+from "../lang/ast/ast" import XExpr, XD_FN, XE_NAME, XE_FIELD, XE_INDEX, XE_TERNARY, XE_UNARY, XE_BINARY,
+    XE_CLOSURE, XU_ADDROF
+from "../sema/item" import SDecl
+from "../sema/types" import T_POINTER, T_STR, T_SLICE
+from "../sema/resolve" import resolve
+from "../hir/abi" import E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL
+from "./state" import Lowerer, Viewed, SE_LOCAL
+from "./typing" import exprType, ArgSpecs
+from "./operators" import lendCall, hasOperators, byValueOperand, writtenType
+from "./overload" import ARG_EXPR
+from "./diagnose" import degradesSlice
+from "./function" import isTemporary
+
+/// Whether type `t` is a view: `str` or a slice.
+fn isView(l: *Lowerer, t: i32) -> bool {
+    if t < 0 { return false }
+    local k = l.s.types.get(t).kind
+    return k == T_STR || k == T_SLICE
+}
+
+/// The type of the view that expression `idx` lends, -1 when it is no pointer to a type that lends
+/// one.
+fn lentType(l: *Lowerer, idx: i32) -> i32 {
+    local call = lendCall(l, idx)
+    if call < 0 { return -1 }
+    local t = resolve(l.s, exprType(l, call))
+    return isView(l, t) ? t : -1
+}
+
+/// The expression that lends `idx` as the view type `want`; -1 when `want` is no view, or `idx` has
+/// a type that does not lend it. Each branch of `c ? &a : "b"` is lent by itself.
+export fn lendOf(l: *Lowerer, idx: i32, want: i32) -> i32 {
+    if idx < 0 || !isView(l, want) { return -1 }
+    local e: XExpr = *l.s.exprAt(idx)
+    if e.kind == XE_TERNARY {
+        local elseIdx = l.s.refAt("expr", e.argsFirst as i32)
+        local then = lendOf(l, e.rhs, want)
+        local other = lendOf(l, elseIdx, want)
+        if then < 0 && other < 0 { return -1 }
+        local refs = Vec<i32>()
+        refs.push(other < 0 ? elseIdx : other)
+        if then >= 0 { e.rhs = then }
+        e.argsFirst = l.s.synthExprRefs(&refs)
+        return l.s.synthExpr(e)
+    }
+    local call = lendCall(l, idx)
+    if call < 0 { return -1 }
+    local got = resolve(l.s, exprType(l, call))
+    if got < 0 { return -1 }
+    return l.s.types.same(got, want) || degradesSlice(l.s.types, got, want) ? call : -1
+}
+
+/// Finds what each argument of `args` lends (`ArgSpecs.lends`); false when none lends anything, so
+/// a choice with it would not differ.
+export fn findLends(l: *Lowerer, args: *ArgSpecs) -> bool {
+    local any = false
+    args.lends = Vec<i32>()
+    for a, i in args.exprs {
+        local t = *args.kinds.get(i) == ARG_EXPR ? lentType(l, *a) : -1
+        args.lends.push(t)
+        if t >= 0 { any = true }
+    }
+    return any
+}
+
+/// Notes in `l.viewed` what the pointer `idx`, which was lent (`lendOf`), points into: a local of a
+/// block or, for `&make()`, a temporary, which lives as long as the block being lowered. A pointer
+/// that is a value (`p`, `&p.name`) says nothing about where its target lives.
+export fn noteViewed(l: *Lowerer, idx: i32) {
+    local e: XExpr = *l.s.exprAt(idx)
+    if e.kind == XE_TERNARY {
+        noteViewed(l, e.rhs)
+        noteViewed(l, l.s.refAt("expr", e.argsFirst as i32))
+        return
+    }
+    if e.kind != XE_UNARY || e.unaryOp != XU_ADDROF { return }
+    local depth = blockOf(l, e.lhs)
+    if depth > l.viewed.depth { l.viewed = Viewed { depth: depth, at: e.span } }
+}
+
+/// The block whose end drops the place or value `idx`, as `ScopeStack.depth` counts it: that of the
+/// local it is a part of, the current one for a temporary; 0 when it is reached through a pointer or
+/// is a global.
+fn blockOf(l: *Lowerer, idx: i32) -> i32 {
+    local at = idx
+    while true {
+        local e = l.s.exprAt(at)
+        if e.kind == XE_NAME {
+            local entry = l.lookupName(l.s.exprTextAt(at))
+            if entry == nil || entry.kind != SE_LOCAL || entry.viaPointer { return 0 }
+            return l.scopes.depthOf(l.s.exprTextAt(at))
+        }
+        if e.kind != XE_FIELD && e.kind != XE_INDEX { break }
+        local base = e.lhs
+        local t = resolve(l.s, exprType(l, base))
+        if t < 0 || l.s.types.get(t).kind == T_POINTER || isView(l, t) { return 0 }
+        // `v[i]` of a class is the value its `fn []` returns.
+        if l.s.exprAt(at).kind == XE_INDEX && hasOperators(l, t) { return l.scopes.depth() }
+        at = base
+    }
+    return isTemporary(l, at) ? l.scopes.depth() : 0
+}
+
+/// Whether the value of expression `idx`, lowered to `value`, holds no view that an operand of it
+/// lent: the result of a call (what a callee returns is followed on the MIR), of an operator, or a
+/// closure.
+export fn endsViews(l: *Lowerer, idx: i32, value: i32) -> bool {
+    local k = l.s.exprAt(idx).kind
+    if k == XE_BINARY || k == XE_CLOSURE { return true }
+    if value < 0 { return false }
+    local h = l.b.exprAt(value).kind
+    return h == E_CALL || h == E_CALL_INDIRECT || h == E_CALL_VIRTUAL || h == E_CALL_ITABLE ||
+        h == E_CALL_EXTERNAL
+}
+
+/// E0767 when the value just lowered for the place `target` holds a view (`l.viewed`) of something
+/// that is dropped at the end of a block inside the one of the variable `target` is a part of. A
+/// place behind a pointer and a global are left to the escape check.
+export fn checkViewed(l: *Lowerer, target: i32) {
+    if l.viewed.depth == 0 { return }
+    local holder = blockOf(l, target)
+    if holder == 0 || l.viewed.depth <= holder { return }
+    l.err("E0767", l.viewed.at, "this view outlives what it views",
+        "it is assigned to a variable of an outer block; declare the viewed value beside that variable")
+}
+
+/// E0768 when the declaration `d` is an operator `&` of one operand, in a class, beside a type or in
+/// an `impl`, that takes its operand by value or returns no view. `outer` is the range of the type
+/// parameters of its item. The implicit `self` of a class method is the address of the object. What
+/// a type parameter or a generic alias stands for is not judged.
+export fn checkLendDecl(l: *Lowerer, d: *SDecl, outer: (u32, u32)) {
+    // Two operands: `a & b`.
+    if d.kind != XD_FN || d.paramsCount != 1 || l.s.text(d.name) != "operator&" { return }
+    local p = l.s.paramAt(d.paramsFirst as usize)
+    if p.isSelf == 0 && p.ty >= 0 {
+        local t = byValueOperand(l, d, outer, p.ty)
+        if t >= 0 {
+            l.err("E0768", p.span, "the operator `&` of one operand takes its operand by value",
+                format("write `{}: *{}`: the view points into the operand", l.s.text(p.name),
+                    writtenType(l, t).asStr()).asStr())
+        }
+    }
+    if d.hasRet != 0 {
+        if l.s.types.get(d.ret).kind != T_POINTER {
+            local r = byValueOperand(l, d, outer, d.ret)
+            if r < 0 || isView(l, r) { return }
+        }
+    }
+    l.err("E0768", d.nameSpan, "the operator `&` of one operand does not return a view",
+        "it lends the operand where a `str` or a slice is expected: return `str`, `[]T` or `[]mut T`")
+}
