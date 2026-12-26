@@ -12,6 +12,12 @@ struct Tri { float x, y, z; };              /* 12 bytes of floats */
 struct Quad { double a, b, c, d; };         /* 32 bytes: an HFA on arm64, memory on x86-64 */
 struct Big { long long a, b, c, d; };       /* 32 bytes: memory everywhere */
 struct Two64 { long long a, b; };           /* two registers or none */
+struct Point { double x, y; };
+struct Rect { struct Point o, s; };         /* four doubles, two structs deep: an HFA on arm64 */
+struct Nest3 { float a; struct Vec2 rest; };/* three floats, 1 + 2: an HFA */
+struct Floats4 { float v[4]; };             /* an array of floats: an HFA */
+struct Uneven { struct Vec2 a; double d; }; /* two float types: no HFA */
+struct Five { struct Tri a; struct Vec2 b; };/* five floats: no HFA, over 16 bytes */
 
 /* The MSVC CRT defines the float marker that a float use references; with no CRT the peer does. */
 #if defined(_WIN32)
@@ -40,6 +46,30 @@ struct Rgb cRgb(struct Rgb c) { struct Rgb r = {(unsigned char)(c.b + 10), c.g, 
 struct Tri cTri(struct Tri t) { struct Tri r = {t.z, t.y, t.x}; return r; }
 struct Quad cQuad(struct Quad q) { struct Quad r = {q.d, q.c, q.b, q.a}; return r; }
 struct Big cBig(struct Big b) { struct Big r = {b.d, b.c, b.b, b.a + 100}; return r; }
+
+struct Rect cRect(struct Rect r) { struct Rect out = {r.s, r.o}; return out; }
+struct Nest3 cNest3(struct Nest3 n) { struct Nest3 r = {n.rest.y, {n.rest.x, n.a}}; return r; }
+struct Floats4 cFloats4(struct Floats4 f) { struct Floats4 r = {{f.v[3], f.v[2], f.v[1], f.v[0]}}; return r; }
+struct Uneven cUneven(struct Uneven u) { struct Uneven r = {{u.a.y, u.a.x}, u.d * 2}; return r; }
+struct Five cFive(struct Five f) { struct Five r = {{f.b.y, f.b.x, f.a.z}, {f.a.y, f.a.x}}; return r; }
+
+/* An HFA that no longer fits the float registers goes to the stack whole, and no later float takes
+ * the registers left. */
+int cLateRect(double d0, double d1, double d2, double d3, double d4, double d5, struct Rect r, double last) {
+    if (d0 + d1 + d2 + d3 + d4 + d5 != 3.0) return 1;
+    if (r.o.x != 1.0 || r.o.y != 2.0 || r.s.x != 3.0 || r.s.y != 4.0) return 2;
+    if (last != 9.0) return 3;
+    return 0;
+}
+/* The same behind a float already on the stack, where Apple aligns the HFA to its member. */
+int cLateNest(double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
+              float x, struct Nest3 n, float y) {
+    if (d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 != 4.0) return 1;
+    if (x != 5.0f) return 2;
+    if (n.a != 1.0f || n.rest.x != 2.0f || n.rest.y != 3.0f) return 3;
+    if (y != 6.0f) return 4;
+    return 0;
+}
 
 /* Registers run out: the struct goes to the stack whole, and (SysV) a later integer still takes the
  * last free register. Each value is one digit of the result, so any misplaced argument shows. */
@@ -89,7 +119,34 @@ int xlStack(long long a0, long long a1, long long a2, long long a3, long long a4
             long long a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
             signed char s1, short s2, float f1, int s4, double f2, unsigned char u1);
 
+struct Rect xlRect(struct Rect r);
+struct Nest3 xlNest3(struct Nest3 n);
+struct Floats4 xlFloats4(struct Floats4 f);
+struct Uneven xlUneven(struct Uneven u);
+struct Five xlFive(struct Five f);
+int xlLateRect(double d0, double d1, double d2, double d3, double d4, double d5, struct Rect r, double last);
+int xlLateNest(double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7,
+               float x, struct Nest3 n, float y);
+
 double xlChurn(double x, long long n);
+
+/* The nested shapes, called in xlang; the number of the first wrong call, 0 for none. */
+static int nested(void) {
+    struct Rect r = xlRect((struct Rect){{1.0, 2.0}, {3.0, 4.0}});
+    if (r.o.x != 3.0 || r.o.y != 4.0 || r.s.x != 1.0 || r.s.y != 2.0) return 131;
+    struct Nest3 n = xlNest3((struct Nest3){1.0f, {2.0f, 3.0f}});
+    if (n.a != 3.0f || n.rest.x != 2.0f || n.rest.y != 1.0f) return 132;
+    struct Floats4 f = xlFloats4((struct Floats4){{1.0f, 2.0f, 3.0f, 4.0f}});
+    if (f.v[0] != 4.0f || f.v[1] != 3.0f || f.v[2] != 2.0f || f.v[3] != 1.0f) return 133;
+    struct Uneven u = xlUneven((struct Uneven){{1.0f, 2.0f}, 0.25});
+    if (u.a.x != 2.0f || u.a.y != 1.0f || u.d != 0.5) return 134;
+    struct Five v = xlFive((struct Five){{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f}});
+    if (v.a.x != 5.0f || v.a.y != 4.0f || v.a.z != 3.0f || v.b.x != 2.0f || v.b.y != 1.0f) return 135;
+    if (xlLateRect(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, (struct Rect){{1.0, 2.0}, {3.0, 4.0}}, 9.0) != 0) return 136;
+    if (xlLateNest(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 5.0f, (struct Nest3){1.0f, {2.0f, 3.0f}}, 6.0f) != 0)
+        return 137;
+    return 0;
+}
 
 /* Doubles the compiler keeps in registers across the call where the convention has callee-saved ones
  * (xmm6-15 on Windows x86-64, d8-15 on arm64). */
@@ -123,5 +180,5 @@ int c_abi_run(void) {
     if (xlSmall(-3, 60000) != (short)(60000 - 3)) return 110;
     int s = xlStack(1, 2, 3, 4, 5, 6, 7, 8, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, -3, 300, 2.5f, 70000, 0.25, 200);
     if (s != 0) return 120 + s;
-    return 0;
+    return nested();
 }

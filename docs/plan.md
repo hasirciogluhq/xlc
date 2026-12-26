@@ -37,9 +37,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 1. Compiler bugs
 
-- arm64: a `@repr(c)` struct whose fields are structs of floats (`NSRect`) is not taken as a homogeneous float aggregate in a
-  C call. Arguments and results are wrong, without a diagnostic. `hfaCount` (src/codegen/common/layout.xl) looks at direct
-  float fields only.
 - `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
 
 ### 2. Speed of generated code
