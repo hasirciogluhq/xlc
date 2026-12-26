@@ -173,7 +173,9 @@ Measured on macOS arm64 with std v1.6.6 (2026-12-26, `-O0`, least time):
 | --- | --- | --- | --- | --- | --- |
 | Hello world | 80 ms | 503 ms | 63 ms | 63 ms | 58 ms |
 | 3 modules and a package | 80 ms | 579 ms | 57 ms | 49 ms | 51 ms |
-| xlc | 1145 ms | 4113 ms | 2639 ms | 936 ms | 1059 ms |
+
+A large program gains less, as all its modules are still loaded and lowered: xlc itself takes about 0.9 s without
+the cache and with nothing changed.
 
 ## Object cache
 
