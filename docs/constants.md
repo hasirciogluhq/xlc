@@ -37,4 +37,11 @@ const TABLE: [i32; N * 2] = [N; N * 2]
 - A module `const` without a type stands for its value. An integer takes the type of its use, like a
   literal: `const N = 3` fits an `i32`, a `u8` and an `f64`. A `const` with a type has that type.
 - The arithmetic has the types of the operands. When a step overflows and the initializer names a `const`,
-  it is E0707.
+  it is E0707, also when the overflowing side is an operand of a comparison.
+- The arithmetic of names without a type is exact in 128 bits. A result below -2^127 or not below 2^127 is
+  E0707.
+- An integer becomes the nearest float of the type, rounded once. A float becomes an integer without its
+  fraction; when the integer type has no such value, it is E0707.
+- A function run at compile time gives what it gives in the running program: a shift by the width of the
+  type or more, `-0.0` and a float outside an integer type (its nearest value) included. The interpreter,
+  the optimizer and the initializers share src/util/bits/arith.xl and src/util/float/convert.xl.

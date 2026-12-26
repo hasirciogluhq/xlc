@@ -151,7 +151,7 @@ const ctStack = single("ct_stack", async (env) => {
   const r = await exec("check", argv, { label: "xlc --check ct_failed.xl" });
   const n = r.output.split("\n").filter((l) => l.startsWith("error[E0783]")).length;
   if (r.code !== 1) return bad(`exit ${r.code}, want 1`, tail(r.output, 5));
-  if (n !== 7) return bad(`${n} E0783 diagnostics, want 7`);
+  if (n !== 8) return bad(`${n} E0783 diagnostics, want 8`);
   return ok();
 });
 

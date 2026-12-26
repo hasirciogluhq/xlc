@@ -8,6 +8,7 @@ iteration order and the same output on every run, OS and CPU.
 
 ```
 src/util/bits/bits.xl              bit operations on words, byte search in a word (SWAR)
+src/util/bits/arith.xl             integer operations at a width, for every place that computes a constant
 src/util/bits/divmagic.xl          division by a constant: magic numbers, modular inverse
 src/util/hash/mix.xl               hashes of integers and bytes
 src/util/hash/sha256.xl            SHA-256 of one buffer, for the page hashes of a code signature
@@ -22,6 +23,7 @@ src/util/algo/sort.xl              radix sorts, argsorts, sort by key, binary se
 src/util/algo/graph.xl             Csr, DFS orders, dominators, DomTree, SCC
 src/util/bytes/bytebuf.xl          ByteBuf: binary and text output, LEB128
 src/util/float/decimal.xl          Eisel-Lemire: decimal to f64, nearest, ties to even
+src/util/float/convert.xl          integers to floats and back, as the CPU of a program does it
 src/util/float/pow5.xl             the 128-bit powers of five Eisel-Lemire multiplies by
 src/util/parallel.xl               parallelFor: work spread over threads, `-j N`
 src/util/path.xl                   the directory, file name and stem of a path; joining two parts

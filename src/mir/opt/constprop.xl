@@ -34,6 +34,9 @@ from "../../codegen/common/types" import Scalar, canonical, KIND_INT, KIND_BOOL,
 from "../../codegen/common/layout" import K_INT
 from "../../codegen/common/mirinfo" import operandType, placeType
 from "context" import OptContext
+from "../../util/bits/arith" import IntOp, intOp, compute, cut
+from "../../util/bits/bits" import log2Exact
+from "../../util/float/convert" import pow2, floatFits, floatToInt
 from "../../util/collections/vecs" import filled
 from "cfg" import Uses, countUses
 from "facts" import Facts, computeFacts, DomTree, buildGraph, buildDomTree
@@ -113,11 +116,6 @@ fn floatResult(cx: *OptContext, ty: str, x: f64, out: *Constant) -> bool {
     return true
 }
 
-/// 2 to the power `n` (`n` below 64) as an f64, exactly.
-fn pow2(n: u32) -> f64 {
-    return ((1 as u64) << (n as u64)) as f64
-}
-
 // ---- folding -----------------------------------------------------------------------------------
 
 /// `r` folded into one constant, when its operands are constants and the result is the same on
@@ -150,54 +148,22 @@ fn foldBinary(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
     if !intConst(cx, lhs, &x) || !intConst(cx, rhs, &y) {
         return false
     }
-    local signed = ls.signed && ls.kind == KIND_INT
-    local v: u64 = 0
-    switch {
-        case op == "+" { v = x + y }
-        case op == "-" { v = x - y }
-        case op == "*" { v = x * y }
-        case op == "/" || op == "%" {
+    local iop = intOp(op)
+    switch iop {
+        case IntOp.None { return false }
+        case IntOp.Div, IntOp.Rem {
             if y == 0 {
                 return false
             }
-            if signed {
-                local sy = y as i64
-                if sy == -1 {
-                    // MIN / -1 wraps to MIN and MIN % -1 is 0, as every backend computes it.
-                    v = op == "/" ? 0 - x : 0
-                } else if op == "/" {
-                    v = ((x as i64) / sy) as u64
-                } else {
-                    v = ((x as i64) % sy) as u64
-                }
-            } else {
-                v = op == "/" ? x / y : x % y
-            }
         }
-        case op == "&" || op == "&&" { v = x & y }
-        case op == "|" || op == "||" { v = x | y }
-        case op == "^" { v = x ^ y }
-        case op == "<<" || op == ">>" {
+        case IntOp.Shl, IntOp.Shr {
             if ls.kind != KIND_INT || y >= ls.bits as u64 {
                 return false
             }
-            if op == "<<" {
-                v = x << y
-            } else if signed {
-                v = ((x as i64) >> (y as i64)) as u64
-            } else {
-                v = x >> y
-            }
         }
-        case op == "==" { v = x == y ? 1 : 0 }
-        case op == "!=" { v = x != y ? 1 : 0 }
-        case op == "<" { v = (signed ? (x as i64) < (y as i64) : x < y) ? 1 : 0 }
-        case op == "<=" { v = (signed ? (x as i64) <= (y as i64) : x <= y) ? 1 : 0 }
-        case op == ">" { v = (signed ? (x as i64) > (y as i64) : x > y) ? 1 : 0 }
-        case op == ">=" { v = (signed ? (x as i64) >= (y as i64) : x >= y) ? 1 : 0 }
-        default { return false }
+        default {}
     }
-    return intResult(cx, rty, v, out)
+    return intResult(cx, rty, compute(iop, x, y, ls.bits, ls.signed && ls.kind == KIND_INT), out)
 }
 
 fn foldFloatBinary(cx: *OptContext, op: str, lhs: *Constant, rhs: *Constant, rty: str, out: *Constant) -> bool {
@@ -231,12 +197,10 @@ fn foldUnary(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
     local s: Scalar = cx.lay.scalar(c.typeName.asStr())
     if s.kind == KIND_FLOAT {
         local x: f64 = 0.0
-        // The interpreter computes `0.0 - x`, the code generators flip the sign: they differ on
-        // a zero.
-        if op != "-" || !floatConst(cx, c, &x) || x != x || x == 0.0 {
+        if op != "-" || !floatConst(cx, c, &x) || x != x {
             return false
         }
-        return floatResult(cx, rty, 0.0 - x, out)
+        return floatResult(cx, rty, -x, out)
     }
     local x: u64 = 0
     if !intConst(cx, c, &x) {
@@ -301,18 +265,10 @@ fn foldCast(cx: *OptContext, r: *Rvalue, out: *Constant) -> bool {
             return intResult(cx, to, x != 0.0 ? 1 : 0, out)
         }
         // Only a value the target type holds: out of range, the targets saturate or wrap.
-        if ts.signed {
-            local half = pow2(ts.bits - 1)
-            if !(x > 0.0 - half - 1.0 && x < half) {
-                return false
-            }
-        } else {
-            local top = ts.bits >= 63 ? pow2(63) : pow2(ts.bits)
-            if !(x >= 0.0 && x < top) {
-                return false
-            }
+        if !floatFits(x, ts.bits, ts.signed) {
+            return false
         }
-        return intResult(cx, to, (x as i64) as u64, out)
+        return intResult(cx, to, floatToInt(x, ts.bits, ts.signed), out)
     }
     return false
 }
@@ -539,18 +495,112 @@ fn sameLocal(a: *Operand, b: *Operand) -> bool {
         b.place.projections.length() == 0 && a.place.localId == b.place.localId
 }
 
-/// `k` when `v` is 2 to the power `k`, else -1.
-fn log2Exact(v: u64) -> i32 {
-    if v == 0 || (v & (v - 1)) != 0 {
-        return -1
+/// What is known of `x op k` for every `x`: nothing, that it is `x`, or that it is 0.
+enum Known: u8 { Nothing, Operand, Zero }
+
+/// What the constant right operand `k` alone says about `x op k` in an integer type of `bits` bits (1 for `bool`).
+fn resultOf(op: IntOp, k: u64, bits: u32, signed: bool) -> Known {
+    switch op {
+        case IntOp.Add, IntOp.Sub, IntOp.Or, IntOp.Xor, IntOp.Shl, IntOp.Shr {
+            return k == 0 ? Known.Operand : Known.Nothing
+        }
+        case IntOp.And {
+            return k == cut(~(0 as u64), bits, signed) ? Known.Operand : k == 0 ? Known.Zero : Known.Nothing
+        }
+        case IntOp.Mul { return k == 1 ? Known.Operand : k == 0 ? Known.Zero : Known.Nothing }
+        case IntOp.Div { return k == 1 ? Known.Operand : Known.Nothing }
+        case IntOp.Rem { return k == 1 ? Known.Zero : Known.Nothing }
+        default { return Known.Nothing }
     }
-    local k: i32 = 0
-    local x = v
-    while x > 1 {
-        x = x >> 1
-        k++
+}
+
+/// `resultOf` for every operator, value and constant of one type, with the constant on either side of an operator
+/// that commutes.
+ghost fn resultHolds(bits: u32, signed: bool) {
+    local x = cut(__builtin_any<u64>(), bits, signed)
+    local other = cut(__builtin_any<u64>(), bits, signed)
+    local ones = cut(~(0 as u64), bits, signed)
+    for op in [IntOp.Add, IntOp.Sub, IntOp.Or, IntOp.Xor, IntOp.Shl, IntOp.Shr, IntOp.And, IntOp.Mul, IntOp.Div, IntOp.Rem] {
+        // Only these three constants decide anything, so each is looked at by itself.
+        assert!(resultOf(*op, other, bits, signed) == Known.Nothing || other <= 1 || other == ones)
+        for k in [0 as u64, 1, ones] {
+            local known = resultOf(*op, *k, bits, signed)
+            if known != Known.Nothing {
+                local value: u64 = known == Known.Operand ? x : 0
+                assert!(compute(*op, x, *k, bits, signed) == value)
+                if commutes(*op) {
+                    assert!(compute(*op, *k, x, bits, signed) == value)
+                }
+            }
+        }
     }
-    return k
+}
+
+@proof fn constantsThatDecideTheResult() {
+    resultHolds(1, false)
+    resultHolds(8, false)
+    resultHolds(8, true)
+    resultHolds(16, false)
+    resultHolds(16, true)
+    resultHolds(32, false)
+    resultHolds(32, true)
+    resultHolds(64, false)
+    resultHolds(64, true)
+}
+
+/// Whether `a op b` is `b op a`.
+fn commutes(op: IntOp) -> bool {
+    return op == IntOp.Add || op == IntOp.Mul || op == IntOp.And || op == IntOp.Or || op == IntOp.Xor
+}
+
+/// An operator and its constant right operand.
+struct Step {
+    op: IntOp
+    by: u64
+}
+
+/// The cheaper step that gives what `op` by the constant `by` gives for every value of an integer type of `bits`
+/// bits: a shift or a mask for a power of two. `op` itself when there is none.
+fn cheaper(op: IntOp, by: u64, bits: u32, signed: bool) -> Step {
+    local k = log2Exact(by)
+    if k >= 1 && (k as u32) < bits {
+        switch op {
+            case IntOp.Mul { return Step { op: IntOp.Shl, by: k as u64 } }
+            case IntOp.Div { if !signed { return Step { op: IntOp.Shr, by: k as u64 } } }
+            case IntOp.Rem { if !signed { return Step { op: IntOp.And, by: by - 1 } } }
+            default {}
+        }
+    }
+    return Step { op: op, by: by }
+}
+
+/// Every power of two of a type, with every value of the type before it.
+ghost fn cheaperIsTheSame(bits: u32, signed: bool) {
+    local x = cut(__builtin_any<u64>(), bits, signed)
+    for k in 0..bits {
+        local by = cut((1 as u64) << k as u64, bits, signed)
+        for op in [IntOp.Mul, IntOp.Div, IntOp.Rem] {
+            local step = cheaper(*op, by, bits, signed)
+            if step.op != *op {
+                assert!(compute(step.op, x, step.by, bits, signed) == compute(*op, x, by, bits, signed))
+            }
+        }
+    }
+}
+
+@proof fn powersOfTwoOfTheNarrowTypes() {
+    cheaperIsTheSame(8, false)
+    cheaperIsTheSame(8, true)
+    cheaperIsTheSame(16, false)
+    cheaperIsTheSame(16, true)
+}
+
+@unwind(64)
+@proof fn powersOfTwoOfTheWideTypes() {
+    cheaperIsTheSame(32, false)
+    cheaperIsTheSame(32, true)
+    cheaperIsTheSame(64, false)
+    cheaperIsTheSame(64, true)
 }
 
 fn intOperand(ty: str, v: u64) -> Operand {
@@ -607,79 +657,46 @@ fn simplifyBinary(cx: *OptContext, b: *Body, r: *Rvalue, out: *Rvalue) -> bool {
     local x = lhs
     local k = rhs
     local cv: u64 = 0
-    local swapped = false
+    local iop = intOp(op)
     if k.kind != OK_CONSTANT || !intConst(cx, &k.constant, &cv) {
-        local comm = op == "+" || op == "*" || op == "&" || op == "|" || op == "^"
-        if !comm || lhs.kind != OK_CONSTANT || !intConst(cx, &lhs.constant, &cv) {
+        if !commutes(iop) || lhs.kind != OK_CONSTANT || !intConst(cx, &lhs.constant, &cv) {
             return false
         }
         x = rhs
-        k = lhs
-        swapped = true
     }
-    local ones = canonical(~(0 as u64), s)
-    local zero = Constant()
-    intResult(cx, rty, 0, &zero)
-    switch {
-        case op == "+" || op == "|" || op == "^" {
-            if cv == 0 {
-                *out = useRvalue(x.clone())
-                return true
-            }
-        }
-        case (op == "-" || op == "<<" || op == ">>") && !swapped {
-            if cv == 0 {
-                *out = useRvalue(x.clone())
-                return true
-            }
-        }
-        case op == "&" {
-            if cv == ones {
-                *out = useRvalue(x.clone())
-                return true
-            }
-            if cv == 0 && isPure(x) {
-                *out = useRvalue(constantOperand(zero))
-                return true
-            }
-        }
-        case op == "*" && intLike {
-            if cv == 1 {
-                *out = useRvalue(x.clone())
-                return true
-            }
-            if cv == 0 && isPure(x) {
-                *out = useRvalue(constantOperand(zero))
-                return true
-            }
-            local sh = log2Exact(cv)
-            if sh >= 1 && (sh as u32) < s.bits {
-                *out = binaryOf("<<", rty, x.clone(), intOperand(lty, sh as u64))
-                return true
-            }
-        }
-        case (op == "/" || op == "%") && intLike && !swapped {
-            if op == "/" && cv == 1 {
-                *out = useRvalue(x.clone())
-                return true
-            }
-            if op == "%" && cv == 1 && isPure(x) {
-                *out = useRvalue(constantOperand(zero))
-                return true
-            }
-            local sh = log2Exact(cv)
-            if !s.signed && sh >= 1 && (sh as u32) < s.bits {
-                if op == "/" {
-                    *out = binaryOf(">>", rty, x.clone(), intOperand(lty, sh as u64))
-                } else {
-                    *out = binaryOf("&", rty, x.clone(), intOperand(lty, cv - 1))
-                }
-                return true
-            }
-        }
-        default {}
+    if !intLike && (iop == IntOp.Mul || iop == IntOp.Div || iop == IntOp.Rem) {
+        return false
     }
-    return false
+    switch resultOf(iop, cv, s.bits, s.signed) {
+        case Known.Operand {
+            *out = useRvalue(x.clone())
+            return true
+        }
+        case Known.Zero {
+            local zero = Constant()
+            if !isPure(x) || !intResult(cx, rty, 0, &zero) {
+                return false
+            }
+            *out = useRvalue(constantOperand(zero))
+            return true
+        }
+        case Known.Nothing {}
+    }
+    if !intLike {
+        return false
+    }
+    local step = cheaper(iop, cv, s.bits, s.signed)
+    switch step.op {
+        case IntOp.Shl { op = "<<" }
+        case IntOp.Shr { op = ">>" }
+        case IntOp.And { op = "&" }
+        default { return false }
+    }
+    if step.op == iop {
+        return false
+    }
+    *out = binaryOf(op, rty, x.clone(), intOperand(lty, step.by))
+    return true
 }
 
 /// `op (op y)` is `y` for `-` and `~` on integers and `!` on integers and `bool`.
