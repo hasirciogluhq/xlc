@@ -11,6 +11,9 @@ import { parseExpectations } from "./expect";
 import { parseReported } from "./reported";
 import { judge } from "./verdict";
 
+/** A check takes milliseconds; one that takes this long repeats work (lent_large_program.xl). */
+const CHECK_TIMEOUT_MS = 60_000;
+
 export class DiagSuite implements Suite {
   readonly name = "diag";
   readonly #dir = repo.path("test", "unit", "diag");
@@ -30,7 +33,8 @@ export class DiagSuite implements Suite {
     const clock = new Stopwatch();
     const id = this.idOf(file);
     const text = await readText(file);
-    const r = await step("check", () => this.xlc.check(file, parseFlags(text)));
+    const r = await step("check", () => this.xlc.check(file, parseFlags(text), { timeoutMs: CHECK_TIMEOUT_MS }));
+    if (r.timedOut) return failed(id, clock.ms, r.output, `no end after ${CHECK_TIMEOUT_MS / 1000} s`);
     const want = parseExpectations(text);
     const problems = await step("compare", async () => judge(want, parseReported(basename(file), r.output), r.output));
     if (problems.length > 0) return failed(id, clock.ms, `${problems.join("\n")}\n${r.output}`);

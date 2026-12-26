@@ -25,13 +25,23 @@
 // function whose address the program takes. A callee without a body (`declare fn`, a function of
 // a unit) may change what its pointer arguments point at.
 //
+// The cost of the fixpoint. One use after one event starts it for all functions the call reaches,
+// which is most of a large program as soon as one of them calls through a function value. So the
+// functions a dynamic call may run are one node of the graph, a group that sums up its members: a
+// thousand such calls and a thousand functions are two thousand edges, not a million. A set only
+// grows and each call remembers how much of its callee's sums it took, so an element crosses an
+// edge once; and a function is looked at again only when a sum of a callee grew.
+//
 // A change of a value of type T changes a place of type S when T is S, holds S by value (a
 // field, a base, a tuple element, a payload), or owns S through a pointer its drop glue releases
 // (`Box<S>`). A place that is the field `f` of an `A` changes only by a write into `f` of an `A`
 // (or a class related to it), by a whole S, or by a change of a value that holds an `A`.
 from "std" import String, Vec, format
+from "../util/collections/bitset" import BitSet
+from "../util/collections/sparse" import Worklist
 from "../util/collections/textmap" import TextMap
 from "std/str" import compare, startsWith, endsWith
+from "std/testing" import assert
 from "../hir/abi" import XlcHirModule, XlcHirExpr, XlcHirStmt, XlcHirFunction, view,
     E_LOCAL_REF, E_GLOBAL_REF, E_FUNC_REF, E_BINARY, E_SELECT, E_CAST, E_CALL, E_CALL_INDIRECT,
     E_CALL_VIRTUAL, E_CALL_ITABLE, E_CALL_EXTERNAL, E_FIELD, E_INDEX, E_DEREF, E_ADDR_OF,
@@ -162,34 +172,82 @@ fn addTo(set: *Vec<i32>, v: i32) -> bool {
     return true
 }
 
-/// One call of a function body: the functions it may run and, per function, where the pointer
-/// each parameter gets comes from.
-class CallSite {
-    expr: i32
-    targets: Vec<i32>
-    roots: Vec<Vec<i32>>
+/// The members up to which a `KeySet` is searched and has no `seen`: most sums hold a few keys.
+const FEW: usize = 8
 
-    fn init(self, expr: i32) {
-        self.expr = expr
-        self.targets = Vec<i32>()
-        self.roots = Vec<Vec<i32>>()
+/// A set of key ids that only grows; `items` holds them in the order they came.
+class KeySet {
+    items: Vec<i32>
+    seen: BitSet     ///< the same members, once there are more than FEW
+
+    fn init(self) {
+        self.items = Vec<i32>()
+        self.seen = BitSet()
+    }
+
+    /// Adds `key`; true when it was not in.
+    fn add(self, key: i32) -> bool {
+        if self.items.length() < FEW { return addTo(&self.items, key) }
+        if self.items.length() == FEW { for k in self.items { self.mark(*k) } }
+        if !self.mark(key) { return false }
+        self.items.push(key)
+        return true
+    }
+
+    fn mark(self, key: i32) -> bool {
+        local at = key as usize // an index into `LentCheck.keys`
+        if at >= self.seen.size() { self.seen.resize((at + 1) * 2) }
+        return self.seen.insert(at)
     }
 }
 
-/// What one function may change (see the file comment), by type id.
+@test fn aKeySetKeepsEachKeyOnceInItsOrder() {
+    local set = KeySet()
+    for round in 0..2 {
+        for i in 0..100 { assert!(set.add((i * 37 % 100) as i32) == (round == 0)) }
+    }
+    assert!(set.items.length() == 100)
+    for k, i in set.items { assert!(*k == (i * 37 % 100) as i32) }
+}
+
+/// One call of a function body: the node of what it may run and where the pointer each parameter
+/// gets comes from. A member of a group is a call of the group that hands its parameters on.
+class CallSite {
+    expr: i32           ///< -1 for a member of a group
+    target: i32         ///< a node (LentCheck.nodes), -1 when no body is known
+    roots: Vec<i32>
+    absTaken: usize     ///< how much of the target's `abs` was added to the caller
+    parTaken: Vec<usize> ///< the same for each of its `par`
+
+    fn init(self, expr: i32, target: i32) {
+        self.expr = expr
+        self.target = target
+        self.roots = Vec<i32>()
+        self.absTaken = 0
+        self.parTaken = Vec<usize>()
+    }
+}
+
+/// What one function, or any function of a group, may change (see the file comment), by key id.
 class FnInfo {
-    abs: Vec<i32>
-    par: Vec<Vec<i32>>
+    abs: KeySet
+    par: Vec<KeySet>
     roots: Vec<i32>     ///< per local: where the pointers it holds come from
     calls: Vec<*CallSite>
     exprs: Vec<i32>     ///< every expression of the body (for `escapes`)
+    reached: bool       ///< `solve` has it in its graph
+    walked: usize       ///< the calls `solve` followed so far
+    callers: Vec<i32>   ///< the nodes whose sums take these in; one that calls twice may be in twice
 
     fn init(self) {
-        self.abs = Vec<i32>()
-        self.par = Vec<Vec<i32>>()
+        self.abs = KeySet()
+        self.par = Vec<KeySet>()
         self.roots = Vec<i32>()
         self.calls = Vec<*CallSite>()
         self.exprs = Vec<i32>()
+        self.reached = false
+        self.walked = 0
+        self.callers = Vec<i32>()
     }
 }
 
@@ -197,7 +255,8 @@ class LentCheck {
     m: *XlcHirModule
     fnIndex: Vec<NameEntry>
     aggrIndex: Vec<NameEntry>
-    infos: Vec<*FnInfo>
+    nodes: Vec<*FnInfo>  ///< per function, nil until `info` makes it; the groups come after them
+    groups: TextMap<i32> ///< the node of the functions a dynamic call may run, by what it names
     typeIds: TextMap<i32>
     typeNames: Vec<String>
     keyIds: TextMap<i32>
@@ -211,7 +270,8 @@ class LentCheck {
         self.m = m
         self.fnIndex = Vec<NameEntry>()
         self.aggrIndex = Vec<NameEntry>()
-        self.infos = Vec<*FnInfo>()
+        self.nodes = Vec<*FnInfo>()
+        self.groups = TextMap<i32>()
         self.typeIds = TextMap<i32>()
         self.typeNames = Vec<String>()
         self.keyIds = TextMap<i32>()
@@ -222,7 +282,7 @@ class LentCheck {
         self.owner = Vec<i32>()
         for i in 0..m.functionCount as usize {
             self.fnIndex.push(NameEntry { name: view(m.functions[i].name), idx: i as u32 })
-            self.infos.push(nil as *FnInfo)
+            self.nodes.push(nil as *FnInfo)
         }
         sortByText(&self.fnIndex, entryName)
         for i in 0..m.aggregateCount as usize {
@@ -242,10 +302,12 @@ class LentCheck {
                 }
             }
         }
+        local taken = BitSet()
+        taken.resize(m.functionCount as usize)
         for i in 0..m.exprCount as usize {
             if m.exprs[i].kind == E_FUNC_REF {
                 local f = lookupName(&self.fnIndex, view(m.exprs[i].text))
-                if f >= 0 { addTo(&self.addressTaken, f) }
+                if f >= 0 && taken.insert(f as usize) { self.addressTaken.push(f) }
             }
         }
     }
@@ -393,13 +455,14 @@ class LentCheck {
 
     // ------------------------------------------------------------------ the sums
 
+    /// The node `f`: a function, whose body is read at the first use, or a group.
     fn info(self, f: i32) -> *FnInfo {
-        local have = *self.infos.get(f as usize)
+        local have = *self.nodes.get(f as usize)
         if have != nil { return have }
         local info = new FnInfo()
-        self.infos.set(f as usize, info)
+        self.nodes.set(f as usize, info)
         local func = &self.m.functions[f as usize]
-        for k in 0..func.paramCount as usize { info.par.push(Vec<i32>()) }
+        for k in 0..func.paramCount as usize { info.par.push(KeySet()) }
         for x in 0..func.localCount as usize {
             info.roots.push(x < func.paramCount as usize ? x as i32 : R_NONE)
         }
@@ -442,8 +505,8 @@ class LentCheck {
 
     /// Records the change `key` through memory from `root` in `info`.
     fn note(self, info: *FnInfo, root: i32, key: i32) -> bool {
-        if root == R_ABS { return addTo(&info.abs, key) }
-        if root >= 0 && (root as usize) < info.par.length() { return addTo(info.par.get(root as usize), key) }
+        if root == R_ABS { return info.abs.add(key) }
+        if root >= 0 && (root as usize) < info.par.length() { return info.par.get(root as usize).add(key) }
         return false
     }
 
@@ -462,16 +525,6 @@ class LentCheck {
             if r == R_NONE { break }
         }
         return out
-    }
-
-    /// As note, for a change a callee makes through the pointer `root` it was given.
-    fn noteVia(self, info: *FnInfo, root: i32, key: i32) -> bool {
-        local grew = false
-        local all = self.expand(info, root)
-        for i in 0..all.length() {
-            if self.note(info, *all.get(i), key) { grew = true }
-        }
-        return grew
     }
 
     fn direct(self, info: *FnInfo, s: usize) {
@@ -517,9 +570,8 @@ class LentCheck {
         for i in 0..roots.length() { self.note(info, *roots.get(i), *keys.get(i)) }
     }
 
-    /// The functions the call `idx` may run, and where each parameter's pointer comes from.
+    /// The node of what the call `idx` may run, and where each parameter's pointer comes from.
     fn site(self, info: *FnInfo, idx: i32) -> *CallSite {
-        local site = new CallSite(idx)
         local e = &self.m.exprs[idx as usize]
         local k = e.kind
         // The parameter the first argument goes to, and where parameter 0 comes from before it.
@@ -532,37 +584,69 @@ class LentCheck {
             shift = 1
             first = self.valueRoot(info, e.lhs)
         }
-        if k == E_CALL || k == E_CONSTRUCT || k == E_NEW {
-            local f = lookupName(&self.fnIndex, view(e.text))
-            if f >= 0 { site.targets.push(f) }
-        } else if k == E_CALL_VIRTUAL {
-            self.slotTargets(view(e.text), e.index as usize, &site.targets)
-        } else if k == E_CALL_ITABLE {
-            local iface = view(self.m.exprs[e.lhs as usize].typeName)
-            for i in 0..self.m.implCount as usize {
-                local im = &self.m.impls[i]
-                if view(im.interfaceName) != iface || e.index >= im.methodCount { continue }
-                local f = lookupName(&self.fnIndex, view(self.m.strings[(im.methodFirst + e.index) as usize]))
-                if f >= 0 { addTo(&site.targets, f) }
+        local named = k == E_CALL || k == E_CONSTRUCT || k == E_NEW
+        local target = named ? lookupName(&self.fnIndex, view(e.text)) : self.groupOf(e)
+        local site = new CallSite(idx, target)
+        if target < 0 { return site }
+        for p in 0..self.paramCount(target) {
+            if shift == 1 && p == 0 {
+                site.roots.push(first)
+            } else if p - shift < e.argCount as usize {
+                site.roots.push(self.valueRoot(info, self.arg(e, p - shift)))
+            } else {
+                site.roots.push(R_NONE)
             }
-        } else if k == E_CALL_INDIRECT {
-            for i in 0..self.addressTaken.length() { site.targets.push(*self.addressTaken.get(i)) }
-        }
-        for t in 0..site.targets.length() {
-            local g = &self.m.functions[*site.targets.get(t) as usize]
-            local roots = Vec<i32>()
-            for p in 0..g.paramCount as usize {
-                if shift == 1 && p == 0 {
-                    roots.push(k == E_CALL_ITABLE ? first : R_NONE)
-                } else if p - shift < e.argCount as usize {
-                    roots.push(self.valueRoot(info, self.arg(e, p - shift)))
-                } else {
-                    roots.push(R_NONE)
-                }
-            }
-            site.roots.push(roots)
         }
         return site
+    }
+
+    /// The parameters of the node `f`.
+    fn paramCount(self, f: i32) -> usize {
+        if (f as usize) < self.m.functionCount as usize { return self.m.functions[f as usize].paramCount as usize }
+        return (*self.nodes.get(f as usize)).par.length()
+    }
+
+    /// The group of the functions the dynamic call `e` may run; -1 for a call that is none.
+    fn groupOf(self, e: *XlcHirExpr) -> i32 {
+        local virtually = e.kind == E_CALL_VIRTUAL
+        local throughTable = e.kind == E_CALL_ITABLE
+        if !virtually && !throughTable && e.kind != E_CALL_INDIRECT { return -1 }
+        local head = virtually ? view(e.text) : throughTable ? view(self.m.exprs[e.lhs as usize].typeName) : ""
+        local slot = e.kind == E_CALL_INDIRECT ? 0 : e.index // a call through a value has one group
+        local name = format("{}|{}|{}", e.kind, head, slot)
+        local have = self.groups.get(name.asStr())
+        if have != nil { return *have }
+        local members = Vec<i32>()
+        if virtually {
+            self.slotTargets(head, e.index as usize, &members)
+        } else if throughTable {
+            self.implTargets(head, e.index, &members)
+        } else {
+            members = self.addressTaken.clone()
+        }
+        local group = new FnInfo()
+        for f in members {
+            local member = new CallSite(-1, *f)
+            for p in 0..self.paramCount(*f) {
+                if p == group.par.length() { group.par.push(KeySet()) }
+                member.roots.push(p as i32) // a parameter of the group is that of each member
+            }
+            group.calls.push(member)
+        }
+        local node = self.nodes.length() as i32
+        self.nodes.push(group)
+        self.groups.put(name.asStr(), node)
+        return node
+    }
+
+    /// The method `index` of every impl of the interface `iface`.
+    fn implTargets(self, iface: str, index: u32, out: *Vec<i32>) {
+        for i in 0..self.m.implCount as usize {
+            local im = &self.m.impls[i]
+            if view(im.interfaceName) != iface || index >= im.methodCount { continue }
+            local f = lookupName(&self.fnIndex, view(self.m.strings[(im.methodFirst + index) as usize]))
+            if f >= 0 { addTo(out, f) }
+        }
     }
 
     /// Every function in slot `slot` of a vtable whose method there is the method of `func`.
@@ -583,53 +667,68 @@ class LentCheck {
         }
     }
 
-    /// The sums of every function reachable from `roots`, to their fixpoint.
+    /// The sums of every node reachable from `roots`, to their fixpoint.
     fn solve(self, roots: *Vec<i32>) {
-        local live = Vec<i32>()
-        local seen = Vec<bool>()
-        for i in 0..self.m.functionCount as usize { seen.push(false) }
-        local work = Vec<i32>()
-        for i in 0..roots.length() { work.push(*roots.get(i)) }
-        for i in 0..self.glueFns.length() { work.push(*self.glueFns.get(i)) }
-        while work.length() > 0 {
-            local f = work.pop()
-            if *seen.get(f as usize) { continue }
-            seen.set(f as usize, true)
-            live.push(f)
-            local info = self.info(f)
-            for c in 0..info.calls.length() {
-                local site = *info.calls.get(c)
-                for t in 0..site.targets.length() { work.push(*site.targets.get(t)) }
-            }
-        }
-        local more = true
-        while more {
-            more = false
-            for i in 0..live.length() {
-                local info = self.info(*live.get(i))
-                for c in 0..info.calls.length() {
-                    if self.mapCall(info, *info.calls.get(c)) { more = true }
-                }
-            }
+        local order = Vec<i32>()
+        for f in *roots { self.reach(*f, &order) }
+        for f in self.glueFns { self.reach(*f, &order) }
+        local waiting = Worklist()
+        waiting.reset(self.nodes.length())
+        for f in order { waiting.push(*f as u32) }
+        while !waiting.isEmpty() {
+            local info = self.info(waiting.pop() as i32)
+            local grew = false
+            for site in info.calls { if self.mapCall(info, *site) { grew = true } }
+            if !grew { continue }
+            for f in info.callers { waiting.push(*f as u32) }
         }
     }
 
-    /// Adds the sums of the call's callees to `info`; true when one grew.
-    fn mapCall(self, info: *FnInfo, site: *CallSite) -> bool {
-        local grew = false
-        for t in 0..site.targets.length() {
-            local g = self.info(*site.targets.get(t))
-            for i in 0..g.abs.length() {
-                if addTo(&info.abs, *g.abs.get(i)) { grew = true }
+    /// Appends to `order` the nodes reachable from `root` that are in no order yet, a callee before
+    /// its callers where the calls make no cycle, and tells each node its callers.
+    fn reach(self, root: i32, order: *Vec<i32>) {
+        if self.info(root).reached { return }
+        self.info(root).reached = true
+        local open = Vec<i32>()
+        open.push(root)
+        while !open.isEmpty() {
+            local f = *open.last()
+            local info = self.info(f)
+            if info.walked == info.calls.length() {
+                order.push(open.pop())
+                continue
             }
-            local roots = site.roots.get(t)
-            for p in 0..g.par.length() {
-                if p >= roots.length() { break }
-                local r = *roots.get(p)
-                local set = g.par.get(p)
-                for i in 0..set.length() {
-                    if self.noteVia(info, r, *set.get(i)) { grew = true }
-                }
+            local target = (*info.calls.get(info.walked)).target
+            info.walked += 1
+            if target < 0 { continue }
+            local callee = self.info(target)
+            callee.callers.push(f)
+            if callee.reached { continue }
+            callee.reached = true
+            open.push(target)
+        }
+    }
+
+    /// Adds what the callee's sums gained since the last time to `info`; true when a sum of it grew.
+    fn mapCall(self, info: *FnInfo, site: *CallSite) -> bool {
+        if site.target < 0 { return false }
+        local grew = false
+        local callee = self.info(site.target)
+        // The length is read again each time: a function that calls itself adds to the set it reads.
+        while site.absTaken < callee.abs.items.length() {
+            if info.abs.add(*callee.abs.items.get(site.absTaken)) { grew = true }
+            site.absTaken += 1
+        }
+        for p in 0..callee.par.length() {
+            if p == site.parTaken.length() { site.parTaken.push(0) }
+            local taken = site.parTaken.get(p)
+            local given = &callee.par.get(p).items
+            if *taken == given.length() { continue }
+            local through = self.expand(info, *site.roots.get(p))
+            while *taken < given.length() {
+                local key = *given.get(*taken)
+                *taken += 1
+                for r in through { if self.note(info, *r, key) { grew = true } }
             }
         }
         return grew
@@ -677,9 +776,8 @@ class LentCheck {
             if *self.glueTypes.get(i) != t { continue }
             local g = self.info(*self.glueFns.get(i))
             if g.par.length() == 0 { continue }
-            local set = g.par.get(0)
-            for k in 0..set.length() {
-                local kt = (*self.keys.get(*set.get(k) as usize)).ty
+            for key in g.par.get(0).items {
+                local kt = (*self.keys.get(*key as usize)).ty
                 if kt != t && self.holds((*self.typeNames.get(kt as usize)).asStr(), s, 0) { return true }
             }
         }
@@ -720,10 +818,8 @@ class LentCheck {
         return self.changes(k.ty, a)
     }
 
-    fn anyHits(self, set: *Vec<i32>, ev: *LentEvent) -> bool {
-        for i in 0..set.length() {
-            if self.hitsPlace(*set.get(i), ev) { return true }
-        }
+    fn anyHits(self, set: *KeySet, ev: *LentEvent) -> bool {
+        for key in set.items { if self.hitsPlace(*key, ev) { return true } }
         return false
     }
 
@@ -808,20 +904,14 @@ class LentCheck {
             local hits = isFrame(r) ? frameLocal(r) == ev.placeRoot : (r != R_NONE && reach)
             if hits && self.hitsPlace(*effKeys.get(i), ev) { return true }
         }
-        for t in 0..site.targets.length() {
-            local g = self.info(*site.targets.get(t))
-            if reach && self.anyHits(&g.abs, ev) { return true }
-            local roots = site.roots.get(t)
-            for p in 0..g.par.length() {
-                if p >= roots.length() { break }
-                // Through a pointer into a local: that local, and what the pointers it holds
-                // point at.
-                local all = self.expand(info, *roots.get(p))
-                for j in 0..all.length() {
-                    local r = *all.get(j)
-                    local hits = isFrame(r) ? frameLocal(r) == ev.placeRoot : (r != R_NONE && reach)
-                    if hits && self.anyHits(g.par.get(p), ev) { return true }
-                }
+        if site.target < 0 { return false }
+        local g = self.info(site.target)
+        if reach && self.anyHits(&g.abs, ev) { return true }
+        for p in 0..g.par.length() {
+            // Through a pointer into a local: that local, and what the pointers it holds point at.
+            for r in self.expand(info, *site.roots.get(p)) {
+                local hits = isFrame(*r) ? frameLocal(*r) == ev.placeRoot : (*r != R_NONE && reach)
+                if hits && self.anyHits(g.par.get(p), ev) { return true }
             }
         }
         return false
@@ -866,8 +956,7 @@ export fn checkLent(m: *XlcHirModule, events: *Vec<*LentEvent>, uses: *Vec<*Lent
         local info = c.info(f)
         for k in 0..info.calls.length() {
             local site = *info.calls.get(k)
-            if site.expr != ev.expr { continue }
-            for t in 0..site.targets.length() { roots.push(*site.targets.get(t)) }
+            if site.expr == ev.expr && site.target >= 0 { roots.push(site.target) }
         }
     }
     c.solve(&roots)

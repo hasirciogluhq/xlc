@@ -200,7 +200,8 @@ picks suites.
    ```
 
    Several codes may follow one `expect:`. The run must report every expected diagnostic and no
-   other error or warning, and exit 1 when an error is expected, else 0. One code reported twice
+   other error or warning, and exit 1 when an error is expected, else 0. It fails when it has not
+   ended after 60 seconds. One code reported twice
    at the same line and column fails the program. A diagnostic reported in another file is
    matched by `expect-file` only.
 
