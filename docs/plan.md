@@ -74,15 +74,8 @@ Built now with step 14, before steps 8 to 12. The slices of both steps are built
 numbers. Each works from end to end and lands with its tests and documents. What a slice names in `xl`
 or xl-lsp is done in their repositories and needs a release of xlc.
 
-- 13.1 Arguments of meta functions. A meta function is a function the compiler runs while it compiles:
-  `@macro fn`, `@attribute fn` and later `@pass fn`. This slice covers the arguments of an attribute.
-  - `key = value` goes to the parameter of that name, in any order. A value without a key goes to the
-    parameter at its index.
-  - A value without a key after one with a key is an error.
-  - Every value must fit the type of its parameter. An unknown key, a parameter given twice and a missing
-    one without a default are errors.
-  - A parameter MAY have a default. A last `[]str` parameter takes the values and keys left over.
-  - `@macro` and `@attribute` on a definition refuse arguments they do not know.
+- 13.1 A parameter of a meta function (docs/metaprogramming.md) MAY have a default. The language has no
+  parameter defaults yet.
 - 13.2 Paths in objects. An object holds source paths (backtrace table, contract messages, `-g`) and its
   key does not, so a cache used from two directories links the paths of the other one.
 - 13.3 Ready stdlib and packages. A shared cache root and a project cache root, given by the caller, with
@@ -98,7 +91,8 @@ or xl-lsp is done in their repositories and needs a release of xlc.
   without the optimization level and `-g`. Memory does not grow over thousands of edits.
 - 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code
   nothing reaches is left out at link time. The program is not slower or larger than without the cache.
-- 13.8 `xl` keeps packages per user, not per project.
+- 13.8 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
+  that has it.
 
 ### 14. Plugins
 
@@ -128,7 +122,8 @@ fn check() -> bool { ... }
 - A stage is `beforeOptimization`, `afterOptimization` (the default) or `link`.
 - The types a pass gets come from xlc, not from a library. They are a documented, versioned interface.
 - The name is found through the import. It gives no W0777, also in a build that does not run passes; a
-  name nobody defines still gives it. Arguments follow 13.1.
+  name nobody defines still gives it. Arguments are bound as those of an
+  attribute function (docs/metaprogramming.md).
 - The attribute turns the pass on for one function. Passes run in the order the attributes are written.
   Several `@pass fn` of one name with different stages and the same options run from one attribute.
 - A marked function is not inlined before its passes ran.

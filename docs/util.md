@@ -25,6 +25,7 @@ src/util/float/decimal.xl          Eisel-Lemire: decimal to f64, nearest, ties t
 src/util/float/pow5.xl             the 128-bit powers of five Eisel-Lemire multiplies by
 src/util/parallel.xl               parallelFor: work spread over threads, `-j N`
 src/util/path.xl                   the directory, file name and stem of a path; joining two parts
+src/util/slip.xl                   oneSlip: two names one typing slip apart, for "did you mean"
 src/util/progress.xl               `--progress`: what the compiler is doing (docs/progress.md)
 src/util/phaselock.xl              the lock of a parallel lowering phase: shared jobs, one writer
 src/util/alloc.xl                  the compiler's allocator: per-thread free lists over the std heap

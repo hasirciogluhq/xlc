@@ -15,10 +15,13 @@ functions and function macros. Decided with the user on 2026-12-21.
   runs in the MIR interpreter, in a sandbox (no syscall, asm, `declare fn`, mutable global,
   virtual call), with step and depth limits.
 - Attribute functions (src/interp/attribute.xl): `@attribute fn` runs in the same interpreter
-  on a declaration and returns source. This is the procedural macro of xlang and the base of
+  on a declaration and returns source; src/interp/arguments.xl binds the arguments of a use. This is the procedural macro of xlang and the base of
   `@derive`.
 - Function macros (the same file): `@macro fn f(input: str) -> str`, called `f!(...)`, runs there
   too, on the text of its arguments.
+
+A **meta function** is a function the compiler runs while it compiles: a `@macro fn` or an
+`@attribute fn`. The marks `@macro` and `@attribute` take no argument; one is E0784.
 
 Native procedural macros (user code compiled for the host and loaded by the compiler) MUST NOT
 be added: they need a host toolchain, run outside the sandbox and are not deterministic.
@@ -89,10 +92,19 @@ struct Point {
 }
 ```
 
-- The function takes `decl: str`, then one integer, `bool` or `str` parameter per argument of
-  the use, then optionally a `[]str` parameter, and returns `str`. It has one overload.
-- A `[]str` last parameter takes the remaining arguments, any number of them: an identifier or
-  an integer as written, a string without its quotes, `key=value` for a keyed argument.
+- The function takes `decl: str`, then integer, `bool` or `str` parameters, then optionally a
+  `[]str` parameter, and returns `str`. It has one overload.
+- The arguments of a use are bound to the parameters after `decl`, which the compiler fills and
+  which cannot be named:
+  - `key = value` goes to the parameter of that name, in any order. A value without a key goes to
+    the parameter at its index and MUST NOT follow one with a key.
+  - Every parameter needs one value that fits its type: an integer in the range of an integer
+    type, `true` or `false` for a `bool`, a string or an identifier for a `str`.
+  - An unknown key, a parameter given twice and a missing one are E0784.
+  - A last `[]str` parameter takes what is left, any number of arguments in the order written: the
+    values past the other parameters and the keys that name no parameter. Each is a text: an
+    identifier or an integer as written, a string without its quotes, `key=value` for a keyed
+    argument. The parameter itself cannot be named.
 - A keyword MAY be an argument or a key: `@field(1, default = 3)`.
 - A use sits on a struct, class, enum or function. The source returned is appended to the
   using module, which is parsed and analyzed again. Errors in it point into the added text.
