@@ -4,8 +4,8 @@ Contracts and the proofs built on them, for the programs xlc compiles. Decided w
 2026-12-21. Tests check some inputs; a proof checks every input, or gives one input that fails.
 What is left to build is in docs/plan.md, "Verification".
 
-Proving xlc itself correct is out of scope; the cheap form of it (translation validation of the MIR
-passes) MAY come once the solver exists.
+Proving all of xlc correct is out of scope; the cheap form of it (translation validation of the MIR
+passes) MAY come once the solver exists. Single functions of xlc are proved ("Proofs of xlc" below).
 
 ## Decisions
 
@@ -137,3 +137,17 @@ How it works:
 Limits: a proof says nothing about termination of a loop without `decreases` or of a recursive
 function; threads do not exist in it (an atomic is a plain access); an allocation never fails, and
 one of unknown size is at most 1024 bytes.
+
+## Proofs of xlc
+
+The unit suite `proofs` (docs/harness.md) proves functions of the compiler's own source. A proof stands
+directly below what it proves, as a test does.
+
+- It fits a pure function over numbers where a wrong answer gives wrong code and no error: encodings of
+  immediates, relocation fields, constant arithmetic, layout, bit tricks, the merge of dataflow states.
+- It SHOULD state the meaning, not repeat the code: what the CPU decodes is what was encoded, a constant
+  operation gives what the `i64` one gives.
+- A `@proof fn` costs an ordinary build nothing. A clause is also a test at run time in the compiler, so
+  `requires` and `ensures` MUST NOT stand on a function of a hot loop.
+- One proof SHOULD take less than about 5 seconds. A loop over constant divisors, shifts or factors is
+  decided where two unknown ones are not.

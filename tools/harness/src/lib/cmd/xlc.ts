@@ -51,6 +51,11 @@ export class Xlc {
     return capture([this.path, file, "--check", ...flags], opts);
   }
 
+  /** `xlc FILE --verify`: a line per proof, and a diagnostic for each condition that is not proved. */
+  verify(file: string, flags: readonly string[] = [], opts: SpawnOptions = {}): Promise<CapturedResult> {
+    return capture([this.path, file, "--verify", ...flags], opts);
+  }
+
   /** `xlc FILE --dump-mir=PASS`: the MIR after a pass. */
   dumpMir(file: string, pass: string, flags: readonly string[] = []): Promise<CapturedResult> {
     return capture([this.path, file, `--dump-mir=${pass}`, ...flags]);

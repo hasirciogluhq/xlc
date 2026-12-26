@@ -175,9 +175,11 @@ unit: 233 passed, 0 failed (14 mir, 129 diag, 90 programs, 8 at a time) | wall 1
 
 ## Unit tests
 
-`unit` runs four suites and prints the lines of each case as above, as `unit/NAME`. `--suite`
+`unit` runs five suites and prints the lines of each case as above, as `unit/NAME`. `--suite`
 picks suites. The suite `source` is one case: the `@test` functions in src, built from src/main.xl
-with `--test` (docs/tests.md) and run. The others are programs in test/unit:
+with `--test` (docs/tests.md) and run. The suite `proofs` is one case too: `xlc src/main.xl --verify`
+proves the `@proof` functions in src and the functions with an `ensures` (docs/verification.md). The
+others are programs in test/unit:
 
 1. test/unit/mir: programs whose MIR after a pass is checked. Each is run as
    `xlc FILE --dump-mir=PASS --verify-mir [flags]` (no stdlib); a non-zero exit fails it. Its

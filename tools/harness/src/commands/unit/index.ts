@@ -16,6 +16,7 @@ export const unit = defineCommand<UnitOptions>({
   notes: [
     "Suites:",
     "  source    the `@test` functions in src, built from src/main.xl with --test",
+    "  proofs    the `@proof` functions in src and those with an `ensures`, by --verify on src/main.xl",
     "  mir       test/unit/mir: the MIR after a pass (`// pass:`), FileCheck-style `// check:` lines",
     "  diag      test/unit/diag: programs xlc must refuse or warn about (`// expect:` comments)",
     "  programs  test/unit/**/*.test.xl: programs on std/testing, built with the stdlib and run",
