@@ -1,0 +1,252 @@
+// unborrow: a pointer that can only hold the address of one local is replaced by that local.
+//
+// Inlining `f(&x)` leaves `_p = &x` and reads and writes of `*_p`. While `&x` stands in the body, `x`
+// lives in memory. A pointer local is taken away when it is written once, with `&x` of a whole local
+// (or a copy of such a pointer), and is used only to read or write through it or to fill another
+// pointer that is taken away: `*_p` becomes `x`, the statement that filled `_p` goes, and `x` may live
+// in a register.
+//
+// A body with a `try` is left alone, as by sroa, and so is one whose variables a debugger shows: the
+// pointer is one of them.
+from "std" import Vec
+from "std/str/str" import endsWith
+from "../model" import Body, Statement, Terminator, Place, Operand, PK_DEREF, PK_INDEX, OK_CONSTANT, RK_USE,
+    RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+from "../../util/collections/vecs" import filled, takeAll
+from "../../codegen/common/mirinfo" import padLocals
+from "context" import OptContext
+from "cfg" import Uses, countUses
+
+const NONE: u32 = 0xffffffff
+
+/// `unborrow`: true when a pointer was taken away.
+export fn unborrow(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.variables {
+        return false
+    }
+    for blk in b.blocks {
+        if blk.terminator.kind == TK_TRY {
+            return false
+        }
+    }
+    local p = Pointers(b)
+    if !p.find() {
+        return false
+    }
+    p.refuse()
+    return p.rewrite()
+}
+
+/// Per parameter of `b`: whether it is a pointer used only to reach what it points to. A caller that passes
+/// the address of a local for it, and takes `b` as a copy, can then drop the pointer.
+export fn borrowedParams(b: *Body) -> Vec<bool> {
+    local n = b.paramCount as usize
+    local p = Pointers(b)
+    local any = false
+    local u: Uses = countUses(b)
+    for i in 0..n {
+        local ty: str = b.locals.get(i).typeName.asStr()
+        // A parameter written again no longer holds what the caller gave.
+        if ty.len > 1 && ty.ptr[0] == b'*' && u.defCount(i as u32) == 0 && !u.isTaken(i as u32) {
+            p.target.set(i, i as u32)
+            any = true
+        }
+    }
+    if any { p.refuse() }
+    local out = filled(n, false)
+    for i in 0..n {
+        out.set(i, p.targetOf(i as u32) != NONE)
+    }
+    return out
+}
+
+/// The pointer locals of one body and the local each one points to; a parameter `borrowedParams` asks about
+/// stands for its own pointee.
+class Pointers {
+    b: *Body
+    target: Vec<u32>   ///< per local: the local it holds the address of, NONE when it is no such pointer
+
+    fn init(self, b: *Body) {
+        self.b = b
+        self.target = filled<u32>(b.locals.length(), NONE)
+    }
+
+    fn targetOf(self, id: u32) -> u32 {
+        return *self.target.get(id as usize)
+    }
+
+    /// The local `s` makes its destination point to, NONE for any other statement.
+    fn pointee(self, s: *Statement) -> u32 {
+        local r = &s.value
+        if r.kind == RK_ADDRESS_OF && r.place.projections.length() == 0 {
+            return r.place.localId
+        }
+        if r.kind == RK_USE {
+            local o = r.operands.get(0)
+            if o.kind != OK_CONSTANT && o.place.projections.length() == 0 {
+                return self.targetOf(o.place.localId)
+            }
+        }
+        return NONE
+    }
+
+    /// Marks every local written once with the address of a local; false when there is none.
+    fn find(self) -> bool {
+        local u: Uses = countUses(self.b)
+        // A landing pad reads its locals by name, so a pointer it names stays.
+        local inPad = padLocals(self.b)
+        local any = false
+        local again = true
+        while again {
+            again = false
+            for blk in self.b.blocks {
+                for s in blk.statements {
+                    local id = s.place.localId
+                    if s.place.projections.length() > 0 || id < self.b.paramCount || self.targetOf(id) != NONE ||
+                        *inPad.get(id as usize) || !u.singleDef(id) {
+                        continue
+                    }
+                    local t = self.pointee(s)
+                    if t != NONE && t != id {
+                        self.target.set(id as usize, t)
+                        any = true
+                        again = true
+                    }
+                }
+            }
+        }
+        return any
+    }
+
+    /// Unmarks the pointers that are used for more than reaching their local, until nothing changes: a copy
+    /// into a pointer that stays keeps its source too.
+    fn refuse(self) {
+        local again = true
+        while again {
+            again = false
+            for blk in self.b.blocks {
+                for s in blk.statements {
+                    if self.statementKeeps(s) { again = true }
+                }
+                if self.terminatorKeeps(&blk.terminator) { again = true }
+            }
+        }
+    }
+
+    fn keep(self, id: u32) -> bool {
+        if self.targetOf(id) == NONE {
+            return false
+        }
+        self.target.set(id as usize, NONE)
+        return true
+    }
+
+    /// A place may name a marked pointer only to go through it to a value of the pointee's type.
+    fn place(self, p: *Place) -> bool {
+        local found = false
+        for pr in p.projections {
+            if pr.kind == PK_INDEX && self.keep(pr.index) { found = true }
+        }
+        local t = self.targetOf(p.localId)
+        if t == NONE {
+            return found
+        }
+        if p.projections.length() > 0 && p.projections.get(0).kind == PK_DEREF &&
+            self.reaches(p.projections.get(0).typeName.asStr(), p.localId, t) {
+            return found
+        }
+        return self.keep(p.localId) || found
+    }
+
+    /// Whether a value of type `ty` read through a pointer to `t` is `t` itself.
+    fn reaches(self, ty: str, holder: u32, t: u32) -> bool {
+        local own: str = self.b.locals.get(t as usize).typeName.asStr()
+        if t == holder {
+            // A parameter of `borrowedParams`: `own` is the pointer type.
+            return own.len == ty.len + 1 && endsWith(own, ty)
+        }
+        return ty == own
+    }
+
+    fn operand(self, o: *Operand) -> bool {
+        return o.kind != OK_CONSTANT && self.place(&o.place)
+    }
+
+    fn statementKeeps(self, s: *Statement) -> bool {
+        // The statement that fills a marked pointer names its source whole, and that is fine.
+        if s.place.projections.length() == 0 && self.targetOf(s.place.localId) != NONE {
+            return false
+        }
+        local found = self.place(&s.place)
+        local r = &s.value
+        if (r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE) && self.place(&r.place) { found = true }
+        for i in 0..r.operands.length() {
+            if self.operand(r.operands.get(i)) { found = true }
+        }
+        return found
+    }
+
+    fn terminatorKeeps(self, t: *Terminator) -> bool {
+        local found = false
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            found = self.operand(&t.operand)
+        } else if t.kind == TK_CALL {
+            if (t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE) && self.operand(&t.callee.value) {
+                found = true
+            }
+            for i in 0..t.args.length() {
+                if self.operand(t.args.get(i)) { found = true }
+            }
+            if t.hasDestination && self.place(&t.destination) { found = true }
+        } else if t.kind == TK_DROP {
+            // Drop glue reaches the value through the pointer: the pointer stays.
+            found = self.keep(t.place.localId)
+        }
+        return found
+    }
+
+    /// `*_p` becomes the local of `_p`.
+    fn direct(self, p: *Place) {
+        local t = self.targetOf(p.localId)
+        if t != NONE && p.projections.length() > 0 {
+            p.localId = t
+            p.projections.remove(0)
+        }
+    }
+
+    fn rewrite(self) -> bool {
+        local changed = false
+        for blk in self.b.blocks {
+            local old = takeAll(&blk.statements)
+            for i in 0..old.length() {
+                local s = old.get(i)
+                if s.place.projections.length() == 0 && self.targetOf(s.place.localId) != NONE {
+                    changed = true
+                    continue
+                }
+                self.direct(&s.place)
+                local r = &s.value
+                if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE { self.direct(&r.place) }
+                for k in 0..r.operands.length() {
+                    if r.operands.get(k).kind != OK_CONSTANT { self.direct(&r.operands.get(k).place) }
+                }
+                local n = Statement()
+                n.place = s.place.take()
+                n.value = s.value.take()
+                n.span = s.span
+                n.scope = s.scope
+                n.declares = s.declares
+                blk.statements.push(n)
+            }
+            local t = &blk.terminator
+            if t.operand.kind != OK_CONSTANT { self.direct(&t.operand.place) }
+            if t.callee.value.kind != OK_CONSTANT { self.direct(&t.callee.value.place) }
+            for k in 0..t.args.length() {
+                if t.args.get(k).kind != OK_CONSTANT { self.direct(&t.args.get(k).place) }
+            }
+            self.direct(&t.destination)
+            self.direct(&t.place)
+        }
+        return changed
+    }
+}

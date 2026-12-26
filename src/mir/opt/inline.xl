@@ -16,7 +16,8 @@
 //   - costs at most the limit of the call (`limitOf`): SMALL, more at `-O3`, more again in a loop of the
 //     caller, and more for each constant argument that decides a branch, an operation or a call of the
 //     callee (`gainsOf`), which goes away in the copy. A call on the way to a panic keeps SMALL. The
-//     callees above SMALL a caller takes add at most ROOM to it, or double it, or
+//     callees above SMALL a caller takes add at most ROOM to it, or double it; at `-O3` a callee that
+//     frees a local from memory (`frees`) gets the most gain and is outside ROOM, or
 //   - has exactly one call site in the program, is not pinned (exported, an entry, init or fini
 //     hook, registered, a hook codegen calls by name, a vtable or impl entry, or its address is
 //     taken) and costs at most ONCE_LIMIT. The collector then drops the callee. A caller with a
@@ -76,6 +77,7 @@ from "context" import OptContext
 from "rewrite" import mapPlace, mapOperand, mapTargets
 from "simplify" import removeDeadLocals
 from "tail" import tailCalls
+from "unborrow" import borrowedParams
 from "../../util/parallel" import parallelFor
 from "../../util/collections/vecs" import withCapacity, filled, appendMoved, takeAll
 
@@ -329,6 +331,19 @@ export fn inlineCandidate(b: *Body) -> bool {
     return b.inlining as i32 != INLINE_NEVER && copyable(b) && (b.inlining as i32 == INLINE_ASKED || costOf(b) <= SMALL)
 }
 
+/// Per local of `b`: whether it is filled with the address of a whole local.
+fn addressLocals(b: *Body) -> Vec<bool> {
+    local out = filled(b.locals.length(), false)
+    for blk in b.blocks {
+        for s in blk.statements {
+            if s.value.kind == RK_ADDRESS_OF && s.value.place.projections.length() == 0 && s.place.isLocal() {
+                out.set(s.place.localId as usize, true)
+            }
+        }
+    }
+    return out
+}
+
 /// Whether `b` has a `try`.
 fn hasTry(b: *Body) -> bool {
     for bi in 0..b.blocks.length() {
@@ -359,6 +374,7 @@ class CallGraph {
     section: Vec<String>  ///< per body: the `@section` of its function, "" without one
     cost: Vec<i64>        ///< per body: its cost once final, -1 when it cannot be inlined
     gains: Vec<Vec<u32>>  ///< per body above SMALL: `gainsOf`, once final
+    borrowed: Vec<Vec<bool>>  ///< per body above SMALL: `borrowedParams`, once final
     guards: Vec<Body>     ///< per body: `guardOf` it as it was before the inliner
     lent: TextMap<i32>    ///< function name -> its unit body in `lentBodies`, -1 none or refused
     lentBodies: Vec<Body>
@@ -557,6 +573,7 @@ class CallGraph {
             self.section.push(String())
             self.cost.push(-1)
             self.gains.push(Vec<u32>())
+            self.borrowed.push(Vec<bool>())
         }
         for i in 0..m.functionCount as usize {
             local f = &m.functions[i]
@@ -780,16 +797,33 @@ class CallGraph {
         self.cost.set(j, c)
         if c > SMALL as i64 && c <= (LARGE_IN_LOOP + MOST_GAIN) as i64 {
             self.gains.set(j, gainsOf(b))
+            self.borrowed.set(j, borrowedParams(b))
         }
     }
 
+    /// Whether the call `t` of body `j` passes the address of a local (`addresses` of the caller) to a
+    /// parameter that only reaches through it: in the copy the local is used itself (unborrow.xl), and
+    /// no longer lives in memory.
+    fn frees(self, t: *Terminator, j: usize, addresses: *Vec<bool>) -> bool {
+        local through = self.borrowed.get(j)
+        if self.cx.opts.level < 3 || through.length() != t.args.length() { return false }
+        for k in 0..through.length() {
+            local a = t.args.get(k)
+            if *through.get(k) && a.kind != OK_CONSTANT && a.place.isLocal() &&
+                (a.place.localId as usize) < addresses.length() && *addresses.get(a.place.localId as usize) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// The cost limit of the call `t` of body `j`, `looped` in a loop.
-    fn limitOf(self, t: *Terminator, j: usize, looped: bool) -> u32 {
+    fn limitOf(self, t: *Terminator, j: usize, looped: bool, freed: bool) -> u32 {
         if t.targets.length() == 0 {
             return SMALL
         }
         local gains = self.gains.get(j)
-        local gain: u32 = 0
+        local gain: u32 = freed ? MOST_GAIN : 0
         for k in 0..gains.length() {
             if t.args.get(k).kind == OK_CONSTANT { gain += *gains.get(k) }
         }
@@ -831,7 +865,7 @@ class CallGraph {
 
     /// Whether the call `t` of body `j` from body `i` (`memOnly`: it has a `try`) is inlined. `room` is
     /// what callees above SMALL may still add.
-    fn wants(self, i: u32, j: u32, t: *Terminator, looped: bool, room: u32, memOnly: bool) -> bool {
+    fn wants(self, i: u32, j: u32, t: *Terminator, looped: bool, room: u32, memOnly: bool, freed: bool) -> bool {
         local ji = j as usize
         local args = t.args.length()
         if i == j || *self.comp.get(i as usize) == *self.comp.get(ji) {
@@ -849,7 +883,10 @@ class CallGraph {
         if c <= SMALL as i64 || self.asked(ji) {
             return true
         }
-        if !memOnly && c <= room as i64 && self.gains.get(ji).length() == args && c <= self.limitOf(t, ji, looped) as i64 {
+        // A call that frees a local from memory is not held to `room`: the gain is there only when every
+        // call that borrows the local goes away.
+        if !memOnly && (freed || c <= room as i64) && self.gains.get(ji).length() == args &&
+            c <= self.limitOf(t, ji, looped, freed) as i64 {
             return true
         }
         // One call site: the callee goes away with the copy, unless an object of its own module
@@ -869,6 +906,7 @@ class CallGraph {
         local count = b.blocks.length()
         local depth = Vec<u32>()
         if self.cx.opts.level >= 3 && self.succ.get(i as usize).length() > 0 { depth = loopDepths(b) }
+        local addresses = addressLocals(b)
         for bi in 0..count {
             if size > CALLER_LIMIT {
                 break
@@ -894,7 +932,8 @@ class CallGraph {
             }
             local looped = depth.length() > 0 && *depth.get(bi) > 0
             if !self.active(j as usize) { continue }
-            if !self.wants(i, j as u32, t, looped, room, memOnly) {
+            local freed = self.frees(t, j as usize, &addresses)
+            if !self.wants(i, j as u32, t, looped, room, memOnly, freed) {
                 if !memOnly && self.takeGuard(i, bi as u32, j as u32) {
                     size += 4
                     changed = true
@@ -904,7 +943,7 @@ class CallGraph {
             local callee = self.cx.module.bodies.get(j as usize)
             local cost = *self.cost.get(j as usize) as u32
             size += cost
-            if cost > SMALL && !self.asked(j as usize) { room -= cost < room ? cost : room }
+            if cost > SMALL && !freed && !self.asked(j as usize) { room -= cost < room ? cost : room }
             // A callee whose one call site is this one goes away with the copy: the collector
             // drops it. Its body then moves instead of being copied, and the second round does
             // not optimize what is left. Not with units or one object per module, whose bodies a
