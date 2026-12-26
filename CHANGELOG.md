@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.0.0-rc.24](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.23...v1.0.0-rc.24) (2026-12-26)
+
+
+### Bug Fixes
+
+* **codegen:** floats in nested structs and arrays make a float aggregate in a C call on arm64 and arm32 ([2c4ba12](https://github.com/hasirciogluhq/xlc/commit/2c4ba124831368a38d0fc4efd5f6fd21425a2756))
+* **lower:** a condition whose type has no value to test is an error ([e160027](https://github.com/hasirciogluhq/xlc/commit/e1600276a54d51cf18f3edff5747f017f00d12b1))
+* **lower:** a constant without a value, such as a division by zero, is an error where it stands ([6ac134c](https://github.com/hasirciogluhq/xlc/commit/6ac134c5990412c20c3f2cb73eb9f876c8b4ed09))
+* **lower:** an unknown return type of a method and a call of no function are errors ([bed3e95](https://github.com/hasirciogluhq/xlc/commit/bed3e95b17e2705d64fd7237a2bed01c8c879807))
+* **unit:** the hashes of the compile-time results do not name the compiler ([cdb7abf](https://github.com/hasirciogluhq/xlc/commit/cdb7abf4ce353fd095e542377783a4c249d373c5))
+
+
+### Performance
+
+* **mir:** a pointer to one local becomes the local, and the inliner takes callees that free one ([52b23be](https://github.com/hasirciogluhq/xlc/commit/52b23bef9c8c710a104dd69246d0747d9c2f6020))
+* **mir:** a widened fill stores a vector made once before the loop ([7c23c3d](https://github.com/hasirciogluhq/xlc/commit/7c23c3d291d43810bb9863c8466d736e934ef2fa))
+* **mir:** bit counts and byte swaps written out become one instruction ([209f3b3](https://github.com/hasirciogluhq/xlc/commit/209f3b3adebfe175ee480c9bc2feb298a65dc579))
+* **mir:** byte loads and stores of one wider value become one access ([ed64205](https://github.com/hasirciogluhq/xlc/commit/ed64205964f5670f64b574328a3bbbc145484282))
+* **mir:** shifts and table reads proven in range need no guard ([85ed98f](https://github.com/hasirciogluhq/xlc/commit/85ed98f0f7c09a50431174ea848ab8e902c3aa3c))
+
 ## [1.0.0-rc.23](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.22...v1.0.0-rc.23) (2026-12-26)
 
 
