@@ -79,9 +79,9 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 - 13.6 Left of the speed of `--serve`: the first check of a program with a lent `switch` sums up all its functions
   (src/lower/lent.xl `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and
   is split.
-- The next release: its last commit moves the std pin of tools/harness/toolchain.json to v1.11.0. With v1.6.6 an
-  idle `xlc --serve` spins on macOS. rc.22 needs about a minute for src with v1.11.0, so the pin does not move
-  before. xl-lsp for `--serve` is released right after xlc.
+- xl-lsp for `--serve` is released right after xlc 1.0.0-rc.23.
+- `n("text")` with `n` an `i32` is accepted: `lowerValueCall` does not refuse the call of a value that is no function.
+- `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
 - 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code
   nothing reaches is left out at link time. The program is not slower or larger than without the cache.
 - 13.8 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
