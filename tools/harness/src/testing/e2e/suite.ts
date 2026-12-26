@@ -6,8 +6,9 @@
 //   3. it writes an object file for every target, and links and reads back PE, ELF and Mach-O
 //      programs and libraries of every target, running them where the host can: natively, under
 //      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker), and
-//      kernels in QEMU (bare);
+//      kernels in QEMU (bare); Windows drivers are read back (drivers);
 //   4. `-o -` streams every output to stdout; 5. `--dump-layout` prints the layouts (objects).
+// `VmSuite` is the other set of cases: the drivers loaded in a virtual machine, only when asked for.
 // Each named check prints one line, `ok   [e2e/NAME]`, `FAIL [e2e/NAME] WHY` or
 // `skip [e2e/NAME] WHY`. Cases run in parallel; a sequence that must keep its order is one case.
 import type { Xlc } from "../../lib/cmd";
@@ -17,6 +18,7 @@ import type { Outcome, Suite } from "../types";
 import { bareCases } from "./cases/bare";
 import { binaryCases } from "./cases/binary";
 import { debugCases } from "./cases/debug";
+import { driverCases, vmCases } from "./cases/drivers";
 import { cAbiCases, headerCases, linuxCrtCases, stdArgsCases } from "./cases/host";
 import { incrementalCases } from "./cases/incremental";
 import { dockerCAbiCases, dockerNeeded, dockerProbeCases, dockerProgramCases, dockerSharedCases } from "./cases/linux-docker";
@@ -53,6 +55,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...objectCases(env),
     ...windowsCases(env),
     ...winSyscallCases(),
+    ...driverCases(env),
     ...bareCases(),
     ...hostSharedCases(env),
     ...macDylibCases(env),
@@ -64,7 +67,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
 }
 
 export class E2eSuite implements Suite {
-  readonly name = "e2e";
+  readonly name: string = "e2e";
   readonly #env: E2eEnv;
   #cases = new Map<string, E2eCase>();
 
@@ -72,8 +75,12 @@ export class E2eSuite implements Suite {
     this.#env = new E2eEnv(xlc, std);
   }
 
+  protected plan(env: E2eEnv): Promise<E2eCase[]> {
+    return plan(env);
+  }
+
   async discover(): Promise<string[]> {
-    const cases = await plan(this.#env);
+    const cases = await this.plan(this.#env);
     this.#cases = new Map(cases.map((c) => [c.key, c]));
     if (this.#cases.size !== cases.length) {
       const twice = cases.map((c) => c.key).filter((key, i, keys) => keys.indexOf(key) !== i);
@@ -102,5 +109,14 @@ export class E2eSuite implements Suite {
 
   run(key: string): Promise<Outcome[]> {
     return this.#cases.get(key)!.run(this.#env);
+  }
+}
+
+/** The drivers of test/e2e/driver in a real Windows (cases/drivers.ts). A faulty driver stops that Windows. */
+export class VmSuite extends E2eSuite {
+  override readonly name = "vm";
+
+  protected override plan(env: E2eEnv): Promise<E2eCase[]> {
+    return vmCases(env);
   }
 }

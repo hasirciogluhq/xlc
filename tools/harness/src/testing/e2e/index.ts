@@ -1,1 +1,1 @@
-export { E2eSuite } from "./suite";
+export { E2eSuite, VmSuite } from "./suite";

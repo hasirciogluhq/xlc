@@ -306,7 +306,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   (`__guard_fids_table`, `__guard_flags` ...), `__enclave_config` and `__safe_se_handler_table`
   and `__safe_se_handler_count` that the CRT's load configuration refers to; i686 adds a `_`.
 - Imports: kernel32 `ExitProcess` (the object's `mainCRTStartup` ends with it), every
-  `@library` function, from `<library>.dll` with the library name in lowercase, and the imports
+  `@library` function and declared global, from `<library>.dll` with the library name in lowercase, and the imports
   of the import libraries among the inputs. Every other undefined name is an error. A call of
   an import goes to a thunk at the end of `.text` that jumps through its address slot (x86-64 `jmp [rip+slot]`, i686 `jmp [slot]` with a base
   relocation, arm64 `adrp`/`ldr`/`br x16`); `__imp_X` is the slot itself. `__imp_X` of a name

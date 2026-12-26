@@ -11,6 +11,7 @@ import { selfhost } from "./selfhost";
 import { test } from "./test";
 import { toolchainCommands } from "./toolchain";
 import { unit } from "./unit";
+import { vm } from "./vm";
 
 export const commands: readonly CommandFactory[] = [
   ...toolchainCommands,
@@ -18,6 +19,7 @@ export const commands: readonly CommandFactory[] = [
   run,
   unit,
   e2e,
+  vm,
   test,
   native,
   fuzz,

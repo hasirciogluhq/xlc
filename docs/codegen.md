@@ -675,7 +675,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
   the Visual Studio vswhere finds and the newest Windows 10 SDK (the CI runners), else for x64
   from LIB. A stdlib program links too (macOS, xwin).
-- Imported data: a `declare global x` is defined in another image; every selector reaches it
+- Imported data: a `declare global x` is defined in another image, on Windows the one `@library` names, when it
+  has one (without an import library then); every selector reaches it
   through its GOT access, which COFF turns into the import slot `__imp_x` (i686:
   `mov eax, [__imp__x]`, DIR32). The writer then emits no record for `x` itself when nothing else
   refers to it: the import library of a DATA export defines only `__imp_x`, and a linker reports

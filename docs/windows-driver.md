@@ -1,29 +1,137 @@
 # Windows kernel-mode drivers
 
-How a driver is written, built, signed, loaded and debugged. The target contract is section 10 of
+How a driver is written, built, signed, loaded and debugged. xlc builds drivers for x86-64 and arm64 on
+every host; the package below needs Windows 10 2004 or later. The target contract is section 10 of
 docs/pc-windows-msvc/docs.md. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
-## Design
+## A driver
 
-What was missing at the start, and the form each part takes.
+```
+from "kernel" import DriverObject, UnicodeString, Status, STATUS_SUCCESS, log
 
-- **Unload.** `@fini` functions did not run when a loaded driver was unloaded. `GsDriverEntry` puts a
-  routine of its own in front of the author's DriverUnload.
-- **Sections.** `INIT` and `PAGE` code went into `.text`. The attribute `@section("NAME")`, which a
-  global had on ELF, goes on a function too, and works in Windows objects. No new word: C
-  (`__declspec(code_seg)`), Rust (`#[link_section]`) and Zig (`linksection`) name the section on the
-  declaration as well. The compiler gives `NAME` no meaning; the PE linker knows `INIT`.
-- **Failure.** Without a `panic` role a failed check ran an undefined instruction, which a handler of
-  another driver may swallow. It is a fast fail now.
-- **User memory.** `try` runs on the exception handling of the system when the program registers a
-  `personality`. The kernel exports what it needs, so a driver needs no new form.
-- **Imports.** A wrong name was found by Windows, which does not say which one. The linker checks the
-  names against an export list, a `.def` file given as an input. The names of the kernel are not in
-  the compiler: the list belongs to the library that declares the functions, and a new Windows needs no
-  new compiler.
-- **Objects.** `--kernel` holds an object to the code rules of a driver and marks it.
-- **Kernel structures** are library code. test/e2e/driver/kernel is the package the tests use; it is
-  written to move to xl-std.
+export(c) fn unload(driver: *DriverObject) {
+    log("goodbye")
+}
 
-Steps: the entry and the unload; sections; failure and `--kernel`; imports; the kernel package; the
-drivers in the VM; this document for authors.
+@entry fn driverEntry(driver: *DriverObject, registryPath: *UnicodeString) -> Status {
+    driver.unload = unload
+    log("loaded")
+    return STATUS_SUCCESS
+}
+```
+
+`kernel` is library code, and the compiler knows none of it: test/e2e/driver/kernel has the structures
+with their offsets asserted, the roles below, devices, locks, events, timers, threads and memory of the
+calling process. It is written to move to xl-std. test/e2e/driver holds a driver for each part:
+
+- hello.xl: the one above.
+- device.xl with client.xl: a device, its link, requests with buffers of any size, addresses of the caller.
+- work.xl: a system thread, a timer with a deferred routine, a spin lock, `INIT` and `PAGE`.
+- fail.xl: a driver that refuses to start. panic.xl: a driver with a bug.
+- mixed.xl with mixed.c: a C object in a driver.
+
+## The entry and the end
+
+- `@entry` takes the driver object and the registry path, two pointers of any type, and returns the status, an
+  `i32`. It MAY take nothing. Another form is E0752.
+- Order: the `@init` functions, then the entry. A negative status runs the `@fini` functions, and Windows
+  unloads the image.
+- A driver that sets no `unload` cannot be unloaded. One that sets it gets its routine called first, then the
+  `@fini` functions. The compiler does that; the author does nothing for it.
+- Everything the driver started MUST have ended when `unload` returns: timers, deferred routines, threads,
+  devices and links.
+
+## Failure
+
+- A panic, a failed bounds check or an `assert` goes to the role `panic`. The package prints the message and calls
+  KeBugCheckEx with PANIC_BUG_CHECK (0xe0584c00); the first parameter is the address of the message. No `try`
+  catches it. A driver MAY register another `panic`.
+- Without a `panic` role the check is a fast fail (`int 0x29`, `brk 0xf003`): bug check 0x139,
+  parameter 7.
+- `new` needs the role `alloc`, `delete` the role `free`; the build says which one is missing. The package gives
+  zeroed non-paged pool. `new` without memory is a panic. Where a program can ask for memory, use
+  `poolAlloc` and answer nil with STATUS_INSUFFICIENT_RESOURCES.
+
+## Sections
+
+- `@section("PAGE") fn` is pageable code. It MUST run at IRQL below DISPATCH_LEVEL: no deferred routine,
+  nothing under a spin lock.
+- `@section("INIT") fn` is gone after the load. Only the entry and `@init` functions MAY call it. Its address
+  is invalid later.
+- A section holds code or data, not both. A section is never both writable and executable, as memory
+  integrity (HVCI) demands.
+- The names are the same in C: `#pragma code_seg("PAGE")`. The compiler gives them no meaning, only the linker
+  knows `INIT`.
+
+## Rules the compiler keeps
+
+- A frame over 12288 bytes, AVX, `syscall`, a thread-local and an import from a user-mode library are errors.
+- SSE is used as on every x86-64 Windows. x87, MMX and AVX are not. Nothing is kept below the stack pointer.
+- Every function has unwind data, sorted over all sections, so that the kernel can walk the stack.
+
+## Memory of the calling process
+
+An address of a caller can be wrong, and can become wrong while it is used. `copyFromUser` and `copyToUser`
+of the package check it, copy, and return the status of the exception. They use `try` with the role
+`personality`, which puts `try` on the exception handling of Windows (docs/codegen.md). A driver MAY write
+such a `try` itself:
+
+- Only the access belongs in it. Copy once and check the copy, not the original.
+- It catches error statuses. A bad address of the kernel, or an access at DISPATCH_LEVEL, is a bug check
+  before any handler runs.
+
+## Imports
+
+- A function is declared with the file that has it: `@library("ntoskrnl.exe") declare fn ...`. Data is the
+  same: `@library("ntoskrnl.exe") declare global NtBuildNumber: u32`.
+- An export list, a `.def` file given as an input, makes a wrong name an error of the build, with the name that
+  was meant. `NAME @N NONAME` in it is imported by ordinal. The package has lists of ntoskrnl.exe, hal.dll
+  and fltmgr.sys. Without a list, Windows refuses to load the driver and does not name the function.
+- `--sysroot DIR` gives the `km` libraries of the WDK instead.
+
+## C objects
+
+- Build with `/kernel`; xlang objects for a C driver with `--kernel`.
+- `/GS` is on in cl and clang-cl. `import "kernel/cookie"` gives these objects the cookie: its value is made in an
+  `@init` function, and a broken frame is a fast fail (bug check 0x139, parameter 2). C code MUST NOT be called
+  from an `@init` function then.
+- xlang code has no cookies. Its writes to arrays and slices are checked before they happen; a write through a raw
+  pointer is not.
+
+## Build, sign, load
+
+```
+xlc hello.xl kernel/ntoskrnl.def --emit=driver --target x86_64-pc-windows-msvc -O3 -g -o hello.sys
+osslsigncode sign -h sha256 -certs test.crt -key test.key -in hello.sys -out hello-signed.sys
+```
+
+- `-g` writes hello.pdb beside the driver. `--integrity-check` asks Windows to check the signature at the load,
+  which some callbacks of the kernel demand.
+- Signing changes the file, so it comes last. signtool does the same on Windows.
+- A test machine takes a test signature after `bcdedit /set testsigning on` and a restart; Secure Boot MUST be
+  off. Other machines need a signature from Microsoft (attestation or WHQL).
+
+```
+sc create hello type= kernel start= demand binPath= C:\drivers\hello.sys
+sc start hello
+sc stop hello
+sc delete hello
+```
+
+## Debug
+
+- `log` prints with DbgPrintEx: WinDbg shows it, and a debug print monitor on the machine itself.
+- WinDbg takes the PDB: `.sympath+ DIR`, `.reload /f hello.sys`, then names and source lines.
+- After a bug check, `!analyze -v` shows the stack. For PANIC_BUG_CHECK, `da` on the first parameter shows the message.
+- `poolmon` shows the pool of the package under the tag `Xlng`.
+
+## Tests
+
+- `e2e driver` builds every driver of test/e2e/driver for both CPUs and reads the images back, on any host.
+- `vm` loads them in the Windows machine that `zwin` drives. No other command does (docs/harness.md).
+
+## Not there
+
+- i686 drivers, control flow guard, and `/GS` for xlang code.
+- KMDF: such a driver starts in the library WdfDriverEntry.lib of the WDK, which wants to be the entry itself.
+- A package for minifilters. The declarations of fltmgr.sys are all it needs.

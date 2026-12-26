@@ -112,6 +112,10 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   (below). XLC defaults to $XLC, else build/xlc. A pattern keeps the files whose path holds it.
 - `e2e [XLC] [-j N] [--slowest [N]] [patterns]`: the e2e tests (below). XLC defaults to $XLC,
   else build/xlc. A pattern keeps the cases whose name holds it.
+- `vm [XLC] [patterns]`: the Windows drivers of test/e2e/driver at `-O0` and `-O3`, signed and loaded in the
+  virtual machine that `zwin` drives, their kernel log compared. No other command runs it. It needs osslsigncode,
+  openssl, clang-cl and a machine that runs with test signing on, and starts none; a faulty driver stops that
+  Windows. Its files (C:/xlcdrv) and services (`xlcdrv_NAME`) are removed after each driver.
 - `test [XLC]`: `unit`, then `e2e`.
 - `fuzz [XLC] [-s SEED] [-n COUNT] [-j N] [--ways LIST] [--reduce] [--print]`: random programs
   whose output is known (below). XLC defaults to $XLC, else build/xlc.
@@ -240,7 +244,7 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
 3. An object file of every target, read back by llvm-readobj (and nm on macOS); the PE programs,
    DLLs and the static MSVC runtime of Windows x64, i686 and arm64, linked and read back on every
    host and run on Windows, where an output another process still holds is replaced once it is
-   let go (windows.ts); shared libraries (shared.ts, macos.ts); Linux programs
+   let go (windows.ts); Windows drivers, read back only (drivers.ts); shared libraries (shared.ts, macos.ts); Linux programs
    and shared libraries of every CPU, run in Docker containers (linux-docker.ts); kernels for a
    target without an OS, run in QEMU's system emulators (bare.ts).
 4. `-o -` writes to stdout; `--dump-layout` prints the layouts (objects.ts).

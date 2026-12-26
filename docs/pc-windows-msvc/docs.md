@@ -188,8 +188,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - Code under `--kernel`: no `syscall` builtin (an error), no user-mode CRT, no implicit
     floating point state use beyond what the floating point rules for drivers allow, every frame
     probed and a frame larger than a limit refused (kernel stacks are small; the limit is
-    recorded from the WDK documentation before it is coded), `/GS` on.
-  - Image: subsystem NATIVE, the driver entry (as `GsDriverEntry`: set the security cookie, call
+    recorded from the WDK documentation before it is coded).
+  - Image: subsystem NATIVE, the driver entry (`GsDriverEntry`: run the `@init` functions, call
     the `@entry` function with the DRIVER_OBJECT and the registry path), imports of
     ntoskrnl.exe and hal.dll, `INIT` discardable and `PAGE` pageable sections, no section both
     writable and executable, section alignment of a page, a correct CheckSum, FORCE_INTEGRITY
@@ -202,10 +202,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   CheckSum, `--integrity-check`, `INIT` and `PAGE` sections (`@section`, also of C objects), `--kernel` for
   objects and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
   Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
-- Missing:
-  - A load on Windows itself (section 11).
-  - `/GS`: the entry sets no security cookie yet.
-  - i686.
+  On Windows 11 x64 the drivers of test/e2e/driver load, run and unload (the harness command `vm`).
+- `/GS`: xlang code has no cookies, so the entry sets none. The cookie of linked C objects is library code
+  (docs/windows-driver.md, "C objects").
+- Missing: i686; a load on Windows on Arm; control flow guard for a driver.
 
 ## 11. How "the same as MSVC" is checked
 

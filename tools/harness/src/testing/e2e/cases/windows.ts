@@ -447,7 +447,9 @@ function driver(target: string): E2eCase {
     for (let i = 0; i < sections; i++) {
       const at = table + i * 40;
       const name = String.fromCharCode(...new Uint8Array(image.buffer, at, 8)).replace(/\0+$/, "");
-      const [size, rva, , file] = [8, 12, 16, 20].map((o) => image.getUint32(at + o, true));
+      const size = image.getUint32(at + 8, true);
+      const rva = image.getUint32(at + 12, true);
+      const file = image.getUint32(at + 20, true);
       const flags = image.getUint32(at + 36, true);
       if ((flags & 0x20000000) !== 0) code.push({ rva, size });
       if ((flags & 0x20000000) !== 0 && flags >>> 31 === 1) return bad("a section both writable and executable");
