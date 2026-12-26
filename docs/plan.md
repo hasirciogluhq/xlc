@@ -42,9 +42,6 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 
 - 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
   is not measured, and test/unit/opt_unborrow.test.xl exits 255 on Windows i686 under `kr`, with rc.22 and `-O0` too.
-- 2.4 Known bits and value ranges: guards of shifts, bounds checks of table reads (`u8` into 256 entries, `x % 10` into 10)
-  and extensions that cannot matter go away. 31 to 27 (C). A rotate by a variable becomes one instruction when the count
-  is proven to be at most the width: a shift by the width or more gives 0 in xlang.
 - 2.5 Byte loads and stores that are joined into one: 86 to 23 (C). It needs the full unroll of small constant loops with
   the indexes folded. `loadLe64` of the std hash gains too. No store that may alias, no volatile or atomic access between.
 - 2.6 The inliner takes `siphash13` into `hashU64`.

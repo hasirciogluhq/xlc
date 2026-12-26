@@ -29,6 +29,11 @@
 //   i + c      i unsigned, i < n, c >= 0 (below 2^63), n + c - 1 <= the maximum of the type: no
 //              wrap-around, since i + c <= n - 1 + c; then i + c < n + c
 //   x - c      x unsigned, 1 <= c <= x: no wrap-around, so x - c < x, and below all x is not above
+//   c - x      unsigned, 1 <= l <= x <= c: c - x < c - l + 1
+//   x as T     x < n and n - 1 fits T: the value stays. An unsigned x below 64 bits has n from its type
+//
+// A shift by a local known below the width of the shifted value needs no guard for a longer count: it gets the
+// mark `inWidth`. The mark holds where the value is used, so the shift may move up but not serve another reader.
 //
 // The sum needs its overflow argument: a sum past the maximum of the type wraps to a small value,
 // so no fact is made for it.
@@ -40,8 +45,13 @@
 // bound with the length once before the loop.
 from "std" import String, Vec
 from "std/mem" import memcpy
+#if test
+from "std" import format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
 from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue,
-    Projection, PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, RK_UNARY, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
+    Projection, PK_FIELD, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, RK_UNARY, RK_CAST, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP,
     TK_TRY, TK_RETURN, CL_INDIRECT, CL_INTERFACE
 from "../../codegen/common/layout" import K_STR, K_SLICE, K_ARRAY, K_INT
 from "../../codegen/common/types" import KIND_INT, Scalar
@@ -429,6 +439,28 @@ class Prover {
         return found
     }
 
+    fn operandType(self, o: *Operand) -> str {
+        return o.kind == OK_CONSTANT ? o.constant.typeName.asStr() : self.placeType(&o.place)
+    }
+
+    /// The least constant `n`, 1 or more, with `o < n` by the facts or by the type of `o`, an unsigned integer
+    /// below 64 bits; false when there is none.
+    fn bound(self, st: *State, o: *Operand, n: *u64) -> bool {
+        if o.kind == OK_CONSTANT { return false }
+        local ty = self.operandType(o)
+        local s = self.cx.lay.scalar(ty)
+        if s.kind != KIND_INT { return false }
+        local c: u64 = 0
+        local found = o.place.isLocal() && self.tracked(o.place.localId) && self.constBound(st, o.place.localId, &c) && c > 0
+        if !s.signed && s.bits < 64 {
+            local all = (1 as u64) << (s.bits as u64)
+            if !found || c > all { c = all }
+            found = true
+        }
+        if found { *n = c }
+        return found
+    }
+
     /// The greatest constant known to be at most local `k`; 0 when nothing is known.
     fn lower(self, st: *State, k: u32) -> u64 {
         local n: u64 = 0
@@ -476,6 +508,26 @@ class Prover {
         local lhs = v.operands.get(0)
         local rhs = v.operands.get(1)
         local c: u64 = 0
+        if op == ">>" {
+            // The bound itself goes down with the value. `arithFact` keeps the old one, which a loop needs.
+            local n: u64 = U64_MAX
+            local known = self.bound(st, lhs, &n)
+            if (known || self.unsigned(self.operandType(lhs))) && rhs.kind == OK_CONSTANT && intConst(self.cx, &rhs.constant, &c) &&
+                c > 0 && c < 64 {
+                out.push(fact(F_LT_CONST, dest, 0, ((known ? n - 1 : n) >> c) + 1))
+            }
+            return
+        }
+        if op == "-" && lhs.kind == OK_CONSTANT && rhs.kind != OK_CONSTANT && rhs.place.isLocal() && self.tracked(rhs.place.localId) {
+            // c - x with 1 <= low <= x <= c does not wrap: it is at most c - low.
+            local n: u64 = 0
+            local least = self.lower(st, rhs.place.localId)
+            if least > 0 && self.unsigned(self.typeOf(dest)) && intConst(self.cx, &lhs.constant, &c) && least <= c &&
+                self.bound(st, rhs, &n) && n - 1 <= c {
+                out.push(fact(F_LT_CONST, dest, 0, c - least + 1))
+            }
+            return
+        }
         if (op != "+" && op != "-") || lhs.kind == OK_CONSTANT || !lhs.place.isLocal() || rhs.kind != OK_CONSTANT ||
             !self.tracked(lhs.place.localId) || !intConst(self.cx, &rhs.constant, &c) || c == 0 {
             return
@@ -527,6 +579,15 @@ class Prover {
     /// The `lt` fact of `dest` from the arithmetic `v` (see the header), read from the state before
     /// the write to `dest`; `out` gets its bound. False when `v` gives none.
     fn arithFact(self, st: *State, dest: u32, v: *Rvalue, out: *Fact) -> bool {
+        if v.kind == RK_CAST {
+            // An integer that fits the new type keeps its value.
+            local to: Scalar = self.cx.lay.scalar(self.typeOf(dest))
+            local n: u64 = 0
+            if to.kind != KIND_INT || !self.bound(st, v.operands.get(0), &n) { return false }
+            local bits = to.bits as u64 - (to.signed ? 1 : 0)
+            out.c = n
+            return bits >= 64 || (n - 1) >> bits == 0
+        }
         if v.kind != RK_BINARY || v.operands.length() != 2 {
             return false
         }
@@ -800,11 +861,13 @@ class Prover {
         return self.unsigned(o.kind == OK_CONSTANT ? o.constant.typeName.asStr() : self.placeType(&o.place))
     }
 
-    /// Whether the body makes two order comparisons of unsigned values: one may decide the other.
+    /// Whether the body makes two order comparisons of unsigned values, where one may decide the other, or a
+    /// shift by a variable.
     fn hasGuards(self) -> bool {
         local n = 0
         for blk in self.b.blocks {
             for si in 0..blk.statements.length() {
+                if isGuardedShift(&blk.statements.get(si).value) { return true }
                 if self.isGuard(&blk.statements.get(si).value) {
                     n++
                     if n == 2 { return true }
@@ -844,6 +907,7 @@ class Prover {
                     if o.kind != OK_CONSTANT { self.wantPlace(&o.place) }
                     if guard { self.wantOperand(o) }
                 }
+                if isGuardedShift(&s.value) { self.wantOperand(s.value.operands.get(1)) }
             }
             local t = &blk.terminator
             if t.operand.kind != OK_CONSTANT { self.wantPlace(&t.operand.place) }
@@ -867,7 +931,7 @@ class Prover {
                     si--
                     local s = blk.statements.get(si)
                     if !s.place.isLocal() || !*self.wanted.get(s.place.localId as usize) ||
-                        (s.value.kind != RK_USE && s.value.kind != RK_BINARY) {
+                        (s.value.kind != RK_USE && s.value.kind != RK_BINARY && s.value.kind != RK_CAST) {
                         continue
                     }
                     for k in 0..s.value.operands.length() {
@@ -988,6 +1052,9 @@ class Prover {
     /// Whether index local `k` is known below `bound`: a constant (`isConst`) or the length of view
     /// local `view`.
     fn below(self, st: *State, k: u32, isConst: bool, n: u64, view: u32) -> bool {
+        local s = self.cx.lay.scalar(self.typeOf(k))
+        // A `u8` is below 256 by its type.
+        if isConst && s.kind == KIND_INT && !s.signed && s.bits < 64 && (1 as u64) << (s.bits as u64) <= n { return true }
         for f in st.facts {
             if f.a != k {
                 continue
@@ -1097,6 +1164,14 @@ class Prover {
         }
         if self.place(st, &s.value.place) { changed = true }
         if self.place(st, &s.place) { changed = true }
+        if isGuardedShift(&s.value) {
+            local k = &s.value.operands.get(1).place
+            local width = self.cx.lay.scalar(self.operandType(s.value.operands.get(0))).bits as u64
+            if k.isLocal() && self.tracked(k.localId) && self.below(st, k.localId, true, width, 0) {
+                s.value.inWidth = true
+                changed = true
+            }
+        }
         return changed
     }
 
@@ -1117,6 +1192,12 @@ class Prover {
         }
         return changed
     }
+}
+
+/// Whether `v` is a shift by a variable that still needs the guard of its count.
+fn isGuardedShift(v: *Rvalue) -> bool {
+    if v.kind != RK_BINARY || v.inWidth || v.operands.length() != 2 || v.operands.get(1).kind == OK_CONSTANT { return false }
+    return v.op.asStr() == "<<" || v.op.asStr() == ">>"
 }
 
 /// Whether the body has a checked element access at all.
@@ -1172,6 +1253,42 @@ fn placeChecked(p: *Place) -> bool {
     }
     return false
 }
+
+#if test
+/// The MIR of functions `code` after the pass.
+fn proven(code: str) -> String {
+    return mirAfter(format("global table: [u32; 64] = [0; 64]\n{}\n{}", code, """
+@entry fn main() -> i32 { return 0 }
+""").asStr(), "bce")
+}
+
+@test fn aCountBelowTheWidthNeedsNoGuard() {
+    assert!(proven("export fn f(x: u64, k: u64) -> u64 { return x << (k & 63) }").contains(" in width"))
+    assert!(proven("export fn f(x: u64, k: u64) -> u64 { if k < 64 { return x >> k }\nreturn 0 }").contains(" in width"))
+    // The width is that of the value: 63 is too much for 32 bits.
+    assert!(!proven("export fn f(x: u32, k: u32) -> u32 { return x << (k & 63) }").contains(" in width"))
+    assert!(!proven("export fn f(x: u64, k: u64) -> u64 { return x << k }").contains(" in width"))
+    assert!(!proven("export fn f(x: u64, k: i32) -> u64 { if k < 64 { return x >> k as u64 }\nreturn 0 }").contains(" in width"))
+}
+
+@test fn theOtherPartOfAWidthIsBelowIt() {
+    local both = "export fn f(x: u64, k: u32) -> u64 { local n = k & 63\nif n == 0 { return x }\nreturn (x << n) | (x >> (64 - n)) }"
+    // Both shifts have the mark.
+    assert!(proven(both).split(" in width").length() == 3)
+    local any = "export fn f(x: u64, k: u32) -> u64 { return x >> (64 - (k & 63)) }"
+    assert!(!proven(any).contains(" in width"))
+}
+
+@test fn aBoundGoesThroughACastAndAShift() {
+    assert!(!proven("export fn f(x: u64) -> u32 { return table[(x >> 58) as usize] }").contains(" checked"))
+    assert!(!proven("export fn f(x: u32) -> u32 { return table[(x % 64) as usize] }").contains(" checked"))
+    assert!(!proven("export fn f(x: u8) -> u32 { return table[(x >> 2) as usize] }").contains(" checked"))
+    assert!(proven("export fn f(x: u64) -> u32 { return table[(x >> 57) as usize] }").contains(" checked"))
+    assert!(proven("export fn f(x: u8) -> u32 { return table[x as usize] }").contains(" checked"))
+    // -1 of 32 bits is no small index.
+    assert!(proven("export fn f(x: i32) -> u32 { if x < 64 { return table[x as usize] }\nreturn 0 }").contains(" checked"))
+}
+#endif
 
 /// `bce`.
 export fn bce(b: *Body, cx: *OptContext) -> bool {
