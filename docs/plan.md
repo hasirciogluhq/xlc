@@ -7,7 +7,7 @@ deleted from this file. No other document holds steps, tasks or progress.
   (docs/harness.md).
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
-- What steps 8 and 9 name in xl-std waits. What step 2 names there goes into its v2.0.0.
+- What steps 8 and 9 name in xl-std waits. What step 2 names there goes into a 2.x release of it.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
   Rosetta, Windows x86-64 with `kr`. Linux MAY be checked in the local container (CLAUDE.md, "Tests").
@@ -35,13 +35,20 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
+### 1. Compiler bugs
+
+- arm64: a `@repr(c)` struct whose fields are structs of floats (`NSRect`) is not taken as a homogeneous float aggregate in a
+  C call. Arguments and results are wrong, without a diagnostic. `hfaCount` (src/codegen/common/layout.xl) looks at direct
+  float fields only.
+- `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
+
 ### 2. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
 "C" were measured on C code with the same instructions, not on output of xlc.
 
 - 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
-  is not measured, and test/unit/opt_unborrow.test.xl exits 255 on Windows i686 under `kr`, with rc.22 and `-O0` too.
+  is not measured.
 - 2.5 Byte loads and stores that are joined into one: 86 to 23 (C). It needs the full unroll of small constant loops with
   the indexes folded. `loadLe64` of the std hash gains too. No store that may alias, no volatile or atomic access between.
 - 2.6 The inliner takes `siphash13` into `hashU64`.
@@ -54,7 +61,7 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
   conditional count is vectorized; iterator options live in registers (hashmap/iterate 154 to 113); unswitching.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort.
 
-In xl-std, for v2.0.0:
+In xl-std, for a 2.x release (none of it is in v2.1.0):
 
 - `Vec.truncate` walks all elements also when `T` needs no drop: vec/clone 217 to 68.
 - The heap keeps a bounded number of free blocks above 8 MiB instead of `munmap` and `mmap` each time: vec/clone 68 to 27.
@@ -62,11 +69,11 @@ In xl-std, for v2.0.0:
   gets fast; a weak hash is no default. Prototype with SipHash: lookup-hit 86, Rust 60.
 - `Allocator.realloc` for a `Vec` that grows (vec/push-grow 58, C 15; not tried).
 - A faster stable sort (not proven to be the cause of what 2.9 leaves).
+- Not speed: a panic prints its frames from the backtrace table (docs/codegen.md, "Backtrace table").
 
 ### 8. Metaprogramming (docs/metaprogramming.md)
 
-- xl-std: `std/meta` (the description parsed into records, a source builder) and `std/derive` (`eq`,
-  `clone`, `debug`, `hash`, `default`).
+- xl-std: `std/derive` has `equality`, `display` and `hashKey`; `clone` and `default` are missing.
 - xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
   constant only.
 - The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
@@ -85,6 +92,7 @@ In xl-std, for v2.0.0:
 - arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
   calls as jumps (src/codegen/common/tail.xl).
 - arm32 copies several words at once.
+- Windows on i686: every program with std exits 255 under `kr`, also an empty `main`. The cause is not known.
 - Windows on arm64 and i686: what steps 1 to 9 changed still has to be run; what fails is fixed.
 - Linux on x86-64, arm64, i686 and arm32: what steps 1 to 9 changed is checked and fixed.
 
@@ -107,8 +115,7 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 - 13.6 Left of the speed of `--serve`: the first check of a program with a lent `switch` sums up all its functions
   (src/lower/lent.xl `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and
   is split.
-- xl-lsp for `--serve` is released right after xlc 1.0.0-rc.23.
-- `export const LIMIT: i32 = 10 / (SIZE as i32 - 4)` with `SIZE` 4 passes `--check` and fails in code generation.
+- xl-lsp for `--serve` is released right after xlc 1.0.0-rc.24.
 - 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code
   nothing reaches is left out at link time. The program is not slower or larger than without the cache.
 - 13.8 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
