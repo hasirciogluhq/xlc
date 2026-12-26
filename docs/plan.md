@@ -74,8 +74,6 @@ Built now with step 14, before steps 8 to 12. The slices of both steps are built
 numbers. Each works from end to end and lands with its tests and documents. What a slice names in `xl`
 or xl-lsp is done in their repositories and needs a release of xlc.
 
-- 13.1 A parameter of a meta function (docs/metaprogramming.md) MAY have a default. The language has no
-  parameter defaults yet.
 - 13.3 Ready stdlib and packages, the part of `xl` (docs/units.md "The two roots of the cache"): `xl build`
   passes the roots and `--own-root` for each dependency given by a path, and is incremental by default,
   `xl env --json` prints the roots, `xl clean` empties them.

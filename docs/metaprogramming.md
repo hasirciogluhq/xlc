@@ -99,7 +99,9 @@ struct Point {
   - `key = value` goes to the parameter of that name, in any order. A value without a key goes to
     the parameter at its index and MUST NOT follow one with a key.
   - Every parameter needs one value that fits its type: an integer in the range of an integer
-    type, `true` or `false` for a `bool`, a string or an identifier for a `str`.
+    type, `true` or `false` for a `bool`, a string or an identifier for a `str`. One with a default
+    value (docs/classes.md), `level: i64 = 1`, takes that when no argument is for it; it MAY stand
+    before the last `[]str`.
   - An unknown key, a parameter given twice and a missing one are E0784.
   - A last `[]str` parameter takes what is left, any number of arguments in the order written: the
     values past the other parameters and the keys that name no parameter. Each is a text: an
