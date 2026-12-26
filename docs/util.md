@@ -29,6 +29,8 @@ src/util/slip.xl                   oneSlip: two names one typing slip apart, for
 src/util/progress.xl               `--progress`: what the compiler is doing (docs/progress.md)
 src/util/phaselock.xl              the lock of a parallel lowering phase: shared jobs, one writer
 src/util/alloc.xl                  the compiler's allocator: per-thread free lists over the std heap
+src/util/region.xl                 memory given back all at once, for a process that compiles again and again
+src/util/thread.xl                 one thread: start and join
 ```
 
 parallel.xl runs `body(ctx, i)` for every index on up to `-j` threads (default: one per
@@ -57,6 +59,15 @@ lists take 192 bytes, so two threads never write one cache line. Blocks keep the
 header, so both free each other's. A worker is told apart by its thread id on
 macOS (`pthread_self`) and Windows, by its stack on Linux. The `-O3` self-build's optimizer
 takes 0.7 s on 8 threads instead of 2.1 s on one (macOS arm64, 2026-12-11).
+
+region.xl serves `--serve` (docs/serve.md), whose process compiles many times while a compilation frees
+little. Between `beginRegion` and `endRegion` alloc.xl takes every block from the region; the blocks carry
+a mark in their header, so one made outside may be freed inside. What must stay is made during a pause.
+A `Sym` of a region is gone with it: `forgetSyms` starts a new table at both ends.
+
+A panic in a body of `parallelFor` ends the process, with the stack of its thread. After `guardPanics` it is
+raised again on the calling thread once all workers have stopped; a job that waits for the phase lock of the
+one that panicked leaves too.
 
 Tests: test/unit/util_*.test.xl. Each checks a structure against a plain model (a list searched
 by a loop, a bit loop, the data-flow equations of dominance) over random input. Comparison with

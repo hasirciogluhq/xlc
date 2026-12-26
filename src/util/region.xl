@@ -1,0 +1,234 @@
+// A region: memory that is given back all at once. A compilation makes its modules, tables and bodies for
+// good and frees few of them, which is right for a program that ends after it. A process that compiles
+// again and again (src/serve) runs each compilation in a region and drops the region after it.
+//
+//   beginRegion()      from here every allocation comes from the region
+//   pauseRegion(true)  the calling thread allocates outside of it for a while: for what must outlive it
+//   endRegion()        everything allocated in the region is gone
+//
+// There is one region at a time, as there is one allocator. Only the thread that runs the compilation calls
+// these functions, and only while no worker of parallel.xl runs. A value made outside may be freed inside and
+// is freed for good; one made inside MUST NOT be used after `endRegion`, and freeing it then or during a
+// pause does nothing.
+//
+// The memory is mapped in spans of SPAN bytes and cut from the front; a freed block goes on a list of its
+// thread and size class, as in alloc.xl. After a region up to KEPT bytes of spans stay for the next one.
+from "std/cpu" import cpuRelax
+from "std/sys" import sysMap, sysUnmap
+from "std/testing" import assert
+
+/// The bytes in front of a block, as those of the stdlib heap: its class and its size.
+const HEADER: usize = 16
+/// What the class word of a block of a region has added to its class; no class of the heap reaches it.
+export const REGION: usize = 1024
+const CLASSES: usize = 24          // 32 B .. 256 MiB
+/// The longest block a region gives.
+export const LONGEST: usize = 268435440
+/// Per thread slot (alloc.xl `threadSlot`) the free list of each class. 192 bytes a slot, so no two threads
+/// write one cache line.
+const LISTS: usize = 6168          // 257 * CLASSES
+const SPAN: usize = 4194304
+/// A block of at least this size gets a span of its own.
+const LARGE: usize = 1048576
+/// A class up to 4 KiB takes the blocks of 64 KiB at once, so the lock is taken once for all of them.
+const CARVE: usize = 65536
+const CARVE_CLASS: usize = 7
+const KEPT: usize = 134217728
+
+/// What stands at the start of a mapped span.
+struct Span {
+    next: *Span
+    size: usize
+}
+
+global on: bool = false
+global paused: bool = false
+global lists: [*u8; LISTS]
+global spans: *Span              // the newest first
+global spare: *Span              // spans of SPAN bytes no region uses
+global spareBytes: usize = 0
+/// The rest of the span blocks are cut from.
+global at: usize = 0
+global end: usize = 0
+global lock: u32 = 0
+global mapped: usize = 0         // the bytes of all spans, spare ones included
+
+/// Whether an allocation of the calling thread belongs to the region now.
+export fn inRegion() -> bool {
+    return on && !paused
+}
+
+/// Starts a region; there MUST be none.
+export fn beginRegion() {
+    if on { panic("region: begun twice") }
+    for i in 0..LISTS { lists[i] = nil }
+    on = true
+    paused = false
+}
+
+/// Leaves the region for a while (`true`) or goes back into it.
+export fn pauseRegion(value: bool) {
+    paused = value
+}
+
+/// Drops the region and all that is in it.
+export fn endRegion() {
+    on = false
+    paused = false
+    at = 0
+    end = 0
+    while spans != nil {
+        local s = spans
+        spans = s.next
+        if s.size == SPAN && spareBytes < KEPT {
+            s.next = spare
+            spare = s
+            spareBytes += SPAN
+        } else {
+            mapped -= s.size
+            sysUnmap(s as *void, s.size)
+        }
+    }
+}
+
+/// The bytes mapped for regions now.
+export fn regionBytes() -> usize {
+    return mapped
+}
+
+/// A block of `size` bytes, at most LONGEST, aligned to 16, for the thread `slot`; nil when there is no
+/// memory.
+export fn regionAlloc(slot: usize, size: usize) -> *void {
+    local c: usize = 0
+    while ((32 as usize) << c) < size + HEADER { c++ }
+    local list = slot * CLASSES + c
+    local head = lists[list]
+    if head != nil {
+        local link = (head as usize + HEADER) as *usize
+        lists[list] = link[0] as *u8
+        return link as *void
+    }
+    local bytes = (32 as usize) << c
+    if c > CARVE_CLASS { return mark(cut(bytes), c) as *void }
+    local first = cut(CARVE)
+    if first == 0 { return nil }
+    for i in 1..CARVE / bytes { push(list, mark(first + i * bytes, c)) }
+    return mark(first, c) as *void
+}
+
+/// Takes back the block `p`, whose class word is `word`, from the thread `slot`.
+export fn regionFree(slot: usize, p: *void, word: usize) {
+    if inRegion() { push(slot * CLASSES + word - REGION, p as usize) }
+}
+
+/// The memory behind the header the block at `block` gets; 0 for no block.
+fn mark(block: usize, c: usize) -> usize {
+    if block == 0 { return 0 }
+    local words = block as *usize
+    words[0] = REGION + c
+    words[1] = (32 as usize) << c
+    return block + HEADER
+}
+
+fn push(list: usize, p: usize) {
+    local link = p as *usize
+    link[0] = lists[list] as usize
+    lists[list] = (p - HEADER) as *u8
+}
+
+/// `bytes` new bytes of the region, a multiple of 32; 0 when there is no memory.
+fn cut(bytes: usize) -> usize {
+    while __builtin_atomicCas(&lock, 0, 1, MemoryOrder.acquire) != 0 { cpuRelax() }
+    local out = cutLocked(bytes)
+    __builtin_atomicStore(&lock, 0, MemoryOrder.release)
+    return out
+}
+
+fn cutLocked(bytes: usize) -> usize {
+    if bytes >= LARGE {
+        local own = newSpan(bytes + 32)
+        return own == 0 ? 0 : own + 32
+    }
+    if end - at < bytes {
+        local span = newSpan(SPAN)
+        if span == 0 { return 0 }
+        at = span + 32
+        end = span + SPAN
+    }
+    at += bytes
+    return at - bytes
+}
+
+/// A span of `size` bytes: a spare one when it fits.
+fn newSpan(size: usize) -> usize {
+    local s = spare
+    if size == SPAN && s != nil {
+        spare = s.next
+        spareBytes -= SPAN
+    } else {
+        s = sysMap(size) as *Span
+        if s == nil { return 0 }
+        s.size = size
+        mapped += size
+    }
+    s.next = spans
+    spans = s
+    return s as usize
+}
+
+#if test
+fn word(p: *void) -> usize {
+    local words = (p as usize - HEADER) as *usize
+    return words[0]
+}
+
+@test fn aFreedBlockIsUsedAgainAndTheRegionEndsWhole() {
+    beginRegion()
+    local a = regionAlloc(0, 100)
+    assert!(a as usize % 16 == 0 && word(a) == REGION + 2)
+    regionFree(0, a, word(a))
+    assert!(regionAlloc(1, 100) != a && regionAlloc(0, 100) == a)
+    endRegion()
+    assert!(!inRegion())
+    beginRegion()
+    assert!(regionAlloc(0, 100) != nil)
+    endRegion()
+}
+
+@test fn largeBlocksAreUnmappedAndSpansAreKept() {
+    beginRegion()
+    local before = regionBytes()
+    local big = regionAlloc(0, 5000000) as *u8
+    big[4999999] = 1
+    assert!(regionBytes() >= before + 5000000)
+    endRegion()
+    local rest = regionBytes()
+    assert!(rest < before + 5000000 && rest % SPAN == 0)
+    for _ in 0..50 {
+        beginRegion()
+        for _ in 0..100 { assert!(regionAlloc(0, 60000) != nil) }
+        endRegion()
+    }
+    assert!(regionBytes() <= KEPT)
+}
+
+@test fn aPauseLeavesTheRegion() {
+    beginRegion()
+    local a = regionAlloc(0, 40)
+    pauseRegion(true)
+    assert!(!inRegion())
+    // The block belongs to the region: nothing takes it back now.
+    regionFree(0, a, word(a))
+    pauseRegion(false)
+    assert!(inRegion() && regionAlloc(0, 40) != a)
+    endRegion()
+}
+
+@test fn theLongestBlockIsMappedAndGoesWithTheRegion() {
+    beginRegion()
+    local before = regionBytes()
+    assert!(word(regionAlloc(0, LONGEST)) == REGION + CLASSES - 1)
+    endRegion()
+    assert!(regionBytes() <= before)
+}
+#endif

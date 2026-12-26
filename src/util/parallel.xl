@@ -8,14 +8,19 @@
 // The thread count is `-j N` (src/cli.xl), else the number of logical CPUs. One thread
 // runs everything on the calling thread, with no thread started.
 //
-// A thread gets a stack of STACK bytes, mapped lazily, as large as the main thread's usual
-// stack: the compiler's passes recurse.
-from "std/sys" import sysMap, sysThreadCreate, sysThreadRelease, sysWait
+// A panic in a body ends the process, with the stack of the thread it happened on. After `guardPanics` it
+// is raised on the calling thread instead, once every thread has stopped, so that a `try` there gets it.
+from "std" import String
 from "std/cpu" import cpuCount
-from "std/mem" import allocate, free
+from "std/str" import fromC
+from "std/mem" import allocate, free, strlen
+from "std/testing" import assert
 from "alloc" import beginWorkers, setWorkerStack, workersRunning, enterWorker, endWorkers
+from "phaselock" import phaseAbandon, phaseEnd
+from "thread" import Thread, newThread, STACK
 
-const STACK: usize = 8388608
+/// The longest message of a panic that is raised again, with its NUL.
+const MESSAGE: usize = 256
 
 /// The shared counter and the work.
 struct Job {
@@ -23,16 +28,23 @@ struct Job {
     n: usize
     ctx: *void
     body: fn(*void, usize, usize)
+    panicked: u32
+    message: [u8; MESSAGE]      // of the first panic
 }
 
 struct Worker {
     job: *Job
     id: usize
-    stack: *void
-    tid: u32           // non-zero while the thread runs; the system clears it at exit
+    thread: Thread
 }
 
 global wanted: usize = 0
+global guarded: bool = false
+
+/// Whether a panic in a body goes to the caller of `parallelFor`; see the top of the file.
+export fn guardPanics(on: bool) {
+    guarded = on
+}
 
 /// Sets the thread count; 0 means one per logical CPU.
 export fn setThreads(n: usize) {
@@ -54,49 +66,31 @@ fn work(job: *Job, id: usize) {
     }
 }
 
+/// `work` whose panic is kept in the job. The other threads take no new index then, and one that waits for a
+/// lock of the thread that panicked leaves with a panic of its own.
+fn guardedWork(job: *Job, id: usize) {
+    try {
+        work(job, id)
+    } catch message {
+        if __builtin_atomicCas(&job.panicked, 0, 1, MemoryOrder.acquire) == 0 {
+            local n = strlen(message) < MESSAGE ? strlen(message) : MESSAGE - 1
+            for i in 0..n { job.message[i] = message[i] }
+            job.message[n] = 0
+        }
+        __builtin_atomicStore(&job.next, job.n, MemoryOrder.relaxed)
+        phaseAbandon()
+    }
+}
+
+fn run(job: *Job, id: usize) {
+    if guarded { guardedWork(job, id) } else { work(job, id) }
+}
+
 fn workerMain(p: *void) {
     local w = p as *Worker
     enterWorker(w.id)
-    work(w.job, w.id)
+    run(w.job, w.id)
 }
-
-#if os == "windows"
-// kernel32/ntdll/KernelBase, as std/sys/windows.xl declares them. Windows calls the start
-// routine of a thread with the C convention (on x64 the argument in rcx); std/sys
-// `sysThreadCreate` hands it a function of the xlang convention, which reads its argument
-// elsewhere, so the compiler starts its workers itself with a C entry.
-@library("kernel32") declare fn CreateThread(attrs: *void, stackSize: usize, start: fn(*void) -> u32, arg: *void,
-    flags: u32, tid: *u32) -> i64
-@library("ntdll") declare fn NtClose(h: i64) -> i32
-@library("KernelBase") declare fn WakeByAddressAll(addr: *void)
-
-const STACK_RESERVATION: u32 = 0x10000
-
-/// The start routine of a worker thread: the work, then the exit word cleared and its waiter
-/// woken (the join of `parallelWorkers`).
-export(c) fn xlcParallelWorker(p: *void) -> u32 {
-    local w = p as *Worker
-    workerMain(p)
-    __builtin_atomicStore(&w.tid, 0, MemoryOrder.release)
-    WakeByAddressAll(&w.tid as *void)
-    return 0
-}
-
-/// Starts worker `w` on a thread of its own; negative when it cannot. The system makes the
-/// stack (STACK bytes reserved); `w.stack` stays mapped only to mark the worker started.
-fn startWorker(w: *Worker) -> i64 {
-    local tid: u32 = 0
-    local h = CreateThread(nil, STACK, xlcParallelWorker, w as *void, STACK_RESERVATION, &tid)
-    if h == 0 { return -1 }
-    NtClose(h)
-    return tid as i64
-}
-#else
-/// Starts worker `w` on a thread of its own, on the stack `w.stack`; negative when it cannot.
-fn startWorker(w: *Worker) -> i64 {
-    return sysThreadCreate(workerMain, w as *void, w.stack, STACK, &w.tid)
-}
-#endif
 
 /// The adapter of `parallelFor`: its body does not take the worker.
 struct Plain {
@@ -135,13 +129,21 @@ export fn parallelWorkers(n: usize, ctx: *void, body: fn(*void, usize, usize)) {
     job.n = n
     job.ctx = ctx
     job.body = body
+    job.panicked = 0
     local t = workersFor(n)
-    if t <= 1 {
-        work(job, 0)
+    if t > 1 { withWorkers(job, t - 1) } else { run(job, 0) }
+    if job.panicked == 0 {
         free(job as *void)
         return
     }
-    local count = t - 1
+    local message: [u8; MESSAGE] = job.message
+    free(job as *void)
+    phaseEnd()
+    panic(&message[0])
+}
+
+/// Runs the job on `count` workers and the calling thread; returns when all of them are done.
+fn withWorkers(job: *Job, count: usize) {
     local ws = allocate(count * sizeOf(Worker), alignOf(Worker)) as *Worker
     // The allocator (alloc.xl) knows each worker by its stack before any of them runs.
     beginWorkers(count)
@@ -149,34 +151,58 @@ export fn parallelWorkers(n: usize, ctx: *void, body: fn(*void, usize, usize)) {
         local w = &ws[k]
         w.job = job
         w.id = k + 1
-        w.tid = 0
-        w.stack = sysMap(STACK)
-        if w.stack != nil { setWorkerStack(k + 1, w.stack as usize, w.stack as usize + STACK) }
+        w.thread = newThread()
+        local stack = w.thread.stack as usize
+        if stack != 0 { setWorkerStack(k + 1, stack, stack + STACK) }
     }
     workersRunning(count)
-    for k in 0..count {
-        local w = &ws[k]
-        if w.stack == nil { continue }
-        w.tid = 1
-        if startWorker(w) < 0 {
-            // The calling thread does that share too.
-            w.tid = 0
-            sysThreadRelease(w.stack, STACK)
-            w.stack = nil
-        }
-    }
-    work(job, 0)
-    for k in 0..count {
-        local w = &ws[k]
-        if w.stack == nil { continue }
-        local v: u32 = __builtin_atomicLoad(&w.tid, MemoryOrder.acquire)
-        while v != 0 {
-            sysWait(&w.tid, v)
-            v = __builtin_atomicLoad(&w.tid, MemoryOrder.acquire)
-        }
-        sysThreadRelease(w.stack, STACK)
-    }
+    // The share of a thread the system does not start is done by the others.
+    for k in 0..count { ws[k].thread.start(workerMain, &ws[k] as *void) }
+    run(job, 0)
+    for k in 0..count { ws[k].thread.join() }
     endWorkers()
     free(ws as *void)
-    free(job as *void)
 }
+
+#if test
+/// The job of the tests: counts its calls and panics on the index `bad`.
+struct Counted {
+    calls: usize
+    bad: usize
+}
+
+fn countOne(p: *void, i: usize) {
+    local job = p as *Counted
+    __builtin_atomicAdd(&job.calls, 1, MemoryOrder.relaxed)
+    if i == job.bad { panic("the bad one") }
+}
+
+/// The message of the panic of `parallelFor` over 1000 indices on `n` threads, "" for none.
+fn panicOf(job: *Counted, n: usize) -> String {
+    local said = String()
+    setThreads(n)
+    guardPanics(true)
+    try { parallelFor(1000, job as *void, countOne) } catch message { said = String(fromC(message)) }
+    guardPanics(false)
+    setThreads(0)
+    return said
+}
+
+@test fn everyIndexRunsOnce() {
+    for n in [1, 2, 8] {
+        local job = Counted { calls: 0, bad: 1000 }
+        assert!(panicOf(&job, *n as usize).length() == 0 && job.calls == 1000)
+    }
+}
+
+@test fn aGuardedPanicReachesTheCallerAndTheNextRunIsWhole() {
+    for n in [1, 2, 8] {
+        for _ in 0..20 {
+            local job = Counted { calls: 0, bad: 300 }
+            assert!(panicOf(&job, *n as usize).equals("the bad one") && job.calls > 0)
+            job = Counted { calls: 0, bad: 1000 }
+            assert!(panicOf(&job, *n as usize).length() == 0 && job.calls == 1000)
+        }
+    }
+}
+#endif
