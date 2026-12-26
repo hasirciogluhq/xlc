@@ -2,6 +2,7 @@
 // on any host. `vmCases` loads them in a real Windows, the virtual machine that `zwin` drives; only the command
 // `vm` runs these (docs/windows-driver.md, "Tests").
 import { join } from "pathe";
+import { mkdirs } from "../../../lib/fs";
 import type { CapturedResult } from "../../../lib/process";
 import { bad, type E2eCase, ok, single, skipCase, type Verdict } from "../check";
 import { type E2eEnv, exec } from "../env";
@@ -120,7 +121,10 @@ async function install(env: E2eEnv, d: DriverImage, level: string, dir: string):
   const sys = await buildDriver(env, d, "x86_64", level, dir);
   if (typeof sys !== "string") return sys;
   const { key, crt } = await signer(env);
-  const signed = join(await env.dir(`${d.name}-signed`), `${d.name}.sys`);
+  // Its own folder: osslsigncode writes no file over another, and the name goes to the guest.
+  const out = join(dir, "signed");
+  await mkdirs(out);
+  const signed = join(out, `${d.name}.sys`);
   const s = await exec("sign", ["osslsigncode", "sign", "-h", "sha256", "-certs", crt, "-key", key, "-in", sys, "-out", signed]);
   if (s.code !== 0) return bad("osslsigncode", s.output);
   const pushed = await zwin("push", "push", signed, `${GUEST}/`);
