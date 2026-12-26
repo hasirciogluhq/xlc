@@ -228,8 +228,16 @@ Events tell of it. They have no `id`:
   answer also where nothing parses. When a macro call leaves nothing of the argument with the place, the file is parsed
   again with that argument in place of the call.
 - xlc frees little of what a compilation makes. Each check, question and unit runs in a region (src/util/region.xl)
-  that is dropped after it, with the table of interned text (src/util/sym.xl).
+  that is dropped after it, with the table of interned text (src/util/sym.xl). What stays from one to the next is
+  kept outside of the region by the `Checker` (src/serve/checker.xl), and only what is whole: a request that is
+  stopped or panics leaves it as it was.
+- The text and the syntax trees of the source files stay (src/session/kept.xl). A file is known by its path, its
+  edition and its text; a file on disk is read again for each request and compared, because its time and its size do
+  not say for sure that it is the same. The limit is 512 MiB; above it the files that were not read for the longest
+  time go.
 - A panic of a worker is raised again on the main thread once all workers have stopped (src/util/parallel.xl
   `guardPanics`) and becomes the answer.
 
-Tests: the `@test` functions of src/serve and src/query, and the e2e cases `serve-*`.
+Tests: the `@test` functions of src/serve, src/query and src/session/kept.xl, and the e2e cases `serve-*`.
+`serve-random` changes a program at random and compares each answer with that of a new process; XLC_RANDOM_EDITS and
+XLC_RANDOM_SEED make a longer or another run.

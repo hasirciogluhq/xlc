@@ -1,0 +1,256 @@
+// The source files a long-lived process has read and parsed, kept from one compilation to the next
+// (src/serve): a file whose text is as before is not parsed again.
+//
+// A compilation of the server lives in a region that is dropped (src/util/region.xl), so what is kept here is
+// a copy outside of it, made once a parse is whole. A compilation that is stopped or panics leaves the list as
+// it was, or longer by whole files.
+//
+// A file is known by its path as the program calls it, its edition and its text. The definitions the
+// preprocessor sees have a part in a parse too: one list serves one configuration (`BuildConfig`). The
+// optimization level and the debug information have none.
+//
+// Kept per file:
+//   first    the parse before the macros of its imports are known, with its syntax errors
+//   real     the parse with them, once made: the first one again when the text names none of them, or one of its
+//            own. It holds for the same macros only, and is kept only when it reported nothing.
+//
+// A compilation reads the arenas and never writes them, except for the file id in the spans: ids are given anew
+// in each compilation, so a parse is relabeled when it is lent under another one.
+from "std" import String, Vec
+from "std/io/fs" import fsReadAll
+from "std/testing" import assert
+from "../lang/ast/store" import copyAst, relabelAst
+from "../lang/parser/parser" import CParseResult, ParseBlock, resultOf
+from "../util/collections/textmap" import TextMap
+from "../util/region" import pauseRegion
+from "../util/source" import SourceFile
+
+/// The limit of the text and the trees of all files, in bytes. The compiler itself takes about a fifth of it.
+const LIMIT: usize = 536870912
+
+export class KeptSource {
+    file: *SourceFile
+    edition: u32
+    first: *ParseBlock
+    clean: bool             ///< `first` has no errors
+    macros: u64             ///< what the real parse was made with (`Compilation.loadModule`), 0 for no real parse
+    real: *ParseBlock       ///< nil: `first` is the real parse
+    size: usize             ///< the bytes of all of it
+    realSize: usize         ///< those of `real`
+    turn: u64               ///< the last compilation that read it
+
+    fn init(self, file: *SourceFile, edition: u32, clean: bool) {
+        self.file = file
+        self.edition = edition
+        self.first = nil
+        self.clean = clean
+        self.macros = 0
+        self.real = nil
+        self.realSize = 0
+        self.size = file.text.length() + file.lineCount() * sizeOf(usize)
+    }
+
+    fn drop(self) {
+        delete self.file
+        if self.first != nil { delete self.first }
+        if self.real != nil { delete self.real }
+    }
+
+    /// The first parse, for the file id `id`.
+    fn firstFor(self, id: u32) -> CParseResult {
+        return lendAs(self.first, id)
+    }
+
+    /// The parse with the macros `macros`, for the file id `id`; the first one while there is none.
+    fn realFor(self, id: u32) -> CParseResult {
+        return lendAs(self.real == nil ? self.first : self.real, id)
+    }
+}
+
+fn lendAs(block: *ParseBlock, id: u32) -> CParseResult {
+    if block.b.file != id { relabelAst(&block.b, block.b.file, id) }
+    return resultOf(block)
+}
+
+export class KeptSources {
+    files: TextMap<*KeptSource>     ///< by path
+    old: Vec<*KeptSource>           ///< replaced in this turn: what reads them ends with it
+    size: usize                     ///< the bytes of `files`
+    limit: usize
+    turn: u64
+
+    fn init(self) {
+        self.size = 0
+        self.limit = LIMIT
+        self.turn = 0
+    }
+
+    fn drop(self) {
+        self.dropOld()
+        for i in 0..self.files.count() { delete *self.files.valueAt(i) }
+    }
+
+    /// What is kept of the file `path` with this edition and text, or nil. It stays until `endTurn`. Several
+    /// threads may ask for different files at once.
+    fn find(self, path: str, edition: u32, text: str) -> *KeptSource {
+        local have = self.withEdition(path, edition)
+        if have == nil || have.file.text.asStr() != text { return nil }
+        have.turn = self.turn
+        return have
+    }
+
+    /// `find` with the text on disk. The file is read, once and whole: no time or size of a file says for sure
+    /// that it is the same.
+    fn findOnDisk(self, path: *String, edition: u32) -> *KeptSource {
+        local have = self.withEdition(path.asStr(), edition)
+        if have == nil { return nil }
+        // Room for the text, the NUL `fsReadAll` adds, and one byte that says whether the file is longer.
+        local disk = String()
+        disk.reserve(have.file.text.length() + 1)
+        local n = fsReadAll(path.cstr(), disk.ptr, have.file.text.length() + 2)
+        if n != have.file.text.length() as isize { return nil }
+        disk.len = n as usize
+        if !disk.equals(&have.file.text) { return nil }
+        have.turn = self.turn
+        return have
+    }
+
+    fn withEdition(self, path: str, edition: u32) -> *KeptSource {
+        local at = self.files.get(path)
+        if at == nil || (*at).edition != edition { return nil }
+        return *at
+    }
+
+    /// Keeps a copy of `file` and of its first parse, in place of what was kept for its path.
+    fn keep(self, file: *SourceFile, edition: u32, first: *ParseBlock, clean: bool) -> *KeptSource {
+        pauseRegion(true)
+        local path = file.path.asStr()
+        local made = new KeptSource(new SourceFile(path, file.text.asStr()), edition, clean)
+        made.first = new ParseBlock(0)
+        made.size += copyAst(&first.b, &made.first.b)
+        made.turn = self.turn
+        local before = self.files.get(path)
+        if before != nil {
+            self.size -= (*before).size
+            self.old.push(*before)
+        }
+        self.files.put(path, made)
+        self.size += made.size
+        pauseRegion(false)
+        return made
+    }
+
+    /// Keeps what the parse of `source` with the macros `macros` gave: a copy of `real`, or nil when it is the
+    /// first one.
+    fn keepReal(self, source: *KeptSource, macros: u64, real: *ParseBlock) {
+        pauseRegion(true)
+        // The one before may still be read: it is dropped with a source that holds nothing else.
+        if source.real != nil {
+            local shell = new KeptSource(new SourceFile("", ""), 0, false)
+            shell.real = source.real
+            self.old.push(shell)
+        }
+        source.real = nil
+        source.macros = macros
+        source.size -= source.realSize
+        self.size -= source.realSize
+        source.realSize = 0
+        if real != nil {
+            source.real = new ParseBlock(0)
+            source.realSize = copyAst(&real.b, &source.real.b)
+            source.size += source.realSize
+            self.size += source.realSize
+        }
+        pauseRegion(false)
+    }
+
+    /// The compilation that read the files is gone. Above the limit the files that were not read for the longest
+    /// time are dropped. Called outside of a region.
+    fn endTurn(self) {
+        self.dropOld()
+        self.turn += 1
+        if self.size <= self.limit { return }
+        local before = self.turn - 1
+        for i in 0..self.files.count() {
+            local turn = (*self.files.valueAt(i)).turn
+            if turn < before { before = turn }
+        }
+        // Turn by turn, so that a program that fits is not thrown out for one that is gone.
+        while self.size > self.limit && self.files.count() > 0 {
+            local next = self.turn
+            local rest = TextMap<*KeptSource>()
+            for i in 0..self.files.count() {
+                local source = *self.files.valueAt(i)
+                if source.turn > before {
+                    if source.turn < next { next = source.turn }
+                    rest.put(source.file.path.asStr(), source)
+                    continue
+                }
+                self.size -= source.size
+                delete source
+            }
+            self.files = rest
+            before = next
+        }
+    }
+
+    fn dropOld(self) {
+        for source in self.old { delete *source }
+        self.old.clear()
+    }
+}
+
+#if test
+/// Keeps a file whose tree is one name.
+fn keepOne(all: *KeptSources, path: str, text: str) -> *KeptSource {
+    local file = SourceFile(path, text)
+    local block = ParseBlock(0)
+    block.b.text(text)
+    return all.keep(&file, 1, &block, true)
+}
+
+@test fn aFileIsFoundByPathEditionAndText() {
+    local all = KeptSources()
+    assert!(all.find("a.xl", 1, "x") == nil)
+    local a = keepOne(&all, "a.xl", "x")
+    assert!(all.find("a.xl", 1, "x") == a)
+    assert!(all.find("a.xl", 2, "x") == nil && all.find("a.xl", 1, "y") == nil && all.find("b.xl", 1, "x") == nil)
+}
+
+@test fn aReplacedFileStaysUntilTheTurnEnds() {
+    local all = KeptSources()
+    local before = keepOne(&all, "a.xl", "x")
+    local size = all.size
+    keepOne(&all, "a.xl", "y")
+    assert!(before.file.text.equals("x") && all.size == size && all.old.length() == 1)
+    all.endTurn()
+    assert!(all.old.length() == 0 && all.find("a.xl", 1, "y") != nil)
+}
+
+@test fn aParseIsLentUnderTheFileIdOfTheCompilation() {
+    local all = KeptSources()
+    local a = keepOne(&all, "a.xl", "x")
+    assert!(a.firstFor(7).programFile == 7 && a.firstFor(3).programFile == 3)
+    all.keepReal(a, 5, nil)
+    assert!(a.macros == 5 && a.realFor(9).block == a.first)
+    local other = ParseBlock(9)
+    all.keepReal(a, 6, &other)
+    assert!(a.realFor(4).programFile == 4 && a.realFor(4).block != a.first)
+}
+
+@test fn aboveTheLimitTheFilesReadLongestAgoGo() {
+    local all = KeptSources()
+    for path in ["a.xl", "b.xl", "c.xl"] {
+        keepOne(&all, *path, "text")
+        all.endTurn()
+    }
+    all.find("a.xl", 1, "text")
+    all.limit = all.size - 1
+    all.endTurn()
+    assert!(all.find("b.xl", 1, "text") == nil)
+    assert!(all.find("a.xl", 1, "text") != nil && all.find("c.xl", 1, "text") != nil)
+    all.limit = 0
+    all.endTurn()
+    assert!(all.files.count() == 0 && all.size == 0)
+}
+#endif

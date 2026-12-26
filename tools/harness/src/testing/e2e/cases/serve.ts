@@ -6,6 +6,7 @@ import { readText, write } from "../../../lib/fs";
 import { bad, type E2eCase, ok, single, type Verdict } from "../check";
 import type { E2eEnv } from "../env";
 import { filesBelow } from "./cache";
+import { Dice, RandomProgram } from "./serve-random";
 
 /** Stands in a text only an editor has. */
 const MARK = "onlyInTheEditor";
@@ -80,40 +81,51 @@ function expect(yes: boolean, why: string, got?: unknown): void {
 
 /** The sources on disk, and the texts and versions the editor has. */
 class Program {
-  readonly versions = new Map<Name, number>();
+  readonly versions = new Map<string, number>();
 
   private constructor(
     readonly env: E2eEnv,
     readonly dir: string,
+    readonly packages: readonly string[],
+    readonly shared: string,
   ) {}
 
-  static async create(env: E2eEnv, name: string): Promise<Program> {
-    const p = new Program(env, await env.dir(name));
-    for (const [file, text] of Object.entries(SOURCES)) {
+  static async create(env: E2eEnv, name: string, sources: Record<string, string> = SOURCES, packages: readonly string[] = ["pkg", "dep"]): Promise<Program> {
+    const dir = await env.dir(name);
+    const p = new Program(env, dir, packages, join(dir, "shared"));
+    for (const [file, text] of Object.entries(sources)) {
       await env.dir(join(name, file, ".."));
-      await write(p.file(file as Name), text);
+      await write(p.file(file), text);
     }
     return p;
   }
 
-  get shared(): string {
-    return join(this.dir, "shared");
+  /** The same files for an editor that has opened none of them, with a cache root of its own. */
+  again(): Program {
+    return new Program(this.env, this.dir, this.packages, `${this.shared}-again`);
   }
 
-  file(name: Name): string {
+  file(name: string): string {
     return join(this.dir, name);
   }
 
   get roots(): string[] {
-    return ["-M", `pkg=${join(this.dir, "pkg")}`, "-M", `dep=${join(this.dir, "dep")}`];
+    return this.packages.flatMap((p) => ["-M", `${p}=${join(this.dir, p)}`]);
+  }
+
+  /** The diagnostics of `xlc --check` of `name` on the texts of the disk, one JSON text each. */
+  async checkedByNew(name: string): Promise<string[]> {
+    const r = await this.env.build([this.file(name), "--check", "--diag-format", "json", ...this.roots]);
+    expect(r.code === 0 || r.code === 1, `xlc --check ended with ${r.code}`);
+    return r.output.split("\n").filter((l) => l.startsWith("{"));
   }
 
   /** The diagnostics of `xlc --check` of `name` while the disk has `text` in it, one JSON text each. */
   async fresh(name: Name, text: string): Promise<string[]> {
     await write(this.file(name), text);
-    const r = await this.env.build([this.file(name), "--check", "--diag-format", "json", ...this.roots]);
+    const lines = await this.checkedByNew(name);
     await write(this.file(name), SOURCES[name]);
-    return r.output.split("\n").filter((l) => l.startsWith("{"));
+    return lines;
   }
 }
 
@@ -154,7 +166,7 @@ class Client {
   }
 
   /** The line of an edit: `open` for the first one of a file. */
-  edit(name: Name, text: string): string {
+  edit(name: string, text: string): string {
     const versions = this.program.versions;
     const version = (versions.get(name) ?? 0) + 1;
     const request = version === 1 ? "open" : "change";
@@ -167,7 +179,12 @@ class Client {
     return { id, line: JSON.stringify({ id, request, ...members }) };
   }
 
-  check(name: Name): { id: number; line: string } {
+  close(name: string): string {
+    this.program.versions.delete(name);
+    return JSON.stringify({ request: "close", path: this.program.file(name) });
+  }
+
+  check(name: string): { id: number; line: string } {
     return this.request("check", { path: this.program.file(name) });
   }
 
@@ -517,8 +534,9 @@ async function orders(env: E2eEnv): Promise<void> {
   const full = (m: Message) => m.stage === "units" && m.percent === 100;
   const asked: number[] = [];
   for (let i = 0; Date.now() < end && !c.messages.some(full); i++) {
-    const next = i % 2 ? c.check("app/main.xl") : c.ask("complete", "app/main.xl", main(`return ${i} + pet.^`));
-    c.raw(..."edit" in next ? [next.edit, next.line] : [next.line]);
+    const question = i % 2 ? undefined : c.ask("complete", "app/main.xl", main(`return ${i} + pet.^`));
+    const next = question ?? c.check("app/main.xl");
+    c.raw(...(question ? [question.edit] : []), next.line);
     asked.push(next.id);
     await c.answer(next.id);
   }
@@ -604,4 +622,80 @@ async function shares(env: E2eEnv): Promise<void> {
   expect((await third.end()) === 0 && !third.messages.some((m) => m.event), "the root was not full", third.messages);
 }
 
-export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];
+/** An answer without what differs between two servers that say the same: the ids, the files told clean, and the
+ *  `./` in a path, which a unit does not have. */
+function said(m: Message): string {
+  const { id: _, files, ...rest } = m;
+  const wrong = files?.filter((f) => f.diagnostics.length > 0).sort((a, b) => (a.path < b.path ? -1 : 1));
+  return JSON.stringify({ ...rest, files: wrong }).replaceAll("/./", "/");
+}
+
+/** After many random edits a server says what a new one says that gets the same texts. XLC_RANDOM_EDITS and
+ *  XLC_RANDOM_SEED make a longer or another run. */
+async function randomEdits(env: E2eEnv): Promise<void> {
+  const count = Number(Bun.env.XLC_RANDOM_EDITS ?? 60);
+  const seed = Number(Bun.env.XLC_RANDOM_SEED ?? 1);
+  const dice = new Dice(seed);
+  const random = new RandomProgram(dice);
+  const texts = Object.fromEntries(RandomProgram.names.map((n) => [n, random.text(n)!]));
+  const p = await Program.create(env, "serve-random", texts, ["lib"]);
+  const c = new Client(p);
+  const open = new Map<string, string>();
+  const done: string[] = [];
+  let wrong = 0;
+  for (let i = 0; i < count; i++) {
+    const lines: string[] = [];
+    for (let k = dice.below(3); k >= 0; k--) {
+      const { name, what } = random.edit();
+      const text = random.text(name);
+      // In the editor, or on the disk; a file that is gone is gone from both.
+      const inEditor = text !== undefined && dice.below(3) !== 0;
+      if (inEditor) {
+        lines.push(c.edit(name, text));
+        open.set(name, text);
+      } else {
+        if (text === undefined) await rm(p.file(name), { force: true });
+        else await write(p.file(name), text);
+        if (open.delete(name)) lines.push(c.close(name));
+      }
+      done.push(`${i}: ${name} ${what} ${inEditor ? "in the editor" : "on disk"}`);
+    }
+    // Some requests end early; what they had begun to keep has to be whole.
+    if (dice.below(4) === 0) {
+      const early = c.check(RandomProgram.root);
+      c.raw(...lines, early.line);
+      if (dice.below(2) === 0) await Bun.sleep(dice.below(12));
+      lines.length = 0;
+      lines.push(c.request("cancel", { cancels: early.id }).line);
+    }
+    const asked: { id: number; line: string }[] = [];
+    if (dice.below(3) !== 0) asked.push(c.check(dice.below(5) === 0 ? dice.one(RandomProgram.names) : RandomProgram.root));
+    const name = dice.one(RandomProgram.names);
+    const before = (random.text(name) ?? "").split("\n");
+    const line = dice.below(before.length);
+    const place = { path: p.file(name), line: line + 1, column: dice.below(before[line]!.length + 1) + 1 };
+    asked.push(c.request(dice.below(2) === 0 ? "symbol" : "complete", place));
+    c.raw(...lines, ...asked.map((a) => a.line));
+    const other = new Client(p.again());
+    const opens = [...open].map(([file, text]) => JSON.stringify({ request: "open", path: p.file(file), version: p.versions.get(file), text }));
+    other.raw(...opens, ...asked.map((a) => a.line));
+    for (const a of asked) {
+      const [got, want] = [said(await c.answer(a.id)), said(await other.answer(a.id))];
+      if (got !== want) throw new Unmet(`seed ${seed}, edit ${i}: the answer to ${a.line} is not that of a new process\n${got}\n${want}\n${done.slice(-12).join("\n")}`);
+      if (got.includes("diagnostics")) wrong++;
+    }
+    expect((await other.end()) === 0, "a new server did not end well");
+    c.messages.length = 0;
+    if (open.size === 0 || i % 10 === 9) {
+      for (const [file, text] of open) await write(p.file(file), text);
+      const a = await c.checked(RandomProgram.root);
+      const plain = (lines: string[]) => JSON.stringify(lines.map((l) => l.replaceAll("/./", "/")).sort());
+      const fresh = (await p.checkedByNew(RandomProgram.root)).map((l) => JSON.stringify(JSON.parse(l)));
+      expect(plain(all(a)) === plain(fresh), `seed ${seed}, edit ${i}: not what --check says\n${done.slice(-12).join("\n")}`, [a, fresh]);
+    }
+  }
+  expect((await c.end()) === 0, "the server did not end well");
+  expect(wrong > 0, "no answer had a diagnostic");
+}
+
+export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("random", randomEdits),talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];

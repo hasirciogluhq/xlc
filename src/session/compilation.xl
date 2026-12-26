@@ -11,8 +11,9 @@
 //   registrations    a program registration replaces a library one of the same name; two in one
 //                    group are E0502.
 from "std" import String, Vec, format
-from "std/io/files" import exists, isDir, currentDir
-from "std/str" import replaceAll
+from "std/io/files" import currentDir
+from "std/io/stat" import fsStat, FILE_MODE_TYPE, FILE_MODE_DIR
+from "std/str" import replaceAll, endsWith
 from "std/io" import eprint, print
 from "../lang/abi" import CDefine, CMacro, CMacroParam, CMacroText, CToken, V_BOOL, V_INT, V_STRING
 from "../lang/ast/ast" import XSpan, XStr, XD_IMPORT, XD_EXPORT_FROM, XD_IMPL, XD_DEFINE_MACRO,
@@ -21,7 +22,7 @@ from "../lang/ast/ast" import XSpan, XStr, XD_IMPORT, XD_EXPORT_FROM, XD_IMPL, X
 from "../lang/frontend/frontend" import xlcFrontendParse
 from "../lang/parser/parser" import CParseResult, ParseBlock, xlcParseFree, resultOf
 from "../lang/ast/store" import decodeArenas, relabelAst
-from "../util/source" import SourceManager, Span, spanNone
+from "../util/source" import SourceManager, SourceFile, Span, spanNone, readText
 from "../util/diagnostics" import DiagnosticEngine
 from "../util/strindex" import StrIndex
 from "../sema/flat" import Flat
@@ -33,9 +34,12 @@ from "../sema/checks" import analyze
 from "../interp/attribute" import ExpandUse, mayExpand, macroUses, attributeUses, runUses, reportUnknownMacros,
     reportUnknownAttributes, reportMarkArguments
 from "../interp/expansions" import Expansions
+from "../util/hash/mix" import hashCombine, hashPair, hashStr
 from "../util/rapidhash" import hashText
+from "./kept" import KeptSource, KeptSources
 from "./tests" import TEST_ENTRY, testCount, testItems, testMain
-from "../util/path" import dirOf, stemOf
+from "../util/path" import dirOf, stemOf, lastSeparator
+from "../util/phaselock" import phaseBegin, phaseEnd, jobEnter, jobLeave
 from "./frontend" import spanOfFlat, reportParseErrors, registerAllowScopes
 from "./config" import BuildConfig, ConfigValue, CV_BOOL, CV_INT, CV_STRING
 from "../unit/set" import UnitSet, unitDir, isUnitDir
@@ -63,37 +67,51 @@ fn predecodeOne(p: *void, i: usize) {
     }
 }
 
-/// One name a module exports: an entity of `module` (named `local` there), or the whole module
-/// when `isNamespace` (`export * as ns from "m"`).
-/// One wave of `Compilation.prefetch`: entries `base..` of the tables.
-struct Prefetch {
-    sources: *SourceManager
-    defines: *Vec<CDefine>
-    files: *Vec<u32>
-    editions: *Vec<u32>
-    parsed: *Vec<CParseResult>
-    clean: *Vec<bool>
+/// A file of the import graph that `Compilation.prefetch` has read, or reads in the next wave.
+class Ahead {
+    path: String
+    file: u32               ///< its place in the source manager; the thread that reads the file fills it
+    edition: u32
+    overlay: i64            ///< the open text that stands for it, -1 for the file on disk
+    parsed: CParseResult    ///< the first parse, as `loadModule` makes it
+    clean: bool             ///< it has no errors
+    module: *Module         ///< made of `parsed`, or of the parse `kept` has with the macros of the imports
+    taken: bool             ///< by `loadModule`
+    kept: *KeptSource       ///< the file in `Compilation.kept`; nil without one
+
+    fn init(self, path: str, file: u32, edition: u32, overlay: i64) {
+        self.path = String(path)
+        self.file = file
+        self.edition = edition
+        self.overlay = overlay
+        self.parsed = CParseResult { }
+        self.clean = false
+        self.module = nil
+        self.taken = false
+        self.kept = nil
+    }
+}
+
+/// One wave of `Compilation.prefetch`: the entries `base..` of `comp.ahead`.
+struct Wave {
+    comp: *Compilation
     base: usize
 }
 
-/// The first parse of one file, as `loadModule` makes it (no macros of the imports, the errors
-/// only counted), with a diagnostic engine of its own: the threads share none.
-fn prefetchOne(p: *void, i: usize) {
-    local job = p as *Prefetch
-    local at = job.base + i
-    local e = new DiagnosticEngine(job.sources)
-    e.beginQuiet()
-    local seed = new MacroSeed()
-    seed.seal()
-    local r = xlcFrontendParse(job.sources, *job.files.get(at), *job.editions.get(at), job.defines.data,
-        job.defines.length() as u32, seed.macros.data, seed.macros.length() as u32, nil, 0, e)
-    job.clean.set(at, e.dropped == 0 && r.errCount == 0)
-    job.parsed.set(at, r)
-    e.endQuiet()
-    delete seed
-    delete e
+fn readOne(p: *void, i: usize) {
+    local wave = p as *Wave
+    wave.comp.readAhead(*wave.comp.ahead.get(wave.base + i))
 }
 
+fn linkOne(p: *void, i: usize) {
+    local comp = p as *Compilation
+    jobEnter()
+    comp.linkImports(*comp.order.get(i))
+    jobLeave()
+}
+
+/// One name a module exports: an entity of `module` (named `local` there), or the whole module
+/// when `isNamespace` (`export * as ns from "m"`).
 export class Export {
     name: String
     isNamespace: bool
@@ -149,6 +167,10 @@ export class Module {
     exports: Vec<*Export>
     exportsDone: bool
     exportsBusy: bool
+    prepared: *ParseBlock    ///< the tree `sema` was made of (`Compilation.prepare`), nil before
+    loaded: bool             ///< all it imports is loaded, and `sema` has its declarations
+    macros: Vec<MacroDecl>   ///< what `Compilation.macrosOf` found, in its turn `macrosTurn`
+    macrosTurn: usize
     /// What was expanded for the module so far (`Compilation.expandModules`): the uses that ran,
     /// the results of the function macros in its text, and all of the text generated for it
     /// (`--dump-expanded` only).
@@ -173,7 +195,6 @@ export class Module {
     }
 }
 
-/// The import `spec` written in module `from` and the module it names (nil when not found).
 /// The key of the import `spec` of the module `importer` in `Compilation.targetIndex`. A NUL
 /// cannot occur in a module key, so no two pairs share a key.
 fn targetKey(spec: str, importer: str) -> String {
@@ -183,6 +204,7 @@ fn targetKey(spec: str, importer: str) -> String {
     return k
 }
 
+/// The import `spec` written in the module with the key `importer` and the module it names (nil when not found).
 class Target {
     spec: String
     importer: String
@@ -191,29 +213,37 @@ class Target {
 
 /// Lexically normal form of a path: `.` dropped, `a/..` folded, `/`-separated.
 export fn normalize(path: str) -> String {
-    local parts = Vec<String>()
     local absolute = path.len > 0 && path[0] == b'/'
-    local start = 0 as usize
-    for i in 0..path.len as usize + 1 {
-        if i == path.len as usize || path[i] == b'/' {
-            local seg = path[start..i]
-            start = i + 1
-            if seg.len == 0 || seg == "." { continue }
-            if seg == ".." && parts.length() > 0 && (*parts.get(parts.length() - 1)).asStr() != ".." {
-                parts.pop()
-                continue
-            }
-            if seg == ".." && absolute { continue }
-            parts.push(String(seg))
-        }
-    }
     local out = String(absolute ? "/" : "")
-    for i in 0..parts.length() {
-        if i > 0 { out.append("/") }
-        out.append((*parts.get(i)).asStr())
+    out.reserve(path.len)
+    local root = out.length()   // what no `..` takes away: the `/`, then each `..` that stays
+    local start: usize = 0
+    for i in 0..=path.len {
+        if i < path.len && path[i] != b'/' { continue }
+        local seg = path[start..i]
+        start = i + 1
+        if seg.len == 0 || seg == "." { continue }
+        if seg == ".." && out.length() > root {
+            local cut = out.length()
+            while cut > root && out.ptr[cut - 1] != b'/' { cut-- }
+            // The separator in front goes too, unless it is the `/` of the path.
+            out.len = cut > root ? cut - 1 : cut
+            continue
+        }
+        if seg == ".." && absolute { continue }
+        if out.length() > 0 && !(absolute && out.length() == 1) { out.push(b'/') }
+        out.append(seg)
+        if seg == ".." { root = out.length() }
     }
     if out.length() == 0 { return String(".") }
     return out
+}
+
+@test fn aPathIsFoldedOnlyWhereItCan() {
+    for c in [("a/b.xl", "a/b.xl"), ("a/../b.xl", "b.xl"), ("a/b/../../c", "c"), ("./a//b/.", "a/b"), ("../a/../../b", "../../b"),
+            ("/a/../../b", "/b"), ("/", "/"), ("a/..", "."), ("", "."), ("/a/b/..", "/a"), ("../..", "../.."), ("a/b/../c", "a/c")] {
+        assert!(normalize(c.0).equals(c.1))
+    }
 }
 
 /// `path` relative to `base` when it lies below it, else false.
@@ -383,6 +413,13 @@ class MacroSeed {
     }
 }
 
+/// The seed that knows `macros`; of two with one name the first counts.
+fn seedOf(macros: *Vec<MacroDecl>) -> *MacroSeed {
+    local seed = new MacroSeed()
+    for d in macros { seed.add(d.owner, d.decl as usize) }
+    return seed
+}
+
 fn identStart(c: u8) -> bool {
     return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || c >= 0x80
 }
@@ -392,10 +429,13 @@ fn identPart(c: u8) -> bool {
 }
 
 /// True when a word of `text` (a run of identifier bytes, in code, comments or strings alike)
-/// is the name of a macro of `seed`. When none is, the macro expander finds no call of a seed
-/// macro in `text` (a call is the name, `!` and `(`), nor a definition that clashes with one,
-/// so a parse with `seed` reads the same tokens as one without.
-fn mentionsSeed(text: str, seed: *MacroSeed) -> bool {
+/// is the name of one of `macros`. When none is, the macro expander finds no call of one of them
+/// in `text` (a call is the name, `!` and `(`), nor a definition that clashes with one,
+/// so a parse that knows them reads the same tokens as one that does not.
+fn mentionsAny(text: str, macros: *Vec<MacroDecl>) -> bool {
+    if macros.length() == 0 { return false }
+    local names = Vec<str>()
+    for m in macros { names.push(m.name()) }
     local n = text.len as usize
     local i: usize = 0
     while i < n {
@@ -406,8 +446,8 @@ fn mentionsSeed(text: str, seed: *MacroSeed) -> bool {
         }
         local j = i + 1
         while j < n && identPart(text.ptr[j]) { j = j + 1 }
-        for name in seed.names {
-            if name.length() != j - i || name.ptr[0] != c { continue }
+        for name in names {
+            if name.len != j - i || name.ptr[0] != c { continue }
             local same = true
             for b in 1..j - i {
                 if name.ptr[b] != text.ptr[i + b] {
@@ -426,6 +466,39 @@ fn mentionsSeed(text: str, seed: *MacroSeed) -> bool {
 export struct MacroDecl {
     owner: *Module
     decl: i32
+    hash: u64       ///< of all a call of it reads: its name, parameters and body, and the lines they are on
+}
+
+impl MacroDecl {
+    fn name(self: *MacroDecl) -> str {
+        return self.owner.sema.text(self.owner.sema.declAt(self.decl as usize).name)
+    }
+}
+
+fn macroDecl(owner: *Module, decl: i32) -> MacroDecl {
+    local flat = &owner.flat
+    local d = owner.sema.declAt(decl as usize)
+    local at = owner.sema.span(d.nameSpan)
+    local h = hashCombine(hashStr(owner.sema.text(d.name)), hashPair(at.line as u64, at.column as u64))
+    for i in 0..d.macroParamsCount as usize {
+        local p = (flat.r.macroParams as usize + (d.macroParamsFirst as usize + i) * sizeOf(XMacroParam)) as *XMacroParam
+        h = hashCombine(hashCombine(h, hashStr(flat.strOf(p.name))), hashPair(p.kind as u64, p.variadic as u64))
+    }
+    for i in 0..d.macroBodyCount {
+        local t = flat.tokAt((d.macroBodyFirst + i) as i32)
+        h = hashCombine(hashCombine(h, hashStr(flat.strOf(t.text))), hashPair(t.kind as u64, t.intValue))
+        h = hashCombine(h, *(&t.floatValue as *u64))
+        h = hashCombine(h, hashPair((t.line as u64) << 32 | t.column as u64, (t.endLine as u64) << 32 | t.endColumn as u64))
+        h = hashCombine(h, t.newlineBefore as u64)
+    }
+    return MacroDecl { owner: owner, decl: decl, hash: h }
+}
+
+/// The hash of the macros a parse knows; never 0.
+fn hashOfMacros(macros: *Vec<MacroDecl>) -> u64 {
+    local h: u64 = 1
+    for m in macros { h = hashCombine(h, m.hash) }
+    return h | 1
 }
 
 /// Directories that `Compilation.prefetch` does not enter, and what leads out to them.
@@ -489,15 +562,16 @@ export class Compilation {
     preOk: Vec<bool>
     predecoded: bool
     /// The files of the program's import graph, read and given their first (quiet) parse
-    /// before the root is loaded, a wave of imports at a time on several threads (`prefetch`):
-    /// per normalized path, the file, the parse, whether it was clean, whether `loadModule`
-    /// took it.
-    prefIndex: StrIndex
-    prefFiles: Vec<u32>
-    prefEditions: Vec<u32>
-    prefParsed: Vec<CParseResult>
-    prefClean: Vec<bool>
-    prefTaken: Vec<bool>
+    /// before the root is loaded, a wave of imports at a time on several threads (`prefetch`).
+    ahead: Vec<*Ahead>
+    aheadIndex: StrIndex         ///< the normalized path of each -> index in `ahead`
+    /// What the disk said, asked once per compilation: whether a path names a file, and the file
+    /// each import names, by the directory it is written in and its text (`locateFrom`).
+    fileSeen: StrIndex
+    placed: StrIndex
+    places: Vec<String>
+    kept: *KeptSources           ///< the parses of the compilations before (src/serve); nil for none
+    macrosTurn: usize            ///< a `Module.macros` of an earlier turn is not valid any more
     /// The full paths of the files an editor has open (src/serve), and the text read instead of the one on disk.
     overlayPaths: Vec<String>
     overlayTexts: Vec<String>
@@ -510,6 +584,8 @@ export class Compilation {
         self.lazyLibraries = false
         self.predecoded = false
         self.watch = nil
+        self.kept = nil
+        self.macrosTurn = 1
         self.cwdRead = false
         self.root = nil
         self.peers = new Peers()
@@ -538,6 +614,22 @@ export class Compilation {
         }
         self.rootNames.insert(at, String(name))
         self.rootDirs.insert(at, String(dir))
+        self.forgetPlaces()
+    }
+
+    /// What an import names may have changed.
+    fn forgetPlaces(self) {
+        self.fileSeen = StrIndex()
+        self.placed = StrIndex()
+        self.places.clear()
+    }
+
+    /// The directory of the root file `path` is one an import without a module root is looked for in.
+    fn enterRoot(self, path: str) {
+        local dir = dirOf(path)
+        if dir.equals(&self.rootDir) { return }
+        self.rootDir = dir
+        self.forgetPlaces()
     }
 
     /// `--import SPEC`: the module is loaded although nothing imports it.
@@ -653,10 +745,18 @@ export class Compilation {
         return relativeTo(self.fullOf(path).asStr(), self.fullOf(dir).asStr(), out)
     }
 
+    /// Whether `path` is a file: of a unit, an open one, or one on disk.
     fn fileExists(self, path: str) -> bool {
-        if self.units.fileIndex(normalize(path).asStr()) >= 0 || self.overlayOf(path) >= 0 { return true }
-        local p = String(path)
-        return exists(&p) && !isDir(&p)
+        local seen = self.fileSeen.find(path)
+        if seen >= 0 { return seen == 1 }
+        local there = self.overlayOf(path) >= 0 ||
+            (self.units.count() > 0 && self.units.fileIndex(normalize(path).asStr()) >= 0)
+        if !there {
+            local st = fsStat(String(path).cstr())
+            there = st.ok && (st.mode & FILE_MODE_TYPE) != FILE_MODE_DIR
+        }
+        self.fileSeen.putFirst(path, there ? 1 : 0)
+        return there
     }
 
     /// The module key of the file `path` (see the file comment): a module root's keys are import
@@ -683,6 +783,20 @@ export class Compilation {
 
     /// `locate` for an importer known by its path only ("" for none).
     fn locateFrom(self, spec: str, importerPath: str, at: Span, out: *String) -> bool {
+        local key = targetKey(spec, self.rootOf(spec) >= 0 ? "" : dirOf(importerPath).asStr())
+        local known = self.placed.find(key.asStr())
+        if known >= 0 {
+            *out = self.places.get(known as usize).clone()
+            return true
+        }
+        if !self.lookFor(spec, importerPath, at, out) { return false }
+        self.placed.putFirst(key.asStr(), self.places.length() as u32)
+        self.places.push(out.clone())
+        return true
+    }
+
+    /// `locateFrom` on the disk.
+    fn lookFor(self, spec: str, importerPath: str, at: Span, out: *String) -> bool {
         local bases = Vec<String>()
         local rest = String(spec)
         local r = self.rootOf(spec)
@@ -755,36 +869,50 @@ export class Compilation {
         return (*(*self.targets.get(seen as usize))).module
     }
 
-    /// Adds the exported macros of `dep` (and of what it re-exports) to `seed`.
-    fn collectMacros(self, dep: *Module, seed: *MacroSeed, seen: *Vec<*Module>) {
-        local found = Vec<MacroDecl>()
-        self.exportedMacros(dep, seen, &found)
-        for d in found { seed.add(d.owner, d.decl as usize) }
+    /// Adds the exported macros of `dep`, an import of `m`, and of what it re-exports to `out`; those of `m` itself
+    /// and those that are in it already are left out.
+    fn addMacros(self, m: *Module, dep: *Module, out: *Vec<MacroDecl>) {
+        for d in self.macrosOf(dep) {
+            local known = d.owner == m
+            for o in out { known = known || (o.owner == d.owner && o.decl == d.decl) }
+            if !known { out.push(*d) }
+        }
+    }
+
+    /// The exported macros of `m` and of what it re-exports; valid until a module is loaded or built again.
+    fn macrosOf(self, m: *Module) -> *Vec<MacroDecl> {
+        if m.macrosTurn == self.macrosTurn { return &m.macros }
+        local seen = Vec<*Module>()
+        m.macros = Vec<MacroDecl>()
+        // In a cycle of imports a module that is not loaded yet may add some later.
+        if self.exportedMacros(m, &seen, &m.macros) { m.macrosTurn = self.macrosTurn }
+        return &m.macros
     }
 
     /// Appends the exported macros of `dep` and of what it re-exports to `out`; a module of `seen` is left
-    /// out, and those looked at join it.
-    fn exportedMacros(self, dep: *Module, seen: *Vec<*Module>, out: *Vec<MacroDecl>) {
-        for m in seen { if *m == dep { return } }
+    /// out, and those looked at join it. False when one of them is not loaded yet.
+    fn exportedMacros(self, dep: *Module, seen: *Vec<*Module>, out: *Vec<MacroDecl>) -> bool {
+        if hasModule(seen, dep) { return true }
         seen.push(dep)
+        if !dep.loaded { return false }
+        local whole = true
         for item in dep.sema.items {
             local d = dep.sema.declAt(item.decl as usize)
-            if d.kind == XD_DEFINE_MACRO && item.exported != 0 { out.push(MacroDecl { owner: dep, decl: item.decl }) }
+            if d.kind == XD_DEFINE_MACRO && item.exported != 0 { out.push(macroDecl(dep, item.decl)) }
             if d.kind != XD_EXPORT_FROM { continue }
             local t = self.targetOf(dep.sema.text(d.module), dep.key.asStr())
-            if t != nil { self.exportedMacros(t, seen, out) }
+            if t != nil && !self.exportedMacros(t, seen, out) { whole = false }
         }
+        return whole
     }
 
     /// The macros a call in module `m` can name: its own, then those its imports export.
     fn macrosIn(self, m: *Module) -> Vec<MacroDecl> {
         local out = Vec<MacroDecl>()
         for item in m.sema.items {
-            if m.sema.declAt(item.decl as usize).kind == XD_DEFINE_MACRO { out.push(MacroDecl { owner: m, decl: item.decl }) }
+            if m.sema.declAt(item.decl as usize).kind == XD_DEFINE_MACRO { out.push(macroDecl(m, item.decl)) }
         }
-        local seen = Vec<*Module>()
-        seen.push(m)
-        for dep in m.deps { self.exportedMacros(*dep, &seen, &out) }
+        for dep in m.deps { self.addMacros(m, *dep, &out) }
         return out
     }
 
@@ -811,7 +939,11 @@ export class Compilation {
 
     /// The overlay of the file `path`, which need not be on disk; -1 when it has none.
     fn overlayOf(self, path: str) -> i64 {
-        if self.overlayPaths.length() == 0 { return -1 }
+        // Most files are not open: the name alone says so.
+        local name = path[(lastSeparator(path) + 1) as usize..]
+        local maybe = name == "." || name == ".."
+        for known in self.overlayPaths { maybe = maybe || endsWith(known.asStr(), name) }
+        if !maybe { return -1 }
         local full = self.fullOf(path)
         for known, i in self.overlayPaths { if known.equals(&full) { return i as i64 } }
         return -1
@@ -822,6 +954,7 @@ export class Compilation {
     fn addOverlay(self, path: str, text: String) {
         self.overlayPaths.insert(0, self.fullOf(path))
         self.overlayTexts.insert(0, text)
+        self.forgetPlaces()
     }
 
     /// Whether the compilation is not wanted any more: what it has made so far is then incomplete.
@@ -859,11 +992,15 @@ export class Compilation {
         for i in 0..self.paths.length() {
             if (*self.paths.get(i)).asStr() == full.asStr() { return *self.order.get(i) }
         }
-        local m = new Module()
+        local vf = self.units.fileIndex(norm.asStr())
+        local at: i64 = vf >= 0 ? -1 : self.aheadIndex.find(norm.asStr())
+        local ahead: *Ahead = nil
+        if at >= 0 && !(*self.ahead.get(at as usize)).taken { ahead = *self.ahead.get(at as usize) }
+        local m = ahead == nil ? new Module() : ahead.module
         m.path = String(path)
         if isRoot {
             self.root = m
-            self.rootDir = dirOf(path)
+            self.enterRoot(path)
         }
         m.key = self.keyFor(path, isRoot)
         local package = self.rootOf(m.key.asStr())
@@ -879,17 +1016,13 @@ export class Compilation {
         for c in name.asStr() { mangled.push(c == b'/' ? b'.' : c) }
         m.mangleName = mangled
         m.edition = self.editionOf(path)
-        local p = String(path)
-        local vf = self.units.fileIndex(norm.asStr())
-        local pf: i64 = vf >= 0 ? -1 : self.prefIndex.find(norm.asStr())
-        if pf >= 0 && *self.prefTaken.get(pf as usize) { pf = -1 }
         if vf >= 0 {
             m.unitRoot = (*self.units.names.get(*self.units.owners.get(vf as usize) as usize)).clone()
             m.file = self.sources.addFile(self.shownPath(m.unitRoot.asStr(), norm.asStr()).asStr(), *self.units.texts.get(vf as usize))
-        } else if pf >= 0 {
-            m.file = *self.prefFiles.get(pf as usize)
+        } else if ahead != nil {
+            m.file = ahead.file
         } else {
-            m.file = self.readSource(&p)
+            m.file = self.readSource(&m.path)
         }
 
         // Pass 0 (quiet): find the imports, so the exported macros of the dependencies can seed
@@ -909,11 +1042,12 @@ export class Compilation {
                 first = resultOf(block)
             }
         }
-        if !stored && pf >= 0 {
-            // Parsed by `prefetch`.
-            first = *self.prefParsed.get(pf as usize)
-            clean = *self.prefClean.get(pf as usize)
-            self.prefTaken.set(pf as usize, true)
+        local kept: *KeptSource = nil
+        if !stored && ahead != nil {
+            first = ahead.parsed
+            clean = ahead.clean
+            kept = ahead.kept
+            ahead.taken = true
         } else if !stored {
             self.diag.beginQuiet()
             local dropped = self.diag.dropped
@@ -921,9 +1055,7 @@ export class Compilation {
             self.diag.endQuiet()
             clean = self.diag.dropped == dropped && first.errCount == 0
         }
-        local seed = new MacroSeed()
-        local seen = Vec<*Module>()
-        seen.push(m)
+        local macros = Vec<MacroDecl>()
         // The module is registered before its imports are followed, so a cycle finds it again.
         self.paths.push(full.clone())
         local slot = self.order.length()
@@ -935,7 +1067,7 @@ export class Compilation {
             if (*d).kind != XD_IMPORT && (*d).kind != XD_EXPORT_FROM { continue }
             local dep = self.importTarget(m, f0.strOf((*d).module), spanOfFlat(&f0, (*d).moduleSpan))
             if dep != nil {
-                self.collectMacros(dep, seed, &seen)
+                self.addMacros(m, dep, &macros)
                 local known = false
                 for k in 0..m.deps.length() {
                     if *m.deps.get(k) == dep { known = true }
@@ -946,22 +1078,36 @@ export class Compilation {
         // Pass 1: the real parse, with the imported macros known. With no error in pass 0 and
         // no imported macro, or none the text names, it would read the same tokens: pass 0 is
         // kept.
-        if stored || (clean && (seed.macros.length() == 0 ||
-                !mentionsSeed(self.sources.file(m.file).text.asStr(), seed))) {
+        local wanted = hashOfMacros(&macros)
+        if stored {
             m.parsed = first
+        } else if clean && kept != nil && kept.macros == wanted {
+            m.parsed = kept.realFor(m.file)
+        } else if clean && !mentionsAny(self.sources.file(m.file).text.asStr(), &macros) {
+            m.parsed = first
+            if kept != nil { self.kept.keepReal(kept, wanted, nil) }
         } else {
-            xlcParseFree(first.block)
-            m.parsed = self.parse(m.file, m.edition, seed, &m.macroTexts)
+            // The next tree may get the address of this one.
+            m.prepared = nil
+            // A kept tree is not this compilation's to free.
+            if kept == nil { xlcParseFree(first.block) }
+            local reports = self.diag.pending.length() + self.diag.dropped
+            m.parsed = self.parse(m.file, m.edition, seedOf(&macros), &m.macroTexts)
             reportParseErrors(self.diag, &m.parsed, m.file)
+            if kept != nil && clean && reports == self.diag.pending.length() + self.diag.dropped {
+                self.kept.keepReal(kept, wanted, m.parsed.block)
+            }
         }
         self.peers.semas.push(&m.sema)
-        self.analyzeParsed(m)
+        if m.prepared == nil || m.prepared != m.parsed.block { self.prepare(m) }
+        self.enroll(m)
         // Dependencies were pushed to `order` while they were loaded, i.e. before this module
         // finished; the dependency order puts a module after its imports.
         self.order.remove(slot)
         self.paths.remove(slot)
         self.order.push(m)
         self.paths.push(full.clone())
+        m.loaded = true
         step(1)
         return m
     }
@@ -969,6 +1115,13 @@ export class Compilation {
     /// Builds the Sema of module `m` from `m.parsed` and collects its declarations. The Sema is
     /// built in place, so a pointer to `m.sema` (in `peers.semas`) stays valid.
     fn analyzeParsed(self, m: *Module) {
+        self.prepare(m)
+        self.enroll(m)
+    }
+
+    /// The part of `analyzeParsed` that needs nothing but the tree and the edition of `m`: a wave of `prefetch` does
+    /// it on several threads.
+    fn prepare(self, m: *Module) {
         m.flat = Flat(m.parsed)
         m.types = Types(&m.flat)
         m.sema = Sema(&m.flat, &m.types, self.diag)
@@ -980,18 +1133,23 @@ export class Compilation {
         m.sema.seh = self.config.target.seh()
         m.sema.hasComp = true
         m.sema.mangleNone = self.config.mangle.asStr() == "none"
-        m.sema.layoutHistory = self.history
         if self.config.layoutScheme.length() > 0 { m.sema.layoutScheme = self.config.layoutScheme.clone() }
         for i in 0..self.defineNames.length() {
             local v = *self.defineValues.get(i)
             local kind = (*v).kind == CV_BOOL ? SEMA_CV_BOOL : (*v).kind == CV_INT ? SEMA_CV_INT : SEMA_CV_STRING
             m.sema.addConfig((*self.defineNames.get(i)).asStr(), kind, (*v).intValue, (*v).text.asStr())
         }
-        m.sema.moduleKey = m.key.clone()
         if self.config.test { m.sema.testEntry = String(TEST_ENTRY) }
         m.sema.rules = editionRules(m.edition)
-        m.sema.peers = self.peers
         m.sema.internProgram()
+        m.prepared = m.parsed.block
+    }
+
+    /// The other part: `m` becomes a module of the program.
+    fn enroll(self, m: *Module) {
+        m.sema.layoutHistory = self.history
+        m.sema.moduleKey = m.key.clone()
+        m.sema.peers = self.peers
         m.sema.collect()
         registerAllowScopes(self.diag, &m.flat, &m.sema)
     }
@@ -1147,12 +1305,11 @@ export class Compilation {
         local ran = m.sema.ranCompileTime
         local path = self.sources.file(m.file).path.clone()
         m.file = self.sources.addFile(path.asStr(), whole.asStr())
-        local seed = MacroSeed()
-        local seen = Vec<*Module>()
-        seen.push(m)
-        for i in 0..m.deps.length() { self.collectMacros(*m.deps.get(i), &seed, &seen) }
-        m.parsed = self.parse(m.file, m.edition, &seed, &m.macroTexts)
+        local macros = Vec<MacroDecl>()
+        for dep in m.deps { self.addMacros(m, *dep, &macros) }
+        m.parsed = self.parse(m.file, m.edition, seedOf(&macros), &m.macroTexts)
         reportParseErrors(self.diag, &m.parsed, m.file)
+        self.macrosTurn += 1
         self.analyzeParsed(m)
         m.sema.ranCompileTime = ran
         // The added text may import a module the written text does not: record the target, so
@@ -1179,45 +1336,40 @@ export class Compilation {
     fn loadRoot(self, path: str) -> *Module {
         self.prefetch(path, nil)
         if self.stopped() { return nil }
-        work(self.prefFiles.length())
+        work(self.ahead.length())
         return self.loadModule(path, true, false)
     }
 
     /// Reads the files of the import graph of `rootPath` and parses them once, quietly, on
     /// several threads (src/util/parallel.xl): wave 0 is the root, wave k+1 the files the
     /// imports of wave k name that no earlier wave has (with the `--import` modules after the
-    /// root's). The files are read in that order on this thread, so their ids do not depend on
+    /// root's). The files get their ids in that order on this thread, so these do not depend on
     /// the thread count. A module of a unit is not read here: it comes parsed.
     ///
     /// What an earlier call read stays: this one goes on from there. `outside`: the directories not to
     /// enter, or nil.
     fn prefetch(self, rootPath: str, outside: *Outside) {
-        self.rootDir = dirOf(rootPath)
-        self.prefAdd(rootPath)
+        self.enterRoot(rootPath)
+        self.readLater(rootPath)
         local lo: usize = 0
-        while lo < self.prefFiles.length() {
-            local hi = self.prefFiles.length()
-            local parsed = self.prefParsed.length()
-            for i in parsed..hi {
-                self.prefParsed.push(CParseResult { })
-                self.prefClean.push(false)
-            }
-            local job: Prefetch = Prefetch { sources: self.sources, defines: &self.defines, files: &self.prefFiles,
-                editions: &self.prefEditions,
-                parsed: &self.prefParsed, clean: &self.prefClean, base: parsed }
-            parallelFor(hi - parsed, &job as *void, prefetchOne)
+        local read: usize = 0
+        while read < self.ahead.length() && (*self.ahead.get(read)).parsed.block != nil { read++ }
+        while lo < self.ahead.length() {
+            local hi = self.ahead.length()
+            local wave = Wave { comp: self, base: read }
+            parallelFor(hi - read, &wave as *void, readOne)
+            if self.kept != nil { for i in read..hi { self.keep(*self.ahead.get(i)) } }
+            read = hi
             // A path that cannot be found, or is ambiguous, is reported when `loadModule` gets
             // to the import.
             self.diag.beginQuiet()
             for i in lo..hi {
-                local importer = self.sources.file(*self.prefFiles.get(i)).path.clone()
-                local f0 = Flat(*self.prefParsed.get(i))
-                local r = self.prefParsed.get(i)
-                for k in 0..r.itemsCount as usize {
-                    local item = f0.itemAt(r.itemsFirst + k as u32)
-                    local d = f0.declAt((*item).decl)
-                    if (*d).kind != XD_IMPORT && (*d).kind != XD_EXPORT_FROM { continue }
-                    self.follow(f0.strOf((*d).module), importer.asStr(), outside)
+                local file = *self.ahead.get(i)
+                local f0 = Flat(file.parsed)
+                for k in 0..file.parsed.itemsCount {
+                    local d = f0.declAt(f0.itemAt(file.parsed.itemsFirst + k).decl)
+                    if d.kind != XD_IMPORT && d.kind != XD_EXPORT_FROM { continue }
+                    self.follow(f0.strOf(d.module), file.path.asStr(), outside)
                 }
                 if i == 0 {
                     for k in 0..self.implicit.length() { self.follow((*self.implicit.get(k)).asStr(), rootPath, outside) }
@@ -1241,7 +1393,7 @@ export class Compilation {
                 return
             }
         }
-        if found { self.prefAdd(path.asStr()) }
+        if found { self.readLater(path.asStr()) }
     }
 
     /// The index of the first of `dirs` that holds the file `path`, or -1.
@@ -1264,16 +1416,55 @@ export class Compilation {
 
     /// Adds the file at `path` to the next wave of `prefetch`, unless a wave has it, a unit
     /// holds it, or it does not exist.
-    fn prefAdd(self, path: str) {
+    fn readLater(self, path: str) {
         if self.unitPathFor(path).length() > 0 { return }
         local norm = normalize(path)
-        if self.units.fileIndex(norm.asStr()) >= 0 || self.prefIndex.find(norm.asStr()) >= 0 { return }
-        local p = String(path)
-        if self.overlayOf(path) < 0 && (!exists(&p) || isDir(&p)) { return }
-        self.prefIndex.putFirst(norm.asStr(), self.prefFiles.length() as u32)
-        self.prefFiles.push(self.readSource(&p))
-        self.prefEditions.push(self.editionOf(path))
-        self.prefTaken.push(false)
+        if self.units.fileIndex(norm.asStr()) >= 0 || self.aheadIndex.find(norm.asStr()) >= 0 { return }
+        if !self.fileExists(path) { return }
+        self.aheadIndex.putFirst(norm.asStr(), self.ahead.length() as u32)
+        self.ahead.push(new Ahead(path, self.sources.reserve(), self.editionOf(path), self.overlayOf(path)))
+    }
+
+    /// Reads `file`, gives it its first parse and makes its module. A wave runs this on several threads.
+    fn readAhead(self, file: *Ahead) {
+        local m = new Module()
+        m.file = file.file
+        m.edition = file.edition
+        local open = file.overlay < 0 ? "" : self.overlayTexts.get(file.overlay as usize).asStr()
+        if self.kept != nil {
+            file.kept = file.overlay < 0 ? self.kept.findOnDisk(&file.path, file.edition)
+                : self.kept.find(file.path.asStr(), file.edition, open)
+        }
+        if file.kept != nil {
+            self.sources.fill(file.file, file.kept.file, true)
+            file.parsed = file.kept.firstFor(file.file)
+            file.clean = file.kept.clean
+            m.parsed = file.kept.realFor(file.file)
+        } else {
+            local disk = file.overlay < 0 ? readText(&file.path) : String()
+            self.sources.fill(file.file, new SourceFile(file.path.asStr(), file.overlay < 0 ? disk.asStr() : open), false)
+            self.parseFirst(file)
+            m.parsed = file.parsed
+        }
+        self.prepare(m)
+        file.module = m
+    }
+
+    /// The first parse of `file`, as `loadModule` makes it (no macros of the imports, the errors only counted), with
+    /// a diagnostic engine of its own.
+    fn parseFirst(self, file: *Ahead) {
+        local e = DiagnosticEngine(self.sources)
+        e.beginQuiet()
+        file.parsed = xlcFrontendParse(self.sources, file.file, file.edition, self.defines.data,
+            self.defines.length() as u32, nil, 0, nil, 0, &e)
+        file.clean = e.dropped == 0 && file.parsed.errCount == 0
+        e.endQuiet()
+    }
+
+    /// Keeps `file` for the next compilation, unless it comes from one before.
+    fn keep(self, file: *Ahead) {
+        if file.kept != nil { return }
+        file.kept = self.kept.keep(self.sources.file(file.file), file.edition, file.parsed.block, file.clean)
     }
 
     /// Loads the implicit imports, resolves exports and imports, collects the registered names.
@@ -1289,7 +1480,11 @@ export class Compilation {
             }
         }
         for i in 0..self.order.length() { self.resolveExports(*self.order.get(i)) }
-        for i in 0..self.order.length() { self.linkImports(*self.order.get(i)) }
+        // Each module writes its own bindings and reads the exports of others, which are all there; a report
+        // takes the lock of the phase.
+        phaseBegin()
+        parallelFor(self.order.length(), self as *void, linkOne)
+        phaseEnd()
         self.collectRegistered()
         for i in 0..self.order.length() { self.warnImportShadows(*self.order.get(i)) }
         self.expandModules()
