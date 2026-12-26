@@ -1,0 +1,412 @@
+// idioms: the word forms of the bit operations become the one instruction most CPUs have for each.
+//
+//   popcount x    the one bits of x, summed in place (2, 4 and 8 bits, then a multiplication)
+//   clz x         64 - popcount of x with every bit below its highest one set
+//   ctz x         popcount(~x & (x - 1))
+//   bswap x       the eight bytes of x in the opposite order, from any mix of shifts, masks and `|`
+//
+// The operators are those of codegen/common/bitops.xl; `OptOptions.bitOps` says which the target has.
+//
+// The words are compared by value, not by local: the source reuses its locals, so a block is read from its
+// start and every local stands for the node of the value it holds then. Two reads of one node are the same
+// value. The value an operator is applied to must still be in a local where the last statement of the form stands;
+// the statements before that one are left to dead-stores.
+//
+// See Warren, Hacker's Delight, 2nd edition, chapters 5 and 7.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/sym" import sym
+from "../../util/collections/vecs" import filled
+from "../../codegen/common/bitops" import OP_POPCOUNT, OP_CLZ, OP_CTZ, OP_BSWAP, bitOf
+from "../../codegen/common/types" import Scalar, KIND_INT, canonical
+from "../model" import Body, BasicBlock, Statement, Operand, Rvalue, OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY,
+    RK_BINARY, RK_CAST, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Uses, countUses
+
+const EVEN_BITS: u64 = 0x5555555555555555
+const EVEN_PAIRS: u64 = 0x3333333333333333
+const EVEN_NIBBLES: u64 = 0x0f0f0f0f0f0f0f0f
+const EACH_BYTE: u64 = 0x0101010101010101
+
+/// The bytes of a value, the lowest first: byte k of the source, or `ZERO_BYTE`.
+const IN_ORDER: u64 = 0x0706050403020100
+const REVERSED: u64 = 0x0001020304050607
+const NO_BYTES: u64 = 0xffffffffffffffff
+const ZERO_BYTE: u64 = 0xff
+
+/// The kinds of a node.
+enum Kind { Other, Constant, Add, Sub, Mul, And, Or, Shl, Shr, Not, Count }
+
+/// A value of a block. `x` and `y` are nodes, -1 for none.
+struct Node {
+    kind: Kind
+    x: i32
+    y: i32
+    k: u64        ///< the value of a constant
+    of: i32       ///< the node whose bytes this one holds
+    bytes: u64    ///< which ones (`IN_ORDER`)
+}
+
+/// The value of one node with the operator that gives it.
+struct Found {
+    op: str
+    x: i32        ///< the node the operator is applied to, -1 when nothing was found
+}
+
+/// The values of a block, read from its start.
+class Words {
+    cx: *OptContext
+    b: *Body
+    u: Uses
+    nodes: Vec<Node>
+    now: Vec<i32>       ///< per local: the node it holds, -1 before it is read or written
+
+    fn init(self, cx: *OptContext, b: *Body) {
+        self.cx = cx
+        self.b = b
+        self.u = countUses(b)
+    }
+
+    fn start(self) {
+        self.nodes.clear()
+        self.now = filled(self.b.locals.length(), -1 as i32)
+    }
+
+    fn add(self, n: Node) -> i32 {
+        self.nodes.push(n)
+        return self.nodes.length() as i32 - 1
+    }
+
+    /// A value nothing is known of.
+    fn other(self) -> i32 {
+        local id = self.nodes.length() as i32
+        return self.add(Node { kind: Kind.Other, x: -1, y: -1, k: 0, of: id, bytes: IN_ORDER })
+    }
+
+    fn constant(self, v: u64) -> i32 {
+        return self.add(Node { kind: Kind.Constant, x: -1, y: -1, k: v, of: -1, bytes: 0 })
+    }
+
+    fn at(self, id: i32) -> *Node { return self.nodes.get(id as usize) }
+
+    /// Whether `ty` is an integer of 64 bits; with `unsigned` one without a sign.
+    fn isWord(self, ty: str, unsigned: bool) -> bool {
+        local s: Scalar = self.cx.lay.scalar(ty)
+        return s.kind == KIND_INT && s.bits == 64 && !(unsigned && s.signed)
+    }
+
+    fn typeOf(self, id: u32) -> str { return self.b.locals.get(id as usize).typeName.asStr() }
+
+    /// The node of what `o` reads.
+    fn read(self, o: *Operand) -> i32 {
+        if o.kind == OK_CONSTANT {
+            if o.constant.kind != CK_INT { return self.other() }
+            return self.constant(canonical(o.constant.intBits, self.cx.lay.scalar(o.constant.typeName.asStr())))
+        }
+        if o.place.projections.length() > 0 || self.u.isTaken(o.place.localId) { return self.other() }
+        local id = o.place.localId as usize
+        if *self.now.get(id) < 0 { self.now.set(id, self.other()) }
+        return *self.now.get(id)
+    }
+
+    /// The node of rvalue `v`.
+    fn value(self, v: *Rvalue) -> i32 {
+        if v.operands.length() == 0 { return self.other() }
+        local o = v.operands.get(0)
+        if v.kind == RK_USE { return self.read(o) }
+        local ty = v.typeName.asStr()
+        if v.kind == RK_CAST {
+            local x = self.read(o)
+            // A count fits in every integer type.
+            if self.at(x).kind == Kind.Count && self.cx.lay.scalar(ty).kind == KIND_INT { return x }
+            local from_ = o.kind == OK_CONSTANT ? o.constant.typeName.asStr() : self.typeOf(o.place.localId)
+            local whole = o.kind == OK_CONSTANT || o.place.projections.length() == 0
+            return whole && self.isWord(from_, false) && self.isWord(ty, false) ? x : self.other()
+        }
+        if v.kind == RK_UNARY {
+            local op = v.op.asStr()
+            if op == OP_POPCOUNT { return self.count(self.read(o)) }
+            if op != "~" || !self.isWord(ty, true) { return self.other() }
+            return self.add(Node { kind: Kind.Not, x: self.read(o), y: -1, k: 0, of: -1, bytes: 0 })
+        }
+        if v.kind != RK_BINARY || v.checked || v.operands.length() != 2 { return self.other() }
+        local x = self.read(o)
+        local y = self.read(v.operands.get(1))
+        // `64 - popcount` may have any integer type.
+        if !self.isWord(ty, true) && self.at(y).kind != Kind.Count { return self.other() }
+        return self.binary(v.op.asStr(), x, y)
+    }
+
+    fn count(self, x: i32) -> i32 {
+        return self.add(Node { kind: Kind.Count, x: x, y: -1, k: 0, of: -1, bytes: 0 })
+    }
+
+    fn binary(self, op: str, x: i32, y: i32) -> i32 {
+        local kind = Kind.Other
+        switch {
+            case op == "+" { kind = Kind.Add }
+            case op == "-" { kind = Kind.Sub }
+            case op == "*" { kind = Kind.Mul }
+            case op == "&" { kind = Kind.And }
+            case op == "|" { kind = Kind.Or }
+            case op == "<<" { kind = Kind.Shl }
+            case op == ">>" { kind = Kind.Shr }
+            default { return self.other() }
+        }
+        local n = Node { kind: kind, x: x, y: y, k: 0, of: -1, bytes: 0 }
+        self.trace(&n)
+        return self.add(n)
+    }
+
+    /// Follows the bytes of the source through `n`. A node that is no mix of the bytes of one other is a source of its own.
+    fn trace(self, n: *Node) {
+        local a = *self.at(n.x)
+        local c = *self.at(n.y)
+        n.of = self.nodes.length() as i32
+        n.bytes = IN_ORDER
+        if (n.kind == Kind.Shl || n.kind == Kind.Shr) && a.of >= 0 && c.kind == Kind.Constant && c.k < 64 && c.k % 8 == 0 {
+            n.of = a.of
+            n.bytes = n.kind == Kind.Shl ? (a.bytes << c.k) | ~(NO_BYTES << c.k) : (a.bytes >> c.k) | ~(NO_BYTES >> c.k)
+        }
+        if n.kind == Kind.And && (a.kind == Kind.Constant) != (c.kind == Kind.Constant) {
+            local mask = a.kind == Kind.Constant ? a.k : c.k
+            local from_ = a.kind == Kind.Constant ? c : a
+            // Every byte of the mask is 0 or 0xff.
+            if from_.of < 0 || (mask & EACH_BYTE) * ZERO_BYTE != mask { return }
+            n.of = from_.of
+            n.bytes = from_.bytes | ~mask
+        }
+        if n.kind == Kind.Or && a.of >= 0 && a.of == c.of && apart(a.bytes, c.bytes) {
+            n.of = a.of
+            n.bytes = a.bytes & c.bytes
+        }
+    }
+
+    /// The operand of `n`, a node of kind `kind`, beside the constant `k`; -1 when it is none.
+    fn beside(self, n: i32, kind: Kind, k: u64) -> i32 {
+        if n < 0 || self.at(n).kind != kind { return -1 }
+        local x = self.at(n).x
+        local y = self.at(n).y
+        if self.at(y).kind == Kind.Constant && self.at(y).k == k { return x }
+        local either = kind == Kind.And || kind == Kind.Mul || kind == Kind.Add
+        return either && self.at(x).kind == Kind.Constant && self.at(x).k == k ? y : -1
+    }
+
+    /// `w` when `n` is `w op (w >> by)`, the operands in either order for `+` and `|`; else -1.
+    fn withShifted(self, n: i32, kind: Kind, by: u64) -> i32 {
+        if n < 0 || self.at(n).kind != kind { return -1 }
+        local x = self.at(n).x
+        local y = self.at(n).y
+        if self.beside(y, Kind.Shr, by) == x { return x }
+        return self.beside(x, Kind.Shr, by) == y ? y : -1
+    }
+
+    /// `x` when `n` is the number of its one bits in the word form; else -1.
+    fn popcountOf(self, n: i32) -> i32 {
+        local bytes = self.beside(self.beside(n, Kind.Shr, 56), Kind.Mul, EACH_BYTE)
+        local nibbles = self.withShifted(self.beside(bytes, Kind.And, EVEN_NIBBLES), Kind.Add, 4)
+        if nibbles < 0 || self.at(nibbles).kind != Kind.Add { return -1 }
+        // The sum of the even pairs and the odd ones.
+        local low = self.beside(self.at(nibbles).x, Kind.And, EVEN_PAIRS)
+        local high = self.beside(self.at(nibbles).y, Kind.And, EVEN_PAIRS)
+        if low < 0 || high < 0 { return -1 }
+        local pairs = self.beside(high, Kind.Shr, 2) == low ? low : self.beside(low, Kind.Shr, 2) == high ? high : -1
+        if pairs < 0 || self.at(pairs).kind != Kind.Sub { return -1 }
+        local x = self.at(pairs).x
+        return self.beside(self.beside(self.at(pairs).y, Kind.And, EVEN_BITS), Kind.Shr, 1) == x ? x : -1
+    }
+
+    /// `x` when `n` is `~x & (x - 1)`, the zero bits below its lowest one bit; else -1.
+    fn belowLowest(self, n: i32) -> i32 {
+        if self.at(n).kind != Kind.And { return -1 }
+        for i in 0..2 {
+            local inverted = self.at(i == 0 ? self.at(n).x : self.at(n).y)
+            local less = i == 0 ? self.at(n).y : self.at(n).x
+            if inverted.kind != Kind.Not { continue }
+            if self.beside(less, Kind.Sub, 1) == inverted.x || self.beside(less, Kind.Add, NO_BYTES) == inverted.x { return inverted.x }
+        }
+        return -1
+    }
+
+    /// `x` when `n` is `x` with every bit below its highest one set, by the six steps `v |= v >> 2^k`; else -1.
+    fn smeared(self, n: i32) -> i32 {
+        local v = n
+        local by: u64 = 32
+        while by > 0 && v >= 0 {
+            v = self.withShifted(v, Kind.Or, by)
+            by >>= 1
+        }
+        return v
+    }
+
+    /// The operator that gives node `n`, just made.
+    fn find(self, n: i32) -> Found {
+        local v = self.at(n)
+        if v.kind == Kind.Count {
+            // A count made before, in a function that was inlined here.
+            return Found { op: OP_CTZ, x: self.belowLowest(v.x) }
+        }
+        if v.kind == Kind.Shr {
+            local x = self.popcountOf(n)
+            if x < 0 { return Found { op: "", x: -1 } }
+            local low = self.belowLowest(x)
+            return low >= 0 ? Found { op: OP_CTZ, x: low } : Found { op: OP_POPCOUNT, x: x }
+        }
+        if v.kind == Kind.Sub && self.at(v.x).kind == Kind.Constant && self.at(v.x).k == 64 && self.at(v.y).kind == Kind.Count {
+            return Found { op: OP_CLZ, x: self.smeared(self.at(v.y).x) }
+        }
+        if v.kind == Kind.Or && v.bytes == REVERSED { return Found { op: OP_BSWAP, x: v.of } }
+        return Found { op: "", x: -1 }
+    }
+
+    /// A local that holds the word of node `x` now, -1 when there is none.
+    fn holder(self, x: i32) -> i64 {
+        for n, i in self.now {
+            if *n == x && self.isWord(self.typeOf(i as u32), false) { return i as i64 }
+        }
+        return -1
+    }
+
+    /// Reads statement `s` and gives it the operator that computes its value, when there is one.
+    fn step(self, s: *Statement) -> bool {
+        local changed = false
+        local n = self.value(&s.value)
+        if s.value.kind == RK_BINARY || s.value.kind == RK_UNARY {
+            local f = self.find(n)
+            local from_ = f.x >= 0 ? self.holder(f.x) : -1 as i64
+            if from_ >= 0 && (bitOf(f.op) & self.cx.opts.bitOps) != 0 {
+                local r = Rvalue()
+                r.kind = RK_UNARY
+                r.op = sym(f.op)
+                r.typeName = s.value.typeName.clone()
+                r.operands.push(placeOperand(OK_COPY, placeOf(from_ as u32)))
+                s.value = r
+                changed = true
+            }
+            // The count of leading zeros has this one in it, also where the target has no instruction for it.
+            if f.x >= 0 && f.op == OP_POPCOUNT { n = self.count(f.x) }
+        }
+        // A write of a part leaves a value nothing is known of.
+        if !s.place.isLocal() { n = self.other() }
+        self.now.set(s.place.localId as usize, n)
+        return changed
+    }
+}
+
+/// Whether every byte is `ZERO_BYTE` in one of `a` and `c`.
+fn apart(a: u64, c: u64) -> bool {
+    for i in 0..8 as u64 {
+        if ((a >> (8 * i)) & ZERO_BYTE) != ZERO_BYTE && ((c >> (8 * i)) & ZERO_BYTE) != ZERO_BYTE { return false }
+    }
+    return true
+}
+
+@test fn bytesAreApartWhenNoneIsInBoth() {
+    assert!(apart(0xffffffffffffff00, 0xffffffffffff01ff) && !apart(0xffffffffffffff00, 0xffffffffffffff01))
+    assert!(apart(NO_BYTES, IN_ORDER) && !apart(IN_ORDER, IN_ORDER))
+}
+
+/// Whether `blk` may hold one of the forms: the multiplication that sums the bytes or a count made before, or enough
+/// `|` and shifts by whole bytes to turn a word around. Most blocks stop here.
+fn mayHold(blk: *BasicBlock) -> bool {
+    local ors: u32 = 0
+    local shifts: u32 = 0
+    for s in blk.statements {
+        local v = &s.value
+        if v.kind == RK_UNARY && v.op.asStr() == OP_POPCOUNT { return true }
+        if v.kind != RK_BINARY || v.operands.length() != 2 { continue }
+        local op = v.op.at(0)
+        if op == b'|' { ors++ }
+        local k = v.operands.get(1)
+        if k.kind != OK_CONSTANT || k.constant.kind != CK_INT { continue }
+        if op == b'*' && k.constant.intBits == EACH_BYTE { return true }
+        if (op == b'<' || op == b'>') && k.constant.intBits != 0 && k.constant.intBits % 8 == 0 { shifts++ }
+    }
+    return ors >= 3 && shifts >= 6
+}
+
+/// `idioms`.
+export fn idioms(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.bitOps == 0 { return false }
+    local changed = false
+    local words: *Words = nil
+    for blk in b.blocks {
+        if !mayHold(blk) { continue }
+        if words == nil { words = new Words(cx, b) }
+        words.start()
+        for s in blk.statements { if words.step(s) { changed = true } }
+    }
+    if words != nil { delete words }
+    return changed
+}
+
+#if test
+/// The MIR of `code`, a function of `x: u64`, after the pass, for a CPU with every operator.
+fn after(code: str) -> String {
+    return mirAfter(format("export fn f(x: u64) -> u64 {}\n{}\n{}\n@entry fn main() -> i32 {} return 0 {}\n", "{", code, "}", "{", "}").asStr(), "opt")
+}
+
+/// `after` with the one bits of `v` counted into `n`; `first` declares `v` and `last` is the result.
+fn counted(first: str, count: str, last: str) -> String {
+    return after(format("{}\n{}\nreturn {}", first, count, last).asStr())
+}
+
+const COUNTED: str = """
+    v = v - ((v >> 1) & 0x5555555555555555)
+    v = (v & 0x3333333333333333) + ((v >> 2) & 0x3333333333333333)
+    v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0f
+    local n = ((v * 0x0101010101010101) >> 56) as u32
+"""
+
+@test fn theOneBitsAreCountedByOneOperator() {
+    local mir = counted("local v = x", COUNTED, "n as u64")
+    assert!(mir.contains(OP_POPCOUNT) && !mir.contains(" * "))
+}
+
+@test fn anotherMaskIsNoCount() {
+    local wrong = String(COUNTED).replace("0x3333333333333333)", "0x3333333333333331)")
+    local mir = counted("local v = x", wrong.asStr(), "n as u64")
+    assert!(mir.length() > 0 && !mir.contains(OP_POPCOUNT))
+}
+
+@test fn theZerosAtTheEndsAreCountedByOneOperator() {
+    local low = counted("local v = ~x & (x - 1)", COUNTED, "n as u64")
+    assert!(low.contains(OP_CTZ) && !low.contains(OP_POPCOUNT))
+    local smear = "local v = x\nv |= v >> 1\nv |= v >> 2\nv |= v >> 4\nv |= v >> 8\nv |= v >> 16\nv |= v >> 32"
+    local high = counted(smear, COUNTED, "(64 - n) as u64")
+    assert!(high.contains(OP_CLZ) && !high.contains(OP_POPCOUNT))
+}
+
+@test fn aCountInAnInlinedFunctionIsSeen() {
+    local mir = mirAfter(format("fn ones(x: u64) -> u32 {}\nlocal v = x\n{}\nreturn n\n{}\n{}", "{", COUNTED, "}", """
+export fn f(x: u64) -> u32 { return ones(~x & (x - 1)) }
+@entry fn main() -> i32 { return 0 }
+""").asStr(), "opt")
+    assert!(mir.contains(OP_CTZ))
+}
+
+@test fn bytesInTheOppositeOrderAreOneOperator() {
+    local halves = after("""
+    local v = ((x >> 8) & 0x00ff00ff00ff00ff) | ((x & 0x00ff00ff00ff00ff) << 8)
+    v = ((v >> 16) & 0x0000ffff0000ffff) | ((v & 0x0000ffff0000ffff) << 16)
+    return (v >> 32) | (v << 32)
+""")
+    assert!(halves.contains(OP_BSWAP) && !halves.contains(" | "))
+    local single = after("""
+    return (x >> 56) | ((x >> 40) & 0xff00) | ((x >> 24) & 0xff0000) | ((x >> 8) & 0xff000000) |
+        ((x & 0xff000000) << 8) | ((x & 0xff0000) << 24) | ((x & 0xff00) << 40) | (x << 56)
+""")
+    assert!(single.contains(OP_BSWAP) && !single.contains(" | "))
+    // Two bytes change places only.
+    local other = after("""
+    return (x >> 56) | ((x >> 40) & 0xff00) | ((x >> 24) & 0xff0000) | ((x >> 8) & 0xff000000) |
+        ((x & 0xff000000) << 8) | ((x & 0xff0000) << 24) | ((x & 0xff00) << 48) | ((x & 0xff) << 48)
+""")
+    assert!(other.length() > 0 && !other.contains(OP_BSWAP))
+}
+#endif
