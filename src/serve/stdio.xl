@@ -1,0 +1,161 @@
+// Lines over stdin and stdout. A thread of its own reads stdin into a ring, so that a line is seen while the
+// compiler works; every system can block in a read, and not every one can ask a pipe whether it has bytes.
+//
+// The thread MUST NOT allocate: the allocator (src/util/alloc.xl) knows the workers of the compiler and one
+// thread besides them. It only reads and moves two counters. It runs until the process ends.
+from "std" import String, Vec
+from "std/str" import fromParts
+from "std/sys" import sysMap, sysRead, sysWrite, sysWait, sysWake
+from "std/testing" import assert
+from "../util/thread" import Thread, newThread
+from "server" import Channel
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+/// The bytes the ring holds, a power of two: the counters wrap at 2^32.
+const RING: u32 = 4194304
+
+/// `written` and `taken` count the bytes since the start; what is between them is in the ring.
+struct Ring {
+    bytes: *u8
+    written: u32        // by the reader
+    taken: u32          // by the server
+    ended: u32          // set by the reader: nothing is written any more
+    news: u32           // changes when `written` or `ended` does
+    thread: Thread
+}
+
+/// The reader: fills the ring until the input ends. A read error is an end.
+fn readAll(p: *void) {
+    local r = p as *Ring
+    while true {
+        local taken = __builtin_atomicLoad(&r.taken, MemoryOrder.acquire)
+        local used = r.written - taken
+        if used == RING {
+            sysWait(&r.taken, taken)
+            continue
+        }
+        local at = r.written % RING
+        local room = RING - used < RING - at ? RING - used : RING - at
+        local n = sysRead(STDIN, &r.bytes[at as usize], room as usize)
+        if n > 0 {
+            __builtin_atomicStore(&r.written, r.written + n as u32, MemoryOrder.release)
+        } else {
+            __builtin_atomicStore(&r.ended, 1, MemoryOrder.release)
+        }
+        __builtin_atomicAdd(&r.news, 1, MemoryOrder.release)
+        sysWake(&r.news, 1)
+        if n <= 0 { return }
+    }
+}
+
+export class Stdio {
+    ring: *Ring             ///< never freed: its thread uses it to the end
+    lines: LineCutter
+
+    /// Starts to read stdin. `isOpen` says whether that worked.
+    fn init(self) {
+        self.lines = LineCutter()
+        self.ring = new Ring { bytes: sysMap(RING as usize) as *u8, written: 0, taken: 0, ended: 0, news: 0, thread: newThread() }
+        if self.ring.bytes == nil || !self.ring.thread.start(readAll, self.ring as *void) { self.ring = nil }
+    }
+
+    fn isOpen(self) -> bool {
+        return self.ring != nil
+    }
+
+    /// Moves what the reader has written into `lines`.
+    fn takeBytes(self) {
+        local r = self.ring
+        local written = __builtin_atomicLoad(&r.written, MemoryOrder.acquire)
+        local taken = r.taken
+        while taken != written {
+            local at = taken % RING
+            local n = written - taken < RING - at ? written - taken : RING - at
+            self.lines.add(fromParts(&r.bytes[at as usize], n as usize))
+            taken += n
+        }
+        __builtin_atomicStore(&r.taken, taken, MemoryOrder.release)
+        sysWake(&r.taken, 1)
+    }
+}
+
+impl Channel for Stdio {
+    fn receive(self, lines: *Vec<String>, wait: bool) -> bool {
+        while true {
+            // Read in this order: a byte or an end that comes later changes `news`, and the wait returns.
+            local news = __builtin_atomicLoad(&self.ring.news, MemoryOrder.acquire)
+            local ended = __builtin_atomicLoad(&self.ring.ended, MemoryOrder.acquire) != 0
+            self.takeBytes()
+            self.lines.cut(lines, ended)
+            if ended || !wait || lines.length() > 0 { return !ended }
+            sysWait(&self.ring.news, news)
+        }
+    }
+
+    fn send(self, line: str) -> bool {
+        local out = String(line)
+        out.push(b'\n')
+        local at: usize = 0
+        while at < out.length() {
+            local n = sysWrite(STDOUT, (out.ptr as usize + at) as *u8, out.length() - at)
+            if n <= 0 { return false }
+            at += n as usize
+        }
+        return true
+    }
+}
+
+/// Cuts bytes that come in pieces into lines.
+class LineCutter {
+    rest: String            ///< the bytes no line was made of yet
+    seen: usize             ///< no line ends before it in `rest`
+
+    fn init(self) {
+        self.rest = String()
+        self.seen = 0
+    }
+
+    fn add(self, bytes: str) {
+        self.rest.append(bytes)
+    }
+
+    /// Appends the whole lines to `out`, without `\n` or `\r\n`; with `ended` also the last one without an
+    /// end.
+    fn cut(self, out: *Vec<String>, ended: bool) {
+        local start: usize = 0
+        local text = self.rest.asStr()
+        for i in self.seen..text.len {
+            if text[i] != b'\n' { continue }
+            out.push(lineOf(text[start..i]))
+            start = i + 1
+        }
+        if ended && start < text.len {
+            out.push(lineOf(text[start..]))
+            start = text.len
+        }
+        self.seen = text.len - start
+        if start > 0 { self.rest = String(text[start..]) }
+    }
+}
+
+fn lineOf(text: str) -> String {
+    return String(text.len > 0 && text[text.len - 1] == b'\r' ? text[0..text.len - 1] : text)
+}
+
+#if test
+@test fn piecesAreCutIntoLines() {
+    local c = LineCutter()
+    local out = Vec<String>()
+    c.add("on")
+    c.cut(&out, false)
+    assert!(out.length() == 0)
+    c.add("e\r\n\ntw")
+    c.cut(&out, false)
+    assert!(out.length() == 2 && out.get(0).equals("one") && out.get(1).length() == 0)
+    c.add("o")
+    c.cut(&out, true)
+    c.cut(&out, true)
+    assert!(out.length() == 3 && out.get(2).equals("two"))
+}
+#endif

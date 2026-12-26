@@ -149,6 +149,8 @@ of `--module-root`; the names of one directory are one package.
 - The unit holds what `index.xl` reaches. Another module of the package is compiled with the program, and so
   is a package only such a module imports.
 - With `--overlay` there are no ready units. `--unit NAME=PATH` wins over a ready one.
+- `--serve` (docs/serve.md) takes the units that are there and makes the missing ones between its checks. A
+  package with a file whose open text differs from the disk is compiled with the program.
 - The key of a unit is the hash of the compiler, the target, the configuration, the diagnostics that are
   errors (`--deny`), the names, the directory as given and in full, the editions, the names and texts of
   all `.xl` files below the directory, and of each import that leads out of the package with the key of the

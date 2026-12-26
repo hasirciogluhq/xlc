@@ -1,0 +1,446 @@
+// The server's order of work: what the client asks for goes into a queue, checks come before the filling of
+// the cache, and what nobody needs any more is stopped. It reads and writes lines through a `Channel` and
+// compiles through a `Compiler`, and knows neither files nor sessions.
+//
+// Everything runs on one thread. During a check or a build the compiler asks the `Watch` it was given, and
+// there the lines that have come meanwhile are read (`pump`).
+from "std" import String, Vec, Option, Result, format
+from "std/testing" import assert
+from "../session/compilation" import Watch
+from "answer" import Report, doneLine, errorLine, cancelledLine, failedLine, unitsLine, unitLine
+from "documents" import Documents
+from "request" import Request, Refusal, Asked, readRequest, refuse
+
+/// Lines to and from the client.
+export interface Channel {
+    /// Appends the lines that have come to `lines`, without their ends. With `wait` it returns only when there
+    /// is one, or when the input has ended. False once the input has ended and every line was given.
+    fn receive(self, lines: *Vec<String>, wait: bool) -> bool
+    /// Sends `line` and its end; false when nobody reads any more.
+    fn send(self, line: str) -> bool
+}
+
+/// What came out of a check.
+export enum Checked {
+    /// The diagnostics, one JSON object each, and how many units of packages the program lacks.
+    Done(Vec<String>, usize)
+    /// The `Watch` was over.
+    Stopped
+    /// The code and the message of an error answer.
+    Failed(String, String)
+}
+
+/// What came out of one step of the filling.
+export enum Filled {
+    /// So many units are still missing.
+    Step(usize)
+    /// Units are missing and cannot be made now.
+    Nothing
+    /// The `Watch` was over.
+    Stopped
+    /// The compiler panicked.
+    Failed(String)
+}
+
+/// Is told of a unit while it is built. The strings are only there during the call.
+export interface Builds {
+    /// The unit of `package` is about to be built, `left` are missing with it.
+    fn building(self, package: str, left: usize)
+    /// `done` pieces of it are done. The workers of the compiler may be running.
+    fn counted(self, package: str, done: usize)
+}
+
+/// Compiles the program of a root file, with the texts of the open files in place of those on disk. A question
+/// to `watch` may change `docs`: the texts that count are those before the first one.
+export interface Compiler {
+    fn check(self, root: str, docs: *Documents, watch: *Watch) -> Checked
+    /// Builds one unit the program lacks and keeps it in the shared cache.
+    fn fill(self, root: str, docs: *Documents, builds: Builds, watch: *Watch) -> Filled
+}
+
+/// A check that is asked for and not answered.
+struct Check {
+    id: String
+    path: String
+    full: String
+    version: Option<i64>        // the one of the root file when asked for, None when it was not open
+}
+
+impl Check {
+    fn clone(self: *Check) -> Check {
+        return Check { id: self.id.clone(), path: self.path.clone(), full: self.full.clone(), version: self.version }
+    }
+
+    fn cancelled(self: *Check) -> String {
+        return cancelledLine(&self.id, self.path.asStr(), self.version)
+    }
+
+    /// Whether it is the check with the id `id` ("": any) of the root file `full` ("": any).
+    fn isMeant(self: *Check, id: str, full: str) -> bool {
+        return (id.len == 0 || self.id.asStr() == id) && (full.len == 0 || self.full.asStr() == full)
+    }
+}
+
+/// The files of the last answer for a root file that had diagnostics.
+struct Shown {
+    root: String                // its full path
+    files: Vec<String>          // as the answer named them
+}
+
+export class Server {
+    channel: Channel
+    compiler: Compiler
+    docs: Documents
+    queue: Vec<Check>           ///< the oldest first
+    current: Option<Check>      ///< the running check; None once it is answered
+    over: bool                  ///< the running check or build is not needed any more
+    shown: Vec<Shown>
+    wants: String               ///< the root file whose packages lack units, "" for none
+    done: usize                 ///< of the filling for `wants`
+    total: usize
+    reading: bool               ///< the input has not ended
+    leaving: bool               ///< a shutdown was asked for, or nobody reads the answers
+
+    /// `cwd`: the directory a relative path starts from. The channel and the compiler MUST outlive the server.
+    fn init(self, channel: Channel, compiler: Compiler, cwd: str) {
+        self.channel = channel
+        self.compiler = compiler
+        self.docs = Documents(cwd)
+        self.queue = Vec<Check>()
+        self.current = Option.None
+        self.over = false
+        self.shown = Vec<Shown>()
+        self.wants = String()
+        self.done = 0
+        self.total = 0
+        self.reading = true
+        self.leaving = false
+    }
+
+    /// Serves until a shutdown or the end of the input. What was asked for before the end is still answered.
+    fn run(self) {
+        while true {
+            self.pump(self.queue.length() == 0 && self.wants.length() == 0)
+            if self.leaving { return }
+            if self.queue.length() > 0 {
+                self.checkNext()
+            } else if !self.reading {
+                return
+            } else if self.wants.length() > 0 {
+                self.fillStep()
+            }
+        }
+    }
+
+    // ---- the input ----
+
+    /// Reads what has come; with `wait` until something comes or the input ends.
+    fn pump(self, wait: bool) {
+        if !self.reading || self.leaving { return }
+        local lines = Vec<String>()
+        self.reading = self.channel.receive(&lines, wait)
+        for line in lines {
+            if self.leaving { return }
+            if line.trim().length() == 0 { continue }
+            switch readRequest(line) {
+                case Result.Ok(request) { self.take(&request) }
+                case Result.Err(why) { self.send(errorLine(&why)) }
+            }
+        }
+    }
+
+    fn take(self, r: *Request) {
+        switch r.what {
+            case Asked.Open(e) {
+                self.docs.put(e.path.clone(), e.version, e.text.clone())
+                self.cancelOf(e.path.asStr())
+            }
+            case Asked.Change(e) {
+                if !self.docs.isOpen(e.path.asStr()) { return self.refuseClosed(r, e.path.asStr()) }
+                self.docs.put(e.path.clone(), e.version, e.text.clone())
+                self.cancelOf(e.path.asStr())
+            }
+            case Asked.Close(path) {
+                if !self.docs.close(path.asStr()) { return self.refuseClosed(r, path.asStr()) }
+                self.cancelOf(path.asStr())
+                self.show(&self.docs.fullOf(path.asStr()), Vec<String>())
+            }
+            case Asked.Check(path) {
+                // The answer to this one is newer than those that are still due.
+                self.cancelOf(path.asStr())
+                local full = self.docs.fullOf(path.asStr())
+                local version = self.docs.versionOf(&full)
+                self.queue.push(Check { id: r.id.clone(), path: path.clone(), full: full, version: version })
+                return
+            }
+            case Asked.Cancel(id) { self.cancel(id.asStr(), "") }
+            case Asked.Shutdown {
+                self.cancel("", "")
+                self.leaving = true
+            }
+        }
+        if r.id.length() > 0 { self.send(doneLine(&r.id)) }
+    }
+
+    fn refuseClosed(self, r: *Request, path: str) {
+        self.send(errorLine(&refuse(r.id.asStr(), "not-open", format("`{}` is not open", path))))
+    }
+
+    /// The text of `path` is a new one: answers for the old one are not needed.
+    fn cancelOf(self, path: str) {
+        self.cancel("", self.docs.fullOf(path).asStr())
+    }
+
+    /// Answers the checks with the id `id` and the root file `full` as cancelled; "" stands for every one.
+    fn cancel(self, id: str, full: str) {
+        switch self.current {
+            case Option.Some(c) {
+                if c.isMeant(id, full) {
+                    self.send(c.cancelled())
+                    self.over = true
+                }
+            }
+            case Option.None { }
+        }
+        if self.over { self.current = Option.None }
+        local i: usize = 0
+        while i < self.queue.length() {
+            if !self.queue.get(i).isMeant(id, full) {
+                i++
+                continue
+            }
+            self.send(self.queue.remove(i).cancelled())
+        }
+    }
+
+    fn send(self, line: String) {
+        if !self.channel.send(line.asStr()) { self.leaving = true }
+    }
+
+    // ---- the work ----
+
+    fn checkNext(self) {
+        local c = self.queue.remove(0)
+        local files = self.docs.files()
+        self.over = false
+        self.current = Option.Some(c.clone())
+        local watch = Watch { ctx: self as *void, over: checkIsOver }
+        local result = self.compiler.check(c.path.asStr(), &self.docs, &watch)
+        self.current = Option.None
+        if self.over || self.leaving { return }
+        switch result {
+            case Checked.Done(rows, missing) {
+                local report = Report(self.docs.cwd.asStr(), &c.full)
+                for row in rows { report.add(row) }
+                local shown = self.shownFor(&c.full)
+                self.send(report.line(&c.id, c.path.asStr(), &files, &shown))
+                self.show(&c.full, shown)
+                if missing > 0 { self.wants = c.path.clone() } else { self.endFill(0) }
+            }
+            case Checked.Failed(code, message) {
+                self.send(failedLine(&c.id, c.path.asStr(), c.version, code.asStr(), message.asStr()))
+            }
+            // The compiler stops only when `over` or `leaving` is set.
+            case Checked.Stopped { panic("serve: a check stopped by itself") }
+        }
+    }
+
+    fn shownFor(self, root: *String) -> Vec<String> {
+        for s in self.shown { if s.root.equals(root) { return s.files.clone() } }
+        return Vec<String>()
+    }
+
+    fn show(self, root: *String, files: Vec<String>) {
+        for s, i in self.shown {
+            if s.root.equals(root) {
+                self.shown.remove(i)
+                break
+            }
+        }
+        if files.length() > 0 { self.shown.push(Shown { root: root.clone(), files: files }) }
+    }
+
+    fn fillStep(self) {
+        self.over = false
+        local watch = Watch { ctx: self as *void, over: fillIsOver }
+        switch self.compiler.fill(self.wants.asStr(), &self.docs, self, &watch) {
+            case Filled.Step(left) { if left == 0 { self.endFill(0) } }
+            case Filled.Stopped { }
+            case Filled.Nothing { self.endFill(self.total - self.done) }
+            case Filled.Failed(message) {
+                self.send(errorLine(&refuse("", "panic", format("a unit was not built: {}", message))))
+                self.endFill(self.total - self.done)
+            }
+        }
+    }
+
+    /// No unit is made any more, `left` are missing: the client is told when it was told of the filling.
+    fn endFill(self, left: usize) {
+        self.wants = String()
+        if self.total > 0 { self.send(unitsLine(self.total - left, self.total, "")) }
+        self.done = 0
+        self.total = 0
+    }
+}
+
+impl Builds for Server {
+    fn building(self, package: str, left: usize) {
+        // Another program, or a changed import, can need more than was known.
+        if self.total < self.done + left { self.total = self.done + left }
+        self.done = self.total - left
+        self.send(unitsLine(self.done, self.total, package))
+    }
+
+    fn counted(self, package: str, done: usize) {
+        self.send(unitLine(package, done))
+    }
+}
+
+fn checkIsOver(p: *void) -> bool {
+    local s = p as *Server
+    s.pump(false)
+    return s.over || s.leaving
+}
+
+/// A build waits for nobody: a check that is asked for comes first.
+fn fillIsOver(p: *void) -> bool {
+    local s = p as *Server
+    s.pump(false)
+    s.over = s.over || s.queue.length() > 0 || !s.reading
+    return s.over || s.leaving
+}
+
+#if test
+/// A client whose lines come in batches, one at each time the server looks, and who keeps what it is sent.
+class Script {
+    batches: Vec<String>
+    at: usize
+    sent: Vec<String>
+
+    fn init(self, script: str) {
+        self.batches = String(script).split(".")
+        self.at = 0
+        self.sent = Vec<String>()
+    }
+}
+
+impl Channel for Script {
+    fn receive(self, lines: *Vec<String>, wait: bool) -> bool {
+        if self.at == self.batches.length() { return false }
+        for word in self.batches.get(self.at).splitAsciiWhitespace() {
+            local line = word.clone()
+            for s in LINES { if word.asStr() == s.word { line = String(s.line) } }
+            lines.push(line)
+        }
+        self.at++
+        return true
+    }
+
+    fn send(self, line: str) -> bool {
+        self.sent.push(String(line))
+        return true
+    }
+}
+
+/// Reports a diagnostic for each open text that says `bad`, panics on `panic`, and lacks `missing` units.
+class Fake {
+    missing: usize
+    builds: usize       ///< builds that were started
+
+    fn init(self, missing: usize) {
+        self.missing = missing
+        self.builds = 0
+    }
+}
+
+impl Compiler for Fake {
+    fn check(self, root: str, docs: *Documents, watch: *Watch) -> Checked {
+        local rows = Vec<String>()
+        for d in docs.list {
+            if d.text.equals("panic") { return Checked.Failed(String("panic"), String("told to")) }
+            if d.text.equals("bad") { rows.push(format("{{\"labels\":[{{\"file\":\"{}\"}}]}}", &d.file.full)) }
+        }
+        for _ in 0..2 { if watch.over(watch.ctx) { return Checked.Stopped } }
+        return Checked.Done(rows, self.missing)
+    }
+
+    fn fill(self, root: str, docs: *Documents, builds: Builds, watch: *Watch) -> Filled {
+        self.builds++
+        builds.building("std", self.missing)
+        if watch.over(watch.ctx) { return Filled.Stopped }
+        self.missing--
+        return Filled.Step(self.missing)
+    }
+}
+
+/// A line of the client or the server, and the word the tests write for it.
+struct Said {
+    word: str
+    line: str
+}
+
+const LINES: [Said; 12] = [
+    Said { word: "open", line: "{\"request\":\"open\",\"path\":\"a.xl\",\"version\":1,\"text\":\"bad\"}" },
+    Said { word: "doomed", line: "{\"request\":\"open\",\"path\":\"a.xl\",\"version\":1,\"text\":\"panic\"}" },
+    Said { word: "fix", line: "{\"request\":\"change\",\"path\":\"/p/a.xl\",\"version\":2,\"text\":\"good\"}" },
+    Said { word: "check", line: "{\"id\":1,\"request\":\"check\",\"path\":\"a.xl\"}" },
+    Said { word: "again", line: "{\"id\":2,\"request\":\"check\",\"path\":\"a.xl\"}" },
+    Said { word: "cancel", line: "{\"id\":9,\"request\":\"cancel\",\"cancels\":1}" },
+    Said { word: "quit", line: "{\"id\":9,\"request\":\"shutdown\"}" },
+    Said { word: "ERROR", line: "{\"id\":1,\"path\":\"a.xl\",\"version\":1,\"files\":[{\"path\":\"a.xl\",\"version\":1,\"diagnostics\":[{\"labels\":[{\"file\":\"/p/a.xl\"}]}]}]}" },
+    Said { word: "CLEAN", line: "{\"id\":2,\"path\":\"a.xl\",\"version\":2,\"files\":[{\"path\":\"a.xl\",\"version\":2,\"diagnostics\":[]}]}" },
+    Said { word: "DROPPED", line: "{\"id\":1,\"path\":\"a.xl\",\"version\":1,\"cancelled\":true}" },
+    Said { word: "PANIC", line: "{\"id\":1,\"path\":\"a.xl\",\"version\":1,\"error\":{\"code\":\"panic\",\"message\":\"told to\"}}" },
+    Said { word: "OK", line: "{\"id\":9,\"ok\":true}" }]
+
+/// What the server says to `script`: the words of the client, each `.` a time the server looks. An event is
+/// told as `DONE/TOTAL`, a line with no word as its last member.
+fn talk(script: str, compiler: *Fake) -> String {
+    local client = Script(script)
+    Server(&client, compiler, "/p").run()
+    local out = String()
+    for line in client.sent { out.append(format("{}{}", out.length() > 0 ? " " : "", &wordOf(line))) }
+    return out
+}
+
+fn wordOf(line: *String) -> String {
+    for s in LINES { if line.asStr() == s.line { return String(s.word) } }
+    local at = line.find("\"done\":")
+    if at < 0 { return line.slice(line.findLast(":") as usize, line.length() - line.findLast(":") as usize) }
+    return format("{}/{}", &line.slice(at as usize + 7, 1), &line.slice(at as usize + 17, 1))
+}
+
+@test fn anErrorComesAndGoes() {
+    assert!(talk("open check . . . fix again", &Fake(0)).equals("ERROR CLEAN"))
+}
+
+@test fn aChangeCancelsTheRunningCheckAndAWaitingOne() {
+    assert!(talk("open check . fix again", &Fake(0)).equals("DROPPED CLEAN"))
+    assert!(talk("open check fix again", &Fake(0)).equals("DROPPED CLEAN"))
+}
+
+@test fn aNewerCheckAndACancelDropTheOlderOne() {
+    assert!(talk("open check . check . .", &Fake(0)).equals("DROPPED ERROR"))
+    assert!(talk("open check . cancel . cancel", &Fake(0)).equals("DROPPED OK OK"))
+}
+
+@test fn aShutdownCancelsAndNothingAfterItIsRead() {
+    assert!(talk("open check . quit check", &Fake(0)).equals("DROPPED OK"))
+}
+
+@test fn whatWasAskedBeforeTheEndIsAnswered() {
+    assert!(talk("open check", &Fake(3)).equals("ERROR"))
+}
+
+@test fn badLinesAndPanicsAreAnsweredAndTheServerGoesOn() {
+    assert!(talk("nonsense doomed check . . . fix again", &Fake(0)).equals(":\"the line is not one JSON value\"}} PANIC CLEAN"))
+    assert!(talk("fix", &Fake(0)).equals(":\"`/p/a.xl` is not open\"}}"))
+}
+
+@test fn theFillingCountsItsUnitsAndLetsACheckGoFirst() {
+    assert!(talk("open check . . . . . . . . .", &Fake(2)).equals("ERROR 0/2 1/2 2/2"))
+    local fake = Fake(1)
+    assert!(talk("open check . . . . fix again . . . . . . .", &fake).equals("ERROR 0/1 CLEAN 0/1 1/1"))
+    assert!(fake.builds == 2 && fake.missing == 0)
+}
+#endif
