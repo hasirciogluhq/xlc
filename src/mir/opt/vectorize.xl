@@ -25,7 +25,12 @@
 // `unroll` runs UNROLL turns of a loop of a few statements per compare and jump. The turns stay in their
 // order, so it needs no such checks. A loop with a small constant number of turns loses its jumps.
 from "std" import String, Vec, format
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
 from "../../util/sym" import sym
+from "../../util/collections/vecs" import filled
 from "../../codegen/common/layout" import K_INT, K_FLOAT
 from "../../codegen/common/mirinfo" import statementRefs
 from "../../codegen/common/repeat" import WIDE_BYTES
@@ -33,7 +38,7 @@ from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT, KIND_OTHE
 from "../../codegen/common/vector" import V_SPLAT, V_ZLOW, V_ZHIGH, V_SLOW, V_SHIGH, V_FOLD, V_PACK, vectorWith,
     elemName, mulLanes
 from "../model" import Body, Statement, Terminator, Place, Operand, Rvalue, Projection, PK_FIELD, OK_CONSTANT, CK_INT,
-    CK_FLOAT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, OK_COPY, placeOperand
+    CK_FLOAT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, OK_COPY, LK_TEMP, placeOperand
 from "context" import OptContext
 from "cfg" import Uses, countUses, reachableBlocks
 from "loops" import landsAt, samePlace
@@ -710,12 +715,14 @@ fn endsClean(sh: *Shape) -> bool {
     return sh.compare as usize + 1 == blk.statements.length() && sh.u.readCount(blk.terminator.operand.place.localId) == 1
 }
 
-/// Appends the statements of a turn, without its compare.
-fn oneTurn(w: *Writer, sh: *Shape, statements: *Vec<Statement>) {
-    for si in 0..statements.length() {
-        if si != sh.compare as usize {
-            w.b.blocks.get(w.at as usize).statements.push(statements.get(si).clone())
-        }
+/// Appends the statements of a turn, without its compare, with their locals renamed through `map`.
+fn oneTurn(w: *Writer, sh: *Shape, statements: *Vec<Statement>, map: *Vec<u32>) {
+    for s, si in statements {
+        if si == sh.compare as usize { continue }
+        local copy = s.clone()
+        mapPlace(&copy.place, map)
+        mapRvalue(&copy.value, map)
+        w.b.blocks.get(w.at as usize).statements.push(copy)
     }
 }
 
@@ -760,23 +767,71 @@ fn startOf(sh: *Shape, id: u32, out: *u64) -> bool {
     return false
 }
 
-/// How many turns the loop makes when its bounds are constants; 0 when they are not.
-fn constantTurns(sh: *Shape, end: *Ending) -> u64 {
+/// The turns of a loop with constant bounds: `count` of them, 0 when it is no such loop, with the counter `id` at
+/// `first` in the first one.
+struct Turns {
+    count: u64
+    id: u32
+    first: u64
+}
+
+/// The turns the loop makes when its bounds are constants.
+fn constantTurns(sh: *Shape, end: *Ending) -> Turns {
+    local out = Turns { count: 0, id: 0, first: 0 }
     local v = &sh.b.blocks.get(sh.blk as usize).statements.get(sh.compare as usize).value
     local x = v.operands.get(end.side)
     local y = v.operands.get(1 - end.side)
-    if y.kind != OK_CONSTANT || y.constant.kind != CK_INT || x.kind == OK_CONSTANT || !x.place.isLocal() { return 0 }
-    local id = x.place.localId
-    local counter = false
-    for i in 0..sh.ivs.length() {
-        if *sh.ivs.get(i) == id { counter = true }
-    }
-    local from_: u64 = 0
-    if !counter || !startOf(sh, id, &from_) { return 0 }
-    local signed = sh.cx.lay.scalar(sh.typeOf(id)).signed
-    local n = end.by > 0 ? y.constant.intBits - from_ : from_ - y.constant.intBits
+    if y.kind != OK_CONSTANT || y.constant.kind != CK_INT || x.kind == OK_CONSTANT || !x.place.isLocal() { return out }
+    out.id = x.place.localId
+    if !sh.ivs.contains(&out.id) || !startOf(sh, out.id, &out.first) { return out }
+    local signed = sh.cx.lay.scalar(sh.typeOf(out.id)).signed
+    local n = end.by > 0 ? y.constant.intBits - out.first : out.first - y.constant.intBits
     // Past the bound from the start: one turn at least, which the test before the loop allowed.
-    return n <= PEEL_TURNS && (!signed || (n as i64) >= 0) ? n : 0
+    if n <= PEEL_TURNS && (!signed || (n as i64) >= 0) { out.count = n }
+    return out
+}
+
+/// Per local: whether it is a temporary without a pointer to it that only `statements`, the loop `sh`, name, and each
+/// turn writes it before it reads it. Such a one may be another local in each turn.
+fn turnLocals(sh: *Shape, statements: *Vec<Statement>) -> Vec<bool> {
+    local n = sh.b.locals.length()
+    local out = filled(n, false)
+    local reads = filled<u32>(n, 0)
+    local refs = Vec<u32>()
+    for s in statements {
+        refs.clear()
+        statementRefs(s, false, &refs)
+        for id in refs {
+            if *out.get(*id as usize) { reads.set(*id as usize, *reads.get(*id as usize) + 1) }
+        }
+        if s.place.isLocal() { out.set(s.place.localId as usize, true) }
+    }
+    for i in 0..n {
+        local id = i as u32
+        local own = sh.b.locals.get(i).kind == LK_TEMP && !sh.u.isTaken(id) && sh.u.singleDef(id)
+        out.set(i, *out.get(i) && own && *reads.get(i) == sh.u.readCount(id))
+    }
+    return out
+}
+
+/// Puts the `turns` of loop `sh` one after the other in place of it. The counter starts from its constant and every
+/// turn has its own temporaries, so that const-prop computes the indexes and the selector folds them.
+fn peel(sh: *Shape, turns: *Turns, statements: *Vec<Statement>) {
+    local b = sh.b
+    local count = b.blocks.length()
+    local own = turnLocals(sh, statements)
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    local entry = w.block()
+    local ty = w.typeOf(turns.id)
+    w.set(turns.id, use_(ty.asStr(), w.constant(ty.asStr(), turns.first)))
+    for turn in 0..turns.count {
+        local map = Vec<u32>()
+        for mine, id in own { map.push(turn > 0 && *mine ? w.temp(w.typeOf(id as u32).asStr()) : id as u32) }
+        oneTurn(&w, sh, statements, &map)
+    }
+    local t = &b.blocks.get(sh.blk as usize).terminator
+    w.goto_(entry, *t.targets.get(0) == sh.blk ? *t.targets.get(1) : *t.targets.get(0))
+    enterAt(b, count, sh.blk, entry)
 }
 
 /// Whether one of the statements may panic: that test costs more than the jump of the loop.
@@ -799,14 +854,9 @@ fn unroll(sh: *Shape, end: *Ending) -> bool {
     }
     local count = b.blocks.length()
     local fixed = constantTurns(sh, end)
-    if fixed > 0 && fixed * statements.length() as u64 <= PEEL_STATEMENTS {
-        local w = Writer(b, statements.get(sh.compare as usize).clone())
-        local entry = w.block()
-        for k in 0..fixed { oneTurn(&w, sh, &statements) }
-        local t = &b.blocks.get(sh.blk as usize).terminator
-        local out = *t.targets.get(0) == sh.blk ? *t.targets.get(1) : *t.targets.get(0)
-        w.goto_(entry, out)
-        enterAt(b, count, sh.blk, entry)
+    // The compare goes.
+    if fixed.count > 0 && fixed.count * (statements.length() as u64 - 1) <= PEEL_STATEMENTS {
+        peel(sh, &fixed, &statements)
         return true
     }
     if statements.length() > UNROLL_STATEMENTS || checks(&statements) { return false }
@@ -835,7 +885,9 @@ fn unroll(sh: *Shape, end: *Ending) -> bool {
     local before = w.at
     local top = w.block()
     w.goto_(before, top)
-    for k in 0..UNROLL { oneTurn(&w, sh, &statements) }
+    local same = Vec<u32>()
+    for id in 0..b.locals.length() { same.push(id as u32) }
+    for k in 0..UNROLL { oneTurn(&w, sh, &statements, &same) }
     w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
     local c = w.compare(turns, "!=", w.constant("usize", 0))
     w.branch(top, c, top, sh.blk)
@@ -933,3 +985,18 @@ export fn vectorize(b: *Body, cx: *OptContext) -> bool {
     }
     return changed
 }
+
+#if test
+@test fn aLoopOfAFewTurnsHasConstantIndexes() {
+    local mir = mirAfter("""
+export fn f(p: *u32) -> u32 {
+    local s: u32 = 1
+    for k in 0..4 { s = s * 31 + (p[k as usize] ^ 5) }
+    return s
+}
+@entry fn main() -> i32 { return 0 }
+""", "opt")
+    // One block, no counter, and each index is a local of its own.
+    assert!(mir.contains("const 3") && !mir.contains("bb1:") && !mir.contains(" + const 1"))
+}
+#endif

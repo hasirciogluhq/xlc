@@ -1,0 +1,935 @@
+// join: narrow loads and stores that together move one wider value become one load or store.
+//
+//   p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24          ->     *(p as *u32)
+//   q[0] = x as u8; q[1] = (x >> 8) as u8               ->     *(q as *u16) = x as u16
+//
+// The bytes in the opposite order take a `bswap` (common/bitops.xl). Only for a target that loads and stores at any
+// address (common/unaligned.xl); all of them are little-endian.
+//
+// A block is read from its start. Every local stands for the value it holds then, and of a value is known where each
+// of its bytes comes from: zero, or a byte of another value, which may be a load. So the order of the terms, the
+// casts and the operator (`|`, `+`, `^`) do not matter.
+//
+// The wide load stands where the last operator of the form was, the wide store where the last narrow one was. So
+//   - all bytes of the wide access were accessed on the way there, and nothing else is;
+//   - a load is joined only when no write from it to there may reach its bytes, and when nothing else reads its value;
+//   - a store is joined only when no read or write from it to there may reach its bytes and nothing there may panic: a
+//     `catch` must not miss the first part of the value;
+//   - an access with a bounds check is not joined, so the check stays where it is.
+// Calls and atomic accesses end a block, so none is crossed. memory.xl answers for places with different bases.
+from "std" import Vec, format
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/sym" import Sym, sym, noSym
+from "../../util/collections/vecs" import filled
+from "../../codegen/common/bitops" import OP_BSWAP, HAS_BSWAP
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STR, K_SLICE, K_ARRAY, K_STRUCT, K_TUPLE
+from "../../codegen/common/mirinfo" import operandType, placeType, rvalueRefs, statementRefs, terminatorRefs
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_PTR, canonical
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Rvalue, Projection, PK_FIELD, PK_DEREF, PK_INDEX,
+    OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY, RK_CAST, RK_SLICE, LK_DROP_FLAG, placeOf,
+    placeOperand
+from "context" import OptContext
+from "bytes" import Value, NONE, ZERO, LOST, byteOf, valueOf, indexOf, converted, merged, shifted, masked
+from "cfg" import Uses, countUses, writesRoot
+from "facts" import Facts, computeFacts, hasCheckedIndex, placeMayTrap
+from "memory" import Memory, Range
+from "variables" import dropWrite
+from "widen" import Writer, copyOf, use_, deref, log2
+
+/// How many statements a form may span.
+const REACH: usize = 128
+
+/// Where a place lies: `off` bytes from a base, plus value `by` times `scale`. The base is the slot of local `root`
+/// (`frame`), or what value `root`, a pointer or a slice, points to.
+struct Spot {
+    ok: bool
+    frame: bool
+    root: u32
+    by: u32
+    scale: u64
+    off: u64
+}
+
+/// A read or write of memory. `place` points into the block, which stays as it is until all of it was read.
+struct Access {
+    at: usize
+    place: *Place
+    any: bool          ///< it may be anywhere
+    spot: Spot
+    size: u64
+    value: u32         ///< what is loaded or stored
+}
+
+/// A wide access and the narrow ones it takes the place of. Its address is made of locals that hold it at `at`.
+class Join {
+    at: usize
+    stores: bool
+    parts: Vec<u32>    ///< the accesses, in `reads` or `writes`
+    low: usize         ///< the statement of the first of them
+    size: u64
+    swapped: bool
+    shift: u64         ///< a load: the zero bits below the bytes; a store: the bits of `source` below them
+    source: u32        ///< a store: the local with the value
+    root: u32
+    elem: Sym          ///< the type of the elements when `root` is a slice; else none
+    frame: bool
+    by: u32            ///< the local with the index, or NONE
+    scale: u64
+    off: u64
+    held: Vec<u32>     ///< the statements that define those locals
+
+    fn init(self, at: usize, stores: bool, size: u64, swapped: bool) {
+        self.at = at
+        self.stores = stores
+        self.low = at
+        self.size = size
+        self.swapped = swapped
+        self.shift = 0
+        self.source = NONE
+        self.root = NONE
+        self.elem = noSym()
+        self.frame = false
+        self.by = NONE
+        self.scale = 0
+        self.off = 0
+    }
+}
+
+fn sameBase(x: *Spot, y: *Spot) -> bool {
+    return x.ok && y.ok && x.frame == y.frame && x.root == y.root && x.by == y.by && x.scale == y.scale
+}
+
+class Joiner {
+    cx: *OptContext
+    b: *Body
+    u: Uses
+    m: *Memory
+    blk: usize
+    values: Vec<Value>
+    now: Vec<u32>          ///< per local: the value it holds, NONE before it is read or written
+    defAt: Vec<u32>        ///< per local: the statement that defined it last, NONE for one before the block
+    seen: Vec<u32>         ///< per local: its reads behind a definition in this block
+    locals: Vec<u32>       ///< the locals one statement reads; the memory is used again
+    refs: Vec<u32>         ///< the definitions the statements read, those of the value of a statement first
+    refStart: Vec<usize>   ///< per statement: where its reads start in `refs`
+    refPlace: Vec<usize>   ///< per statement: where those of its destination start
+    readers: Vec<u32>      ///< per statement: how often the block reads what it defines
+    gone: Vec<u32>         ///< how many of those reads go
+    dead: Vec<bool>        ///< per statement: it goes, or a join has it
+    reads: Vec<Access>
+    writes: Vec<Access>
+    panics: Vec<usize>     ///< the statements that may panic
+    found: Vec<Join>
+
+    fn init(self, cx: *OptContext, b: *Body, m: *Memory) {
+        self.cx = cx
+        self.b = b
+        self.u = countUses(b)
+        self.m = m
+        self.blk = 0
+    }
+
+    fn at(self, si: usize) -> *Statement { return self.b.blocks.get(self.blk).statements.get(si) }
+
+    fn typeOf(self, id: u32) -> str { return self.b.locals.get(id as usize).typeName.asStr() }
+
+    // ---- the values ----------------------------------------------------------------------------------------------
+
+    /// Adds `v`; the bytes nothing is known of become its own.
+    fn add(self, v: Value) -> u32 {
+        local id = self.values.length() as u32
+        local n = v
+        for k in 0..8 as u32 {
+            if n.bytes[k as usize] == LOST { n.bytes[k as usize] = byteOf(id, k) }
+        }
+        self.values.push(n)
+        return id
+    }
+
+    /// A value with the bytes `bytes`.
+    fn made(self, bytes: [u32; 8]) -> u32 {
+        return self.add(Value { bytes: bytes, base: self.values.length() as u32, add: 0, load: NONE })
+    }
+
+    fn other(self) -> u32 { return self.made([LOST; 8]) }
+
+    fn constant(self, v: u64) -> u32 {
+        local bytes: [u32; 8] = [LOST; 8]
+        for k in 0..8 as usize {
+            if (v >> (8 * k as u64)) & 0xff == 0 { bytes[k] = ZERO }
+        }
+        return self.add(Value { bytes: bytes, base: NONE, add: v, load: NONE })
+    }
+
+    /// The value local `id` holds. One whose address is taken may change at any time.
+    fn held(self, id: u32) -> u32 {
+        if self.u.isTaken(id) { return self.other() }
+        if *self.now.get(id as usize) == NONE { self.now.set(id as usize, self.other()) }
+        return *self.now.get(id as usize)
+    }
+
+    /// The value of operand `o` of statement `si`; a read of memory is noted.
+    fn operand(self, o: *Operand, si: usize) -> u32 {
+        if o.kind == OK_CONSTANT {
+            if o.constant.kind != CK_INT { return self.other() }
+            return self.constant(canonical(o.constant.intBits, self.cx.lay.scalar(o.constant.typeName.asStr())))
+        }
+        self.path(&o.place, si)
+        if o.place.isLocal() && !self.inMemory(o.place.localId) { return self.held(o.place.localId) }
+        local ty = placeType(self.b, &o.place)
+        local s: Scalar = self.cx.lay.scalar(ty)
+        local bytes: [u32; 8] = [LOST; 8]
+        if s.kind == KIND_INT {
+            for k in (s.bits / 8) as usize..8 { bytes[k] = ZERO }
+        }
+        local id = self.made(bytes)
+        if s.kind == KIND_INT { self.values.get(id as usize).load = self.reads.length() as u32 }
+        self.reads.push(self.access(&o.place, si, id))
+        return id
+    }
+
+    /// Whether local `id` is an aggregate or has a pointer to it.
+    fn inMemory(self, id: u32) -> bool {
+        local k = self.cx.lay.kind(self.typeOf(id))
+        return self.u.isTaken(id) || (k != K_INT && k != K_FLOAT)
+    }
+
+    fn access(self, p: *Place, si: usize, value: u32) -> Access {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(placeType(self.b, p), &size, &align)
+        return Access { at: si, place: p, any: false, spot: self.spot(p), size: size, value: value }
+    }
+
+    /// Notes a read of anything when the address of `p` is itself read from memory.
+    fn path(self, p: *Place, si: usize) {
+        local ty = self.typeOf(p.localId)
+        local inner = false
+        for pr, i in p.projections {
+            local through = pr.kind == PK_DEREF || (pr.kind == PK_INDEX && self.cx.lay.kind(ty) != K_ARRAY)
+            if through && (i > 0 || self.u.isTaken(p.localId)) { inner = true }
+            if pr.kind == PK_INDEX && self.u.isTaken(pr.index) { inner = true }
+            ty = pr.typeName.asStr()
+        }
+        if !inner { return }
+        self.reads.push(Access { at: si, place: p, any: true, spot: noSpot(), size: 0, value: NONE })
+    }
+
+    fn spot(self, p: *Place) -> Spot {
+        local none = noSpot()
+        local ty = self.typeOf(p.localId)
+        local r = Spot { ok: true, frame: true, root: p.localId, by: NONE, scale: 0, off: 0 }
+        for pr, i in p.projections {
+            local k = self.cx.lay.kind(ty)
+            local pointer = ty.len > 0 && ty.ptr[0] == b'*'
+            local view = pr.kind == PK_INDEX && (k == K_SLICE || k == K_STR)
+            if pr.checked { return none }
+            if pr.kind == PK_DEREF || view || (pr.kind == PK_INDEX && pointer) {
+                if i > 0 || self.u.isTaken(p.localId) { return none }
+                local v = self.held(p.localId)
+                r.frame = false
+                r.root = view ? v : self.values.get(v as usize).base
+                r.off = view ? 0 : self.values.get(v as usize).add
+                if r.root == NONE { return none }
+            } else if pr.kind == PK_INDEX && k != K_ARRAY {
+                return none
+            }
+            if pr.kind == PK_FIELD {
+                if k != K_TUPLE && (k != K_STRUCT || self.cx.lay.aggregate(ty) == nil) { return none }
+                r.off += self.cx.lay.fieldOff(ty, pr.field)
+            }
+            ty = pr.typeName.asStr()
+            if pr.kind == PK_INDEX && !self.index(&r, pr.index, ty) { return none }
+        }
+        return r
+    }
+
+    /// Adds element `id`, of type `ty`, to `r`.
+    fn index(self, r: *Spot, id: u32, ty: str) -> bool {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(ty, &size, &align)
+        local held = self.held(id)
+        local v = self.values.get(held as usize)
+        r.off += v.add * size
+        if v.base == NONE { return true }
+        if r.by != NONE { return false }
+        r.by = v.base
+        r.scale = size
+        return true
+    }
+
+    /// The value of `v`, whose operands hold `x` and `y`.
+    fn value(self, v: *Rvalue, x: u32, y: u32) -> u32 {
+        if v.kind == RK_USE { return x }
+        if v.kind == RK_ADDRESS_OF { return self.addressOf(&v.place) }
+        if v.kind != RK_CAST && v.kind != RK_BINARY { return self.other() }
+        local to: Scalar = self.cx.lay.scalar(v.typeName.asStr())
+        local from_: Scalar = self.cx.lay.scalar(operandType(self.b, v.operands.get(0)))
+        if !isWhole(to) || !isWhole(from_) { return self.other() }
+        local a: Value = *self.values.get(x as usize)
+        if v.kind == RK_CAST {
+            return from_.bits == 64 && to.bits == 64 ? x : self.made(converted(&a, from_, to))
+        }
+        local op = v.op.asStr()
+        if v.checked || (from_.bits != to.bits) { return self.other() }
+        local c: Value = *self.values.get(y as usize)
+        // One of the two is a constant.
+        if to.bits == 64 && op == "+" && (c.base == NONE) != (a.base == NONE) {
+            return self.moved(c.base == NONE ? a.base : c.base, a.add + c.add)
+        }
+        switch {
+            case to.bits == 64 && op == "-" && c.base == NONE && a.base != NONE { return self.moved(a.base, a.add - c.add) }
+            case op == "|" || op == "^" || op == "+" { return self.sized(merged(&a, &c, op == "+"), to) }
+            case op == "&" && c.base == NONE { return self.sized(masked(&a, c.add), to) }
+            case op == "&" && a.base == NONE { return self.sized(masked(&c, a.add), to) }
+            case (op == "<<" || op == ">>") && c.base == NONE { return self.sized(shifted(&a, to, c.add, op == ">>"), to) }
+            default { return self.other() }
+        }
+    }
+
+    /// The address of `p`: a pointer plus a constant, or nothing known.
+    fn addressOf(self, p: *Place) -> u32 {
+        local r = self.spot(p)
+        local ty = self.typeOf(p.localId)
+        if !r.ok || r.frame || r.by != NONE || ty.ptr[0] != b'*' { return self.other() }
+        return self.moved(r.root, r.off)
+    }
+
+    /// Value `base` plus `add`.
+    fn moved(self, base: u32, add: u64) -> u32 {
+        return self.add(Value { bytes: [LOST; 8], base: base, add: add, load: NONE })
+    }
+
+    /// The value with the bytes `bytes` as far as type `s` has them.
+    fn sized(self, bytes: [u32; 8], s: Scalar) -> u32 {
+        local out = bytes
+        for k in (s.bits / 8) as usize..8 { out[k] = ZERO }
+        return self.made(out)
+    }
+
+    // ---- reading a block -----------------------------------------------------------------------------------------
+
+    fn start(self, blk: usize) {
+        self.blk = blk
+        local n = self.b.locals.length()
+        local count = self.b.blocks.get(blk).statements.length()
+        self.values.clear()
+        self.now = filled(n, NONE)
+        self.defAt = filled(n, NONE)
+        self.seen = filled<u32>(n, 0)
+        self.refs.clear()
+        self.refStart.clear()
+        self.refPlace.clear()
+        self.readers = filled<u32>(count, 0)
+        self.gone = filled<u32>(count, 0)
+        self.dead = filled(count, false)
+        self.reads.clear()
+        self.writes.clear()
+        self.panics.clear()
+        self.found.clear()
+    }
+
+    /// Notes the definitions that `locals` read.
+    fn note(self, locals: *Vec<u32>) {
+        for id in locals {
+            local d = *self.defAt.get(*id as usize)
+            self.refs.push(d)
+            if d == NONE { continue }
+            self.seen.set(*id as usize, *self.seen.get(*id as usize) + 1)
+            self.readers.set(d as usize, *self.readers.get(d as usize) + 1)
+        }
+    }
+
+    fn step(self, si: usize) {
+        local s = self.at(si)
+        self.refStart.push(self.refs.length())
+        self.locals.clear()
+        rvalueRefs(&s.value, &self.locals)
+        self.refPlace.push(self.refs.length() + self.locals.length())
+        self.locals.clear()
+        // Those of the value come first.
+        statementRefs(s, false, &self.locals)
+        self.note(&self.locals)
+
+        if s.value.checked || hasCheckedIndex(&s.place) || hasCheckedIndex(&s.value.place) { self.panics.push(si) }
+        if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE { self.path(&s.value.place, si) }
+        local x: u32 = NONE
+        local y: u32 = NONE
+        for o, i in s.value.operands {
+            if o.kind != OK_CONSTANT && hasCheckedIndex(&o.place) { self.panics.push(si) }
+            local v = self.operand(o, si)
+            if i == 0 { x = v }
+            if i == 1 { y = v }
+        }
+        local v = self.value(&s.value, x, y)
+        if s.value.kind == RK_BINARY { self.findLoads(v, si) }
+
+        self.path(&s.place, si)
+        local id = s.place.localId
+        if !s.place.isLocal() || self.inMemory(id) {
+            self.writes.push(self.access(&s.place, si, v))
+            self.findStores(si)
+        }
+        if s.place.isLocal() {
+            self.now.set(id as usize, self.u.isTaken(id) ? NONE : v)
+            self.defAt.set(id as usize, si as u32)
+        } else if writesRoot(self.b, &s.place) {
+            self.now.set(id as usize, NONE)
+        }
+    }
+
+    // ---- finding the forms ---------------------------------------------------------------------------------------
+
+    /// Whether two accesses surely have no byte in common.
+    fn apart(self, x: *Access, y: *Access) -> bool {
+        if x.any || y.any { return false }
+        if sameBase(&x.spot, &y.spot) {
+            return y.spot.off - x.spot.off >= x.size && x.spot.off - y.spot.off >= y.size
+        }
+        local a: Range = self.m.rangeOf(x.place)
+        local c: Range = self.m.rangeOf(y.place)
+        return self.m.apart(&a, &c)
+    }
+
+    /// Whether every write behind a part of `j` leaves the bytes of that part alone.
+    fn keptByWrites(self, j: *Join) -> bool {
+        local i = self.writes.length()
+        while i > 0 {
+            i -= 1
+            local w = self.writes.get(i)
+            if w.at < j.low { break }
+            if j.stores && j.parts.contains(&(i as u32)) { continue }
+            for part in j.parts {
+                local p = self.partOf(j, *part)
+                // A statement reads before it writes.
+                if (j.stores ? w.at > p.at : w.at >= p.at) && !self.apart(w, p) { return false }
+            }
+        }
+        return true
+    }
+
+    /// Whether nothing reads the bytes of a part of `j`, a store, behind it.
+    fn unread(self, j: *Join) -> bool {
+        local i = self.reads.length()
+        while i > 0 {
+            i -= 1
+            local r = self.reads.get(i)
+            if r.at <= j.low { break }
+            for part in j.parts {
+                local p = self.partOf(j, *part)
+                if r.at > p.at && !self.apart(r, p) { return false }
+            }
+        }
+        return true
+    }
+
+    fn partOf(self, j: *Join, part: u32) -> *Access { return (j.stores ? &self.writes : &self.reads).get(part as usize) }
+
+    /// A local with value `value`, or else one with that plus a constant, `first` before others; NONE when none has it.
+    fn holder(self, value: u32, first: u32) -> u32 {
+        local out = self.holds(first, value) ? first : NONE
+        for id in 0..self.now.length() as u32 {
+            if out != NONE && self.valueIn(out).add == 0 { return out }
+            if self.holds(id, value) && (out == NONE || self.valueIn(id).add == 0) { out = id }
+        }
+        return out
+    }
+
+    /// The value local `id` has now, which must be known.
+    fn valueIn(self, id: u32) -> *Value { return self.values.get(*self.now.get(id as usize) as usize) }
+
+    fn holds(self, id: u32, value: u32) -> bool {
+        if id == NONE || *self.now.get(id as usize) == NONE || self.u.isTaken(id) { return false }
+        return self.valueIn(id).base == value
+    }
+
+    /// Finds locals that give the address of `spot` now, for `j`. `p` is a place with the same base.
+    fn reach(self, j: *Join, spot: *Spot, p: *Place) -> bool {
+        j.off = spot.off
+        j.frame = spot.frame
+        j.root = spot.frame ? spot.root : self.holder(spot.root, p.localId)
+        if j.root == NONE { return false }
+        if !spot.frame {
+            local k = self.cx.lay.kind(self.typeOf(j.root))
+            if k == K_SLICE || k == K_STR {
+                j.elem = p.projections.get(0).typeName.clone()
+            } else {
+                j.off -= self.valueIn(j.root).add
+            }
+            self.hold(j, j.root)
+        }
+        if spot.by == NONE { return true }
+        local first = NONE
+        for pr in p.projections {
+            if pr.kind == PK_INDEX { first = pr.index }
+        }
+        j.by = self.holder(spot.by, first)
+        j.scale = spot.scale
+        if j.by == NONE { return false }
+        j.off -= self.valueIn(j.by).add * spot.scale
+        self.hold(j, j.by)
+        return true
+    }
+
+    fn hold(self, j: *Join, id: u32) {
+        if *self.defAt.get(id as usize) != NONE { j.held.push(*self.defAt.get(id as usize)) }
+    }
+
+    /// The access that loaded byte `byte`, or NONE.
+    fn loadOf(self, byte: u32) -> u32 {
+        return byte == ZERO ? NONE : self.values.get(valueOf(byte) as usize).load
+    }
+
+    /// Where byte `byte` of a load lies.
+    fn cell(self, byte: u32) -> Spot {
+        local r: Spot = self.reads.get(self.loadOf(byte) as usize).spot
+        r.off += indexOf(byte) as u64
+        return r
+    }
+
+    /// Notes the join when value `v`, just computed by statement `si`, is made of loads that lie side by side.
+    fn findLoads(self, v: u32, si: usize) {
+        local bytes = self.values.get(v as usize).bytes
+        local low: usize = 0
+        while low < 8 && bytes[low] == ZERO { low += 1 }
+        local size: usize = 0
+        while low + size < 8 && self.loadOf(bytes[low + size]) != NONE { size += 1 }
+        if size != 2 && size != 4 && size != 8 { return }
+        for k in low + size..8 {
+            if bytes[k] != ZERO { return }
+        }
+        local first = self.cell(bytes[low])
+        local swapped = self.cell(bytes[low + 1]).off == first.off - 1
+        // Two bytes in the opposite order take as many instructions as they are.
+        if swapped && (size == 2 || (self.cx.opts.bitOps & HAS_BSWAP) == 0) { return }
+        local j = Join(si, false, size as u64, swapped)
+        j.shift = 8 * low as u64
+        for k in 0..size {
+            local c = self.cell(bytes[low + k])
+            if !sameBase(&first, &c) || c.off != (swapped ? first.off - k as u64 : first.off + k as u64) { return }
+            local part = self.loadOf(bytes[low + k])
+            local at = self.reads.get(part as usize).at
+            if si - at > REACH { return }
+            if at < j.low { j.low = at }
+            if !j.parts.contains(&part) { j.parts.push(part) }
+        }
+        if j.parts.length() < 2 || !self.keptByWrites(&j) { return }
+        local start = swapped ? self.cell(bytes[low + size - 1]) : first
+        local place = self.reads.get(*j.parts.get(0) as usize).place
+        if self.reach(&j, &start, place) { self.found.push(j) }
+    }
+
+    /// Notes the join when the store of statement `si`, the last of `writes`, is the last one of a value.
+    fn findStores(self, si: usize) {
+        local w: Access = *self.writes.get(self.writes.length() - 1)
+        if !w.spot.ok || w.size >= 8 || self.cx.lay.scalar(placeType(self.b, w.place)).kind != KIND_INT { return }
+        local byte = self.values.get(w.value as usize).bytes[0]
+        if byte == ZERO { return }
+        local turns = w.size == 1 && (self.cx.opts.bitOps & HAS_BSWAP) != 0
+        local size: u64 = 8
+        while size > w.size {
+            if self.takeStores(si, &w, byte, size, false) { return }
+            if size > 2 && turns && self.takeStores(si, &w, byte, size, true) { return }
+            size /= 2
+        }
+    }
+
+    /// Joins the stores that write `size` bytes of the value that has `byte`, the lowest byte of store `w`.
+    fn takeStores(self, si: usize, w: *Access, byte: u32, size: u64, swapped: bool) -> bool {
+        local k = indexOf(byte) as u64
+        local first = k - k % size
+        // Byte `first` of the value is at the start, or at the end.
+        local start = w.spot.off - (swapped ? first + size - 1 - k : k - first)
+        local j = Join(si, true, size, swapped)
+        local all = ((1 as u64) << size) - 1
+        local done: u64 = 0     // a bit for each byte written
+        local i = self.writes.length()
+        while done != all {
+            if i == 0 { return false }
+            i -= 1
+            local p = self.writes.get(i)
+            if si - p.at > REACH { return false }
+            if !sameBase(&p.spot, &w.spot) { continue }
+            local rel = p.spot.off - start
+            if rel >= size && start - p.spot.off >= p.size { continue }
+            if rel >= size || rel + p.size > size || (swapped && p.size != 1) { return false }
+            local bits = (((1 as u64) << p.size) - 1) << rel
+            // A byte written twice keeps its last value only.
+            if (done & bits) != 0 || !self.stores(p, valueOf(byte), first + (swapped ? size - 1 - rel : rel)) { return false }
+            done |= bits
+            j.parts.push(i as u32)
+            j.low = p.at
+        }
+        for at in self.panics {
+            if *at > j.low { return false }
+        }
+        if !self.keptByWrites(&j) || !self.unread(&j) || !self.keep(&j, valueOf(byte), first) { return false }
+        local spot = w.spot
+        spot.off = start
+        if !self.reach(&j, &spot, w.place) { return false }
+        self.found.push(j)
+        return true
+    }
+
+    /// Whether store `p` writes the bytes of `value` from number `k` on.
+    fn stores(self, p: *Access, value: u32, k: u64) -> bool {
+        for i in 0..p.size {
+            if self.values.get(p.value as usize).bytes[i as usize] != byteOf(value, (k + i) as u32) { return false }
+        }
+        return true
+    }
+
+    /// Finds the local with the bytes of `value` from number `first` on, or with those before them too, for `j`.
+    fn keep(self, j: *Join, value: u32, first: u64) -> bool {
+        for id in 0..self.now.length() {
+            if *self.now.get(id) == NONE || self.cx.lay.scalar(self.typeOf(id as u32)).kind != KIND_INT { continue }
+            local bytes = self.values.get(*self.now.get(id) as usize).bytes
+            local exact = true
+            local whole = true
+            for k in 0..first + j.size {
+                if k < j.size && bytes[k as usize] != byteOf(value, (first + k) as u32) { exact = false }
+                if bytes[k as usize] != byteOf(value, k as u32) { whole = false }
+            }
+            if !exact && (!whole || j.source != NONE) { continue }
+            j.source = id as u32
+            j.shift = exact ? 0 : 8 * first
+            if exact { break }
+        }
+        if j.source == NONE { return false }
+        self.hold(j, j.source)
+        return true
+    }
+
+    // ---- choosing and writing ------------------------------------------------------------------------------------
+
+    /// Counts the reads of statement `si`, which goes for `j`, as gone, or with `undo` as there again. The statement of
+    /// `j` itself keeps its destination.
+    fn count(self, j: *Join, si: usize, undo: bool) {
+        local whole = si != j.at || j.stores
+        local end = whole ? self.endOf(si) : *self.refPlace.get(si)
+        for i in *self.refStart.get(si)..end {
+            local d = *self.refs.get(i)
+            if d == NONE { continue }
+            local n = *self.gone.get(d as usize)
+            self.gone.set(d as usize, undo ? n - 1 : n + 1)
+        }
+    }
+
+    fn endOf(self, si: usize) -> usize {
+        return si + 1 < self.refStart.length() ? *self.refStart.get(si + 1) : self.refs.length()
+    }
+
+    /// Whether every read of local `id` is behind a definition in this block.
+    fn isOwn(self, id: u32) -> bool {
+        return !self.u.isTaken(id) && self.b.locals.get(id as usize).kind != LK_DROP_FLAG &&
+            *self.seen.get(id as usize) == self.u.readCount(id)
+    }
+
+    /// Whether statement `si` may go when nothing reads its value: it does nothing else but the loads of `j`.
+    fn isPure(self, si: usize, j: *Join) -> bool {
+        local s = self.at(si)
+        local v = &s.value
+        if !s.place.isLocal() || !self.isOwn(s.place.localId) || self.inMemory(s.place.localId) { return false }
+        if v.kind != RK_USE && v.kind != RK_CAST && v.kind != RK_UNARY && v.kind != RK_BINARY { return false }
+        if v.checked || (v.kind == RK_BINARY && (v.op.asStr() == "/" || v.op.asStr() == "%")) { return false }
+        local loads: usize = 0
+        for o in v.operands {
+            if o.kind != OK_CONSTANT && placeMayTrap(&o.place) { loads += 1 }
+        }
+        if loads == 0 { return true }
+        if j.stores { return false }
+        for part in j.parts {
+            if self.reads.get(*part as usize).at == si { loads -= 1 }
+        }
+        return loads == 0
+    }
+
+    /// Takes `j` when all its parts go; the statements that only they needed go too.
+    fn take(self, j: *Join) -> bool {
+        if *self.dead.get(j.at) { return false }
+        for d in j.held {
+            if *self.dead.get(*d as usize) { return false }
+        }
+        local going = Vec<usize>()
+        going.push(j.at)
+        if j.stores {
+            for part in j.parts {
+                local at = self.partOf(j, *part).at
+                if *self.dead.get(at) { return false }
+                if at != j.at { going.push(at) }
+            }
+        }
+        for d in j.held { self.readers.set(*d as usize, *self.readers.get(*d as usize) + 1) }
+        for at in going { self.count(j, *at, false) }
+        local si = j.at
+        while si > 0 && j.at - si < REACH {
+            si -= 1
+            local n = *self.readers.get(si)
+            if *self.dead.get(si) || n == 0 || *self.gone.get(si) != n || !self.isPure(si, j) { continue }
+            self.count(j, si, false)
+            going.push(si)
+        }
+        for part in j.parts {
+            if going.contains(&self.partOf(j, *part).at) { continue }
+            for at in going { self.count(j, *at, true) }
+            for d in j.held { self.readers.set(*d as usize, *self.readers.get(*d as usize) - 1) }
+            return false
+        }
+        for at in going { self.dead.set(*at, true) }
+        return true
+    }
+
+    /// The word with the address `j` accesses.
+    fn address(self, w: *Writer, j: *Join) -> u32 {
+        local p = j.root
+        if j.frame {
+            p = w.address(placeOf(j.root), self.typeOf(j.root))
+        } else if j.elem.length() > 0 {
+            local pr = Projection()
+            pr.kind = PK_INDEX
+            pr.index = w.hold("usize", w.constant("usize", 0))
+            pr.typeName = j.elem.clone()
+            p = w.address(placeOf(j.root).project(pr), j.elem.asStr())
+        } else {
+            p = self.as_(w, p, "usize")
+        }
+        if j.by != NONE {
+            local i = self.as_(w, j.by, "usize")
+            if j.scale != 1 { i = w.word(i, "*", j.scale) }
+            p = w.binary("usize", p, "+", copyOf(i))
+        }
+        return j.off == 0 ? p : w.word(p, "+", j.off)
+    }
+
+    /// Local `x` as type `ty`.
+    fn as_(self, w: *Writer, x: u32, ty: str) -> u32 { return self.typeOf(x) == ty ? x : w.cast(x, ty) }
+
+    fn swap(self, w: *Writer, x: u32, ty: str) -> u32 {
+        local r = Rvalue()
+        r.kind = RK_UNARY
+        r.op = sym(OP_BSWAP)
+        r.typeName = sym(ty)
+        r.operands.push(copyOf(x))
+        local id = w.temp(ty)
+        w.set(id, r)
+        return id
+    }
+
+    /// Writes the wide access of `j` to the block of `w`.
+    fn write(self, w: *Writer, j: *Join) {
+        local s = self.at(j.at)
+        local ty = format("u{}", 8 * j.size)
+        local to = deref(w.cast(self.address(w, j), format("*{}", &ty).asStr()), ty.asStr())
+        if j.stores {
+            local v = j.source
+            if j.shift != 0 { v = w.binary("u64", self.as_(w, v, "u64"), ">>", w.constant("u64", j.shift)) }
+            v = self.as_(w, v, ty.asStr())
+            if j.swapped { v = self.swap(w, v, ty.asStr()) }
+            w.push(to, use_(ty.asStr(), copyOf(v)))
+            return
+        }
+        local v = w.hold(ty.asStr(), placeOperand(OK_COPY, to))
+        if j.swapped { v = self.swap(w, v, ty.asStr()) }
+        if j.shift != 0 { v = w.binary("u64", self.as_(w, v, "u64"), "<<", w.constant("u64", j.shift)) }
+        local r = use_(s.value.typeName.asStr(), copyOf(v))
+        if self.typeOf(v) != s.value.typeName.asStr() { r.kind = RK_CAST }
+        w.push(s.place.clone(), r)
+    }
+
+    /// Joins what block `blk` has; false when that is nothing.
+    fn run(self, blk: usize) -> bool {
+        self.start(blk)
+        local n = self.b.blocks.get(blk).statements.length()
+        for si in 0..n { self.step(si) }
+        if self.found.length() == 0 { return false }
+        local last = Vec<u32>()
+        terminatorRefs(&self.b.blocks.get(blk).terminator, &last)
+        self.note(&last)
+        // From the last one: it is the widest of those that share a part.
+        local taken = filled<u32>(n, NONE)
+        local any = false
+        local i = self.found.length()
+        while i > 0 {
+            i -= 1
+            if !self.take(self.found.get(i)) { continue }
+            taken.set(self.found.get(i).at, i as u32)
+            any = true
+        }
+        if any { self.rebuild(&taken) }
+        return any
+    }
+
+    /// Writes the block anew, with the join `taken` has for a statement in its place.
+    fn rebuild(self, taken: *Vec<u32>) {
+        local out = Vec<Statement>()
+        for i, si in taken {
+            local s = self.at(si)
+            if *i != NONE {
+                local w = Writer(self.b, s.clone())
+                local scratch = w.block() as usize
+                self.write(&w, self.found.get(*i as usize))
+                for made in self.b.blocks.get(scratch).statements { out.push(made.clone()) }
+                self.b.blocks.truncate(scratch)
+            } else if !*self.dead.get(si) {
+                out.push(s.clone())
+            } else if self.cx.opts.variables && s.place.isLocal() {
+                dropWrite(self.b, s.place.localId, &s.value, self.u.singleDef(s.place.localId))
+            }
+        }
+        self.b.blocks.get(self.blk).statements = out
+    }
+}
+
+fn noSpot() -> Spot { return Spot { ok: false, frame: false, root: NONE, by: NONE, scale: 0, off: 0 } }
+
+/// Whether `s` is an integer or a pointer of whole bytes.
+fn isWhole(s: Scalar) -> bool { return (s.kind == KIND_INT || s.kind == KIND_PTR) && s.bits >= 8 }
+
+/// Whether `blk` may hold a form: a shift by whole bytes, and two narrow stores or an operator that joins. Most blocks
+/// stop here.
+fn mayHold(cx: *OptContext, b: *Body, blk: *BasicBlock) -> bool {
+    local shifts: u32 = 0
+    local stores: u32 = 0
+    local joins: u32 = 0
+    for s in blk.statements {
+        if !s.place.isLocal() {
+            local t: Scalar = cx.lay.scalar(placeType(b, &s.place))
+            if t.kind == KIND_INT && t.bits < 64 { stores += 1 }
+        }
+        if s.value.kind != RK_BINARY || s.value.checked { continue }
+        local op = s.value.op.asStr()
+        if op == "|" || op == "+" || op == "^" { joins += 1 }
+        local k = s.value.operands.get(1)
+        if (op == "<<" || op == ">>") && k.kind == OK_CONSTANT && k.constant.intBits != 0 && k.constant.intBits % 8 == 0 { shifts += 1 }
+    }
+    return shifts > 0 && (joins > 0 || stores > 1)
+}
+
+/// `join`.
+export fn join(b: *Body, cx: *OptContext) -> bool {
+    if !cx.opts.unaligned { return false }
+    local blocks = Vec<usize>()
+    for blk, bi in b.blocks {
+        if mayHold(cx, b, blk) { blocks.push(bi) }
+    }
+    if blocks.length() == 0 { return false }
+    local f: Facts = computeFacts(b)
+    local m = Memory(cx, b, &f)
+    m.resolveAll()
+    local j = Joiner(cx, b, &m)
+    local changed = false
+    for bi in blocks {
+        if j.run(*bi) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// The MIR of `code`, the body of a function with the parameters `params` and result u64, after the pass.
+fn after(params: str, code: str) -> String {
+    return mirAfter(format("export fn f({}) -> u64 {}\n{}\n{}\n@entry fn main() -> i32 {} return 0 {}\n",
+        params, "{", code, "}", "{", "}").asStr(), "join")
+}
+
+/// Whether the pass made one access of `bits` bits of `code`, and none of another size.
+fn joins(params: str, code: str, bits: u32) -> bool {
+    local mir = after(params, code)
+    return mir.contains(format(" as *u{}", bits).asStr()) && mir.split(" as *u").length() == 2
+}
+
+/// Whether the pass leaves `code` as it is.
+fn stays(params: str, code: str) -> bool {
+    local mir = after(params, code)
+    return mir.length() > 0 && !mir.contains(" as *u")
+}
+
+const LOAD4: str = "p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | (p[3] as u32) << 24"
+
+@test fn bytesBecomeOneLoad() {
+    assert!(joins("p: *u8", "return (p[0] as u16 | (p[1] as u16) << 8) as u64", 16))
+    assert!(joins("p: *u8", format("return ({}) as u64", LOAD4).asStr(), 32))
+    local mixed = "return ((p[i + 3] as u32) << 24 ^ (p[i + 1] as u32) << 8 ^ (p[i + 2] as u32) << 16 ^ p[i] as u32) as u64"
+    assert!(joins("p: *u8, i: usize", mixed, 32))
+    assert!(joins("p: *u16", "return p[0] as u64 + ((p[1] as u64) << 16) + ((p[2] as u64) << 32) + ((p[3] as u64) << 48)", 64))
+}
+
+@test fn aLoopOverTheBytesBecomesOneLoad() {
+    assert!(joins("p: *u8, at: usize", "local v: u64 = 0\nfor k in 0..8 { v |= (p[at + k as usize] as u64) << (8 * k as u32) }\nreturn v", 64))
+    local big = after("p: *u8", "local v: u64 = 0\nfor k in 0..8 { v = v << 8 | p[k as usize] as u64 }\nreturn v")
+    assert!(big.contains(" as *u64") && big.contains(OP_BSWAP))
+}
+
+@test fn aGroupInALongerChainIsJoined() {
+    assert!(joins("p: *u8, x: u64", "return ((p[0] as u64) | ((p[1] as u64) << 8)) | (x << 16)", 16))
+    assert!(joins("p: *u8", format("return (({}) as u64) << 32", LOAD4).asStr(), 32))
+}
+
+@test fn fourBytesInTheOppositeOrderAreTurnedAround() {
+    local mir = after("p: *u8", "return ((p[0] as u32) << 24 | (p[1] as u32) << 16 | (p[2] as u32) << 8 | p[3] as u32) as u64")
+    assert!(mir.contains(" as *u32") && mir.contains(OP_BSWAP))
+}
+
+@test fn otherBytesAreNoValue() {
+    // A gap, a byte twice, a wrong shift, one that is no whole byte, and two bytes in one place.
+    assert!(stays("p: *u8", "return p[0] as u64 | (p[2] as u64) << 8"))
+    assert!(stays("p: *u8", "return p[0] as u64 | (p[0] as u64) << 8"))
+    assert!(stays("p: *u8", "return p[0] as u64 | (p[1] as u64) << 16"))
+    assert!(stays("p: *u8", "return p[0] as u64 | (p[1] as u64) << 7"))
+    assert!(stays("p: *u8", "return p[0] as u64 | p[1] as u64"))
+    // The upper bytes of a sign.
+    assert!(stays("p: *i8", "return p[0] as i64 as u64 | (p[1] as i64 as u64) << 8"))
+    // Different pointers.
+    assert!(stays("p: *u8, q: *u8", "return p[0] as u64 | (q[1] as u64) << 8"))
+}
+
+@test fn aWriteBetweenKeepsTheLoads() {
+    local code = "local a = p[0] as u64\n{}\nreturn a | (p[1] as u64) << 8"
+    assert!(stays("p: *u8, q: *u8", String(code).replace("{}", "*q = 1").asStr()))
+    assert!(stays("p: *u8, q: *u32", String(code).replace("{}", "*q = 1").asStr()))
+    assert!(stays("p: *u8, q: fn()", String(code).replace("{}", "q()").asStr()))
+    assert!(stays("p: *u8, q: *u32", String(code).replace("{}", "__builtin_atomicStore(q, 1, MemoryOrder.release)").asStr()))
+    // These are other bytes.
+    assert!(joins("p: *u8, x: u8", String(code).replace("{}", "p[2] = x").asStr(), 16))
+}
+
+@test fn aLoadWithAnotherReaderStays() {
+    assert!(stays("p: *u8, q: *u64", "local a = p[0] as u64\nq[0] = a\nreturn a | (p[1] as u64) << 8"))
+}
+
+@test fn anIndexThatIsCheckedStays() {
+    local mir = after("p: []u8", "return p[0] as u64 | (p[1] as u64) << 8")
+    assert!(mir.split(" checked]").length() == 3 && !mir.contains(" as *u"))
+}
+
+@test fn storedBytesBecomeOneStore() {
+    assert!(joins("p: *u8, x: u16", "p[0] = x as u8\np[1] = (x >> 8) as u8\nreturn 0", 16))
+    assert!(joins("p: *u8, x: u32", "p[3] = (x >> 24) as u8\np[1] = (x >> 8) as u8\np[0] = x as u8\np[2] = (x >> 16) as u8\nreturn 0", 32))
+    assert!(joins("p: *u8, x: u64", "for k in 0..8 { p[k as usize] = (x >> (8 * k as u32)) as u8 }\nreturn 0", 64))
+    assert!(joins("p: *u16, x: u64", "p[0] = (x >> 32) as u16\np[1] = (x >> 48) as u16\nreturn 0", 32))
+    local big = after("p: *u8, x: u32", "p[0] = (x >> 24) as u8\np[1] = (x >> 16) as u8\np[2] = (x >> 8) as u8\np[3] = x as u8\nreturn 0")
+    assert!(big.contains(" as *u32") && big.contains(OP_BSWAP))
+}
+
+@test fn otherStoredBytesStay() {
+    assert!(stays("p: *u8, x: u64", "p[0] = x as u8\np[2] = (x >> 8) as u8\nreturn 0"))
+    assert!(stays("p: *u8, x: u64", "p[0] = x as u8\np[1] = x as u8\nreturn 0"))
+    assert!(stays("p: *u8, x: u64", "p[0] = x as u8\np[1] = (x >> 16) as u8\nreturn 0"))
+    assert!(stays("p: *u8, x: u64, y: u64", "p[0] = x as u8\np[1] = (y >> 8) as u8\nreturn 0"))
+}
+
+@test fn whatSeesHalfAValueKeepsTheStores() {
+    local code = "p[0] = x as u8\nlocal r: u64 = 0\n{}\np[1] = (x >> 8) as u8\nreturn r"
+    // A read, a write, a call, an atomic access and a panic between them.
+    assert!(stays("p: *u8, q: *u8, x: u64", String(code).replace("{}", "r = *q as u64").asStr()))
+    assert!(stays("p: *u8, q: *u8, x: u64", String(code).replace("{}", "*q = 3").asStr()))
+    assert!(stays("p: *u8, q: fn(), x: u64", String(code).replace("{}", "q()").asStr()))
+    assert!(stays("p: *u8, q: *u32, x: u64", String(code).replace("{}", "__builtin_atomicStore(q, 1, MemoryOrder.release)").asStr()))
+    assert!(stays("p: *u8, q: []u64, x: u64", String(code).replace("{}", "r = q[3]").asStr()))
+    assert!(joins("p: *u8, q: *u8, x: u64", String(code).replace("{}", "r = p[2] as u64").asStr(), 16))
+}
+#endif

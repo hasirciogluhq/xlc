@@ -35,6 +35,11 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
+### 1. Compiler bugs
+
+- `-g` changes instructions: 72 of 252 functions of a test program differ with and without it. docs/codegen.md says that it
+  changes none.
+
 ### 2. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
@@ -42,8 +47,6 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 
 - 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
   is not measured.
-- 2.5 Byte loads and stores that are joined into one: 86 to 23 (C). It needs the full unroll of small constant loops with
-  the indexes folded. `loadLe64` of the std hash gains too. No store that may alias, no volatile or atomic access between.
 - 2.6 The inliner takes `siphash13` into `hashU64`.
 - 2.7 Search loops with an early exit compare 16 bytes per turn: 21 to 5. The reads are aligned, so that none crosses into
   a page that is not mapped. Large.
