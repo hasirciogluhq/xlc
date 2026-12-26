@@ -236,6 +236,10 @@ relies on, each with its source. Keep it current with every codegen change.
 
 ## System calls
 
+- Each argument of `syscall(nr, args...)` is one register: an integer, `bool`, a value enum, a
+  pointer, a function pointer or `nil`. A string literal becomes a `*u8`. Any other type, a `str`
+  value among them, is E0708 (lower/call.xl). A 32-bit target passes the low word of a 64-bit
+  integer.
 - Linux arm64: number in x8 (w8), arguments x0-x5, `svc #0`, result in x0, `-errno` on failure
   (-4095..-1). Numbers from the generic table include/uapi/asm-generic/unistd.h (write 64,
   exit 93, exit_group 94). https://man7.org/linux/man-pages/man2/syscall.2.html,

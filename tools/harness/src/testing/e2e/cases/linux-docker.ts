@@ -208,6 +208,7 @@ type LinuxProgram = [name: string, code: number, want: string, flags: string[], 
 const LINUX_PROGRAMS: readonly LinuxProgram[] = [
   ["exit", 42, "", []],
   ["write", 0, "xlc e2e write", []],
+  ["syscall_literal", 0, "xlc e2e literal", []],
   ...["packs", "layout_attrs", "many_args", "atomics", "float_to_int64", "int64_to_float", "const_globals", "f32_ops", "init_hooks"].map(
     (n): [string, number, string, string[]] => [n, 0, "", []],
   ),

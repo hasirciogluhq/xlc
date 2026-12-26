@@ -24,6 +24,7 @@ export const HOST_PROGRAMS: readonly Program[] = [
   p("exit", 42),
   p("write", 0, { want: "xlc e2e write", windows: false }),
   p("syscall_registers", 0, { want: "xlc e2e registers", windows: false, flags: ["-O2"] }),
+  p("syscall_literal", 0, { want: "xlc e2e literal", windows: false }),
   p("packs"),
   p("layout_queries"),
   p("layout_attrs"),
