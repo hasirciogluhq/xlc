@@ -80,8 +80,11 @@ be written here. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 211
 - Local Linux tests MUST run in one long-lived container: the repository bound as a volume, each
   test started with `exec`, the container kept running between tests. Only the tests of what
   changed run there.
-- The full e2e suite MUST NOT be run locally. When a script starts a new container per test because
-  `docker` is on PATH, run it with `docker` off PATH.
+- An agent that implements a change tests it on every local system and reports the results. Before the
+  push the main session itself runs the unit suite, the e2e suite of macOS and the self-host check
+  once on the finished tree. Subagents MUST NOT run the full e2e suite.
+- The e2e suite starts a new container per test when `docker` is on PATH: run it with `docker` off
+  PATH.
 - `kr EXE [ARGS]` runs a Windows x64 or x86 program under Wine and returns its exit code
   (`kr --help`). An argument that names an existing file becomes its Windows path. An exe outside
   the drives of the bottle is copied in without the files next to it; `kadeh bottle mount` shows a
