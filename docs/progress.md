@@ -18,7 +18,9 @@ The field `event` names the kind. A reader MUST ignore a kind and a field it doe
 - `package`: `name`: the module root (`-M NAME=DIR`, `--unit NAME=PATH`) whose first module is
   about to be loaded. Once per root, in load order. A root the program does not use has none.
 - `stage`: `name`: the stage starts. The stages are those of `--time-passes`: load, sema, hir,
-  mir, analysis, opt, codegen, link, and verify with `--verify`.
+  mir, analysis, opt, codegen, link, verify with `--verify`, and with `--incremental` first units: the
+  units of the packages are looked for, and missing ones are made (docs/units.md "Ready units").
+  A program that cannot use them is loaded a second time, so `load` MAY come twice.
 - `progress`: `stage`, `done`, `total`: how far the running stage is, at most every 50 ms.
 - `stage-end`: `name`, `done`, `ms`: the stage is over. `done` is 0 for a stage that does not
   count.
@@ -31,6 +33,7 @@ The field `event` names the kind. A reader MUST ignore a kind and a field it doe
 
 What the stages count:
 
+- units: the work on all missing units, in the pieces of the stages below. 0 when none is missing.
 - load: modules.
 - hir: modules, then the generic instances and methods they ask for. An instance can ask for
   more, so `total` grows while the stage runs.

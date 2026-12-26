@@ -1,0 +1,596 @@
+// Ready units (docs/units.md): with `--incremental` a program reads the stdlib and its packages from units
+// that xlc finds in the shared root of the cache (src/cache/units.xl) or makes on the spot.
+//
+// What xlc is given are the module roots, `NAME=DIR`; names of one directory are one package. A package
+// is the program's own when the caller says so, or when its directory and that of the root file lie in
+// each other: its files are edited, so they are compiled module by module. Each other package the
+// program imports gets a unit, whose key is made of
+//   - the compiler, the target and the configuration, and the diagnostics that are errors,
+//   - the names, the directory as given and in full, the editions, and every source file below it,
+//   - the keys of the packages it imports, and of those `--import` names, which every package sees.
+// So the key says whether a unit fits without a parse: only the first time it meets the sources of a
+// package does xlc parse them for their imports, and keeps the list.
+//
+// A package without `index.xl`, one that imports a package without a unit or one that imports it back,
+// and one whose unit cannot be built are compiled from their sources, module by module, as part of the
+// program. Nothing is reported for them here: the program's own compilation says what is wrong.
+from "std" import String, Vec, Option, HashMap, format
+from "std/io/files" import currentDir, exists, isDir
+from "std/io/fs" import fsReadAllString
+from "std/str" import endsWith, startsWith
+from "../cache" import UnitCache, mix, FNV_BASIS
+from "../lang/edition" import editionName
+from "../session/compilation" import Module, fullPath, normalize
+from "../session/config" import BuildConfig
+from "../session/session" import Session, DiagSettings
+from "../util/algo/sort" import sortStrings
+from "../util/listing" import entriesOf
+from "../util/parallel" import parallelFor
+from "../util/path" import dirOf
+from "../util/rapidhash" import hashText
+from "build" import installCtCache, installExpansions, unitBytes
+from "set" import compilerId
+
+/// The part of a command line that names packages.
+export class PackageArgs {
+    root: String                ///< the root file of the program
+    moduleRoots: Vec<String>    ///< `NAME=DIR`
+    ownRoots: Vec<String>       ///< the names of module roots that belong to the program
+    units: Vec<String>          ///< `NAME=PATH`: the units given ready
+    imports: Vec<String>        ///< the modules loaded though nothing imports them
+
+    fn init(self, root: str) {
+        self.root = String(root)
+        self.moduleRoots = Vec<String>()
+        self.ownRoots = Vec<String>()
+        self.units = Vec<String>()
+        self.imports = Vec<String>()
+    }
+}
+
+/// How far a package is.
+enum State { New, Busy, Usable, Source }
+
+/// The result of the build of a unit.
+enum Built {
+    /// The bytes of its file.
+    Unit(String)
+    /// The sources do not compile as a unit.
+    Failed
+    /// A source file is not what the key was made of: it changed during the build.
+    Changed
+}
+
+/// The source files below a directory, each with the hash of its text.
+class SourceTree {
+    dir: String
+    files: Vec<String>          ///< relative, `/`-separated, sorted
+    hashes: Vec<u64>            ///< parallel to `files`
+
+    /// Reads the `.xl` files below `dir`. Names that start with a `.` and links to directories are left
+    /// out; a unit that loads such a file is refused.
+    fn init(self, dir: str) {
+        self.dir = String(dir)
+        self.files = Vec<String>()
+        self.hashes = Vec<u64>()
+        self.list("")
+        sortStrings(&self.files)
+        for _ in self.files { self.hashes.push(0) }
+        parallelFor(self.files.length(), self as *void, hashFile)
+    }
+
+    fn list(self, below: str) {
+        local dir = format("{}/{}", &self.dir, below)
+        for e in entriesOf(&dir) {
+            local name = e.name.asStr()
+            if name.len == 0 || name[0] == b'.' { continue }
+            local rel = format("{}{}", below, name)
+            if e.isDir {
+                rel.push(b'/')
+                self.list(rel.asStr())
+            } else if endsWith(name, ".xl") {
+                self.files.push(rel)
+            }
+        }
+    }
+
+    /// The hash of the names and the texts.
+    fn hash(self) -> u64 {
+        local all = String()
+        for file, i in self.files { all.append(format("{} {:016x}\n", file, *self.hashes.get(i))) }
+        return hashText(all.asStr())
+    }
+
+    /// The hash of the text of the file `rel`, or None when the tree does not have it.
+    fn hashOf(self, rel: str) -> Option<u64> {
+        for file, i in self.files { if file.asStr() == rel { return Option.Some(*self.hashes.get(i)) } }
+        return Option.None
+    }
+}
+
+fn hashFile(tree: *void, i: usize) {
+    local t = tree as *SourceTree
+    local path = format("{}/{}", &t.dir, t.files.get(i))
+    t.hashes.set(i, hashText(fsReadAllString(path.cstr()).asStr()))
+}
+
+/// The module roots with one directory.
+class Package {
+    names: Vec<String>          ///< the longest first: the name of the unit
+    dir: String                 ///< as given; "" when only a unit is given
+    given: String               ///< the `NAME=PATH` of the unit the caller gives, or ""
+    own: bool                   ///< it belongs to the program
+    tree: *SourceTree           ///< nil until `describe`
+    sources: u64                ///< the hash of all but what it imports
+    needs: Vec<String>          ///< its imports that lead out of it
+    implicit: Vec<String>       ///< the modules of `--import` its unit is built with
+    depends: Vec<usize>         ///< the packages its unit was built with, directly
+    state: State
+    key: u64
+    bytes: String               ///< the file of the unit
+
+    fn init(self, name: str, dir: str) {
+        self.names = Vec<String>()
+        self.names.push(String(name))
+        self.dir = String(dir)
+        self.given = String()
+        self.own = false
+        self.tree = nil
+        self.sources = 0
+        self.needs = Vec<String>()
+        self.implicit = Vec<String>()
+        self.depends = Vec<usize>()
+        self.state = State.New
+        self.key = 0
+        self.bytes = String()
+    }
+
+    fn drop(self) {
+        if self.tree != nil { delete self.tree }
+    }
+
+    fn addName(self, name: str) {
+        local at: usize = 0
+        while at < self.names.length() && self.names.get(at).length() >= name.len { at++ }
+        self.names.insert(at, String(name))
+    }
+
+    /// The length of the longest name the import `spec` starts with, or 0.
+    fn match_(self, spec: str) -> usize {
+        for name in self.names {
+            local n = name.length()
+            if startsWith(spec, name.asStr()) && (spec.len == n || spec[n] == b'/') { return n }
+        }
+        return 0
+    }
+}
+
+/// The packages of a program and their units.
+export class ReadyUnits {
+    config: *BuildConfig
+    settings: DiagSettings
+    cache: UnitCache
+    writable: bool              ///< a unit made now would be there for the next build
+    base: u64                  ///< the hash of what all units depend on
+    imports: Vec<String>
+    root: String
+    packages: Vec<Package>      ///< all there from `init` on, so a pointer to one stays good
+
+    /// `settings`: those of the program. `sharedDir`: the shared root of the cache; `now`: the time in
+    /// seconds since 1970.
+    fn init(self, args: *PackageArgs, config: *BuildConfig, settings: *DiagSettings, sharedDir: str, now: i64) {
+        self.config = config
+        self.settings = quietSettings(settings)
+        self.cache = UnitCache(sharedDir, now)
+        self.writable = true
+        self.imports = args.imports.clone()
+        self.root = args.root.clone()
+        self.packages = Vec<Package>()
+        self.base = 0
+        local cwd = currentDir()
+        for spec in args.moduleRoots { self.addRoot(spec, cwd.asStr()) }
+        for spec in args.units { self.addGiven(spec) }
+        for name in args.ownRoots { self.markOwn(name) }
+        self.markNear(cwd.asStr())
+        self.base = self.baseKey(settings)
+    }
+
+    /// Gives `session`, which has its module roots, given units and `--import`s but no module yet, the
+    /// units of the packages its program imports. False when it needs none.
+    fn give(self, session: *Session) -> bool {
+        if self.packages.length() == 0 || compilerId().length() == 0 { return false }
+        local taken = Vec<usize>()
+        local open = true
+        // A package without a unit is a part of the program: what it imports counts too.
+        while open {
+            open = false
+            local outside = session.comp.importsOutside(self.root.asStr(), &self.closedDirs(self.packages.length()))
+            for entered, i in outside.entered {
+                if !*entered || taken.contains(&i) { continue }
+                if self.resolve(i) { self.closure(i, &taken) } else { open = true }
+            }
+        }
+        local some = false
+        for i in taken {
+            local p = self.packages.get(*i)
+            if p.given.length() > 0 { continue }
+            // A unit that is refused after all: its package is compiled, as are those it would serve.
+            if session.takeUnit(p.names.get(0).asStr(), &p.dir, p.bytes.clone()).length() > 0 { break }
+            some = true
+        }
+        if some { self.cache.store.sweep() }
+        return some
+    }
+
+    // ---- the packages ----
+
+    fn addRoot(self, spec: *String, cwd: str) {
+        local cut = spec.find("=")
+        if cut <= 0 { return }
+        local name = spec.asStr()[0..cut as usize]
+        local dir = spec.asStr()[cut as usize + 1..]
+        local full = fullPath(cwd, dir)
+        for p in self.packages {
+            if fullPath(cwd, p.dir.asStr()).equals(&full) {
+                p.addName(name)
+                return
+            }
+        }
+        self.packages.push(Package(name, dir))
+    }
+
+    /// The unit `spec` stands for every name of the directory.
+    fn addGiven(self, spec: *String) {
+        local cut = spec.find("=")
+        if cut <= 0 { return }
+        local name = spec.asStr()[0..cut as usize]
+        for p in self.packages {
+            for n in p.names {
+                if n.asStr() != name { continue }
+                p.given = spec.clone()
+                return
+            }
+        }
+        local p = Package(name, "")
+        p.given = spec.clone()
+        self.packages.push(p)
+    }
+
+    fn markOwn(self, name: *String) {
+        for p in self.packages {
+            for n in p.names { if n.equals(name) { p.own = true } }
+        }
+    }
+
+    /// Marks the packages whose directory holds the root file or lies beside or below it, and those with
+    /// a directory in another's: a file then has two packages.
+    fn markNear(self, cwd: str) {
+        local root = fullPath(cwd, normalize(format("{}.", &dirOf(self.root.asStr())).asStr()).asStr())
+        for p, i in self.packages {
+            if p.dir.length() == 0 { continue }
+            local dir = fullPath(cwd, p.dir.asStr())
+            if nested(dir.asStr(), root.asStr()) { p.own = true }
+            for k in 0..i {
+                local other = self.packages.get(k)
+                if other.dir.length() == 0 || !nested(dir.asStr(), fullPath(cwd, other.dir.asStr()).asStr()) { continue }
+                p.own = true
+                other.own = true
+            }
+        }
+    }
+
+    /// The package the import `spec` names, or -1.
+    fn packageOf(self, spec: str) -> i64 {
+        local best: i64 = -1
+        local length: usize = 0
+        for p, i in self.packages {
+            local n = p.match_(spec)
+            if n > length {
+                length = n
+                best = i as i64
+            }
+        }
+        return best
+    }
+
+    /// The directories of the packages that are not parts of the program, for a file of package `from` (or,
+    /// from outside all of them, the number of packages): "" for the others.
+    fn closedDirs(self, from_: usize) -> Vec<String> {
+        local dirs = Vec<String>()
+        for p, i in self.packages {
+            local open = from_ == self.packages.length() ? p.own || p.state == State.Source : i == from_
+            dirs.push(open ? String() : p.dir.clone())
+        }
+        return dirs
+    }
+
+    // ---- the keys ----
+
+    fn baseKey(self, settings: *DiagSettings) -> u64 {
+        local h = mix(mix(FNV_BASIS, compilerId().asStr()), self.config.key("", "unit").asStr())
+        // A warning that is an error fails the unit, so the program reports it.
+        if settings.deny.length() > 0 {
+            h = mix(h, settings.warnAll ? "warn all" : settings.allowAll ? "allow all" : "")
+            for code in settings.deny { h = mix(mix(h, "deny"), code.asStr()) }
+            for code in settings.allow { h = mix(mix(h, "allow"), code.asStr()) }
+        }
+        return h
+    }
+
+    /// Reads the sources of `p` and what they import; false when they can make no unit.
+    fn describe(self, i: usize) -> bool {
+        local p = self.packages.get(i)
+        if p.own || p.given.length() > 0 { return false }
+        if p.tree == nil {
+            p.tree = new SourceTree(p.dir.asStr())
+            local h = mix(mix(self.base, p.dir.asStr()), fullPath(currentDir().asStr(), p.dir.asStr()).asStr())
+            for name in p.names { h = mix(mix(h, name.asStr()), editionName(self.config.editionFor(name.asStr()))) }
+            p.sources = mix(h, format("{:016x}", p.tree.hash()).asStr())
+            if p.tree.hashOf("index.xl").isSome() { self.findNeeds(i) }
+        }
+        return p.tree.hashOf("index.xl").isSome()
+    }
+
+    /// The imports of package `i` that lead out of it: the kept list, else from a parse.
+    fn findNeeds(self, i: usize) {
+        local p = self.packages.get(i)
+        local name = p.names.get(0).asStr()
+        switch self.cache.needs(name, p.sources) {
+            case Option.Some(list) {
+                p.needs = list
+                return
+            }
+            case Option.None { }
+        }
+        local session = self.sessionWith(&self.allBut(i))
+        self.addRoots(session, i)
+        local index = format("{}/index.xl", &p.dir)
+        p.needs = session.comp.importsOutside(index.asStr(), &self.closedDirs(i)).specs.clone()
+        delete session
+        if !self.cache.keepNeeds(name, p.sources, &p.needs) { self.writable = false }
+    }
+
+    /// Whether the sources of package `from_` lead to package `to` through their imports.
+    fn reaches(self, from_: usize, to: usize, seen: *Vec<usize>) -> bool {
+        if from_ == to { return true }
+        if seen.contains(&from_) || !self.describe(from_) { return false }
+        seen.push(from_)
+        for spec in self.packages.get(from_).needs {
+            local at = self.packageOf(spec.asStr())
+            if at >= 0 && self.reaches(at as usize, to, seen) { return true }
+        }
+        return false
+    }
+
+    // ---- the units ----
+
+    /// Whether package `i` has a unit now, found or built.
+    fn resolve(self, i: usize) -> bool {
+        local p = self.packages.get(i)
+        // Busy: it imports itself through others.
+        if p.state != State.New { return p.state == State.Usable }
+        p.state = State.Busy
+        p.state = self.findUnit(i) ? State.Usable : State.Source
+        return p.state == State.Usable
+    }
+
+    fn findUnit(self, i: usize) -> bool {
+        local p = self.packages.get(i)
+        if p.given.length() > 0 {
+            local path = String(p.given.asStr()[p.given.find("=") as usize + 1..])
+            p.key = hashText(fsReadAllString(path.cstr()).asStr())
+            return true
+        }
+        if !self.describe(i) { return false }
+        p.key = p.sources
+        for spec in p.needs {
+            local at = self.packageOf(spec.asStr())
+            // A path of a file elsewhere says nothing to the key; a name no root has may get one.
+            if spec.asStr()[0] == b'.' || spec.asStr()[0] == b'/' { return false }
+            if at >= 0 && !self.resolve(at as usize) { return false }
+            self.dependOn(p, spec, at)
+        }
+        for spec, k in self.imports {
+            local at = self.packageOf(spec.asStr())
+            if at < 0 || !self.isBefore(at as usize, i, k) { continue }
+            local seen = Vec<usize>()
+            if self.reaches(at as usize, i, &seen) || !self.resolve(at as usize) { continue }
+            p.implicit.push(spec.clone())
+            p.key = mix(p.key, "import")
+            self.dependOn(p, spec, at)
+        }
+        local name = p.names.get(0).asStr()
+        switch self.cache.unit(name, p.key) {
+            case Option.Some(bytes) {
+                p.bytes = bytes
+                return true
+            }
+            case Option.None { }
+        }
+        if !self.writable || self.cache.hasFailed(name, p.key) { return false }
+        switch self.build(i) {
+            case Built.Unit(bytes) {
+                p.bytes = bytes
+                self.cache.keepUnit(name, p.key, p.bytes.asStr())
+                return true
+            }
+            case Built.Failed { self.cache.keepFailed(name, p.key) }
+            case Built.Changed { }
+        }
+        return false
+    }
+
+    /// Two packages of `--import` do not both see each other: the unit of package `i` is built with
+    /// package `at`, the one of the import number `k`, unless `i` comes first in the list.
+    fn isBefore(self, at: usize, i: usize, k: usize) -> bool {
+        if at == i { return false }
+        for n in 0..k { if self.packageOf(self.imports.get(n).asStr()) == i as i64 { return false } }
+        return true
+    }
+
+    /// The unit of `p` depends on the package `at` its import `spec` names, or on there being none (-1).
+    fn dependOn(self, p: *Package, spec: *String, at: i64) {
+        p.key = mix(p.key, spec.asStr())
+        if at < 0 {
+            p.key = mix(p.key, "nothing")
+            return
+        }
+        p.key = mix(p.key, format("{:016x}", self.packages.get(at as usize).key).asStr())
+        if !p.depends.contains(&(at as usize)) { p.depends.push(at as usize) }
+    }
+
+    /// Adds package `i` to `out` after all it depends on, each once.
+    fn closure(self, i: usize, out: *Vec<usize>) {
+        if out.contains(&i) { return }
+        for d in self.packages.get(i).depends { self.closure(*d, out) }
+        out.push(i)
+    }
+
+    fn build(self, i: usize) -> Built {
+        local with_ = Vec<usize>()
+        self.closure(i, &with_)
+        local session = self.sessionWith(&with_)
+        local result = self.buildIn(session, i, &with_)
+        delete session
+        return result
+    }
+
+    fn buildIn(self, session: *Session, i: usize, with_: *Vec<usize>) -> Built {
+        local p = self.packages.get(i)
+        local name = p.names.get(0).asStr()
+        local none = String()
+        for k in with_ {
+            if *k == i { continue }
+            local d = self.packages.get(*k)
+            if d.given.length() > 0 {
+                if !session.addUnit(d.given.asStr()) { return Built.Failed }
+            } else if session.takeUnit(d.names.get(0).asStr(), &d.dir, d.bytes.clone()).length() > 0 {
+                return Built.Failed
+            }
+        }
+        for spec in p.implicit { session.addImplicitImport(spec.asStr()) }
+        installExpansions(session, name, &none)
+        session.loadUnitRoot(name)
+        if !self.isWhatWasHashed(session, with_) { return Built.Changed }
+        if session.hasErrors() { return Built.Failed }
+        installCtCache(session, name, &none)
+        session.analyze()
+        local bytes = String()
+        if session.hasErrors() || !unitBytes(session, name, &none, &bytes) || session.hasErrors() { return Built.Failed }
+        return self.isInside(session, with_) ? Built.Unit(bytes) : Built.Failed
+    }
+
+    /// Whether every module of the build has a file of the packages `with_`, which their keys cover.
+    fn isInside(self, session: *Session, with_: *Vec<usize>) -> bool {
+        for m in session.comp.order {
+            if (*m).unitRoot.length() == 0 && self.hashedAs(session, *m, with_).isNone() { return false }
+        }
+        return true
+    }
+
+    /// Whether the files the build read have the text the keys were made of.
+    fn isWhatWasHashed(self, session: *Session, with_: *Vec<usize>) -> bool {
+        for m in session.comp.order {
+            if (*m).unitRoot.length() > 0 { continue }
+            local hash = self.hashedAs(session, *m, with_)
+            if hash.isSome() && hash.unwrap() != hashText(textRead(session, *m)) { return false }
+        }
+        return true
+    }
+
+    /// The hash of the file of `m` in the tree of its package; None when it is in none of `with_`.
+    fn hashedAs(self, session: *Session, m: *Module, with_: *Vec<usize>) -> Option<u64> {
+        local path = normalize(m.path.asStr())
+        local rel = String()
+        for i in with_ {
+            local p = self.packages.get(*i)
+            if p.tree != nil && session.comp.below(path.asStr(), p.dir.asStr(), &rel) { return p.tree.hashOf(rel.asStr()) }
+        }
+        return Option.None
+    }
+
+    /// A session with the module roots of the packages `with_`, whose diagnostics nobody sees.
+    fn sessionWith(self, with_: *Vec<usize>) -> *Session {
+        local session = new Session(self.config, &self.settings)
+        session.mayShare = true
+        session.times.inner = true
+        for i in with_ { self.addRoots(session, *i) }
+        return session
+    }
+
+    fn addRoots(self, session: *Session, i: usize) {
+        local p = self.packages.get(i)
+        if p.dir.length() == 0 || !isDir(&p.dir) { return }
+        for name in p.names { session.addModuleRoot(format("{}={}", name, &p.dir).asStr()) }
+    }
+
+    fn allBut(self, i: usize) -> Vec<usize> {
+        local out = Vec<usize>()
+        for k in 0..self.packages.length() { if k != i { out.push(k) } }
+        return out
+    }
+}
+
+/// The text the file of `m` had when it was read. The module has another one once something was
+/// generated for it.
+fn textRead(session: *Session, m: *Module) -> str {
+    for id in 0..session.sources.fileCount() {
+        local file = session.sources.file(id as u32)
+        if file.path.equals(&m.path) { return file.text.asStr() }
+    }
+    return ""
+}
+
+/// Whether one of the full paths is a directory in the other, or both are the same.
+fn nested(a: str, b: str) -> bool {
+    local outer = a.len < b.len ? a : b
+    local inner = a.len < b.len ? b : a
+    return startsWith(inner, outer) && (inner.len == outer.len || outer[outer.len - 1] == b'/' || inner[outer.len] == b'/')
+}
+
+@test fn aDirectoryIsNestedInItselfAndItsParents() {
+    assert!(nested("/a/b", "/a/b") && nested("/a", "/a/b") && nested("/a/b/c", "/a/b") && nested("/", "/a"))
+    assert!(!nested("/a/b", "/a/bc") && !nested("/a/b", "/a/c"))
+}
+
+/// The settings of a unit build: what is an error is the program's, and nothing is written.
+fn quietSettings(settings: *DiagSettings) -> DiagSettings {
+    local quiet = DiagSettings()
+    quiet.allow = settings.allow.clone()
+    quiet.deny = settings.deny.clone()
+    quiet.warnAll = settings.warnAll
+    quiet.allowAll = settings.allowAll
+    return quiet
+}
+
+#if test
+fn packages(root: str, moduleRoots: str) -> ReadyUnits {
+    local args = PackageArgs(root)
+    args.moduleRoots = String(moduleRoots).split(" ")
+    args.ownRoots.push(String("mine"))
+    args.units.push(String("ready=/x/ready.xlu"))
+    return ReadyUnits(&args, new BuildConfig(), &DiagSettings(), "/none", 0)
+}
+
+fn isOwn(ready: *ReadyUnits, name: str) -> bool {
+    return ready.packages.get(ready.packageOf(name) as usize).own
+}
+
+@test fn namesOfOneDirectoryAreOnePackageNamedByTheLongest() {
+    local ready = packages("/app/main.xl", "std=/lib/std example.com/x/std=/lib/../lib/std ready=/lib/ready")
+    assert!(ready.packages.length() == 2)
+    assert!(ready.packages.get(0).names.get(0).equals("example.com/x/std"))
+    assert!(ready.packageOf("std/io") == 0 && ready.packageOf("example.com/x/std") == 0 && ready.packageOf("stdio") == -1)
+    assert!(ready.packages.get(1).given.length() > 0)
+}
+
+@test fn aPackageNearTheRootFileOrNamedAsOwnIsTheProgramsOwn() {
+    local ready = packages("/app/src/main.xl", "below=/app/src/lib above=/app far=/lib/far mine=/lib/mine")
+    assert!(isOwn(&ready, "below") && isOwn(&ready, "above") && isOwn(&ready, "mine") && !isOwn(&ready, "far"))
+}
+
+@test fn packagesInEachOtherAreCompiledFromTheirSources() {
+    local ready = packages("/app/main.xl", "a=/lib/a b=/lib/a/b c=/lib/c")
+    assert!(isOwn(&ready, "a") && isOwn(&ready, "b") && !isOwn(&ready, "c"))
+}
+#endif

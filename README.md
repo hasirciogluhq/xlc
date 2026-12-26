@@ -447,8 +447,8 @@ src/driver/      the linker driver (`link.xl`, one file per format): finds the l
 src/link/        xlc's own linkers: ELF, Mach-O, PE/COFF, and the archive writer
 src/util/        source files, diagnostics, timing, progress, and the compiler's own fast tables
                  (`strindex.xl`, `rapidhash.xl`), paths (`path.xl`)
-src/cache/       the build cache on disk: the hashes of the modules, the objects and expansions a
-                 later build reuses (docs/units.md)
+src/cache/       the build cache on disk: the hashes of the modules, the objects and expansions of a
+                 program and the units of the packages a later build reuses (docs/units.md)
 src/session/     the compilation session: module loading, the multi-module lowering driver
 src/main.xl      the CLI entry
 src/cli.xl       command line parser and the run it drives

@@ -122,9 +122,12 @@ There are two caches, both in the GitHub Actions cache of the repository.
 - Toolchain: xlc and the stdlib, keyed by host and versions. A miss is saved at once.
 - Build: chosen by `cache`.
 
-`cache: incremental` (default). xlc builds with `--incremental --cache-dir DIR`: one object per
-module, named by the hash of the module, of what it uses of its imports, of the flags and of the
-compiler, and by the sum of its bytes (docs/units.md, "Object cache"). xlc writes each object as soon
+`cache: incremental` (default). xlc builds with `--incremental --cache-dir DIR --shared-cache-dir DIR`:
+one object per module of the program, named by the hash of the module, of what it uses of its
+imports, of the flags and of the compiler, and by the sum of its bytes (docs/units.md, "Object cache"),
+and one unit for the stdlib and for each package of `module-roots` (docs/units.md, "Ready units").
+Both directories are saved together. An xlc without `--shared-cache-dir` (1.0.0-rc.22 and older)
+compiles the stdlib and the packages one object per module too. xlc writes each object as soon
 as it is compiled, whole or not at all, and compiles a damaged one again. The cache is saved after every run that changed it, also when the build failed or
 was cancelled. So if a build compiles 100 modules and fails on the 101st, the next run restores
 those 100 and compiles only what is left.
@@ -142,7 +145,8 @@ is used only when its hash still matches, so a near restore is never wrong, only
 run that compiled nothing saves nothing.
 
 After a build that succeeds, objects that no build of the run used are deleted (`cache-prune`),
-so the cache does not grow with every change. This needs an xlc that writes the object manifest
+so the cache does not grow with every change. Units are not pruned: xlc deletes what no build used
+for 30 days. This needs an xlc that writes the object manifest
 (the first release after 1.0.0-rc.17); with an older xlc the cache is not pruned, and the
 repository's cache limit evicts the oldest entries.
 
@@ -154,9 +158,9 @@ modules.
 
 `cache: none`. No build cache.
 
-Executables built with `incremental` keep every function of their modules; a program built
-without it keeps only what it reaches. Use `cache: unit` or `cache: none` when the size of the
-output matters.
+Executables built with `incremental` keep every function of the program's own modules and what they
+reach of the packages; a program built without it keeps only what it reaches, and is optimized as
+a whole. Use `cache: unit` or `cache: none` when the size or the speed of the output matters.
 
 ## Failures
 
@@ -181,6 +185,10 @@ output matters.
 - actions/build/test/: the program the action's own test builds (.github/workflows/action.yml).
 
 ## Changes
+
+### Unreleased
+
+- `cache: incremental` keeps the stdlib and the packages as units, with an xlc that can.
 
 ### 0.1.0
 

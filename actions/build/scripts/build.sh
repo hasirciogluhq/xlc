@@ -5,10 +5,11 @@
 # outcome is the output `outcome`, so the cache and artifact steps run after a failure too.
 #
 # Cache modes (docs/build-action.md):
-#   incremental  xlc --incremental --cache-dir CACHE/objects: one object per module, written as
-#                soon as it is compiled, named by the hash of the module, the flags and the
-#                compiler (docs/units.md "Object cache"). Each object is renamed into place
-#                whole, so what a failed or killed build finished is reused by the next run.
+#   incremental  xlc --incremental --cache-dir CACHE/objects --shared-cache-dir CACHE/packages: one
+#                object per module of the program, written as soon as it is compiled, named by the
+#                hash of the module, the flags and the compiler (docs/units.md "Object cache"), and one
+#                unit per package ("Ready units"). Each file is renamed into place whole, so
+#                what a failed or killed build finished is reused by the next run.
 #   unit         the stdlib as one prebuilt unit CACHE/std.xlu (xlc --emit=unit), read with
 #                --unit; built only when the cache has none for this toolchain and flags.
 set -euo pipefail
@@ -92,6 +93,10 @@ case "$MODE" in
   incremental)
     case "$IN_EMIT" in exe | static | shared) extra=(--incremental --cache-dir "$cache/objects") ;; esac
     mkdir -p "$cache/objects"
+    # An xlc up to 1.0.0-rc.22 has no shared root and refuses the option.
+    if [ "${#extra[@]}" -gt 0 ] && [[ "$("$XLC" --help)" == *--shared-cache-dir* ]]; then
+      extra+=(--shared-cache-dir "$cache/packages")
+    fi
     ;;
   unit)
     unit="$cache/std.xlu"
@@ -173,6 +178,7 @@ if [ "$MODE" = incremental ] && [ -d "$cache/objects" ]; then
         [ -f "$f" ] || continue
         leaf="$(basename "$f")"
         case "$leaf" in
+          swept) ;; # xlc's note of when it last looked for old files
           *.objects | *.expansions) [ "$f" -nt "$marker" ] || { rm -f "$f" && pruned=$((pruned + 1)); } ;;
           *) grep -Fxq "$leaf" "$used" || { rm -f "$f" && pruned=$((pruned + 1)); } ;;
         esac

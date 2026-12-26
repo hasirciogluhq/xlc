@@ -122,7 +122,7 @@ export class Judge {
 
   private async one(file: string, out: string, want: string[], way: Way): Promise<Verdict> {
     const flags = [...this.#flags, ...(way.unit ? this.#unit : []), ...way.flags];
-    if (way.flags.includes("--incremental")) flags.push("--cache-dir", `${out}.cache`);
+    if (way.flags.includes("--incremental")) flags.push("--cache-dir", `${out}.cache`, "--shared-cache-dir", join(this.dir, "shared"));
     const b = await this.xlc.compile(file, { flags, out }, { timeoutMs: BUILD_MS });
     if (b.timedOut) return { kind: "compiler hangs", detail: "" };
     if (b.code !== 0) {

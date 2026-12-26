@@ -5,18 +5,7 @@ import { basename, join } from "pathe";
 import { readBytes, readText, write } from "../../../lib/fs";
 import { bad, check, type E2eCase, ok, single, type Verdict } from "../check";
 import { type E2eEnv, exec, runProgram } from "../env";
-
-/** Every file below `dir`, full paths. */
-async function filesBelow(dir: string): Promise<string[]> {
-  const names = await readdir(dir, { recursive: true });
-  const all = await Promise.all(
-    names.map(async (n) => {
-      const p = join(dir, n);
-      return (await stat(p)).isFile() ? p : null;
-    }),
-  );
-  return all.filter((p): p is string => p !== null);
-}
+import { filesBelow, OLD, SINCE, touchOld } from "./cache";
 
 /** The manifest of an output (`<stem>-<hash>.objects`, src/cache/objects.xl) ends in this. */
 const MANIFEST = ".objects";
@@ -30,16 +19,6 @@ const SWEPT = "swept";
 /** The objects below `dir`: every file but the manifests, the expansions and the mark of the sweep. */
 async function objectsBelow(dir: string): Promise<string[]> {
   return (await filesBelow(dir)).filter((f) => !f.endsWith(MANIFEST) && !f.endsWith(EXPANSIONS) && basename(f) !== SWEPT);
-}
-
-const HOUR = 3600 * 1000;
-/** Older than the run of a test, and young enough that a hit gives an entry no new time. */
-const OLD = new Date(Date.now() - 12 * HOUR);
-/** A file written after this was written again by the build. */
-const SINCE = new Date(Date.now() - 6 * HOUR);
-
-async function touchOld(dir: string): Promise<void> {
-  await Promise.all((await filesBelow(dir)).map((f) => utimes(f, OLD, OLD)));
 }
 
 /** The files below `dir` whose name starts with `prefix` and that were written after SINCE. */
@@ -303,8 +282,8 @@ const unwind = single("incremental/unwind", async (env) => {
   const dir = await env.dir("incunwind");
   const out = join(dir, `p${env.exe}`);
   const std = ["-M", `std=${env.std}`, "--import", "std", "-DfeatureDefaultAllocator=true"];
-  const cache = join(dir, "cache");
-  const b = await env.build([env.src("unwind_objects.xl"), ...std, "--incremental", "--cache-dir", cache, "-o", out]);
+  const cache = ["--incremental", "--cache-dir", join(dir, "cache"), "--shared-cache-dir", join(dir, "shared")];
+  const b = await env.build([env.src("unwind_objects.xl"), ...std, ...cache, "-o", out]);
   if (b.code !== 0) return bad("build", b.output);
   const r = await runProgram([out]);
   return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);

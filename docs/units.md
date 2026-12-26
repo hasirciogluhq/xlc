@@ -1,8 +1,8 @@
 # Units
 
-A unit is a compiled package in one file. This document describes what
-xlc does with units today. The `xl` tool decides when a unit is stale and keeps the units in its
-cache; xlc only writes and reads the files it is given.
+A unit is a compiled package in one file. This document describes what xlc does with units today,
+and the cache of `--incremental`. With `--incremental` xlc makes the units of the packages itself and
+keeps them (see "Ready units"); without it xlc writes and reads only the unit files it is given.
 
 ## Commands
 
@@ -116,10 +116,66 @@ unit's instance object), not the objects of the modules that import it; a change
 declaration regenerates them too. The incremental build (`--incremental`) names its objects by
 the same hashes.
 
+## The two roots of the cache
+
+`--incremental` with an executable, a static or a shared library reads and writes two directories:
+- `--cache-dir DIR`, the project root: what is made of the program itself (see "Object cache"). Default:
+  `.xlc-cache` next to the output.
+- `--shared-cache-dir DIR`, the shared root: the units of the stdlib and the packages, for all programs
+  (see "Ready units"). Default: `~/Library/Caches/xlc` on macOS, `$XDG_CACHE_HOME/xlc` or `~/.cache/xlc`
+  on Linux, `%LOCALAPPDATA%\xlc\cache` on Windows. Without the variable that names the directory the
+  packages are compiled as parts of the program.
+
+Without `--incremental` xlc uses and writes no cache. `--no-cache` turns it off whatever else is given.
+
+At `-O2` and `-O3` the result is right, but for its speed it is not the one of a build without the cache:
+each module is optimized on its own and only the root module inlines bodies of the packages. A release
+SHOULD be built without `--incremental`.
+
+## Ready units
+
+With `--incremental` a program reads its packages from units in the shared root. A missing one is made
+first, in the same process (src/unit/ready.xl; the files: src/cache/units.xl). A package is a directory
+of `--module-root`; the names of one directory are one package.
+- A package is the program's own when `--own-root NAME` names it, or when its directory and that of the
+  root file lie in each other. Its modules are compiled one by one, as the program's. A caller SHOULD name
+  each root whose files are edited with the program, such as a dependency given by a path: any change
+  to a package without that mark makes its whole unit again.
+- A package is also compiled with the program when it has no `index.xl`, when its directory lies in that of
+  another package, when it imports itself through others, when it imports a package compiled with the
+  program, when a module of it lies outside its directory, in a directory whose name starts with `.` or
+  behind a link to a directory, and when its unit cannot be built. The last is remembered as
+  `<name>-<key>.failed`; the errors are those of the program's build.
+- With `--overlay` there are no ready units. `--unit NAME=PATH` wins over a ready one.
+- The key of a unit is the hash of the compiler, the target, the configuration, the diagnostics that are
+  errors (`--deny`), the names, the directory as given and in full, the editions, the names and texts of
+  all `.xl` files below the directory, and of each import that leads out of the package with the key of the
+  package it names. So a change to a package gives it and those that import it new units. The path is in
+  the key because the objects hold it: two projects share a unit when they name the same directory in
+  the same way.
+- To find the imports the sources are parsed once; `<name>-<hash of the sources>.needs` keeps the list. A
+  build that finds everything ready parses nothing of the packages. The key of std v1.6.6 (236 files)
+  takes 5 ms on macOS arm64.
+- The unit is `<name>-<key>-<sum>.xlu`. The rules of the object cache hold: a damaged file is made again,
+  several processes may use the directory, what no build used for 30 days is deleted.
+- A file that changes while its unit is built spoils it: the unit is not kept, and the package is compiled with
+  the program.
+- The code of a unit calls the functions registered when it was built. A program that registers another
+  function for a role or a name of a unit is compiled with its packages, as without units.
+- Warnings in a package are not shown when it comes from a unit.
+- Messages and backtraces name the files on disk, as without a unit.
+
+Measured on macOS arm64 with std v1.6.6 (2026-12-26, `-O0`, least time):
+
+| Program | Without cache | Empty cache | Packages ready | Nothing changed | One body changed |
+| --- | --- | --- | --- | --- | --- |
+| Hello world | 80 ms | 503 ms | 63 ms | 63 ms | 58 ms |
+| 3 modules and a package | 80 ms | 579 ms | 57 ms | 49 ms | 51 ms |
+| xlc | 1145 ms | 4113 ms | 2639 ms | 936 ms | 1059 ms |
+
 ## Object cache
 
-`--incremental` keeps one object per module with code in the cache directory (`--cache-dir`,
-default `.xlc-cache` next to the output) as `<module>-<fingerprint>-<sum>.o` (`.obj` for Windows).
+`--incremental` keeps one object per module with code in the project root as `<module>-<fingerprint>-<sum>.o` (`.obj` for Windows).
 The sum is the hash of the bytes of the file, 16 hex digits. An object with the module's name and
 fingerprint is reused when its bytes have the sum its name says. src/cache owns the files;
 src/cli/incremental.xl asks it for each object and generates the missing ones.

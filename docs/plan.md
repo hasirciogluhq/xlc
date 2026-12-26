@@ -76,10 +76,9 @@ or xl-lsp is done in their repositories and needs a release of xlc.
 
 - 13.1 A parameter of a meta function (docs/metaprogramming.md) MAY have a default. The language has no
   parameter defaults yet.
-- 13.3 Ready stdlib and packages. A shared cache root and a project cache root, given by the caller, with
-  documented defaults. Units work together with `--incremental`: only changed modules of the program are
-  compiled at `-O0`. `--no-cache` turns the cache off. Old entries are deleted by age. `xl build` passes
-  the roots and is incremental by default, `xl env --json` prints them, `xl clean` empties them.
+- 13.3 Ready stdlib and packages, the part of `xl` (docs/units.md "The two roots of the cache"): `xl build`
+  passes the roots and `--own-root` for each dependency given by a path, and is incremental by default,
+  `xl env --json` prints the roots, `xl clean` empties them.
 - 13.4 `xlc --serve` with `check`: JSON lines on stdin and stdout, one process per project, open texts in
   memory only, progress events while the cache fills, an open file before the rest, a newer edit cancels
   older work. xl-lsp shows diagnostics and progress with it.
