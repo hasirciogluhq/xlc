@@ -38,7 +38,7 @@ xlc [options] main.xl [prebuilt.o ...] [-o out] [--emit=exe|obj|header|static|sh
 | Executable (default) | `xlc main.xl -o main` |
 | Object | `xlc main.xl --emit=obj` |
 | Static / shared library, C header | `xlc lib.xl --emit=static\|shared\|header` |
-| Windows kernel-mode driver | `xlc driver.xl --emit=driver --target x86_64-pc-windows-msvc -o driver.sys` |
+| Windows kernel-mode driver | `xlc driver.xl --emit=driver --target x86_64-pc-windows-msvc -o driver.sys` ([docs/windows-driver.md](docs/windows-driver.md)) |
 | Windows C runtime | `--crt=static\|dynamic --sysroot DIR` (an xwin splat or a copy of the kits) |
 | Type-check only | `xlc main.xl --check` |
 | Prove the `@proof` functions | `xlc main.xl --verify` |
