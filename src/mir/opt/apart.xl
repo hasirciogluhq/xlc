@@ -1,0 +1,726 @@
+// apart: a loop that writes elements and reads a field again each turn, since the store may change it, gets a test
+// before it that the elements lie elsewhere:
+//
+//   ph: goto h     ->     ph: t = (*v).ptr; if the elements are apart from (*v).ptr then h else h2
+//
+// `h` is the loop with `t` for the field and `h2` a copy that reads the field each turn.
+//
+// The loop goes on while `x < y`, where `x` grows by one a turn or `y` shrinks by one, or both. So it takes at
+// most `d = y - x` turns, with the values before the loop, and a counter that moves by `c` a turn stays within `c * d`
+// of where it starts. Every store goes to `base + k * counter + off`: its bytes in all turns are `len` bytes from
+// `start`. The `n` bytes of the field at `a` are none of them when `a + n - 1 - start >= len + n - 1`, in words that
+// wrap around. While no store has changed a field, `t` is what the loop would read, so the test needs only the
+// values from before the loop.
+//
+// It takes innermost loops that version.xl can copy. Loops of one block are left to vectorize and widen, which make
+// such tests themselves.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/collections/vecs" import filled
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_ARRAY
+from "../../codegen/common/types" import KIND_INT, KIND_PTR
+from "../model" import Body, Statement, Place, Operand, Rvalue, PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_CONSTANT, CK_INT,
+    RK_USE, RK_ADDRESS_OF, RK_BINARY, RK_CAST, TK_BRANCH, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Cfg, Uses, buildCfg, blocksOfLoop, mayLoop, writesRoot
+from "loops" import LicmState, LoopMemory, headers, preheader, loopFacts, loopMemory, fieldsEnd, storesMemory, inSlot, samePlace
+from "memory" import Range
+from "version" import copyable, copyLoop
+from "widen" import Writer, copyOf, endType
+
+/// The most tests of stores against fields before a loop, and the most fields it reads.
+const TEST_LIMIT: usize = 4
+const FIELD_LIMIT: usize = 4
+/// The most turns and the most bytes an address moves by in one: their product cannot wrap around.
+const TURN_LIMIT: u64 = 1 << 48
+const STEP_LIMIT: i64 = 1 << 14
+/// How many definitions an address is followed through.
+const DEPTH: u32 = 12
+
+/// A field the loop reads: `(*v).f`, or `v.f` for a local `v` whose address is taken.
+struct Field {
+    place: Place
+    end: u64       ///< where it ends in the object of `v`
+    size: u64
+    kept: bool     ///< the loop surely does not write it when the tests hold
+    tested: bool   ///< a store may write it
+    value: u32     ///< the local that holds it in the fast loop
+}
+
+/// `base + scale * counter + off`, in words that wrap around. A part that is not there is -1.
+struct Sum {
+    known: bool
+    base: i64      ///< a local the loop does not change
+    field: i64     ///< or a field, by its number
+    counter: i64
+    scale: u64
+    off: u64
+}
+
+fn unknown() -> Sum {
+    return Sum { known: false, base: -1, field: -1, counter: -1, scale: 0, off: 0 }
+}
+
+fn constantSum(v: u64) -> Sum {
+    local s = unknown()
+    s.known = true
+    s.off = v
+    return s
+}
+
+fn added(x: *Sum, y: *Sum) -> Sum {
+    local based = (x.base >= 0 || x.field >= 0) && (y.base >= 0 || y.field >= 0)
+    if !x.known || !y.known || based || (x.counter >= 0 && y.counter >= 0) { return unknown() }
+    local s = *x
+    if y.base >= 0 { s.base = y.base }
+    if y.field >= 0 { s.field = y.field }
+    if y.counter >= 0 {
+        s.counter = y.counter
+        s.scale = y.scale
+    }
+    s.off += y.off
+    return s
+}
+
+fn scaled(x: *Sum, by: u64) -> Sum {
+    if !x.known || x.base >= 0 || x.field >= 0 { return unknown() }
+    local s = *x
+    s.scale *= by
+    s.off *= by
+    return s
+}
+
+/// A store of the loop.
+struct Store {
+    at: Sum
+    size: u64
+    range: Range
+}
+
+/// An innermost loop with one jump back.
+class Loop {
+    cx: *OptContext
+    b: *Body
+    g: *Cfg
+    u: *Uses
+    head: u32
+    last: u32             ///< the block that jumps back
+    inLoop: Vec<bool>
+    defs: Vec<u32>        ///< per local: how many statements of the loop write it
+    defBlock: Vec<u32>    ///< and where the last of them is
+    defPos: Vec<u32>
+    fields: Vec<Field>
+    stores: Vec<Store>
+    low: Operand          ///< the loop goes on while `low < high`, tested by statement `test` of `last`
+    high: Operand
+    test: usize
+
+    fn init(self, cx: *OptContext, b: *Body, g: *Cfg, u: *Uses, head: u32, inLoop: Vec<bool>) {
+        self.cx = cx
+        self.b = b
+        self.g = g
+        self.u = u
+        self.head = head
+        self.last = head
+        self.inLoop = inLoop
+        self.defs = filled<u32>(b.locals.length(), 0)
+        self.defBlock = filled<u32>(b.locals.length(), 0)
+        self.defPos = filled<u32>(b.locals.length(), 0)
+        self.low = Operand()
+        self.high = Operand()
+        self.test = 0
+    }
+
+    fn typeOf(self, id: u32) -> str { return self.b.locals.get(id as usize).typeName.asStr() }
+
+    /// Whether `ty` is a pointer or an integer of 64 bits.
+    fn isWord(self, ty: str) -> bool {
+        if self.cx.lay.kind(ty) != K_INT { return false }
+        local s = self.cx.lay.scalar(ty)
+        return s.kind == KIND_PTR || (s.kind == KIND_INT && s.bits == 64)
+    }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    fn isFixed(self, id: u32) -> bool { return *self.defs.get(id as usize) == 0 && !self.u.isTaken(id) }
+
+    /// Notes the writes of the loop and finds the block that jumps back; false when there are several.
+    fn read(self) -> bool {
+        local jumps = 0
+        for in_, x in self.inLoop {
+            if !*in_ { continue }
+            local blk = self.b.blocks.get(x)
+            for to in blk.terminator.targets {
+                if *to != self.head { continue }
+                jumps += 1
+                self.last = x as u32
+            }
+            for s, si in blk.statements {
+                if !writesRoot(self.b, &s.place) { continue }
+                local id = s.place.localId as usize
+                self.defs.set(id, *self.defs.get(id) + 1)
+                self.defBlock.set(id, x as u32)
+                self.defPos.set(id, si as u32)
+            }
+        }
+        return jumps == 1 && self.last != self.head
+    }
+
+    /// What local `id` grows by in the last block, its only change in the loop; 0 when it is no counter.
+    fn stepOf(self, id: u32) -> i64 {
+        if *self.defs.get(id as usize) != 1 || *self.defBlock.get(id as usize) != self.last || self.u.isTaken(id) { return 0 }
+        local s = self.b.blocks.get(self.last as usize).statements.get(*self.defPos.get(id as usize) as usize)
+        local v = &s.value
+        if !s.place.isLocal() || v.kind != RK_BINARY || v.checked || !self.isWord(self.typeOf(id)) { return 0 }
+        local x = v.operands.get(0)
+        local k = v.operands.get(1)
+        if x.kind == OK_CONSTANT || !x.place.isLocal() || x.place.localId != id || k.kind != OK_CONSTANT || k.constant.kind != CK_INT { return 0 }
+        local by = k.constant.intBits as i64
+        switch {
+            case v.op.asStr() == "+" { return by }
+            case v.op.asStr() == "-" { return -by }
+            default { return 0 }
+        }
+    }
+
+    // ---- the fields ---------------------------------------------------------------------------
+
+    /// The steps of `p` that name a field the loop reads: up to the end, or up to a pointer the next step goes
+    /// through. 0 when there is none.
+    fn fieldSteps(self, p: *Place) -> usize {
+        // A local that `split` made holds a field already.
+        if p.projections.length() == 0 || p.localId as usize >= self.defs.length() || *self.defs.get(p.localId as usize) > 0 { return 0 }
+        local slot = inSlot(p, self.u)
+        if !slot && (p.projections.get(0).kind != PK_DEREF || self.u.isTaken(p.localId)) { return 0 }
+        local n: usize = 1
+        while n < p.projections.length() && p.projections.get(n).kind == PK_FIELD { n += 1 }
+        local ty: str = p.projections.get(n - 1).typeName.asStr()
+        local k = self.cx.lay.kind(ty)
+        if k != K_INT && k != K_FLOAT { return 0 }
+        return n == p.projections.length() || ty.ptr[0] == b'*' ? n : 0
+    }
+
+    /// The number of the field that the first `n` steps of `p` name; -1 when it is none of `fields`.
+    fn fieldAt(self, p: *Place, n: usize) -> i64 {
+        for f, i in self.fields {
+            if f.place.projections.length() != n || f.place.localId != p.localId { continue }
+            local same = true
+            for pr, k in f.place.projections {
+                local q = p.projections.get(k)
+                if pr.kind != q.kind || pr.field != q.field || !pr.typeName.equals(&q.typeName) { same = false }
+            }
+            if same { return i as i64 }
+        }
+        return -1
+    }
+
+    /// Notes the field `p` reads. When `p` is the target of a store or of `&`, `whole` is false: the field at its end is
+    /// not read.
+    fn noteField(self, p: *Place, whole: bool) {
+        local n = self.fieldSteps(p)
+        if n == 0 || (!whole && n == p.projections.length()) || self.fieldAt(p, n) >= 0 { return }
+        local head = p.clone()
+        head.projections.truncate(n)
+        local size = self.sizeOf(head.projections.get(n - 1).typeName.asStr())
+        local end = self.fieldEnd(&head)
+        self.fields.push(Field { place: head, end: end, size: size, kept: true, tested: false, value: 0 })
+    }
+
+    fn fieldEnd(self, p: *Place) -> u64 {
+        if p.projections.get(0).kind == PK_DEREF { return fieldsEnd(self.cx, p, p.projections.length()) }
+        local ty: str = self.typeOf(p.localId)
+        local at: u64 = 0
+        for pr in p.projections {
+            at += self.cx.lay.fieldOff(ty, pr.field)
+            ty = pr.typeName.asStr()
+        }
+        return at + self.sizeOf(ty)
+    }
+
+    /// Lets the places of the loop read the local of a field for the field.
+    fn useValue(self, p: *Place, whole: bool) {
+        local n = self.fieldSteps(p)
+        if n == 0 || (!whole && n == p.projections.length()) { return }
+        local i = self.fieldAt(p, n)
+        if i < 0 || !self.fields.get(i as usize).kept { return }
+        local rest = placeOf(self.fields.get(i as usize).value)
+        for k in n..p.projections.length() { rest.projections.push(p.projections.get(k).clone()) }
+        *p = rest
+    }
+
+    /// Visits every place the loop reads or writes: notes its field, or with `replace` puts the local there.
+    fn places(self, replace: bool) {
+        for in_, x in self.inLoop {
+            if !*in_ { continue }
+            local blk = self.b.blocks.get(x)
+            for s in blk.statements {
+                self.visit(&s.place, false, replace)
+                if s.value.kind == RK_ADDRESS_OF { self.visit(&s.value.place, false, replace) }
+                for o in s.value.operands { if o.kind != OK_CONSTANT { self.visit(&o.place, true, replace) } }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_BRANCH && t.operand.kind != OK_CONSTANT { self.visit(&t.operand.place, true, replace) }
+        }
+    }
+
+    fn visit(self, p: *Place, whole: bool, replace: bool) {
+        if replace { self.useValue(p, whole) } else { self.noteField(p, whole) }
+    }
+
+    // ---- the addresses ------------------------------------------------------------------------
+
+    /// Local `id` as statement `si` of block `bi` reads it.
+    fn localSum(self, id: u32, bi: u32, si: usize, depth: u32) -> Sum {
+        if depth == DEPTH || id as usize >= self.defs.length() || self.u.isTaken(id) || !self.isWord(self.typeOf(id)) { return unknown() }
+        local s = constantSum(0)
+        if *self.defs.get(id as usize) == 0 {
+            s.base = id as i64
+            return s
+        }
+        if *self.defs.get(id as usize) != 1 { return unknown() }
+        local db = *self.defBlock.get(id as usize)
+        local at = *self.defPos.get(id as usize) as usize
+        if self.stepOf(id) != 0 {
+            // Behind its step it has the value of the next turn.
+            if bi == self.last && si > at { return unknown() }
+            s.counter = id as i64
+            s.scale = 1
+            return s
+        }
+        local def = self.b.blocks.get(db as usize).statements.get(at)
+        // Else it may hold the value of the turn before.
+        local before = db == bi ? at < si : self.g.dominates(db, bi)
+        if !before || !def.place.isLocal() { return unknown() }
+        return self.valueSum(&def.value, db, at, depth + 1)
+    }
+
+    fn operandSum(self, o: *Operand, bi: u32, si: usize, depth: u32) -> Sum {
+        if o.kind == OK_CONSTANT { return o.constant.kind == CK_INT ? constantSum(o.constant.intBits) : unknown() }
+        if o.place.isLocal() { return self.localSum(o.place.localId, bi, si, depth) }
+        local n = self.fieldSteps(&o.place)
+        if n != o.place.projections.length() || !self.isWord(o.place.projections.get(n - 1).typeName.asStr()) { return unknown() }
+        return self.fieldSum(&o.place, n)
+    }
+
+    fn fieldSum(self, p: *Place, n: usize) -> Sum {
+        local s = constantSum(0)
+        s.field = self.fieldAt(p, n)
+        s.known = s.field >= 0
+        return s
+    }
+
+    fn valueSum(self, v: *Rvalue, bi: u32, si: usize, depth: u32) -> Sum {
+        if v.kind == RK_USE || v.kind == RK_CAST { return self.operandSum(v.operands.get(0), bi, si, depth) }
+        if v.kind == RK_ADDRESS_OF { return self.addressSum(&v.place, bi, si, depth) }
+        if v.kind != RK_BINARY || v.checked { return unknown() }
+        local x = self.operandSum(v.operands.get(0), bi, si, depth)
+        local y = self.operandSum(v.operands.get(1), bi, si, depth)
+        if v.op.asStr() == "+" { return added(&x, &y) }
+        if !y.known || y.base >= 0 || y.field >= 0 || y.counter >= 0 { return unknown() }
+        switch {
+            case v.op.asStr() == "-" {
+                local minus = constantSum(0 - y.off)
+                return added(&x, &minus)
+            }
+            case v.op.asStr() == "*" { return scaled(&x, y.off) }
+            case v.op.asStr() == "<<" && y.off < 32 { return scaled(&x, 1 << y.off) }
+            default { return unknown() }
+        }
+    }
+
+    /// The address of `p`, a place behind a pointer.
+    fn addressSum(self, p: *Place, bi: u32, si: usize, depth: u32) -> Sum {
+        if p.projections.length() == 0 { return unknown() }
+        local n = self.fieldSteps(p)
+        if n == p.projections.length() { n = 0 }
+        local s = n > 0 ? self.fieldSum(p, n) : self.localSum(p.localId, bi, si, depth)
+        local ty: str = n > 0 ? p.projections.get(n - 1).typeName.asStr() : self.typeOf(p.localId)
+        if ty.len == 0 || ty.ptr[0] != b'*' { return unknown() }
+        for i in n..p.projections.length() {
+            local pr = p.projections.get(i)
+            local to: str = pr.typeName.asStr()
+            switch {
+                case pr.kind == PK_DEREF && i == n {}
+                case pr.kind == PK_INDEX && (i == n || self.cx.lay.kind(ty) == K_ARRAY) {
+                    local index = self.localSum(pr.index, bi, si, depth)
+                    local by = scaled(&index, self.sizeOf(to))
+                    s = added(&s, &by)
+                }
+                case pr.kind == PK_FIELD && i > n { s.off += self.cx.lay.fieldOff(ty, pr.field) }
+                default { return unknown() }
+            }
+            ty = to
+        }
+        return s
+    }
+
+    // ---- plain places -------------------------------------------------------------------------
+
+    /// Whether counter `id` still has the value of this turn at statement `si` of block `bi`.
+    fn isCurrent(self, id: u32, bi: u32, si: usize) -> bool {
+        return bi != self.last || si <= *self.defPos.get(id as usize) as usize
+    }
+
+    /// Lets the loop name what it knows the address of as `base[counter]`, one instruction in the selectors, and read
+    /// a counter in place of its copies. The locals this leaves without a reader go with dead-stores.
+    fn straighten(self) {
+        for in_, x in self.inLoop {
+            if !*in_ { continue }
+            for s, si in self.b.blocks.get(x).statements {
+                self.indexed(&s.place, x as u32, si)
+                for o in s.value.operands {
+                    if o.kind == OK_CONSTANT { continue }
+                    if o.place.isLocal() { self.original(o, x as u32, si) } else { self.indexed(&o.place, x as u32, si) }
+                }
+            }
+        }
+    }
+
+    fn original(self, o: *Operand, bi: u32, si: usize) {
+        local s = self.localSum(o.place.localId, bi, si, 0)
+        if !s.known || s.base >= 0 || s.field >= 0 || s.counter < 0 || s.scale != 1 || s.off != 0 { return }
+        local c = s.counter as u32
+        if c != o.place.localId && self.isCurrent(c, bi, si) && self.typeOf(c) == self.typeOf(o.place.localId) { *o = copyOf(c) }
+    }
+
+    fn indexed(self, p: *Place, bi: u32, si: usize) {
+        if p.projections.length() == 0 || p.projections.get(0).kind != PK_DEREF { return }
+        local pr = p.projections.get(0)
+        local s = self.localSum(p.localId, bi, si, 0)
+        if !s.known || s.counter < 0 || s.off != 0 || s.scale != self.sizeOf(pr.typeName.asStr()) || (s.base < 0 && s.field < 0) { return }
+        if s.field >= 0 && !self.fields.get(s.field as usize).kept { return }
+        local c = s.counter as u32
+        local base = s.field >= 0 ? self.fields.get(s.field as usize).value : s.base as u32
+        local ty: str = self.typeOf(base)
+        if !self.isCurrent(c, bi, si) || self.typeOf(c) != "usize" || ty[0] != b'*' || ty[1..] != pr.typeName.asStr() { return }
+        p.localId = base
+        pr.kind = PK_INDEX
+        pr.index = c
+    }
+
+    // ---- the end of the loop ------------------------------------------------------------------
+
+    /// How operand `o` of the last test moves: 1, -1, or 0 for a value the loop does not change; 2 for anything else.
+    fn sideStep(self, o: *Operand) -> i64 {
+        if o.kind == OK_CONSTANT { return o.constant.kind == CK_INT ? 0 : 2 }
+        if !o.place.isLocal() { return self.operandSum(o, self.last, self.test, 0).known ? 0 : 2 }
+        local id = o.place.localId
+        if !self.isWord(self.typeOf(id)) { return 2 }
+        if self.isFixed(id) { return 0 }
+        local by = self.stepOf(id)
+        // The test reads the value of the next turn.
+        return (by == 1 || by == -1) && (*self.defPos.get(id as usize) as usize) < self.test ? by : 2
+    }
+
+    /// Finds `low` and `high`; false when the loop does not end in such a test.
+    fn readEnd(self) -> bool {
+        local blk = self.b.blocks.get(self.last as usize)
+        local t = &blk.terminator
+        if t.kind != TK_BRANCH || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() { return false }
+        local id = t.operand.place.localId as usize
+        if *self.defs.get(id) != 1 || *self.defBlock.get(id) != self.last || self.u.isTaken(id as u32) { return false }
+        self.test = *self.defPos.get(id) as usize
+        local v = &blk.statements.get(self.test).value
+        if v.kind != RK_BINARY || v.checked { return false }
+        local goes = *t.targets.get(0) == self.head
+        local op = v.op.asStr()
+        local first = op == (goes ? "<" : ">=")
+        if !first && op != (goes ? ">" : "<=") { return false }
+        self.low = v.operands.get(first ? 0 : 1).clone()
+        self.high = v.operands.get(first ? 1 : 0).clone()
+        local up = self.sideStep(&self.low)
+        local down = self.sideStep(&self.high)
+        return (up == 1 && (down == 0 || down == -1)) || (up == 0 && down == -1)
+    }
+
+    // ---- what is tested -----------------------------------------------------------------------
+
+    /// Finds the stores, and the fields that hold when the tests do. False when the loop gains nothing.
+    fn pair(self, m: *LoopMemory) -> bool {
+        for f in self.fields {
+            // The load before the loop must not fault.
+            if f.place.projections.get(0).kind == PK_DEREF && f.end > m.readable(f.place.localId) { f.kept = false }
+        }
+        for in_, x in self.inLoop {
+            if !*in_ { continue }
+            for s, si in self.b.blocks.get(x).statements {
+                if !storesMemory(self.cx, self.b, self.u, &s.place) { continue }
+                local size = self.sizeOf(endType(self.b, &s.place).asStr())
+                self.stores.push(Store { at: self.addressSum(&s.place, x as u32, si, 0), size: size, range: m.mem.rangeOf(&s.place) })
+            }
+        }
+        for s in self.stores {
+            for f in self.fields {
+                local r = m.mem.rangeOf(&f.place)
+                if m.mem.apart(&s.range, &r) { continue }
+                // A store that stays at one address is most likely one to the field.
+                if s.at.known && s.at.counter >= 0 { f.tested = true } else { f.kept = false }
+            }
+        }
+        local gains = false
+        for f in self.fields { if f.kept && f.tested { gains = true } }
+        return gains && self.holds(&self.low) && self.holds(&self.high) && self.reaches()
+    }
+
+    /// Whether the value of `o` is known before the loop.
+    fn holds(self, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT || o.place.isLocal() { return true }
+        return self.fields.get(self.fieldAt(&o.place, o.place.projections.length()) as usize).kept
+    }
+
+    /// Whether the test of every store that needs one can be written.
+    fn reaches(self) -> bool {
+        for s in self.stores {
+            if !s.at.known || s.at.counter < 0 { continue }
+            if s.at.field >= 0 && !self.fields.get(s.at.field as usize).kept { return false }
+            if self.delta(s) == 0 || s.size == 0 { return false }
+        }
+        return true
+    }
+
+    /// The bytes the address of store `s` moves by in a turn; 0 when they are too many.
+    fn delta(self, s: *Store) -> i64 {
+        local by = self.stepOf(s.at.counter as u32)
+        local k = s.at.scale as i64
+        if by <= -STEP_LIMIT || by >= STEP_LIMIT || k <= -STEP_LIMIT || k >= STEP_LIMIT { return 0 }
+        local d = by * k
+        return d <= -STEP_LIMIT || d >= STEP_LIMIT ? 0 : d
+    }
+}
+
+/// What the tests before the loop are written with.
+class Tests {
+    l: *Loop
+    w: Writer
+    slow: u32
+    low: u32            ///< the words `low` and `high - low` before the loop
+    turns: u32
+    from_: Vec<Sum>     ///< the stores tested: where they start, with `low` for a counter that shrinks to it
+    sizes: Vec<u64>
+    deltas: Vec<i64>
+
+    fn init(self, l: *Loop, like: Statement, ph: u32, slow: u32) {
+        self.l = l
+        self.w = Writer(l.b, like)
+        self.w.at = ph
+        self.slow = slow
+        self.low = 0
+        self.turns = 0
+    }
+
+    fn word(self, id: u32) -> u32 {
+        return self.l.typeOf(id) == "usize" ? id : self.w.cast(id, "usize")
+    }
+
+    /// `o` of the last test, before the loop, in a local.
+    fn side(self, o: *Operand) -> u32 {
+        if o.kind == OK_CONSTANT { return self.w.hold(o.constant.typeName.asStr(), o.clone()) }
+        if o.place.isLocal() { return o.place.localId }
+        return self.l.fields.get(self.l.fieldAt(&o.place, o.place.projections.length()) as usize).value
+    }
+
+    /// The loop starts, and takes few enough turns.
+    fn count(self) {
+        local x = self.side(&self.l.low)
+        local y = self.side(&self.l.high)
+        self.w.check(x, "<", copyOf(y), self.slow)
+        self.low = self.word(x)
+        self.turns = self.w.binary("usize", self.word(y), "-", copyOf(self.low))
+        self.w.check(self.turns, "<=", self.w.constant("usize", TURN_LIMIT), self.slow)
+    }
+
+    /// Notes store `s`, unless one with the same bytes is there: `high`, when it shrinks by one, goes down to `low`.
+    fn add(self, s: *Store) {
+        local at = s.at
+        local by = self.l.delta(s)
+        local c = at.counter as u32
+        local high = &self.l.high
+        local low = &self.l.low
+        if low.kind != OK_CONSTANT && low.place.isLocal() && low.place.localId == c {
+            at.counter = self.low as i64
+        } else if high.kind != OK_CONSTANT && high.place.isLocal() && high.place.localId == c {
+            // From `high` down to `low`, or from `low` up to `high`: the same bytes.
+            at.counter = self.low as i64
+            by = -by
+        }
+        for f, i in self.from_ {
+            if f.base == at.base && f.field == at.field && f.counter == at.counter && f.scale == at.scale && f.off == at.off &&
+                *self.sizes.get(i) == s.size && *self.deltas.get(i) == by { return }
+        }
+        self.from_.push(at)
+        self.sizes.push(s.size)
+        self.deltas.push(by)
+    }
+
+    /// The first byte that store `i` writes in any turn.
+    fn start(self, i: usize) -> u32 {
+        local s = *self.from_.get(i)
+        local id = self.word(s.counter as u32)
+        if s.scale != 1 { id = self.w.word(id, "*", s.scale) }
+        if s.base >= 0 { id = self.w.binary("usize", id, "+", copyOf(self.word(s.base as u32))) }
+        if s.field >= 0 { id = self.w.binary("usize", id, "+", copyOf(self.word(self.l.fields.get(s.field as usize).value))) }
+        if s.off != 0 { id = self.w.word(id, "+", s.off) }
+        local by = *self.deltas.get(i)
+        if by < 0 { id = self.w.binary("usize", id, "-", copyOf(self.w.word(self.turns, "*", -by as u64))) }
+        return id
+    }
+
+    /// Tests every store against bytes `lo` to `hi` of the object of `p`.
+    fn object(self, p: *Place, lo: u64, hi: u64) {
+        local a: u32 = 0
+        if p.projections.get(0).kind == PK_DEREF {
+            a = self.word(p.localId)
+        } else {
+            a = self.w.address(placeOf(p.localId), self.l.typeOf(p.localId))
+        }
+        local n = hi - lo
+        local end = self.w.word(a, "+", hi - 1)
+        for i in 0..self.from_.length() {
+            local by = *self.deltas.get(i)
+            local far = self.w.binary("usize", end, "-", copyOf(self.start(i)))
+            local bytes = self.w.word(self.turns, "*", (by < 0 ? -by : by) as u64)
+            local len = self.w.word(bytes, "+", *self.sizes.get(i) + n - 1)
+            self.w.check(far, ">=", copyOf(len), self.slow)
+        }
+    }
+}
+
+/// The objects whose fields are tested: the first field of each, and the bytes its fields take.
+struct Object {
+    field: usize
+    lo: u64
+    hi: u64
+}
+
+fn objectsOf(l: *Loop) -> Vec<Object> {
+    local out = Vec<Object>()
+    for f, i in l.fields {
+        if !f.kept || !f.tested { continue }
+        local seen = false
+        for o in out {
+            if l.fields.get(o.field).place.localId != f.place.localId { continue }
+            seen = true
+            if f.end - f.size < o.lo { o.lo = f.end - f.size }
+            if f.end > o.hi { o.hi = f.end }
+        }
+        if !seen { out.push(Object { field: i, lo: f.end - f.size, hi: f.end }) }
+    }
+    return out
+}
+
+/// Versions loop `l`; false when it cannot have a block before it.
+fn split(l: *Loop) -> bool {
+    local ph = preheader(l.b, l.g, l.head, &l.inLoop)
+    if ph < 0 { return false }
+    local slow = copyLoop(l.b, l.head, &l.inLoop)
+    local like = l.b.blocks.get(l.last as usize).statements.get(l.test).clone()
+    l.b.blocks.get(ph as usize).terminator.targets.clear()
+    local t = Tests(l, like, ph as u32, slow)
+    for f in l.fields {
+        if f.kept { f.value = t.w.hold(endType(l.b, &f.place).asStr(), placeOperand(OK_COPY, f.place.clone())) }
+    }
+    t.count()
+    for s in l.stores { if s.at.known && s.at.counter >= 0 { t.add(s) } }
+    for o in objectsOf(l) { t.object(&l.fields.get(o.field).place, o.lo, o.hi) }
+    t.w.goto_(t.w.at, l.head)
+    l.straighten()
+    l.places(true)
+    return true
+}
+
+/// The loop headed by `h`.
+fn apartLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
+    local inLoop = blocksOfLoop(b, g, h)
+    if !copyable(b, g, h, &inLoop) || b.blocks.get(h as usize).terminator.targets.contains(&h) { return false }
+    local st = LicmState(b)
+    local l = Loop(cx, b, g, &st.u, h, inLoop.clone())
+    if !l.read() { return false }
+    l.places(false)
+    if l.fields.length() == 0 || l.fields.length() > FIELD_LIMIT || !l.readEnd() { return false }
+    local lf = loopFacts(b, inLoop, &st.u)
+    local m: LoopMemory = loopMemory(cx, b, g, h, &lf, &st, true)
+    if !m.quiet || m.stores.length() == 0 || !l.pair(&m) { return false }
+    if l.stores.length() * objectsOf(&l).length() > TEST_LIMIT { return false }
+    return split(&l)
+}
+
+/// Whether block `bi` of `b` stores through a pointer.
+fn storesThrough(b: *Body, bi: usize) -> bool {
+    for s in b.blocks.get(bi).statements { if s.place.projections.length() > 0 && !writesRoot(b, &s.place) { return true } }
+    return false
+}
+
+/// `apart`.
+export fn apart(b: *Body, cx: *OptContext) -> bool {
+    // An address and `usize` are one word of 64 bits here.
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local stores = Vec<u32>()
+    for bi in 0..b.blocks.length() { if storesThrough(b, bi) { stores.push(bi as u32) } }
+    if stores.length() == 0 { return false }
+    local g = buildCfg(b)
+    local heads = Vec<u32>()
+    for bi in stores {
+        if *g.header.get(*bi as usize) < 0 { continue }
+        local h = *g.header.get(*bi as usize) as u32
+        if !heads.contains(&h) { heads.push(h) }
+    }
+    local changed = false
+    for h in heads {
+        if !apartLoop(cx, b, &g, *h) { continue }
+        changed = true
+        // New blocks go to the end: the other headers keep their numbers.
+        g = buildCfg(b)
+    }
+    return changed
+}
+
+#if test
+/// The MIR after the pass of a loop over the elements of `v` whose turn is `turn`.
+fn after(turn: str) -> String {
+    return mirAfter(String("""
+struct Row { at: *u64, n: usize, sum: u64 }
+export fn f(v: *Row, p: *u64) {
+    local i: usize = 0
+    local j = v.n
+    while i < j { TURN }
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("TURN", turn).asStr(), "apart")
+}
+
+/// How often the text of `mir` reads the pointer field.
+fn loads(mir: *String) -> usize {
+    return mir.split("(*_0).0").length() - 1
+}
+
+@test fn aFieldIsReadOnceBeforeTheLoop() {
+    // One load before the loop, and those of the copy that stays as it was.
+    local both = after("if i != 7 { v.at[i] = v.at[j] + 1 }\n i += 1\n j -= 1")
+    assert!(both.contains("[_2] = "))
+    assert!(both.contains("<= const 281474976710656"))
+    assert!(after("if i != 7 { v.at[i] = 5 }\n i += 1").contains("<= const 281474976710656"))
+}
+
+@test fn aLoopThatCannotBeTestedStays() {
+    for turn in [
+        // A step no test bounds, a store at an address the loop does not know, and one to the field itself.
+        "if i != 7 { v.at[i] = 5 }\n i = i * 2 + 1",
+        "if i != 7 { v.at[p[i] as usize] = 5 }\n i += 1",
+        "if i != 7 { v.at = &v.at[i] }\n i += 1",
+        // Behind its step the counter is one too high.
+        "if i != 7 { p[0] = 1 }\n i += 1\n v.at[i] = 5"] {
+        assert!(!after(*turn).contains("<= const 281474976710656"))
+    }
+    // Nothing to gain: the loop reads no field.
+    assert!(loads(&after("if i != 7 { p[i] = 5 }\n i += 1")) == 0)
+}
+#endif
