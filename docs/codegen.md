@@ -671,8 +671,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - The rules of the kernel (`target.kernel`: a driver, and `--kernel` with `--emit=obj|static|unit`): a
   `syscall`, a `@threadLocal`, a `--cpu` with AVX and a frame over 12288 bytes (`KERNEL_STACK`) are errors.
   Where other targets trap (a failed check without a `panic` role, code that must not run) the code is a fast
-  fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The object holds the absolute
-  symbol `@feat.00` with the bit 0x40000000. A driver is built without `--import std`: the roles of xl-std
+  fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The absolute
+  symbol `@feat.00`, which every COFF object holds, has the bit 0x40000000 here (and the bit 1 on i686: the
+  code has no SEH handler). A driver is built without `--import std`: the roles of xl-std
   allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and

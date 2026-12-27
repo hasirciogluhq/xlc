@@ -24,7 +24,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - src/link/symbols.xl: the object format of a file (ELF32, ELF64, Mach-O 64, COFF) and the
   global symbols it defines. A symbol counts when a linker could resolve a reference with it:
   global or weak binding with a section, common or absolute. A COFF weak external does not count
-  (lld-link loads no archive member for it).
+  (lld-link loads no archive member for it), except in an object that holds nothing else, such as the one of
+  libvcruntime that makes `_setjmp` another name of `_setjmpex` (`coffAliases`).
 - src/link/archive.xl: the `ar` writer and reader.
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
@@ -276,9 +277,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   still undefined and not satisfied by a weak external's alias, or the X of an `__imp_X` no
   import names; the loop runs until nothing more is read, so archive order does not matter.
   Sections with
-  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO, the `.debug*` and `.llvm*` sections and the
-  control flow guard, safe SEH, volatile metadata and checksum tables (`.gfids`, `.giats`,
-  `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
+  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO, the `.debug*` and `.llvm*` sections and the volatile
+  metadata and checksum tables (`.voltbl`, `.chks64`) are dropped; the lists of control flow guard and safe
+  SEH (`.gfids`, `.giats`, `.gljmp`, `.gehcont`, `.sxdata`) are read for the tables below; a section with
   IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
   machine 0 is read for any machine (libcmt's alias maps are such members). A /bigobj object is read as
   a plain one (link/coff.xl knows the two headers). A /GL object (the same signature, another class) is
@@ -311,6 +312,12 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
     commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
   - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
+  - `/SAFESEH[:NO]` (i686): the table of handlers and NO_SEH in an image without any. By default they are left
+    out when an object does not have the bit of `@feat.00`; with `/SAFESEH` that is an error.
+  - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
+    (src/link/guard.xl). It needs `--crt`, whose load configuration names the tables. The indirect calls of
+    xlang code are not checked.
+- The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
@@ -377,8 +384,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
   bytes lld-link writes.
 - Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
-  sections, such as the weak-definition thunks of a library object; they stay here), exports by
-  ordinal, under another name or PRIVATE, resources, `/safeseh` and control flow guard tables.
+  sections, such as the weak-definition thunks of a library object; they stay here) and resources.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left

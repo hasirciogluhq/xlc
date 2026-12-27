@@ -34,8 +34,7 @@
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
 // bytes. With `debug` the CodeView sections of the objects go into a PDB (pdb.xl), and `.rdata` gets
-// the debug directory that names it. Not done: exports by ordinal or under another name, resources, `/safeseh`
-// and control flow guard tables.
+// the debug directory that names it. Not done: resources.
 // See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii, fromParts, join
@@ -47,14 +46,19 @@ from "arm64" import pagesBetween, withAdr, adrOf, withImm12, withWords, wordsOf,
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, patch16, patch32, fill, putField
 from "pdb" import PdbWriter, PdbContribution, pdbSign, linkerModule
 from "pdbtypes" import PdbModule, noPdb
-from "coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTERNAL, CLASS_WEAK_EXTERNAL, SECTION_UNDEFINED, SECTION_ABSOLUTE
-from "symbols" import coffDefined
+from "coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTERNAL, CLASS_STATIC, CLASS_WEAK_EXTERNAL, SECTION_UNDEFINED, SECTION_ABSOLUTE
+from "symbols" import coffDefined, coffAliases
 from "imports" import PeImports
-from "peoptions" import PeOptions, Taken, directivesOf
+from "peoptions" import PeOptions, Taken, Choice, GUARD_CF, GUARD_LONGJMP, GUARD_EHCONT, directivesOf
+from "guard" import GuardTables, tableBytes, FEATURE_SAFESEH, FEATURE_GUARD_CF, FEATURE_GUARD_EHCONT, GUARD_INSTRUMENTED,
+    GUARD_FUNCTION_TABLE, GUARD_LONGJMP_TABLE, GUARD_EHCONT_TABLE, IMAGE_NO_SEH, IMAGE_GUARD_CF, TABLE_HANDLERS,
+    TABLE_FUNCTIONS, TABLE_LONGJMP, TABLE_EHCONT
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
 export const PE_I386: u32 = 0x14c
+/// The relocation of an i386 call.
+const I386_REL32: u32 = 0x14
 export const PE_ARM64: u32 = 0xaa64
 
 const SCN_CNT_CODE: u32 = 0x20
@@ -192,6 +196,8 @@ export class PeLinker {
     applied: usize              // of `options.alternates`, `includes` and `exports`: what `applyOptions` has seen
     appliedIncludes: usize
     appliedExports: usize
+    guards: GuardTables         ///< the tables of /SAFESEH and /guard:cf
+    imageFlags: u32             ///< what they add to DllCharacteristics
     expRva: u64
     expSize: u64
     outName: String             // the image's file name (the DLL name of its exports)
@@ -224,6 +230,7 @@ export class PeLinker {
         self.globalIds = HashMap<String, u32>()
         self.comdats = HashMap<String, u32>()
         self.imports = PeImports()
+        self.guards = GuardTables()
         self.outs.push(PeOutput(".text", SCN_CNT_CODE | SCN_EXECUTE | SCN_READ))
         self.outs.push(PeOutput(".rdata", SCN_CNT_INIT | SCN_READ))
         self.outs.push(PeOutput(".data", SCN_CNT_INIT | SCN_READ | SCN_WRITE))
@@ -321,6 +328,7 @@ export class PeLinker {
                     if !readTables(m, &t) || (t.machine != 0 && self.machine != 0 && t.machine != self.machine) { continue }
                     local syms = Vec<String>()
                     if !coffDefined(m, &syms) { continue }
+                    if syms.length() == 0 { syms = coffAliases(m) }
                     local id: u32 = self.lazyName.length() as u32
                     self.lazyName.push(format("{}({})", name, e.name.asStr()))
                     self.lazyData.push(String(m))
@@ -381,6 +389,7 @@ export class PeLinker {
         self.fileName.push(String(name))
         self.fileData.push(data)
         self.fileTables.push(t)
+        self.guards.features.push(0)
         self.fileSecBase.push(self.secMap.length())
         for i in 0..t.sections + 1 { self.secMap.push(-1) }
         self.fileSymBase.push(self.symValue.length())
@@ -439,8 +448,10 @@ export class PeLinker {
                 if !self.directives(f, sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize)) { return false }
                 continue
             }
-            if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             local name = self.secName(f, k)
+            // The symbols of the control flow guard and safe SEH tables; `collectTargets` reads them.
+            if self.guards.take(f as u32, k as u32, &name) { continue }
+            if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             // `.debug$P`: the types of the object of a precompiled header.
             local types = name.equals(".debug$T") || name.equals(".debug$P")
             if self.debug && (types || name.equals(".debug$S")) {
@@ -449,13 +460,8 @@ export class PeLinker {
                 self.cvTypes.push(types)
             }
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
-            // Control flow guard and safe SEH tables, volatile metadata and checksums: read only
-            // by a linker that writes those tables, which this one does not.
-            if name.startsWith(".gfids") || name.startsWith(".giats") || name.startsWith(".gljmp") ||
-                name.startsWith(".gehcont") || name.startsWith(".sxdata") || name.startsWith(".voltbl") ||
-                name.startsWith(".chks64") {
-                continue
-            }
+            // Volatile metadata and checksums are for a linker that writes those tables, which this one does not.
+            if name.startsWith(".voltbl") || name.startsWith(".chks64") { continue }
             local out: u32 = outOf(name.asStr(), chars)
             if out == OUT_OWN { out = self.ownOutput(name.asStr(), chars) }
             if self.isDriver && (chars & SCN_EXECUTE) != 0 && (chars & SCN_WRITE) != 0 {
@@ -484,8 +490,11 @@ export class PeLinker {
             self.symValue.push(value)
             self.symSection.push(s.section)
             self.symFile.push(f as u32)
+            if s.section == SECTION_ABSOLUTE && s.class_ == CLASS_STATIC && t.name(b, j).equals("@feat.00") {
+                self.guards.features.set(f, s.value)
+            }
             local gid: i64 = -1
-            local inFile = s.section > 0 && s.section as usize <= nsec
+            local inFile =s.section > 0 && s.section as usize <= nsec
             if s.class_ == CLASS_EXTERNAL || s.class_ == CLASS_WEAK_EXTERNAL {
                 local g: u32 = self.global(t.name(b, j).asStr())
                 gid = g as i64
@@ -787,6 +796,11 @@ export class PeLinker {
                     self.expRva = alignUp(rva + size, 4)
                     size = self.expRva + self.expSize - rva
                 }
+                for table in self.guards.all {
+                    if table.targets.length() == 0 { continue }
+                    table.rva = alignUp(rva + size, 4)
+                    size = table.rva + table.bytes() - rva
+                }
                 if self.debug {
                     self.debugRva = alignUp(rva + size, 4)
                     size = self.debugRva + DEBUG_DIR + DEBUG_NAME + self.pdbName.length() as u64 + 1 - rva
@@ -986,7 +1000,7 @@ export class PeLinker {
                 return String()
             }
             if rtype == 7 { return set32(f, s as i64 + sx32(rd32(f))) }   // DIR32NB
-            if rtype == 0x14 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
+            if rtype == I386_REL32 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
             if rtype == 0xa { return self.setSection(f, s) }
             if rtype == 0xb { return set32(f, self.secrel(s) + sx32(rd32(f))) }
             return format("relocation type {} is not supported", rtype)
@@ -1064,11 +1078,15 @@ export class PeLinker {
         self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
         // The entry may come from a library (the C runtime's mainCRTStartup).
         self.require(entry)
+        // No object names the load configuration: the linker takes it from the C runtime when it is there.
+        local config = String(self.machine == PE_I386 ? "__load_config_used" : "_load_config_used")
+        if !self.isDriver && self.lazyByName.containsKey(config.clone()) { self.global(config.asStr()) }
         if !self.pullMembers() { return String() }
         if !self.addThreadDirectory() { return String() }
         self.defineSynthetic()
         if !self.resolveImports() { return String() }
         if !self.resolveExports() { return String() }
+        if !self.collectTargets(entry) { return String() }
         if !self.layout() { return String() }
         // The TLS and load configuration directories: structures the C runtime defines.
         local tls = self.globalIds.get(String(self.machine == PE_I386 ? "__tls_used" : "_tls_used"))
@@ -1130,6 +1148,7 @@ export class PeLinker {
         // The load configuration's size is its first field.
         if self.loadCfgRva > 0 { self.loadCfgSize = rd32(&p[self.fileOff(self.loadCfgRva)]) as u64 }
         self.writeImports(p)
+        self.writeGuardTables(p)
         self.putBytes(p, self.expRva, &self.exportDirectory())
         for f in 0..self.fileName.length() {
             if !self.relocations(f, 1, p) { return String() }
@@ -1298,9 +1317,170 @@ export class PeLinker {
         return self.addObject("(thread-locals)", threadDirectory(self.machine, align))
     }
 
+    /// The global `name`, a C name, or nil when no object names it.
+    fn cGlobal(self, name: str) -> *PeGlobal {
+        local g = self.globalIds.get(format("{}{}", self.machine == PE_I386 ? "_" : "", name))
+        return g.isNone() ? nil : self.globals.get(*g.unwrap() as usize)
+    }
+
+    /// What the tables of /SAFESEH and /guard:cf hold: the symbols the objects list and, of an object without
+    /// the data of /guard:cf, every function that a relocation names, as lld-link does.
+    fn collectTargets(self, entry: str) -> bool {
+        local o = &self.options
+        if self.machine == PE_I386 && o.safeSeh != Choice.Off {
+            for bits, f in self.guards.features {
+                if o.safeSeh != Choice.On || (*bits & FEATURE_SAFESEH) != 0 { continue }
+                return self.fail(format("{}: /safeseh: the object does not say which handlers it has", self.fileName.get(f)))
+            }
+            // Without the table every handler is allowed, so one object that lists none leaves it out.
+            if self.guards.allHave(FEATURE_SAFESEH) {
+                self.listed(TABLE_HANDLERS, FEATURE_SAFESEH)
+                if self.guards.all.get(TABLE_HANDLERS).targets.length() == 0 { self.imageFlags |= IMAGE_NO_SEH }
+            }
+        }
+        local flags = self.cGlobal("__guard_flags")
+        if o.guard == 0 {
+            local instrumented = false
+            for bits in self.guards.features { if (*bits & FEATURE_GUARD_CF) != 0 { instrumented = true } }
+            if instrumented && flags != nil { flags.synthValue = GUARD_INSTRUMENTED as u64 }
+            return true
+        }
+        local config = self.cGlobal("_load_config_used")
+        if config == nil || !config.resolved() {
+            return self.fail(String("/guard:cf needs the load configuration of the C runtime (--crt)"))
+        }
+        for t in TABLE_FUNCTIONS..TABLE_LONGJMP { self.listed(t, FEATURE_GUARD_CF) }
+        if (o.guard & GUARD_LONGJMP) != 0 { self.listed(TABLE_LONGJMP, FEATURE_GUARD_CF) }
+        if (o.guard & GUARD_EHCONT) != 0 { self.listed(TABLE_EHCONT, FEATURE_GUARD_EHCONT) }
+        for bits, f in self.guards.features { if (*bits & FEATURE_GUARD_CF) == 0 { self.addressTaken(f) } }
+        self.addNamed(&String(entry))
+        for e in o.exports.all { if e.symbol.length() > 0 { self.addNamed(&e.symbol) } }
+        local functions = self.guards.all.get(TABLE_FUNCTIONS)
+        functions.settle()
+        // The check reads the table by 16 bytes, so each of its functions starts at such an address.
+        for target in functions.targets {
+            local is = self.sectionOfSymbol(self.definition(*target as usize))
+            if is >= 0 && *self.isAlign.get(is as usize) < 16 { self.isAlign.set(is as usize, 16) }
+        }
+        self.imageFlags |= IMAGE_GUARD_CF
+        if flags != nil {
+            flags.synthValue = (GUARD_INSTRUMENTED | GUARD_FUNCTION_TABLE | ((o.guard & GUARD_LONGJMP) != 0 ? GUARD_LONGJMP_TABLE : 0) |
+                ((o.guard & GUARD_EHCONT) != 0 ? GUARD_EHCONT_TABLE : 0)) as u64
+        }
+        return true
+    }
+
+    /// Adds the symbols that the objects with the bits `feature` list for `table`.
+    fn listed(self, table: usize, feature: u32) {
+        local t = self.guards.all.get(table)
+        for list in self.guards.lists {
+            local f = list.file as usize
+            if list.table != table || (*self.guards.features.get(f) & feature) == 0 { continue }
+            local b = self.fileData.get(f).asStr()
+            local h = self.secHdr(f, list.section as usize)
+            for k in 0..le32(b, h + 16) as usize / 4 {
+                local index = le32(b, le32(b, h + 20) as usize + k * 4) as usize
+                if index >= self.fileTables.get(f).symbols { continue }
+                local flat = *self.fileSymBase.get(f) + index
+                local at = self.definition(flat)
+                // A function of a dropped section has no address.
+                if at >= 0 && self.sectionOfSymbol(at) < 0 { continue }
+                t.targets.push(at >= 0 ? at as u64 : flat as u64)
+            }
+        }
+        t.settle()
+    }
+
+    /// Adds every function that a relocation of the object `f` names to the table of functions.
+    fn addressTaken(self, f: usize) {
+        local b = self.fileData.get(f).asStr()
+        local tables = self.fileTables.get(f)
+        for k in 1..tables.sections + 1 {
+            if *self.secMap.get(*self.fileSecBase.get(f) + k) < 0 { continue }
+            local relocs = tables.relocations(b, k)
+            for r in 0..relocs.count {
+                local at = relocs.at + r * 10
+                // An i386 call is relative; on the other machines an address may be computed that way too.
+                if self.machine == PE_I386 && le16(b, at + 8) == I386_REL32 { continue }
+                self.addFunction((*self.fileSymBase.get(f) + le32(b, at + 4) as usize) as i64)
+            }
+        }
+    }
+
+    /// `addFunction` for the global `name`.
+    fn addNamed(self, name: *String) {
+        local g = self.definedGlobal(name)
+        if g < 0 { return }
+        local gl = self.globals.get(g as usize)
+        self.addFunction(gl.def >= 0 ? gl.def : gl.weakAlias)
+    }
+
+    /// Adds the flat symbol `flat` to the table of functions when it is code: a function or the thunk of an import.
+    fn addFunction(self, flat: i64) {
+        if flat < 0 { return }
+        local at = self.definition(flat as usize)
+        if at < 0 {
+            local g = *self.symGlobal.get(flat as usize)
+            if g < 0 { return }
+            local gl = self.globals.get(g as usize)
+            if gl.imp >= 0 && !gl.impSlot { self.guards.all.get(TABLE_FUNCTIONS).targets.push(flat as u64) }
+            return
+        }
+        local is = self.sectionOfSymbol(at)
+        if is < 0 { return }
+        local f = *self.symFile.get(at as usize) as usize
+        local b = self.fileData.get(f).asStr()
+        if !self.fileTables.get(f).symbol(b, at as usize - *self.fileSymBase.get(f)).function { return }
+        if (le32(b, self.secHdr(f, *self.isIdx.get(is as usize) as usize) + 36) & SCN_EXECUTE) == 0 { return }
+        self.guards.all.get(TABLE_FUNCTIONS).targets.push(at as u64)
+    }
+
+    /// The flat symbol that defines the flat symbol `flat`, through its alias; -1 when none does.
+    fn definition(self, flat: usize) -> i64 {
+        local at = flat
+        // An alias may name another one; no chain is longer than this.
+        for _ in 0..16 {
+            local g = *self.symGlobal.get(at)
+            if g < 0 { return at as i64 }
+            local gl = self.globals.get(g as usize)
+            if gl.def < 0 && gl.weakAlias < 0 && gl.imp < 0 && gl.alt >= 0 { gl = self.globals.get(gl.alt as usize) }
+            if gl.def >= 0 { return gl.def }
+            if gl.def <= -2 || gl.synth > 0 || gl.imp >= 0 || gl.weakAlias < 0 { return -1 }
+            at = gl.weakAlias as usize
+        }
+        return -1
+    }
+
+    /// The input section that holds the flat symbol `flat`, or -1.
+    fn sectionOfSymbol(self, flat: i64) -> i64 {
+        if flat < 0 { return -1 }
+        local section = *self.symSection.get(flat as usize)
+        local f = *self.symFile.get(flat as usize) as usize
+        if section <= 0 || section as usize > self.fileTables.get(f).sections { return -1 }
+        return *self.secMap.get(*self.fileSecBase.get(f) + section as usize)
+    }
+
+    /// Writes the tables, whose addresses are known by now, and gives the load configuration their places.
+    fn writeGuardTables(self, p: *u8) {
+        for table in self.guards.all {
+            if table.targets.length() == 0 { continue }
+            local rvas = Vec<u64>()
+            for target in table.targets { rvas.push(self.symRva(*target as usize)) }
+            local bytes = tableBytes(&rvas)
+            self.putBytes(p, table.rva, &bytes)
+            local list = self.cGlobal(table.name.asStr())
+            if list != nil {
+                list.synth = SYNTH_RVA
+                list.synthValue = table.rva
+            }
+            local count = self.cGlobal(table.count.asStr())
+            if count != nil { count.synthValue = bytes.length() as u64 / 4 }
+        }
+    }
+
     /// Defines the names lld-link defines when nothing else does:`__ImageBase` (RVA 0) and the
     /// control flow guard and safe SEH table names the C runtime's load configuration refers to
-    /// (absolute 0: no such tables are written). The i386 spellings add a `_`.
+    /// (absolute 0 until `writeGuardTables` finds a table to write). The i386 spellings add a `_`.
     fn defineSynthetic(self) {
         local p: str = self.machine == PE_I386 ? "_" : ""
         local names: [str; 13] = ["__ImageBase", "__guard_fids_count", "__guard_fids_table", "__guard_flags",
@@ -1548,9 +1728,9 @@ export class PeLinker {
         // A DLL: WINDOWS_GUI, what lld-link writes when no subsystem is given (the loader does not
         // read it for a DLL).
         put16(out, self.isDll ? 2 : self.subsystem)
-        // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, FORCE_INTEGRITY when asked, and
+        // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, `imageFlags`, FORCE_INTEGRITY when asked, and
         // TERMINAL_SERVER_AWARE for a program.
-        put16(out, (wide ? 0x160 : 0x140) | (self.integrityCheck ? 0x80 : 0) | (self.isDll || self.isDriver ? 0 : 0x8000))
+        put16(out, (wide ? 0x160 : 0x140) | self.imageFlags | (self.integrityCheck ? 0x80 : 0) | (self.isDll || self.isDriver ? 0 : 0x8000))
         // Stack 8 MiB reserved and committed (no `__chkstk` probes: driver/link.xl), heap 1 MiB/4 KiB. A
         // driver runs on the stacks of the kernel; it has link.exe's 1 MiB/4 KiB.
         local stack: u64 = self.isDriver ? 0x100000 : 0x800000

@@ -53,12 +53,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
   no other tool can read them).
 - Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; `/bigobj` objects are
-  read, and written when an object has more sections than 16 bits can number; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
+  read, and written when an object has more sections than 16 bits can number; `@feat.00` in every object; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
   short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
   `/EXPORT` in every form, `/MERGE`, `/SECTION`, `/STACK`, `/HEAP`, `/ENTRY` and `/RELEASE` (docs/linker.md).
 - Missing:
-  - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
-    other features of the object). link.exe reads it to decide image flags.
   - `/MANIFEST*` and `/MANIFESTDEPENDENCY`.
 
 ## 4. Images (PE)
@@ -119,10 +117,15 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   tables: `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/GS` (security cookie and checks),
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
-- Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA. CFG names are resolved to 0.
-- Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; every default is
-  MSVC's (section 12): `/GS` and `/SAFESEH` on, `/guard:cf` and `/CETCOMPAT` off unless
-  given.
+- Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA; `/SAFESEH` on i686, on by default, with NO_SEH for an
+  image without handlers; `/guard:cf` in the linker (`--link-arg /guard:cf` with `--crt`): the tables, so that
+  the checked calls of C objects and of Windows accept the functions of xlang. The tables are compared with
+  those of lld-link; no run on a Windows that enforces them yet.
+- Missing, each an option with the default of MSVC (section 12):
+  - `/GS`, on by default: the cookie and its check in the functions of xlang.
+  - The check of `/guard:cf` before the indirect calls of xlang code, and its tables without `--crt`.
+  - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
+    would be wrong.
 
 ## 7. Debug information
 

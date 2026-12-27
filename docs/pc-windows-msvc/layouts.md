@@ -117,3 +117,22 @@ Source: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 - xwin names the architectures x86_64, aarch64 and x86; with `--preserve-ms-arch-notation` x64, arm64
   and x86 (https://github.com/Jake-Shadle/xwin).
 - The NuGet paths are those of version 10.0.26100.6584. Every package needs its license accepted.
+
+## 8. Tables of the load configuration
+
+Sources: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#load-configuration-layout,
+https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers, and LLVM 23.1.7,
+lld/COFF/Writer.cpp (`createSEHTable`, `createGuardCFTables`).
+
+- `_load_config_used` of the C runtime (`__load_config_used` on i386) is the directory. Its fields refer to
+  names the linker defines: a table and a count each, `__safe_se_handler_`, `__guard_fids_`, `__guard_iat_`,
+  `__guard_longjmp_`, `__guard_eh_cont_` with `table` or `count`; and `__guard_flags`.
+- A table is u32 RVAs, ascending, each once. An object lists the entries as u32 indexes into its symbol
+  table, in `.sxdata`, `.gfids$y`, `.giats$y`, `.gljmp$y` and `.gehcont$y`.
+- `__guard_flags`: CF_INSTRUMENTED 0x100, CF_FUNCTION_TABLE_PRESENT 0x400, CF_LONGJUMP_TABLE_PRESENT 0x10000,
+  EH_CONTINUATION_TABLE_PRESENT 0x400000. Without /guard:cf it is 0x100 when an object has the bit 0x800 of
+  `@feat.00`, else 0.
+- `/guard:cf`: of an object without that bit, each function (symbol type 0x20) that a relocation names is in the
+  table, on i386 not for a REL32. The entry and the exported functions are in it too. Every function in the table
+  is aligned to 16 bytes.
+- `/SAFESEH` needs the bit 1 of `@feat.00` in every object. With no handler at all the image has NO_SEH.
