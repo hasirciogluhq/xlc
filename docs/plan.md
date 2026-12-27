@@ -51,9 +51,6 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
   the way to 59.
 - 2.10 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
-- 2.11 A small loop that lies across a 4 KiB page runs up to twice as long on Apple CPUs, and any change of the code
-  before it may put it there: sort10/insertion 7 to 13, sort10/std-sort 70 to 98, sort10/bubble 38 to 46, with the same
-  instructions. Only the linker knows the addresses; it would move or pad the few functions that have such a loop.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants
   before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
   none).

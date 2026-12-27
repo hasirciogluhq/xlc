@@ -1,0 +1,191 @@
+// Keeps small loops inside a 4 KiB page. An Apple CPU runs a loop of a few instructions that lies
+// across a page up to twice as long, and any change of the code before it may put it there.
+//
+// `keepLoopsInPages` runs over the finished functions of an executable, before anything else goes
+// into the text section: a function with such a loop starts some words later, behind `nop`s. The
+// section is aligned to a page, so the offsets tell where the pages end. The result depends on the
+// code only, not on the number of threads that made it.
+from "std" import Vec
+from "std/testing" import assert
+from "../encode" import nop
+from "../../obj" import ObjectFile
+from "gen" import Gen
+
+/// The words of a page.
+const PAGE: u32 = 1024
+
+/// The most words of a loop that is kept in a page, and with it the most `nop`s before a function. A
+/// longer one loses little at its one crossing.
+const SMALL: u32 = 64
+
+/// A loop from word `head` to the branch back at word `tail`.
+struct Loop {
+    head: u32
+    tail: u32
+}
+
+/// From word `at` on the code moves by `by` words.
+struct Shift {
+    at: u32
+    by: u32
+}
+
+/// True when `w` is a branch, of any form that a loop closes with: b, b.cond, cbz, cbnz, tbz, tbnz.
+fn isJump(w: u32) -> bool {
+    return (w & 0xfc000000) == 0x14000000 || (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000
+}
+
+/// The small loops of the code of `g`, in its order.
+fn smallLoops(g: *Gen) -> Vec<Loop> {
+    local keys = Vec<u64>()
+    for f in g.fixups {
+        local head = *g.labelPos.get(f.label as usize)
+        if head > f.at || f.at - head >= SMALL || !isJump(*g.code.get(f.at as usize)) { continue }
+        keys.push((f.at as u64) << 32 | head as u64)
+    }
+    keys.sort()
+    local loops = Vec<Loop>()
+    for k in keys { loops.push(Loop { head: *k as u32, tail: (*k >> 32) as u32 }) }
+    return loops
+}
+
+/// How many of `loops[lo..hi]` lie across a page when they move by `by` words.
+fn crossings(loops: *Vec<Loop>, lo: usize, hi: usize, by: u32) -> usize {
+    local n: usize = 0
+    for i in lo..hi {
+        local l = loops.get(i)
+        if (l.head + by) / PAGE != (l.tail + by) / PAGE { n++ }
+    }
+    return n
+}
+
+/// The least shift from `by` on, by less than SMALL words more, with the fewest of `loops[lo..hi]` across a page.
+fn bestShift(loops: *Vec<Loop>, lo: usize, hi: usize, by: u32) -> u32 {
+    local best = by
+    local least = crossings(loops, lo, hi, by)
+    for more in 1..SMALL {
+        if least == 0 { break }
+        local n = crossings(loops, lo, hi, by + more)
+        if n < least {
+            least = n
+            best = by + more
+        }
+    }
+    return best
+}
+
+/// Where the functions that start at the words `starts` (ascending) move so that few of `loops` (by their
+/// tail, ascending) lie across a page.
+fn shiftsFor(starts: *Vec<u32>, loops: *Vec<Loop>) -> Vec<Shift> {
+    local out = Vec<Shift>()
+    local by: u32 = 0
+    local lo: usize = 0
+    for i in 0..starts.length() {
+        local hi = lo
+        while hi < loops.length() && (i + 1 == starts.length() || loops.get(hi).tail < *starts.get(i + 1)) { hi++ }
+        local to = bestShift(loops, lo, hi, by)
+        if to != by { out.push(Shift { at: *starts.get(i), by: to }) }
+        by = to
+        lo = hi
+    }
+    return out
+}
+
+/// Where word `at` goes: it moves with the last shift that starts at or before it.
+fn moved(shifts: *Vec<Shift>, at: u32) -> u32 {
+    local lo: usize = 0
+    local hi = shifts.length()
+    while lo < hi {
+        local mid = lo + (hi - lo) / 2
+        if shifts.get(mid).at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    return lo == 0 ? at : at + shifts.get(lo - 1).by
+}
+
+/// Moves the code of `g` and every position in it that is not relative to a function.
+fn move(g: *Gen, shifts: *Vec<Shift>) {
+    local code = Vec<u32>()
+    code.reserve(g.code.length() + shifts.last().by as usize)
+    local next: usize = 0
+    for i in 0..g.code.length() {
+        if next < shifts.length() && shifts.get(next).at as usize == i {
+            while code.length() < i + shifts.get(next).by as usize { nop(&code) }
+            next++
+        }
+        code.push(*g.code.get(i))
+    }
+    g.code = code
+    for i in 0..g.labelPos.length() { g.labelPos.set(i, moved(shifts, *g.labelPos.get(i))) }
+    for f in g.fixups { f.at = moved(shifts, f.at) }
+    for f in g.tabFixups { f.at = moved(shifts, f.at) }
+    for r in g.rels { r.addr = moved(shifts, r.addr / 4) * 4 }
+    for w in g.asmWords {
+        w.lo = moved(shifts, w.lo)
+        w.hi = moved(shifts, w.hi - 1) + 1
+    }
+    for i in 0..g.syms.names.length() {
+        if *g.syms.defined.get(i) && *g.syms.section.get(i) == g.text {
+            g.syms.offset.set(i, moved(shifts, (*g.syms.offset.get(i) / 4) as u32) as u64 * 4)
+        }
+    }
+}
+
+/// Moves the functions `todo`, all that `g` holds and in their order, so that few small loops lie across a page.
+export fn keepLoopsInPages(g: *Gen, todo: *Vec<u32>) {
+    if g.failed { return }
+    local loops = smallLoops(g)
+    if loops.length() == 0 { return }
+    g.o.alignTo(g.text, PAGE as u64 * 4)
+    local starts = Vec<u32>()
+    for fi in todo { starts.push(*g.labelPos.get(*fi as usize)) }
+    local shifts = shiftsFor(&starts, &loops)
+    if shifts.length() > 0 { move(g, &shifts) }
+}
+
+/// The shifts of three functions, of which the second and the third hold a loop.
+@test fn aFunctionMovesWhenItsLoopLiesAcrossAPage() {
+    local starts = Vec<u32>()
+    starts.push(0)
+    starts.push(1000)
+    starts.push(2030)
+    local loops = Vec<Loop>()
+    loops.push(Loop { head: 1020, tail: 1026 })
+    loops.push(Loop { head: 2036, tail: 2040 })
+    local shifts = shiftsFor(&starts, &loops)
+    // The first loop starts the page at 1024. Moved by 4 as well, the second one ends at 2044, in its page.
+    assert!(shifts.length() == 1 && shifts.get(0).at == 1000 && shifts.get(0).by == 4)
+    assert!(moved(&shifts, 999) == 999 && moved(&shifts, 1000) == 1004 && moved(&shifts, 2040) == 2044)
+    // One word later the second one crosses, so its function moves on.
+    loops.set(1, Loop { head: 2040, tail: 2044 })
+    shifts = shiftsFor(&starts, &loops)
+    assert!(shifts.length() == 2 && shifts.get(1).at == 2030 && shifts.get(1).by == 8)
+}
+
+@test fn loopsInsideAPageMoveNothing() {
+    local starts = Vec<u32>()
+    starts.push(0)
+    local loops = Vec<Loop>()
+    assert!(shiftsFor(&starts, &loops).length() == 0)
+    // The last word of a page and the first of the next one.
+    loops.push(Loop { head: 1000, tail: 1023 })
+    loops.push(Loop { head: 1024, tail: 1030 })
+    assert!(shiftsFor(&starts, &loops).length() == 0)
+}
+
+@test fn theShiftFitsAllLoopsOfAFunctionOrStays() {
+    local loops = Vec<Loop>()
+    loops.push(Loop { head: 1000, tail: 1063 })
+    loops.push(Loop { head: 1010, tail: 1040 })
+    assert!(crossings(&loops, 0, 2, 0) == 2 && bestShift(&loops, 0, 2, 0) == 24)
+    // The third loop crosses when it moves by 54 to 73, the fourth one by 20 to 55: no shift is better than none.
+    loops.set(1, Loop { head: 1974, tail: 1994 })
+    loops.push(Loop { head: 3016, tail: 3052 })
+    assert!(crossings(&loops, 0, 3, 0) == 1 && bestShift(&loops, 0, 3, 0) == 0)
+}
+
+@test fn everyLoopBranchIsAJump() {
+    // b, b.ne, cbz, cbnz, tbz, tbnz; then bl, adr, ret, add.
+    assert!(isJump(0x14000000) && isJump(0x54000001) && isJump(0xb4000000) && isJump(0x35000000))
+    assert!(isJump(0x36000000) && isJump(0xb7000000))
+    assert!(!isJump(0x94000000) && !isJump(0x10000000) && !isJump(0xd65f03c0) && !isJump(0x91000400))
+}

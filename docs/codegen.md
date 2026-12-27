@@ -226,6 +226,10 @@ relies on, each with its source. Keep it current with every codegen change.
     renamed: the debug information names it. The words of `__builtin_asm`, jump tables and the parts the
     Windows unwind codes describe are not touched.
   - test/e2e/machine_code.xl reads the code of its own functions; test/unit/condition_chains.test.xl.
+- Small loops in one page (arm64/isel/pages.xl, macOS from `-O2`): an Apple CPU runs a loop of a few instructions
+  that lies across a 4 KiB page up to twice as long. The text section of a whole program is aligned to such a page, and a
+  function with a loop of up to 64 instructions across one starts up to 63 `nop`s later. The object of one
+  module (`--incremental`, units) is left as it is.
 - A frame of 0 bytes has no `sub sp`, and a local no statement names has no slot (from `-O1`).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack
