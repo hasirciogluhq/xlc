@@ -125,6 +125,7 @@ name: `struct P`, `class C`, `enum E`, `fn f`. Then, in declaration order:
 ```
 attr NAME ARGS     an attribute of the declaration (after the first line) or of the field above
 generic T          a type parameter
+base Root          the base class of a class, the path as written (`Root`, `lib.Root`)
 field x i32        a field of a struct or class, the type as written (`Vec<String>`)
 member Red         a member of an enum
 value i32          a payload type of the member above
@@ -137,6 +138,11 @@ ARGS of an `attr` line are the arguments, each after one space: an identifier or
 written, a string as an xlang string literal (quoted; `\"`, `\\` and `\n` escaped), `key=value`
 for a keyed argument. The generated code is appended to the using module, so a type as written
 there names the same type in the generated code.
+
+A class with a base class has one `base` line, after the `generic` lines. A base takes no type
+arguments where it is written: a generic base is named through an alias (`type IntCell =
+Cell<i32>`, `class C : IntCell`), and the line names the alias. The `field` lines hold only the
+class's own fields; those of the base are not described. A parser skips a line it does not know.
 
 A change to this format MUST update this section, src/interp/attribute.xl and its tests in the
 same change, and the stdlib parser of it (`std/meta`, xl-std repository).
