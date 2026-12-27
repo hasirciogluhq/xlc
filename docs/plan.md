@@ -44,13 +44,16 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
   CPU time of a self-build at `-O3`, as much as a large pass, and changes few bodies.
 - 2.7 Search loops with an early exit compare 16 bytes per turn: 21 to 5. The reads are aligned, so that none crosses into
   a page that is not mapped. Large.
-- 2.8 A struct field or the cell before stays in a register over a loop: vec/pop-all 45 to 14, dp/levenshtein 25 to 13,
-  vec/reverse 36 to 22, sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
+- 2.8 A struct field or the cell before stays in a register over a loop: dp/levenshtein 25 to 13, vec/reverse 34 to 22,
+  sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
 - 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
   to 72, Rust 13. Left: a copy of the callee per comparison when a program sorts one type in several ways, and the rest of
   the way to 59.
 - 2.10 Smaller: a conditional count is vectorized; iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
+- 2.11 A small loop that lies across a 4 KiB page runs up to twice as long on Apple CPUs, and any change of the code
+  before it may put it there: sort10/insertion 7 to 13, sort10/std-sort 70 to 98, sort10/bubble 38 to 46, with the same
+  instructions. Only the linker knows the addresses; it would move or pad the few functions that have such a loop.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants
   before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
   none).
