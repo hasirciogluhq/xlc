@@ -170,18 +170,6 @@ a pass that returns bad MIR stop the build with a clear error. The examples live
 - Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables,
   security features, the PDB comparison, i686. It depends on no other step and MAY be built beside steps 4 to 7.
 
-### 9. Shorter compiler source
-
-No change of behavior. One commit per directory, each proven by a self-build and the same output. It is
-last because it touches files that every other step changes.
-
-- src/codegen, src/link, src/driver, src/query, src/serve, src/cli and src/cli.xl: delete the initial
-  values in `init` that repeat zero bytes ("Values not given", docs/ownership.md).
-- The same directories: `for x in v` for a loop over `0..v.length()` that starts with `v.get(i)`. A loop
-  that may change the length of its list stays.
-- Move the option parsing of src/cli.xl to a class in src/cli/args.xl. An option with an empty value,
-  such as `--dump-layout ""`, still says that it needs a value.
-
 ## On hold
 
 Each starts only when the user says so.
