@@ -35,9 +35,11 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
   (`ElfLinker`: `addFile` per object or archive, `addShared` per shared object, `addLast` for
   crtend.o and crtn.o, then `link`).
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
-- src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
+- src/link/pe/: the PE/COFF linker (`PeLinker` of index.xl: `setOutput`, `addImport` per imported
   function, `addFile` per object or import library, `pullMembers` while the driver loads the
-  default libraries, then `link`; `importLibrary` after a DLL). peoptions.xl reads the options of link.exe,
+  default libraries, then `link`; `importLibrary` after a DLL). image.xl holds what the steps share;
+  each step is a module of its own: input.xl, resolve.xl, drop.xl, guards.xl, layout.xl,
+  relocate.xl, tables.xl, debug.xl, header.xl, implib.xl. peoptions.xl reads the options of link.exe,
   exports.xl holds the exports and writes their directory.
 
 ## Static archives

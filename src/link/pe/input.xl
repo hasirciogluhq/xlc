@@ -1,0 +1,473 @@
+// Reads the inputs of the PE linker: objects and archives, their directives, the sections and symbols they
+// give, the output section each input section goes to, and the object made of the resources.
+from "std" import String, Vec, format
+from "std/str" import toLowerAscii
+from "std/testing" import assert
+from "../bytes" import le16, le32, cstrAt, sliceAt
+from "../coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTERNAL, CLASS_STATIC, CLASS_WEAK_EXTERNAL,
+    SECTION_UNDEFINED, SECTION_ABSOLUTE
+from "../symbols" import coffDefined, coffAliases
+from "../peoptions" import Taken, directivesOf
+from "../resources" import isResourceFile
+from "../guard" import FEATURE_SAFESEH
+from "../archive" import ArEntry, readArchive, memberBytes, isArchive
+from "image" import PeImage, PeOutput, PeGlobal, PE_AMD64, PE_I386, PE_ARM64, DLL_ENTRY, SCN_CNT_CODE, SCN_CNT_INIT,
+    SCN_CNT_UNINIT, SCN_LNK_INFO, SCN_LNK_REMOVE, SCN_LNK_COMDAT, SCN_DISCARDABLE, SCN_NOT_PAGED, SCN_EXECUTE,
+    SCN_READ, SCN_WRITE, OUT_TEXT, OUT_RDATA, OUT_DATA, OUT_TLS, OUT_FPTABLE, OUT_PDATA, OUT_OWN
+
+/// The flags an input section gives a section with a name of its own.
+const SCN_KEPT: u32 = SCN_CNT_CODE | SCN_CNT_INIT | SCN_CNT_UNINIT | SCN_DISCARDABLE | SCN_NOT_PAGED | SCN_EXECUTE | SCN_READ | SCN_WRITE
+
+fn setMachine(l: *PeImage, name: str, machine: u32) -> bool {
+    // IMAGE_FILE_MACHINE_UNKNOWN: an object with no code of its own (some library members).
+    if machine == 0 { return true }
+    if machine != PE_AMD64 && machine != PE_I386 && machine != PE_ARM64 {
+        return l.fail(format("{}: not a COFF object of a supported machine", name))
+    }
+    if l.machine == 0 {
+        l.machine = machine
+        l.wide = machine != PE_I386
+    } else if machine != l.machine {
+        return l.fail(format("{}: machine {} differs from the other objects", name, machine))
+    }
+    return true
+}
+
+/// Adds an object or an archive. In an archive each short import member declares one import
+/// (the `.idata$` descriptor objects are not needed, the tables are written here) and each
+/// other object member is read on demand (`pullMembers`).
+export fn addFile(l: *PeImage, name: str, data: String) -> bool {
+    local b = data.asStr()
+    if toLowerAscii(name).endsWith(".def") {
+        local err = l.imports.readList(b)
+        return err.length() == 0 || l.fail(format("{}: {}", name, err.asStr()))
+    }
+    if isResourceFile(b) { return l.resources.read(b) || l.fail(format("{}: a damaged resource file", name)) }
+    if isArchive(b) {
+        local members = Vec<ArEntry>()
+        if !readArchive(b, &members) { return l.fail(format("{}: malformed archive", name)) }
+        for e in members {
+            local m = memberBytes(b, e)
+            if isShortImport(m) {
+                // An import of another machine (ARM64EC in an arm64 kernel32.lib) is not read.
+                if l.machine != 0 && le16(m, 6) != l.machine { continue }
+                if !setMachine(l, name, le16(m, 6)) { return false }
+                local sym = cstrAt(m, 20)
+                local dll = cstrAt(m, 20 + sym.len + 1)
+                local ordinal = shortImportOrdinal(m)
+                local imp = ordinal != 0 ? l.cName(sym) : shortImportName(m)
+                l.imports.add(dll, imp.asStr(), ordinal)
+                // The objects name the import by its symbol, which may differ from the name
+                // the DLL exports: i386 `_Sleep@4` (`__imp__Sleep@4`) imports `Sleep`.
+                l.imports.alias(l.cName(sym).asStr(), imp.asStr())
+            } else if !isImportDescriptor(m) {
+                // An object member: read later, when it defines a name still undefined. A
+                // member that is no object of the link's machine is not read: a /GL object, an
+                // object of another machine (ARM64EC in an arm64 library) or another kind of
+                // file. It is an error only if a name only it defines is needed (then that
+                // name stays undefined).
+                local t = CoffTables { }
+                if !readTables(m, &t) || (t.machine != 0 && l.machine != 0 && t.machine != l.machine) { continue }
+                local syms = Vec<String>()
+                if !coffDefined(m, &syms) { continue }
+                if syms.length() == 0 { syms = coffAliases(m) }
+                local id: u32 = l.lazyName.length() as u32
+                l.lazyName.push(format("{}({})", name, e.name.asStr()))
+                l.lazyData.push(String(m))
+                l.lazyDone.push(false)
+                for s in syms {
+                    if !l.lazyByName.containsKey(s.clone()) { l.lazyByName.put(s.clone(), id) }
+                }
+            }
+        }
+        return true
+    }
+    return addObject(l, name, data)
+}
+
+/// Reads the archive members that define a name still undefined, until none does. A weak
+/// external with an alias loads nothing (as in lld-link). `__imp_X` with no import named X
+/// loads the member defining X (the slot then holds its address).
+export fn pullMembers(l: *PeImage) -> bool {
+    local changed = true
+    while changed {
+        changed = false
+        local n: usize = l.globals.length()
+        for g in 0..n {
+            local gl: *PeGlobal = l.globals.get(g)
+            if gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 || gl.synth > 0 { continue }
+            local name = gl.name.clone()
+            local m = l.lazyByName.get(name.clone())
+            if m.isNone() {
+                local prefix: str = l.machine == PE_I386 ? "__imp__" : "__imp_"
+                if !name.startsWith(prefix) { continue }
+                local c = String(sliceAt(name.asStr(), prefix.len, name.length() - prefix.len))
+                if l.imports.find(&c) >= 0 { continue }
+                local d = l.machine == PE_I386 ? format("_{}", c.asStr()) : c
+                m = l.lazyByName.get(d)
+                if m.isNone() { continue }
+            }
+            local id: usize = *m.unwrap() as usize
+            if *l.lazyDone.get(id) { continue }
+            l.lazyDone.set(id, true)
+            local bytes = l.lazyData.get(id).clone()
+            if !addObject(l, l.lazyName.get(id).asStr(), bytes) { return false }
+            changed = true
+        }
+    }
+    return true
+}
+
+export fn addObject(l: *PeImage, name: str, data: String) -> bool {
+    local b = data.asStr()
+    if b.len < 20 { return l.fail(format("{}: not a COFF object", name)) }
+    if isAnonymous(b) && !isBigObject(b) {
+        return l.fail(format("{}: not a COFF object: only the compiler that made it reads it (cl.exe /GL)", name))
+    }
+    local t = CoffTables { }
+    if !readTables(b, &t) { return l.fail(format("{}: headers outside the file", name)) }
+    if !setMachine(l, name, t.machine) { return false }
+    local f: usize = l.fileName.length()
+    l.fileName.push(String(name))
+    l.fileData.push(data)
+    l.fileTables.push(t)
+    l.guards.features.push(0)
+    l.fileSecBase.push(l.secMap.length())
+    for i in 0..t.sections + 1 { l.secMap.push(-1) }
+    l.fileSymBase.push(l.symValue.length())
+    return readFile(l, f)
+}
+
+fn readFile(l: *PeImage, f: usize) -> bool {
+    local b = l.fileData.get(f).asStr()
+    local t = *l.fileTables.get(f)
+    local nsec = t.sections
+    // COMDAT decisions: the leader of a COMDAT section is the first symbol after its section
+    // symbol with that section number; the selection is in the section symbol's aux record.
+    local keep = Vec<bool>()
+    local assoc = Vec<u32>()
+    for i in 0..nsec + 1 {
+        keep.push(true)
+        assoc.push(0)
+    }
+    local secSym = Vec<i64>()
+    for i in 0..nsec + 1 { secSym.push(-1) }
+    local i: usize = 0
+    while i < t.symbols {
+        local s = t.symbol(b, i)
+        if s.section > 0 && s.section as usize <= nsec {
+            local sec = s.section as usize
+            local chars: u32 = le32(b, l.secHdr(f, sec) + 36)
+            if (chars & SCN_LNK_COMDAT) != 0 {
+                if *secSym.get(sec) < 0 && s.class_ == 3 && s.aux > 0 && s.value == 0 {
+                    secSym.set(sec, i as i64)
+                    if t.selection(b, i) == 5 { assoc.set(sec, t.associated(b, i)) }
+                } else if *secSym.get(sec) >= 0 && *assoc.get(sec) == 0 && *secSym.get(sec) != -2 {
+                    // The leader.
+                    local key = t.name(b, i)
+                    if l.comdats.containsKey(key.clone()) {
+                        keep.set(sec, false)
+                    } else {
+                        l.comdats.put(key, f as u32)
+                    }
+                    secSym.set(sec, -2)
+                }
+            }
+        }
+        i += 1 + s.aux
+    }
+    for k in 1..nsec + 1 {
+        local a: u32 = *assoc.get(k)
+        if a > 0 && a as usize <= nsec && !*keep.get(a as usize) { keep.set(k, false) }
+    }
+    // Sections.
+    local base: usize = *l.fileSecBase.get(f)
+    for k in 1..nsec + 1 {
+        local h = l.secHdr(f, k)
+        local chars: u32 = le32(b, h + 36)
+        if !*keep.get(k) { continue }
+        if (chars & SCN_LNK_INFO) != 0 && l.secName(f, k).equals(".drectve") {
+            if !directives(l, f, sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize)) { return false }
+            continue
+        }
+        local name = l.secName(f, k)
+        // The symbols of the control flow guard and safe SEH tables; `collectTargets` reads them.
+        if l.guards.take(f as u32, k as u32, &name) { continue }
+        if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
+        // `.debug$P`: the types of the object of a precompiled header.
+        local types = name.equals(".debug$T") || name.equals(".debug$P")
+        if l.debug && (types || name.equals(".debug$S")) {
+            l.cvFile.push(f as u32)
+            l.cvSec.push(k as u32)
+            l.cvTypes.push(types)
+            l.cvWith.push(*assoc.get(k) == 0 ? -1 : *assoc.get(k) as i64)
+        }
+        if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
+        // Volatile metadata and checksums are for a linker that writes those tables, which this one does not.
+        if name.startsWith(".voltbl") || name.startsWith(".chks64") { continue }
+        local out: u32 = outOf(name.asStr(), chars)
+        if out == OUT_OWN { out = ownOutput(l, name.asStr(), chars) }
+        if l.isDriver && (chars & SCN_EXECUTE) != 0 && (chars & SCN_WRITE) != 0 {
+            return l.fail(format("{}: section `{}` is writable and executable, which Windows does not load in the kernel",
+                l.fileName.get(f).asStr(), name.asStr()))
+        }
+        local alignBits: u32 = (chars >> 20) & 0xf
+        local align: u64 = alignBits == 0 ? 16 : (1 as u64) << ((alignBits - 1) as u64)
+        local id: i64 = l.isFile.length() as i64
+        l.isFile.push(f as u32)
+        l.isIdx.push(k as u32)
+        l.isOut.push(out)
+        l.isName.push(name)
+        l.isSize.push(le32(b, h + 16) as u64)
+        l.isAlign.push(align)
+        l.isRva.push(0)
+        l.isUninit.push((chars & SCN_CNT_UNINIT) != 0 || le32(b, h + 20) == 0)
+        l.isWith.push(*assoc.get(k))
+        l.secMap.set(base + k, id)
+    }
+    // Symbols.
+    local j: usize = 0
+    while j < t.symbols {
+        local s = t.symbol(b, j)
+        local value = s.value as u64
+        local flat: usize = l.symValue.length()
+        l.symValue.push(value)
+        l.symSection.push(s.section)
+        l.symFile.push(f as u32)
+        if s.section == SECTION_ABSOLUTE && s.class_ == CLASS_STATIC && t.name(b, j).equals("@feat.00") {
+            l.guards.features.set(f, s.value)
+        }
+        local gid: i64 = -1
+        local inFile =s.section > 0 && s.section as usize <= nsec
+        if s.class_ == CLASS_EXTERNAL || s.class_ == CLASS_WEAK_EXTERNAL {
+            local g: u32 = l.global(t.name(b, j).asStr())
+            gid = g as i64
+            local gl: *PeGlobal = l.globals.get(g as usize)
+            if s.class_ == CLASS_WEAK_EXTERNAL {
+                // The alias is a symbol of this file: its flat index.
+                if s.aux > 0 && gl.weakAlias < 0 {
+                    gl.weakAlias = (*l.fileSymBase.get(f) + le32(b, t.symbolRecord(j + 1)) as usize) as i64
+                }
+            } else if s.section == SECTION_UNDEFINED {
+                if value > gl.common { gl.common = value }
+            } else if s.section == SECTION_ABSOLUTE || (inFile && *l.secMap.get(base + s.section as usize) >= 0) {
+                if gl.def < 0 {
+                    gl.def = flat as i64
+                } else if inFile && *keep.get(s.section as usize) {
+                    local other: u32 = *l.symFile.get(gl.def as usize)
+                    return l.fail(format("duplicate symbol `{}` in {} and {}", gl.name.asStr(),
+                        l.fileName.get(other as usize).asStr(), l.fileName.get(f).asStr()))
+                }
+            }
+        }
+        l.symGlobal.push(gid)
+        for a in 0..s.aux {
+            l.symValue.push(0)
+            l.symSection.push(SECTION_UNDEFINED)
+            l.symFile.push(f as u32)
+            l.symGlobal.push(-1)
+        }
+        j += 1 + s.aux
+    }
+    return true
+}
+
+/// The output section that input section `name`, one with a name of its own, goes to. It holds what its inputs
+/// hold, so its flags are theirs together. The image keeps 8 bytes of the name.
+fn ownOutput(l: *PeImage, name: str, chars: u32) -> u32 {
+    local base = groupOf(name)
+    for out, i in l.outs {
+        if i < OUT_OWN as usize || !out.name.equals(base) { continue }
+        out.chars |= chars & SCN_KEPT
+        return i as u32
+    }
+    l.outs.push(PeOutput(base, chars & SCN_KEPT))
+    return (l.outs.length() - 1) as u32
+}
+
+/// The flags link.exe /DRIVER gives the sections: `INIT` goes after the start, `PAGE...` may be paged out,
+/// the rest stays in memory. An error for code and writable data under one name.
+/// See https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/locking-pageable-code-or-data
+export fn driverFlags(l: *PeImage) -> bool {
+    for out in l.outs {
+        if (out.chars & SCN_EXECUTE) != 0 && (out.chars & SCN_WRITE) != 0 {
+            return l.fail(format("section `{}` holds code and writable data: Windows does not load a section that is both in the kernel; give the data another name",
+                out.name.asStr()))
+        }
+        local name = out.name.asStr()
+        if name == "INIT" { out.chars |= SCN_DISCARDABLE }
+        else if name.len < 4 || name[0..4] != "PAGE" { out.chars |= SCN_NOT_PAGED }
+    }
+    return true
+}
+
+#if test
+/// The flags of the output section `name` after `driverFlags`.
+fn flagsOf(l: *PeImage, name: str) -> u32 {
+    for out in l.outs {
+        if out.name.equals(name) { return out.chars & (SCN_DISCARDABLE | SCN_NOT_PAGED) }
+    }
+    return 0
+}
+#endif
+
+/// Takes the linker directives of file `f`, the text of its `.drectve` section. An option that xlc does not
+/// take, such as `/FAILIFMISMATCH`, is ignored.
+fn directives(l: *PeImage, f: usize, text: str) -> bool {
+    for opt in directivesOf(text) {
+        if l.options.take(opt.asStr(), l.machine == PE_I386) == Taken.Malformed {
+            return l.fail(format("{}: the linker option `{}` is not valid", l.fileName.get(f), opt))
+        }
+    }
+    applyOptions(l)
+    return true
+}
+
+/// Brings the names that new options give into the link, so that library members that define them are read.
+/// Called after an option was taken.
+export fn applyOptions(l: *PeImage) {
+    for k in l.applied..l.options.alternates.length() {
+        local pair = l.options.alternates.get(k)
+        local name = l.global(pair.name.asStr())
+        local other = l.global(pair.other.asStr())
+        local gl = l.globals.get(name as usize)
+        if gl.alt < 0 { gl.alt = other as i64 }
+    }
+    l.applied = l.options.alternates.length()
+    for k in l.appliedIncludes..l.options.includes.length() { l.require(l.options.includes.get(k).asStr()) }
+    l.appliedIncludes = l.options.includes.length()
+    for k in l.appliedExports..l.options.exports.all.length() {
+        local symbol = l.options.exports.all.get(k).symbol.clone()
+        if symbol.length() == 0 { continue }
+        l.global(symbol.asStr())
+        // The command line may leave out the `_` of a C name.
+        if l.machine == PE_I386 { l.global(format("_{}", symbol).asStr()) }
+    }
+    l.appliedExports = l.options.exports.all.length()
+}
+
+/// For a DLL with the C runtime, called when the objects are there and before the libraries are read: the
+/// `_DllMainCRTStartup` of the runtime becomes the entry. It starts the runtime and calls `DllMain`, which is
+/// what xlc writes as the weak `_DllMainCRTStartup`: a function of the same form that runs the hooks.
+export fn runtimeStartsDll(l: *PeImage) -> bool {
+    local entry = l.globals.get(l.global(DLL_ENTRY) as usize)
+    local body = entry.weakAlias
+    entry.weakAlias = -1
+    entry.referenced = true
+    l.runtimeEntry = true
+    if body < 0 { return true }
+    local main = l.globals.get(l.global("DllMain") as usize)
+    if main.resolved() { return l.fail(String("an object defines `DllMain`: with it the `@init` functions of the DLL would not run")) }
+    main.weakAlias = body
+    return true
+}
+
+/// Adds the object with the resources of the `.res` files and the manifest.
+export fn addResources(l: *PeImage) -> bool {
+    local m = &l.options.manifest
+    if m.embed { l.resources.addManifest(&m.text(), m.id != 0 ? m.id as u32 : l.isDll ? 2 : 1) }
+    if l.resources.all.length() > 0 {
+        local err = String()
+        local object = l.resources.object(l.machine, &err)
+        if err.length() > 0 { return l.fail(err) }
+        if !addObject(l, "(resources)", object) { return false }
+        l.guards.features.set(l.guards.features.length() - 1, FEATURE_SAFESEH)
+    }
+    // Each object with resources (cvtres.exe makes one of a `.res` file) has a whole tree, and an image has one.
+    local trees = 0
+    for name in l.isName { if name.equals(".rsrc$01") { trees += 1 } }
+    return trees < 2 || l.fail(String("more than one object holds resources: give their `.res` files instead"))
+}
+
+/// The part of a section name before `$`: sections that share it go together.
+fn groupOf(name: str) -> str {
+    local e: usize = 0
+    while e < name.len && name.ptr[e] != b'$' { e += 1 }
+    return sliceAt(name, 0, e)
+}
+
+#if test
+@test fn aDriverKeepsItsNamedSectionsApart() {
+    local l = PeImage()
+    local code = SCN_CNT_CODE | SCN_EXECUTE | SCN_READ
+    assert!(outOf("INIT$a", code) == OUT_OWN && outOf("PAGE", code) == OUT_OWN && outOf(".text$mn", code) == OUT_TEXT)
+    local init = ownOutput(&l, "INIT$a", code)
+    assert!(ownOutput(&l, "INIT$b", code) == init && ownOutput(&l, "PAGE", code) != init)
+    ownOutput(&l, "LOCKED", code)
+    assert!(driverFlags(&l))
+    assert!(flagsOf(&l, "INIT") == SCN_DISCARDABLE && flagsOf(&l, "PAGE") == 0 && flagsOf(&l, "LOCKED") == SCN_NOT_PAGED)
+    assert!(flagsOf(&l, ".text") == SCN_NOT_PAGED)
+    // Code and writable data under one name.
+    ownOutput(&l, "PAGE", SCN_CNT_INIT | SCN_READ | SCN_WRITE)
+    assert!(!driverFlags(&l))
+}
+#endif
+
+/// The output section of an input section: by the name before `$`, else by its flags. A name without the `.`
+/// or `_` that compilers and runtimes put before theirs is one the author chose (`PAGE`, `INIT`): OUT_OWN, a
+/// section of the image, as link.exe makes it.
+export fn outOf(name: str, chars: u32) -> u32 {
+    local base = groupOf(name)
+    if base == ".text" { return OUT_TEXT }
+    // `.CRT` (the C runtime's initializer tables) is read-only whatever its flags, as in lld-link,
+    // so `.CRT$XCA` .. `$XCZ` never split across sections.
+    if base == ".rdata" || base == ".xdata" || base == ".rodata" || base == ".CRT" { return OUT_RDATA }
+    if base == ".data" || base == ".bss" { return OUT_DATA }
+    if base == ".pdata" { return OUT_PDATA }
+    if base == ".tls" { return OUT_TLS }
+    if base == ".fptable" { return OUT_FPTABLE }
+    if base == ".rsrc" || (base.len > 0 && base[0] != b'.' && base[0] != b'_') { return OUT_OWN }
+    if (chars & SCN_EXECUTE) != 0 { return OUT_TEXT }
+    if (chars & SCN_WRITE) != 0 { return OUT_DATA }
+    return OUT_RDATA
+}
+
+/// True for a short import member of an import library (Sig1 0, Sig2 0xffff).
+fn isShortImport(m: str) -> bool {
+    // Version 0; an anonymous object has the same signature and version 1 or 2.
+    return m.len >= 20 && le16(m, 0) == 0 && le16(m, 2) == 0xffff && le16(m, 4) == 0
+}
+
+/// The ordinal a short import member imports by; 0 for an import by name.
+/// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-header
+fn shortImportOrdinal(m: str) -> u32 {
+    return shortImportType(m) == 0 ? le16(m, 16) : 0
+}
+
+fn shortImportType(m: str) -> u32 { return (le16(m, 18) >> 2) & 7 }
+
+/// The name a short import member imports by, from its name type (not for an import by ordinal).
+/// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-name-type
+fn shortImportName(m: str) -> String {
+    local sym = cstrAt(m, 20)
+    local nameType = shortImportType(m)
+    if nameType == 1 { return String(sym) }
+    if nameType == 4 {
+        // NAME_EXPORTAS: the name follows the DLL name.
+        local dll = cstrAt(m, 20 + sym.len + 1)
+        return String(cstrAt(m, 20 + sym.len + 1 + dll.len + 1))
+    }
+    // NOPREFIX drops a leading `?`, `@` or `_`; UNDECORATE also cuts at the first `@`.
+    local s: usize = 0
+    if sym.len > 0 && (sym.ptr[0] == b'?' || sym.ptr[0] == b'@' || sym.ptr[0] == b'_') { s = 1 }
+    local e: usize = sym.len
+    if nameType == 3 {
+        local k: usize = s
+        while k < sym.len && sym.ptr[k] != b'@' { k += 1 }
+        e = k
+    }
+    return String(sliceAt(sym, s, e - s))
+}
+
+/// True for an object of an import library that holds only `.idata$` sections (the import
+/// descriptor, the null descriptor, the null thunk).
+fn isImportDescriptor(m: str) -> bool {
+    if m.len < 20 { return false }
+    local nsec: usize = le16(m, 2) as usize
+    if nsec == 0 || 20 + le16(m, 16) as usize + nsec * 40 > m.len { return false }
+    for i in 0..nsec {
+        local h: usize = 20 + le16(m, 16) as usize + i * 40
+        if sliceAt(m, h, 7) != ".idata$" { return false }
+    }
+    return true
+}

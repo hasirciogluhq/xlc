@@ -1,0 +1,225 @@
+// The PE/COFF linker: links COFF objects into a Windows console program or a DLL (PE32+ for x64
+// and arm64, PE32 for x86) with its import tables written directly, so no import library and no
+// `llvm-dlltool` is needed; a DLL's own import library is written here too (`importLibrary`). It
+// is what `--emit=exe` and `--emit=shared` run for Windows (driver/link.xl); with `--crt` it links
+// the static MSVC C runtime too.
+//
+// Steps:
+// - read the objects (input.xl); resolve one definition per global name. A COMDAT section is kept once
+//   per leader symbol (an associative one follows its leader section); a weak external takes its
+//   alias when nothing defines the name. In an archive among the inputs a short import member
+//   declares one import, and an object member is read when it defines a name still undefined
+//   (the loop runs until nothing more is read, so archive order does not matter);
+// - directives (`.drectve`, input.xl): `/EXPORT` (below), `/DEFAULTLIB` and `/NODEFAULTLIB` (the driver
+//   loads the libraries named, found through LIB), `/ALTERNATENAME:X=Y` (X takes Y's value when
+//   nothing defines X) and `/INCLUDE` (the name must be defined); other options are ignored;
+// - exports (resolve.xl): the `/EXPORT` directives of the objects' `.drectve` sections, sorted by name,
+//   in an export directory in `.rdata` (tables.xl; a program has one too when an object names exports);
+// - linker-defined names (resolve.xl), when nothing defines them: `__ImageBase` and, absolute 0, the
+//   control flow guard and safe SEH table names of the C runtime's load configuration (no such tables
+//   are written);
+// - imports (resolve.xl, tables.xl): every name still undefined must be an import the program declared
+//   (`addImport`, one DLL and one C name each). A call `X` gets a thunk in `.text` that jumps through the
+//   import address slot; a load of `__imp_X` reads the slot itself. `__imp_X` of a symbol the
+//   image defines is a slot in `.rdata` holding its address (what a COFF object uses for a GOT
+//   access);
+// - drop and fold the COMDAT sections the image does without (drop.xl), and collect what the tables of
+//   /SAFESEH and /guard:cf hold (guards.xl);
+// - lay out (layout.xl) `.text`, `.rdata` (with `.xdata`, the import directory, lookup and address tables,
+//   names), `.data` (with the uninitialized data, zero-filled), `.tls`, `.fptable`, `.pdata`,
+//   the sections with a name of their own (`PAGE`, `INIT`; `ownOutput`) and `.reloc`. Input
+//   sections merge by the name before `$` and sort by the full name, so `.rdata$xlhka` ..
+//   `$xlhkz` (the hook table) and the C runtime's `.CRT$XCA` .. `$XCZ` come in order across
+//   objects. `_tls_used` is the TLS directory and `_load_config_used` the load configuration
+//   (`__tls_used`, `__load_config_used` on i386); without a C runtime the linker makes the TLS directory;
+// - apply the relocations and record a base relocation for every absolute address (relocate.xl), so the
+//   image may load anywhere (DYNAMIC_BASE; arm64 Windows requires it);
+// - write the headers (header.xl) and, for a DLL, its import library (implib.xl).
+// The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
+// bytes. With `debug` the CodeView sections of the objects go into a PDB (debug.xl, pdb.xl), and `.rdata`
+// gets the debug directory that names it. What the steps share is in image.xl.
+// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+from "std" import String, format
+from "../../util/bits/bits" import alignUp
+from "../bytes" import le32, sliceAt, put64, fill
+from "../pdb" import pdbSign
+from "image" import PeImage, PeGlobal, PE_I386, PE_ARM64, DLL_ENTRY, OUT_NONE, DEBUG_DIR, SECTION_ALIGN, FILE_ALIGN,
+    rd32, wr32
+from "input" import addFile, pullMembers, applyOptions, runtimeStartsDll, addResources
+from "resolve" import resolveExports, resolveImports, importForThreads, defineSynthetic, addThreadDirectory
+from "drop" import dropSections
+from "layout" import layout
+from "relocate" import relocations, baseRelocTable
+from "guards" import collectTargets, writeGuardTables
+from "debug" import debugEntries, writeDebugDirectory, makePdb
+from "tables" import writeImports, exportDirectory, sortFunctions
+from "implib" import importLibrary
+from "header" import writeHeaders, imageCheckSum, hashBytes, CHECKSUM_AT
+
+export { DLL_ENTRY } from "image"
+export { imageCheckSum } from "header"
+
+export class PeLinker : PeImage {
+    fn init(self) { super.init() }
+
+    /// The output's file name (no directory) and whether it is a DLL. Call before `link`.
+    fn setOutput(self, name: str, dll: bool) {
+        self.outName = String(name)
+        self.isDll = dll
+    }
+
+    /// The image as the steps take it.
+    fn base(self) -> *PeImage { return self as *PeImage }
+
+    /// Adds an object or an archive (input.xl).
+    fn addFile(self, name: str, data: String) -> bool { return addFile(self.base(), name, data) }
+
+    /// Reads the archive members that define a name still undefined (input.xl).
+    fn pullMembers(self) -> bool { return pullMembers(self.base()) }
+
+    /// Brings the names that new options give into the link; called after an option was taken (input.xl).
+    fn applyOptions(self) { applyOptions(self.base()) }
+
+    /// Makes the `_DllMainCRTStartup` of the C runtime the entry of a DLL (input.xl).
+    fn runtimeStartsDll(self) -> bool { return runtimeStartsDll(self.base()) }
+
+    /// Links the program or DLL (`setOutput`); `entry` is the decorated entry symbol. Empty and
+    /// `error` set on failure.
+    fn link(self, entry: str) -> String {
+        if self.fileName.length() == 0 {
+            self.fail(String("no objects to link"))
+            return String()
+        }
+        // lld-link's default bases.
+        self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
+        // The entry may come from a library (the C runtime's mainCRTStartup).
+        self.require(entry)
+        // No object names the load configuration: the linker takes it from the C runtime when it is there.
+        local config = String(self.machine == PE_I386 ? "__load_config_used" : "_load_config_used")
+        if !self.isDriver && self.lazyByName.containsKey(config.clone()) { self.global(config.asStr()) }
+        local l = self.base()
+        if !pullMembers(l) { return String() }
+        if !addThreadDirectory(l) || !addResources(l) { return String() }
+        defineSynthetic(l)
+        if !resolveImports(l) { return String() }
+        if !resolveExports(l) { return String() }
+        dropSections(l, entry)
+        importForThreads(l)
+        if !collectTargets(l, entry) { return String() }
+        if !layout(l) { return String() }
+        // The TLS and load configuration directories: structures the C runtime defines.
+        local tls = self.globalIds.get(String(self.machine == PE_I386 ? "__tls_used" : "_tls_used"))
+        if tls.isSome() && self.globals.get(*tls.unwrap() as usize).def >= 0 {
+            self.tlsRva = self.globalRva(*tls.unwrap() as usize, 0)
+            self.tlsSize = self.wide ? 40 : 24
+        }
+        local cfg = self.globalIds.get(String(self.machine == PE_I386 ? "__load_config_used" : "_load_config_used"))
+        if cfg.isSome() && self.globals.get(*cfg.unwrap() as usize).def >= 0 {
+            self.loadCfgRva = self.globalRva(*cfg.unwrap() as usize, 0)
+        }
+        local ef = self.globalIds.get(String(entry))
+        // The entry may be a weak external (the DLL entry is one) that takes its alias.
+        if ef.isNone() || (self.globals.get(*ef.unwrap() as usize).def < 0 && self.globals.get(*ef.unwrap() as usize).weakAlias < 0) {
+            self.fail(format("the entry symbol `{}` is not defined", entry))
+            return String()
+        }
+        local eg: *PeGlobal = self.globals.get(*ef.unwrap() as usize)
+        if self.runtimeEntry && eg.def < 0 {
+            self.fail(format("the C runtime does not define the entry `{}`", entry))
+            return String()
+        }
+        local entryRva: u64 = eg.def >= 0 ? self.defRva(eg.def as usize) : self.symRva(eg.weakAlias as usize)
+        // File offsets: headers, then each non-empty section (the reloc section's size is known
+        // only after the relocations, so it is last and sized afterwards).
+        local nout: u64 = 1
+        for out in self.outs { if out.size > 0 { nout += 1 } }
+        local optSize: u64 = self.wide ? 240 : 224
+        local headerBytes: u64 = 0x40 + 4 + 20 + optSize + nout * 40
+        local fileAt: u64 = alignUp(headerBytes, FILE_ALIGN)
+        local sizeOfHeaders: u64 = fileAt
+        for out in self.outs {
+            if out.size == 0 { continue }
+            out.fileOff = fileAt
+            out.raw = alignUp(out.size, FILE_ALIGN)
+            fileAt += out.raw
+        }
+        local image = String()
+        fill(&image, fileAt as usize, 0)
+        local p: *u8 = image.asStr().ptr
+        // x86 code pads with int3.
+        if self.machine != PE_ARM64 {
+            for out in self.outs {
+                if !out.padded { continue }
+                for k in 0..out.size as usize { p[out.fileOff as usize + k] = 0xcc }
+            }
+        }
+        // Contents.
+        for is in 0..self.isFile.length() {
+            if *self.isUninit.get(is) || *self.isOut.get(is) == OUT_NONE { continue }
+            local f: usize = *self.isFile.get(is) as usize
+            local b = self.fileData.get(f).asStr()
+            local h = self.secHdr(f, *self.isIdx.get(is) as usize)
+            local at: usize = le32(b, h + 20) as usize
+            local n: usize = *self.isSize.get(is) as usize
+            if at + n > b.len {
+                self.fail(format("{}: a section runs past the end of the file", self.fileName.get(f).asStr()))
+                return String()
+            }
+            local to: usize = self.fileOff(*self.isRva.get(is))
+            for k in 0..n { p[to + k] = b.ptr[at + k] }
+        }
+        // The load configuration's size is its first field.
+        if self.loadCfgRva > 0 { self.loadCfgSize = rd32(&p[self.fileOff(self.loadCfgRva)]) as u64 }
+        writeImports(l, p)
+        writeGuardTables(l, p)
+        self.putBytes(p, self.expRva, &exportDirectory(l))
+        for f in 0..self.fileName.length() {
+            if !relocations(l, f, 1, p) { return String() }
+        }
+        sortFunctions(l, p)
+        writeDebugDirectory(l, p)
+        // The base relocation section.
+        local relocs = baseRelocTable(l)
+        local relocRva: u64 = SECTION_ALIGN
+        for out in self.outs { if out.size > 0 { relocRva = alignUp(out.rva + out.size, SECTION_ALIGN) } }
+        local relocOut = self.relocOutput()
+        relocOut.rva = relocRva
+        relocOut.size = relocs.length() as u64
+        relocOut.fileOff = fileAt
+        relocOut.raw = alignUp(relocOut.size, FILE_ALIGN)
+        image.append(relocs.asStr())
+        fill(&image, (relocOut.raw - relocOut.size) as usize, 0)
+        local sizeOfImage: u64 = alignUp(relocRva + (relocs.length() as u64 > 0 ? relocs.length() as u64 : 1), SECTION_ALIGN)
+        // Headers.
+        local head = String()
+        writeHeaders(l, &head, entryRva, sizeOfHeaders, sizeOfImage, nout)
+        p = image.asStr().ptr
+        for i in 0..head.length() { p[i] = head.at(i) }
+        if self.debug { makePdb(l, p, String(sliceAt(head.asStr(), head.length() - nout as usize * 40, nout as usize * 40))) }
+        // The GUID that ties the PDB to the image: a hash of both without it.
+        local guid = String()
+        if self.debug {
+            put64(&guid, hashBytes(image.asStr()))
+            put64(&guid, hashBytes(self.pdb.asStr()))
+            local at = self.fileOff(self.debugRva + debugEntries(l))
+            for k in 0..16 as usize { p[at + 4 + k] = guid.at(k) }
+        }
+        // The time stamp: a hash of the image with a zero stamp (as lld-link /Brepro).
+        local hsh = hashBytes(image.asStr())
+        local stamp: u32 = ((hsh ^ (hsh >> 32)) & 0xffffffff) as u32
+        wr32(&p[0x40 + 4 + 4], stamp)
+        local entry: u64 = 0
+        while entry < debugEntries(l) {
+            wr32(&p[self.fileOff(self.debugRva + entry) + 4], stamp)
+            entry += DEBUG_DIR
+        }
+        if self.debug { pdbSign(&self.pdb, stamp, &guid) }
+        // The loader refuses a driver whose CheckSum is wrong. link.exe writes it for the native subsystem
+        // and with /RELEASE; the others keep 0.
+        if self.isDriver || self.options.release || (self.subsystem == 1 && !self.isDll) { wr32(&p[0x40 + 24 + CHECKSUM_AT], imageCheckSum(image.asStr())) }
+        return image
+    }
+
+    /// The import library of the DLL just linked (implib.xl).
+    fn importLibrary(self) -> String { return importLibrary(self.base()) }
+}

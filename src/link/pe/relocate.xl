@@ -1,0 +1,207 @@
+// Applies the relocations of the input sections and writes the base relocation table.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../../util/algo/sort" import sortU64
+from "../../util/bits/bits" import fitsSigned
+from "../arm64" import pagesBetween, withAdr, adrOf, withImm12, withWords, wordsOf, reaches, accessScale, isScaled, byteOffset,
+    withPageOffset
+from "../bytes" import le16, le32, put16, put32
+from "image" import PeImage, PE_AMD64, PE_I386, I386_REL32, rd32, wr32, wr64
+
+/// True for the section `k` of the object `f` when the input section `is` holds its own bytes and not equal ones.
+fn isOwn(l: *PeImage, is: usize, f: usize, k: usize) -> bool {
+    return *l.isFile.get(is) as usize == f && *l.isIdx.get(is) as usize == k
+}
+
+// -------------------------------------------------------------------------------------------
+// Relocations: mode 0 marks the referenced globals, 1 applies.
+
+export fn relocations(l: *PeImage, f: usize, mode: u32, image: *u8) -> bool {
+    local b = l.fileData.get(f).asStr()
+    local t = l.fileTables.get(f)
+    local base: usize = *l.fileSecBase.get(f)
+    local symBase: usize = *l.fileSymBase.get(f)
+    for k in 1..t.sections + 1 {
+        local is: i64 = *l.secMap.get(base + k)
+        if is < 0 || !isOwn(l, is as usize, f, k) { continue }
+        local relocs = t.relocations(b, k)
+        for r in 0..relocs.count {
+            local e: usize = relocs.at + r * 10
+            local off: u64 = le32(b, e) as u64
+            local sym: usize = symBase + le32(b, e + 4) as usize
+            local rtype: u32 = le16(b, e + 8)
+            if sym >= l.symValue.length() {
+                return l.fail(format("{}: relocation symbol out of range", l.fileName.get(f).asStr()))
+            }
+            if mode == 0 {
+                local g: i64 = *l.symGlobal.get(sym)
+                if g >= 0 { l.globals.get(g as usize).referenced = true }
+                continue
+            }
+            local p: u64 = *l.isRva.get(is as usize) + off
+            local field: *u8 = &image[l.fileOff(p)]
+            l.relocAbs = l.isAbsolute(sym)
+            local err = apply(l, rtype, field, p, l.symRva(sym))
+            if err.length() > 0 {
+                return l.fail(format("{}: {} (symbol `{}`)", l.fileName.get(f).asStr(), err.asStr(), l.symName(sym).asStr()))
+            }
+        }
+    }
+    return true
+}
+
+/// Records a base relocation, except for the address of an absolute symbol (`relocAbs`).
+export fn reloc(l: *PeImage, rva: u64, kind: u64) {
+    if l.relocAbs { return }
+    l.baseRelocs.push((rva << 4) | kind)
+}
+
+/// Applies relocation `rtype` at the field `f` of RVA `p` against the target RVA `s`.
+fn apply(l: *PeImage, rtype: u32, f: *u8, p: u64, s: u64) -> String {
+    local va: u64 = l.imageBase + s
+    if l.machine == PE_AMD64 {
+        if rtype == 0 { return String() }
+        if rtype == 1 {                                  // ADDR64
+            wr64(f, va + rd64(f))
+            reloc(l, p, 10)
+            return String()
+        }
+        if rtype == 2 {                                  // ADDR32
+            wr32(f, (va + rd32(f) as u64) as u32)
+            reloc(l, p, 3)
+            return String()
+        }
+        if rtype == 3 { return set32(f, s as i64 + sx32(rd32(f))) }   // ADDR32NB
+        if rtype >= 4 && rtype <= 9 {                    // REL32, REL32_1..5
+            local v: i64 = s as i64 + sx32(rd32(f)) - (p as i64 + 4 + (rtype - 4) as i64)
+            return set32(f, v)
+        }
+        if rtype == 0xa { return setSection(l, f, s) }
+        if rtype == 0xb { return set32(f, l.secrel(s) + sx32(rd32(f))) }
+        return format("relocation type {} is not supported", rtype)
+    }
+    if l.machine == PE_I386 {
+        if rtype == 0 { return String() }
+        if rtype == 6 {                                  // DIR32
+            wr32(f, (va + rd32(f) as u64) as u32)
+            reloc(l, p, 3)
+            return String()
+        }
+        if rtype == 7 { return set32(f, s as i64 + sx32(rd32(f))) }   // DIR32NB
+        if rtype == I386_REL32 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
+        if rtype == 0xa { return setSection(l, f, s) }
+        if rtype == 0xb { return set32(f, l.secrel(s) + sx32(rd32(f))) }
+        return format("relocation type {} is not supported", rtype)
+    }
+    // ARM64.
+    local w: u32 = rd32(f)
+    if rtype == 0 { return String() }
+    if rtype == 1 {                                      // ADDR32
+        wr32(f, (va + w as u64) as u32)
+        reloc(l, p, 3)
+        return String()
+    }
+    if rtype == 0xe {                                    // ADDR64
+        wr64(f, va + rd64(f))
+        reloc(l, p, 10)
+        return String()
+    }
+    if rtype == 2 { return set32(f, s as i64 + sx32(w)) }   // ADDR32NB
+    if rtype == 0x11 { return set32(f, s as i64 + sx32(w) - p as i64) }   // REL32
+    if rtype == 3 || rtype == 0xf || rtype == 0x10 {     // BRANCH26, BRANCH19, BRANCH14
+        local bits: u32 = rtype == 3 ? 26 : rtype == 0xf ? 19 : 14
+        local at: u32 = rtype == 3 ? 0 : 5
+        local v: i64 = s as i64 + wordsOf(w, bits, at) - p as i64
+        if !reaches(v, bits) { return format("branch out of range: {}", v) }
+        wr32(f, withWords(w, v, bits, at))
+        return String()
+    }
+    if rtype == 4 || rtype == 5 {                        // PAGEBASE_REL21, REL21
+        local target: i64 = s as i64 + adrOf(w)
+        local v: i64 = rtype == 4 ? pagesBetween(target as u64, p) : target - p as i64
+        if !fitsSigned(v, 21) { return format("adrp out of range: {}", v) }
+        wr32(f, withAdr(w, v))
+        return String()
+    }
+    if rtype == 6 || rtype == 7 {                        // PAGEOFFSET_12A, PAGEOFFSET_12L
+        return setPageOffset(f, s, rtype == 6 ? 0 : accessScale(w))
+    }
+    if rtype == 8 { return set32(f, l.secrel(s) + sx32(w)) }   // SECREL
+    if rtype == 9 || rtype == 0xb {                      // SECREL_LOW12A (add), SECREL_LOW12L (ldr/str, scaled)
+        return setPageOffset(f, l.secrel(s) as u64, rtype == 9 ? 0 : accessScale(w))
+    }
+    if rtype == 0xa {                                    // SECREL_HIGH12A (add)
+        local v: u64 = l.secrel(s) as u64 + byteOffset(w, 0)
+        if v >= 0x1000000 { return format("section offset out of range: {}", v) }
+        wr32(f, withImm12(w, (v >> 12) as u32))
+        return String()
+    }
+    if rtype == 0xd { return setSection(l, f, s) }
+    return format("relocation type {} is not supported", rtype)
+}
+
+fn setSection(l: *PeImage, f: *u8, s: u64) -> String {
+    local n: u32 = l.sectionOf(s)
+    f[0] = (n & 0xff) as u8
+    f[1] = (n >> 8) as u8
+    return String()
+}
+
+/// The `.reloc` contents: one block per 4 KiB page, entries sorted, each block padded to 4.
+export fn baseRelocTable(l: *PeImage) -> String {
+    local v = Vec<u64>()
+    for x in l.baseRelocs { v.push(*x) }
+    sortU64(&v)
+    local out = String()
+    local i: usize = 0
+    while i < v.length() {
+        local pageRva: u64 = (*v.get(i) >> 4) & ~(0xfff as u64)
+        local start: usize = out.length()
+        put32(&out, pageRva as u32)
+        put32(&out, 0)
+        local n: usize = 0
+        while i < v.length() && ((*v.get(i) >> 4) & ~(0xfff as u64)) == pageRva {
+            local e: u64 = *v.get(i)
+            put16(&out, (((e & 0xf) << 12) | ((e >> 4) & 0xfff)) as u32)
+            n += 1
+            i += 1
+        }
+        if n % 2 != 0 { put16(&out, 0) }
+        local size: u32 = (out.length() - start) as u32
+        local q: *u8 = out.asStr().ptr
+        wr32(&q[start + 4], size)
+    }
+    return out
+}
+
+fn rd64(f: *u8) -> u64 {
+    return (rd32(f) as u64) | ((rd32(&f[4]) as u64) << 32)
+}
+
+fn sx32(v: u32) -> i64 {
+    return v as i32 as i64
+}
+
+/// Writes the low 32 bits of `v`; refuses a value that fits neither i32 nor u32.
+fn set32(f: *u8, v: i64) -> String {
+    if v < -0x80000000 || v > 0xffffffff { return format("relocation out of range: {}", v) }
+    wr32(f, (v & 0xffffffff) as u32)
+    return String()
+}
+
+/// Sets the page offset of `target` and the bytes its field holds already, in units of 2^`scale` bytes.
+fn setPageOffset(f: *u8, target: u64, scale: u32) -> String {
+    local w = rd32(f)
+    local to = target + byteOffset(w, scale)
+    if !isScaled(to, scale) { return String("misaligned ldr/str offset") }
+    wr32(f, withPageOffset(w, to, scale))
+    return String()
+}
+
+@test fn aPageOffsetStaysInThePageOfItsAdrp() {
+    // ldr x0, [x0, 0x10] to 0xff8: the adrp names the page of 0x1008, so 8 bytes are left.
+    local f: [u8; 4] = [0, 0x08, 0x40, 0xf9]
+    assert!(setPageOffset(&f[0], 0xff8, 3).length() == 0)
+    assert!(rd32(&f[0]) == 0xf9400400)
+    assert!(setPageOffset(&f[0], 0xffc, 3).length() > 0)
+}

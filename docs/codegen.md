@@ -559,7 +559,7 @@ u32      0
   definition. The SONAME keeps a program's DT_NEEDED free of the build path. `--crt` needs a
   Linux host: the program is dynamic and links the host's C library (docs/linker.md, ELF,
   "Dynamic programs"); the C library's crt1 `_start` replaces ours.
-- Windows: a program and a DLL are linked by the PE linker (src/link/pe.xl), which writes the
+- Windows: a program and a DLL are linked by the PE linker (src/link/pe/), which writes the
   import tables, the export directory and a DLL's import library itself, and reads static and
   import libraries, for x86-64, i686 and arm64; `--crt` links the MSVC CRT, static or dynamic
   ("Windows arm64", `--crt`).
@@ -692,7 +692,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
   so ours would stay. With `--emit=shared` the entry is the CRT's
   `_DllMainCRTStartup`, and the linker gives it our weak function of that name as the `DllMain` it calls, so the
-  hooks run in a started CRT (`runtimeStartsDll` in link/pe.xl). An object with a `DllMain` of its own is refused,
+  hooks run in a started CRT (`runtimeStartsDll` in link/pe/input.xl). An object with a `DllMain` of its own is refused,
   and so is i686, whose `DllMain` is stdcall. test/e2e/win_crt_dll.xl has it. The e2e suite 3c-x86 links exit.xl with `--crt` for
   x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
   i686 on Windows, arm64
