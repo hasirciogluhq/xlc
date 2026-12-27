@@ -537,7 +537,8 @@ u32      0
   docs/linker.md); no archiver is run.
 - Every output is linked by xlc's own linkers (src/driver/link.xl, src/link, docs/linker.md); no
   system tool runs. `--link-arg` takes only `-LDIR`, `-lNAME`, `-Wl,-rpath,DIR` (not Windows),
-  `/libpath:DIR` (Windows) and input file paths; any other option is an error.
+  `/libpath:DIR` and some options of link.exe (Windows; docs/linker.md) and input file paths; any other option
+  is an error.
 - macOS: a program and a dylib are linked by the Mach-O linker (src/link/macho.xl), arm64 and
   x86-64, `@library` imports included. `@library("System")` and its parts (`c`, `m`, `pthread`,
   `dl`) add no load command: libSystem is loaded anyway. `--crt` loads the SDK's libc++, binds

@@ -8,7 +8,7 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 
 - `--link-arg` takes `-LDIR` (a library directory), `-lNAME` (a library, searched as an
   `@library` one), `-Wl,-rpath,DIR` (a run path; not Windows), `/libpath:DIR` or `-libpath:DIR`
-  (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
+  (Windows), the options of link.exe under "Options of link.exe" below (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
   text stub, an import library). `-Wl,--image-base=ADDR` and `-Wl,-Tdata=ADDR` place the image of
   a target without an OS (docs/bare-metal.md). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
@@ -36,7 +36,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
 - src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
   function, `addFile` per object or import library, `pullMembers` while the driver loads the
-  `defaultLibs`, then `link`; `importLibrary` after a DLL).
+  default libraries, then `link`; `importLibrary` after a DLL). peoptions.xl reads the options of link.exe,
+  exports.xl holds the exports and writes their directory.
 
 ## Static archives
 
@@ -294,12 +295,22 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   imported by the ordinal N, and an `@library` import it does not hold is an error that names the function and
   the export one typing slip away. A library without a list is not checked: Windows finds a wrong name when it
   loads the image, and does not say which one it is. It is not the list of what the output exports (`/DEF`).
-- Directives (`.drectve`, options separated by blanks, an argument maybe quoted, a UTF-8 BOM
-  skipped): `/EXPORT:sym` and `/EXPORT:sym,DATA` (other export forms are refused);
-  `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; `defaultLibs`);
-  `/ALTERNATENAME:X=Y` (X takes Y's value when nothing defines or imports X); `/INCLUDE:sym`
-  (sym must be defined, and an archive member defining it is read). Other options, such as
-  `/FAILIFMISMATCH` and `/MERGE`, are ignored.
+- Options of link.exe (src/link/peoptions.xl), from the objects' directives (`.drectve`, options separated by
+  blanks, an argument maybe quoted, a UTF-8 BOM skipped) and from `--link-arg`, which counts first. A bad
+  argument is an error. An unknown option, such as `/FAILIFMISMATCH`, is ignored in a directive and an error in
+  `--link-arg`.
+  - `/EXPORT:[name=]sym[,@N[,NONAME]][,DATA][,PRIVATE][,EXPORTAS,name]` (src/link/exports.xl). `name=dll.sym`
+    is a forward. PRIVATE leaves the export out of the import library.
+  - `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; they count with `--crt` only).
+  - `/ALTERNATENAME:X=Y` (X takes Y's value when nothing defines or imports X); `/INCLUDE:sym` (sym must be
+    defined, and an archive member defining it is read).
+  - `/MERGE:from=to`: the section goes into `to`, which takes the name when there is no such section. The first
+    merge of a section counts. The tables of the linker go along with `.rdata`, and `to` keeps its flags.
+    `.rsrc` and `.reloc` are refused. `.tls`, `.fptable` and `.pdata` stay on their own, also for `/MERGE`.
+  - `/SECTION:name,[!]{DEKPRSW}[,ALIGN=N]`: the flags of the section; the alignment is read and not used.
+  - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
+    commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
+  - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
@@ -315,7 +326,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   relocation, arm64 `adrp`/`ldr`/`br x16`); `__imp_X` is the slot itself. `__imp_X` of a name
   the image defines is a slot in `.rdata` holding its address (a GOT access of the object).
 - Exports: the `/EXPORT` symbols of all objects, each defined (a weak external through its
-  alias), sorted by export name (an i386 `_name` exports as `name`), ordinals 1.. in that order.
+  alias), sorted by export name (an i386 `_name` exports as `name`). An export without an ordinal of its own
+  gets the next one after the highest one given, in that order; the lowest ordinal is the base. Two exports
+  with the same ordinal are an error.
   The export directory, the image's file name, the address, name pointer and ordinal tables and
   the names follow the import area in `.rdata`, packed as lld-link lays them out. A program has
   one too when its objects name exports (lld-link does the same).

@@ -40,7 +40,7 @@
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii, fromParts, join
 from "std/testing" import assert
-from "../util/algo/sort" import sortIdsByString, argsortU64
+from "../util/algo/sort" import sortIdsByString, argsortU64, sortU64
 from "../util/bits/bits" import alignUp, fitsSigned
 from "arm64" import pagesBetween, withAdr, adrOf, withImm12, withWords, wordsOf, reaches, accessScale, isScaled, byteOffset,
     withPageOffset
@@ -50,6 +50,7 @@ from "pdbtypes" import PdbModule, noPdb
 from "coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTERNAL, CLASS_WEAK_EXTERNAL, SECTION_UNDEFINED, SECTION_ABSOLUTE
 from "symbols" import coffDefined
 from "imports" import PeImports
+from "peoptions" import PeOptions, Taken, directivesOf
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
@@ -89,6 +90,7 @@ class PeOutput {
     size: u64
     raw: u64            ///< its bytes in the file
     fileOff: u64
+    padded: bool        ///< holds code only: int3 fills its gaps, not zeros
 
     fn init(self, name: str, chars: u32) {
         self.name = String(name)
@@ -173,6 +175,7 @@ export class PeLinker {
     localSlots: Vec<i64>        // the flat definition each local slot points at
     // Output sections: OUT_TEXT to OUT_PDATA, the ones with a name of their own and, from `layout` on, `.reloc`.
     outs: Vec<PeOutput>
+    home: [u32; 3]              // OUT_TEXT, OUT_RDATA, OUT_DATA -> the section they went into (`mergeSections`)
     // Synthesized parts (RVAs).
     thunkRva: u64
     thunkSize: u64
@@ -185,12 +188,10 @@ export class PeLinker {
     localRva: u64
     baseRelocs: Vec<u64>        // RVA << 4 | type
     relocAbs: bool              // the relocation applied names an absolute symbol
-    // Exports: the `/EXPORT` directives of the objects, then sorted by export name.
-    exportSyms: Vec<String>     // the symbol, as the object spells it
-    exportData: Vec<bool>
-    expNames: Vec<String>       // sorted export names
-    expSym: Vec<String>         // their symbols
-    expIsData: Vec<bool>
+    options: PeOptions          ///< the directives of the objects and what the command line adds
+    applied: usize              // of `options.alternates`, `includes` and `exports`: what `applyOptions` has seen
+    appliedIncludes: usize
+    appliedExports: usize
     expRva: u64
     expSize: u64
     outName: String             // the image's file name (the DLL name of its exports)
@@ -203,10 +204,6 @@ export class PeLinker {
     lazyData: Vec<String>
     lazyDone: Vec<bool>
     lazyByName: HashMap<String, u32>
-    // `/DEFAULTLIB` directives in order (lowercase, `.lib` added) and the `/NODEFAULTLIB` ones;
-    // the driver loads them (`defaultLibs`).
-    defaultLibs: Vec<String>
-    noDefaultLibs: Vec<String>
     tlsRva: u64                 // `_tls_used`: the TLS directory
     tlsSize: u64
     loadCfgRva: u64             // `_load_config_used`: the load configuration directory
@@ -570,105 +567,61 @@ export class PeLinker {
         return String(name)
     }
 
-    /// The linker directives of file `f` (`.drectve`, options separated by spaces, an argument
-    /// maybe quoted). Kept: `/EXPORT:sym` and `/EXPORT:sym,DATA` (codegen/coff writes these),
-    /// `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (`defaultLibs`), `/ALTERNATENAME:X=Y` and
-    /// `/INCLUDE:sym` (the MSVC C runtime's objects carry them). Every other option, such as
-    /// `/FAILIFMISMATCH` or `/MERGE`, is ignored.
+    /// Takes the linker directives of file `f`, the text of its `.drectve` section. An option that xlc does not
+    /// take, such as `/FAILIFMISMATCH`, is ignored.
     fn directives(self, f: usize, text: str) -> bool {
-        local i: usize = 0
-        // A UTF-8 byte order mark may start the text.
-        if text.len >= 3 && text.ptr[0] == 0xef && text.ptr[1] == 0xbb && text.ptr[2] == 0xbf { i = 3 }
-        while i < text.len {
-            while i < text.len && (text.ptr[i] == b' ' || text.ptr[i] == 0 || text.ptr[i] == b'\t' ||
-                text.ptr[i] == b'\r' || text.ptr[i] == b'\n') {
-                i += 1
-            }
-            local opt = String()
-            local quoted = false
-            while i < text.len && (quoted || (text.ptr[i] != b' ' && text.ptr[i] != 0 && text.ptr[i] != b'\t' &&
-                text.ptr[i] != b'\r' && text.ptr[i] != b'\n')) {
-                if text.ptr[i] == b'"' {
-                    quoted = !quoted
-                } else {
-                    opt.push(text.ptr[i])
-                }
-                i += 1
-            }
-            if opt.length() < 2 { continue }
-            local colon = opt.find(":")
-            if colon < 0 { continue }
-            local key = toLowerAscii(opt.slice(1, colon as usize - 1).asStr())
-            local arg = opt.slice(colon as usize + 1, opt.length() - colon as usize - 1)
-            if key.equals("defaultlib") {
-                local lib = libFileName(arg.asStr())
-                local seen = false
-                for d in self.defaultLibs { if d.equals(&lib) { seen = true } }
-                if !seen { self.defaultLibs.push(lib) }
-                continue
-            }
-            if key.equals("nodefaultlib") {
-                self.noDefaultLibs.push(libFileName(arg.asStr()))
-                continue
-            }
-            if key.equals("alternatename") {
-                local eq = arg.find("=")
-                if eq <= 0 { continue }
-                local name = self.global(arg.slice(0, eq as usize).asStr())
-                local target = self.global(arg.slice(eq as usize + 1, arg.length() - eq as usize - 1).asStr())
-                local gl: *PeGlobal = self.globals.get(name as usize)
-                if gl.alt < 0 { gl.alt = target as i64 }
-                continue
-            }
-            if key.equals("include") {
-                local g = self.global(arg.asStr())
-                self.globals.get(g as usize).referenced = true
-                continue
-            }
-            if !key.equals("export") { continue }
-            local rest = arg
-            local data = false
-            local cut = rest.find(",")
-            if cut >= 0 {
-                local tail = toLowerAscii(rest.slice(cut as usize + 1, rest.length() - cut as usize - 1).asStr())
-                if !tail.equals("data") {
-                    return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
-                }
-                data = true
-                rest = rest.slice(0, cut as usize)
-            }
-            if rest.find("=") >= 0 {
-                return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
-            }
-            local seen = false
-            for s in self.exportSyms { if s.equals(&rest) { seen = true } }
-            if !seen {
-                self.exportSyms.push(rest)
-                self.exportData.push(data)
+        for opt in directivesOf(text) {
+            if self.options.take(opt.asStr(), self.machine == PE_I386) == Taken.Malformed {
+                return self.fail(format("{}: the linker option `{}` is not valid", self.fileName.get(f), opt))
             }
         }
+        self.applyOptions()
         return true
     }
 
-    /// Checks that every export is defined and sorts the exports by name (the export name drops
-    /// the leading `_` of an i386 symbol, as lld-link does for a directive).
-    fn resolveExports(self) -> bool {
-        for s, k in self.exportSyms {
-            local g = self.globalIds.get(s.clone())
-            local ok = false
-            if g.isSome() {
-                local gl: *PeGlobal = self.globals.get(*g.unwrap() as usize)
-                ok = gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0
-            }
-            if !ok { return self.fail(format("the exported symbol `{}` is not defined", s.asStr())) }
-            local name = self.cName(s.asStr())
-            local at: usize = self.expNames.length()
-            while at > 0 && lessThan(name.asStr(), self.expNames.get(at - 1).asStr()) { at -= 1 }
-            self.expNames.insert(at, name)
-            self.expSym.insert(at, s.clone())
-            self.expIsData.insert(at, *self.exportData.get(k))
+    /// Brings the names that new options give into the link, so that library members that define them are read.
+    /// Called after an option was taken.
+    fn applyOptions(self) {
+        for k in self.applied..self.options.alternates.length() {
+            local pair = self.options.alternates.get(k)
+            local name = self.global(pair.name.asStr())
+            local other = self.global(pair.other.asStr())
+            local gl = self.globals.get(name as usize)
+            if gl.alt < 0 { gl.alt = other as i64 }
         }
-        return true
+        self.applied = self.options.alternates.length()
+        for k in self.appliedIncludes..self.options.includes.length() { self.require(self.options.includes.get(k).asStr()) }
+        self.appliedIncludes = self.options.includes.length()
+        for k in self.appliedExports..self.options.exports.all.length() {
+            local symbol = self.options.exports.all.get(k).symbol.clone()
+            if symbol.length() == 0 { continue }
+            self.global(symbol.asStr())
+            // The command line may leave out the `_` of a C name.
+            if self.machine == PE_I386 { self.global(format("_{}", symbol).asStr()) }
+        }
+        self.appliedExports = self.options.exports.all.length()
+    }
+
+    /// The defined global `name`, or -1.
+    fn definedGlobal(self, name: *String) -> i64 {
+        local g = self.globalIds.get(name.clone())
+        if g.isNone() { return -1 }
+        local gl = self.globals.get(*g.unwrap() as usize)
+        return gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 ? *g.unwrap() as i64 : -1
+    }
+
+    /// Checks that every export is defined, and sorts and numbers them.
+    fn resolveExports(self) -> bool {
+        for e in self.options.exports.all {
+            if e.symbol.length() == 0 || self.definedGlobal(&e.symbol) >= 0 { continue }
+            local decorated = format("_{}", e.symbol.asStr())
+            if self.machine != PE_I386 || self.definedGlobal(&decorated) < 0 {
+                return self.fail(format("the exported symbol `{}` is not defined", e.symbol.asStr()))
+            }
+            e.symbol = decorated
+        }
+        local err = self.options.exports.settle()
+        return err.length() == 0 || self.fail(err)
     }
 
     fn resolveImports(self) -> bool {
@@ -761,7 +714,31 @@ export class PeLinker {
 
     fn thunkBytes(self) -> u64 { return self.machine == PE_ARM64 ? 12 : 8 }
 
+    /// Does the `/MERGE` options, then gives the sections the flags of the `/SECTION` ones. A section that goes
+    /// into another takes what the linker adds to it along, and the flags of that other section count. The
+    /// sections the loader and the C runtime find by their place stay as they are.
+    fn mergeSections(self) {
+        for at in 0..self.home.len as u32 { self.home[at] = at }
+        for out in self.outs { out.padded = (out.chars & SCN_EXECUTE) != 0 }
+        for out, i in self.outs {
+            if i as u32 >= OUT_TLS && i as u32 < OUT_OWN { continue }
+            local name = self.options.mergedName(out.name.asStr())
+            if name.equals(&out.name) { continue }
+            local into: i64 = -1
+            for other, k in self.outs { if other.name.equals(&name) { into = k as i64 } }
+            if into < 0 {
+                out.name = name
+                continue
+            }
+            self.outs.get(into as usize).padded = false
+            for at in 0..self.isOut.length() { if *self.isOut.get(at) == i as u32 { self.isOut.set(at, into as u32) } }
+            for at in 0..self.home.len { if self.home[at] == i as u32 { self.home[at] = into as u32 } }
+        }
+        for out in self.outs { out.chars = self.options.flagsOf(&out.name, out.chars) }
+    }
+
     fn layout(self) -> bool {
+        self.mergeSections()
         // Input sections of each output section in name order (stable).
         if self.isDriver && !self.driverFlags() { return false }
         local addr: u64 = SECTION_ALIGN
@@ -776,7 +753,7 @@ export class PeLinker {
                 self.isRva.set(is, rva + size)
                 size += *self.isSize.get(is)
             }
-            if o == OUT_TEXT {
+            if o == self.home[OUT_TEXT as usize] {
                 local n: u64 = 0
                 for imp in self.imports.all { if imp.thunk { n += 1 } }
                 if n > 0 { size = alignUp(size, 16) }
@@ -784,7 +761,7 @@ export class PeLinker {
                 self.thunkSize = n * self.thunkBytes()
                 size += self.thunkSize
             }
-            if o == OUT_RDATA {
+            if o == self.home[OUT_RDATA as usize] {
                 size = alignUp(size, 8)
                 self.impRva = rva + size
                 local dl = self.imports.dlls()
@@ -805,22 +782,17 @@ export class PeLinker {
                 self.localRva = alignUp(names, w)
                 size = (self.localRva + (self.localSlots.length() as u64) * w) - rva
                 self.impSize = self.localRva - self.impRva
-                // The export directory (40 bytes), the image name, the address, name pointer and
-                // ordinal tables, the names; packed, as lld-link lays them out.
-                local ne: u64 = self.expNames.length() as u64
-                if ne > 0 {
+                self.expSize = self.exportDirectory().length() as u64
+                if self.expSize > 0 {
                     self.expRva = alignUp(rva + size, 4)
-                    local e: u64 = 40 + self.outName.length() as u64 + 1 + ne * 10
-                    for s in self.expNames { e += s.length() as u64 + 1 }
-                    self.expSize = e
-                    size = self.expRva + e - rva
+                    size = self.expRva + self.expSize - rva
                 }
                 if self.debug {
                     self.debugRva = alignUp(rva + size, 4)
                     size = self.debugRva + DEBUG_DIR + DEBUG_NAME + self.pdbName.length() as u64 + 1 - rva
                 }
             }
-            if o == OUT_DATA {
+            if o == self.home[OUT_DATA as usize] {
                 for gl in self.globals {
                     if gl.def >= 0 || gl.common == 0 { continue }
                     size = alignUp(size, 16)
@@ -1136,7 +1108,7 @@ export class PeLinker {
         // x86 code pads with int3.
         if self.machine != PE_ARM64 {
             for out in self.outs {
-                if (out.chars & SCN_EXECUTE) == 0 { continue }
+                if !out.padded { continue }
                 for k in 0..out.size as usize { p[out.fileOff as usize + k] = 0xcc }
             }
         }
@@ -1158,7 +1130,7 @@ export class PeLinker {
         // The load configuration's size is its first field.
         if self.loadCfgRva > 0 { self.loadCfgSize = rd32(&p[self.fileOff(self.loadCfgRva)]) as u64 }
         self.writeImports(p)
-        self.writeExports(p)
+        self.putBytes(p, self.expRva, &self.exportDirectory())
         for f in 0..self.fileName.length() {
             if !self.relocations(f, 1, p) { return String() }
         }
@@ -1198,9 +1170,9 @@ export class PeLinker {
             wr32(&p[self.fileOff(self.debugRva) + 4], stamp)
             pdbSign(&self.pdb, stamp, &guid)
         }
-        // The loader refuses a driver whose CheckSum is wrong. link.exe writes it with /RELEASE only, so
-        // programs and DLLs keep 0.
-        if self.isDriver { wr32(&p[0x40 + 24 + CHECKSUM_AT], imageCheckSum(image.asStr())) }
+        // The loader refuses a driver whose CheckSum is wrong. link.exe writes it for the native subsystem
+        // and with /RELEASE; the others keep 0.
+        if self.isDriver || self.options.release || (self.subsystem == 1 && !self.isDll) { wr32(&p[0x40 + 24 + CHECKSUM_AT], imageCheckSum(image.asStr())) }
         return image
     }
 
@@ -1423,39 +1395,20 @@ export class PeLinker {
         }
     }
 
-    /// Writes the export directory and its tables. Ordinals are 1-based in name order.
-    fn writeExports(self, p: *u8) {
-        local n: u64 = self.expNames.length() as u64
-        if n == 0 { return }
-        local d: usize = self.fileOff(self.expRva)
-        local nameRva: u64 = self.expRva + 40
-        local eat: u64 = nameRva + self.outName.length() as u64 + 1
-        local npt: u64 = eat + n * 4
-        local ords: u64 = npt + n * 4
-        wr32(&p[d + 12], nameRva as u32)
-        wr32(&p[d + 16], 1)
-        wr32(&p[d + 20], n as u32)
-        wr32(&p[d + 24], n as u32)
-        wr32(&p[d + 28], eat as u32)
-        wr32(&p[d + 32], npt as u32)
-        wr32(&p[d + 36], ords as u32)
-        local o: usize = self.fileOff(nameRva)
-        for i in 0..self.outName.length() { p[o + i] = self.outName.at(i) }
-        local names: u64 = ords + n * 2
-        for k in 0..n as usize {
-            local gl: *PeGlobal = self.globals.get(*self.globalIds.get(self.expSym.get(k).clone()).unwrap() as usize)
-            local rva: u64 = gl.def >= 0 ? self.defRva(gl.def as usize)
-                : gl.def <= -2 ? (-2 - gl.def) as u64 : self.symRva(gl.weakAlias as usize)
-            wr32(&p[self.fileOff(eat + (k as u64) * 4)], rva as u32)
-            wr32(&p[self.fileOff(npt + (k as u64) * 4)], names as u32)
-            local q: usize = self.fileOff(ords + (k as u64) * 2)
-            p[q] = (k & 0xff) as u8
-            p[q + 1] = ((k >> 8) & 0xff) as u8
-            local nm = self.expNames.get(k)
-            local s: usize = self.fileOff(names)
-            for i in 0..nm.length() { p[s + i] = nm.at(i) }
-            names += nm.length() as u64 + 1
+    /// The export directory for the address `expRva`. Before the layout the addresses in it mean nothing, but its
+    /// length is right.
+    fn exportDirectory(self) -> String {
+        local rvas = Vec<u32>()
+        for e in self.options.exports.all {
+            rvas.push(e.symbol.length() == 0 ? 0 : self.globalRva(self.definedGlobal(&e.symbol) as usize, 0) as u32)
         }
+        return self.options.exports.directory(self.expRva as u32, self.outName.asStr(), &rvas)
+    }
+
+    /// Copies `bytes` into the image `p` at the address `rva`.
+    fn putBytes(self, p: *u8, rva: u64, bytes: *String) {
+        local at = self.fileOff(rva)
+        for k in 0..bytes.length() { p[at + k] = bytes.at(k) }
     }
 
     /// The import library of the DLL just linked: for each export a short import member (the
@@ -1477,27 +1430,35 @@ export class PeLinker {
         local thunk = ArMember(String(dll), nullThunk(self.machine, base.asStr()))
         thunk.symbols.push(format("\x7f{}_NULL_THUNK_DATA", base.asStr()))
         members.push(thunk)
-        for k in 0..self.expNames.length() {
-            local sym = self.expSym.get(k)
-            local data = *self.expIsData.get(k)
+        for e in self.options.exports.all {
+            if e.hidden { continue }
+            // Who imports the export names it as the option does.
+            local sym = e.importName()
+            local names = e.exportAs ? sym.length() + self.outName.length() + e.name.length() + 3 : sym.length() + self.outName.length() + 2
             local m = String()
             put16(&m, 0)
             put16(&m, 0xffff)
             put16(&m, 0)
             put16(&m, self.machine)
             put32(&m, 0)
-            put32(&m, (sym.length() + 1 + self.outName.length() + 1) as u32)
-            put16(&m, 0)
-            // Type: code 0 or data 1; name type NAME (1), or NOPREFIX (2) for an i386 `_name`.
-            local nameType: u32 = self.machine == PE_I386 ? 2 : 1
-            put16(&m, (data ? 1 : 0) | (nameType << 2))
+            put32(&m, names as u32)
+            put16(&m, e.asked)
+            // Type: code 0 or data 1; the name type (`shortImportName`): ORDINAL 0, NAME 1, NOPREFIX 2 for an
+            // i386 `_name`, NAME_EXPORTAS 4 with the name after the DLL.
+            local prefixed = self.machine == PE_I386 && e.symbol.startsWith("_") && e.symbol.find("@") < 0
+            local nameType: u32 = e.nameless ? 0 : e.exportAs ? 4 : prefixed ? 2 : 1
+            put16(&m, (e.data ? 1 : 0) | (nameType << 2))
             m.append(sym.asStr())
             m.push(0)
             m.append(dll)
             m.push(0)
+            if e.exportAs {
+                m.append(&e.name)
+                m.push(0)
+            }
             local member = ArMember(String(dll), m)
             member.symbols.push(format("__imp_{}", sym.asStr()))
-            if !data { member.symbols.push(sym.clone()) }
+            if !e.data { member.symbols.push(sym.clone()) }
             members.push(member)
         }
         return writeArchive(&members, AR_COFF)
@@ -1512,7 +1473,6 @@ export class PeLinker {
     fn baseRelocTable(self) -> String {
         local v = Vec<u64>()
         for x in self.baseRelocs { v.push(*x) }
-        // Sort (insertion would be slow for big images; a simple merge sort).
         sortU64(&v)
         local out = String()
         local i: usize = 0
@@ -1593,21 +1553,17 @@ export class PeLinker {
         put16(out, (wide ? 0x160 : 0x140) | (self.integrityCheck ? 0x80 : 0) | (self.isDll || self.isDriver ? 0 : 0x8000))
         // Stack 8 MiB reserved and committed (no `__chkstk` probes: driver/link.xl), heap 1 MiB/4 KiB. A
         // driver runs on the stacks of the kernel; it has link.exe's 1 MiB/4 KiB.
-        if self.isDriver {
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-        } else if wide {
-            put64(out, 0x800000)
-            put64(out, 0x800000)
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-        } else {
-            put32(out, 0x800000)
-            put32(out, 0x800000)
-            put32(out, 0x100000)
-            put32(out, 0x1000)
+        local stack: u64 = self.isDriver ? 0x100000 : 0x800000
+        local commit: u64 = self.isDriver ? 0x1000 : 0x800000
+        local o = &self.options
+        // `/STACK` counts for a program only. Without a commit all of it is committed: only x86-64 code touches
+        // the pages of a large frame in order, which makes Windows commit them one after the other.
+        if o.stackReserve != 0 && !self.isDll {
+            stack = o.stackReserve
+            commit = o.stackCommit != 0 ? o.stackCommit : self.machine == PE_AMD64 ? 0x1000 : stack
+        }
+        for v in [stack, commit, o.heapReserve != 0 ? o.heapReserve : 0x100000, o.heapCommit != 0 ? o.heapCommit : 0x1000] {
+            if wide { put64(out, *v) } else { put32(out, *v as u32) }
         }
         put32(out, 0)
         put32(out, 16)
@@ -1738,17 +1694,6 @@ export fn imageCheckSum(s: str) -> u32 {
     return (sum + s.len as u64) as u32
 }
 
-/// The file name of the library a `/DEFAULTLIB` directive names: lowercase, `.lib` added when the
-/// name has no extension.
-export fn libFileName(name: str) -> String {
-    local n = toLowerAscii(name)
-    local slash = n.findLast("/")
-    local back = n.findLast("\\")
-    local base: i64 = slash > back ? slash : back
-    if n.findLast(".") <= base { n.append(".lib") }
-    return n
-}
-
 /// `path` without its directory, so the same objects give the same PDB wherever they are.
 fn fileOnly(path: str) -> str {
     local start: usize = 0
@@ -1806,47 +1751,6 @@ fn setPageOffset(f: *u8, target: u64, scale: u32) -> String {
     assert!(setPageOffset(&f[0], 0xff8, 3).length() == 0)
     assert!(rd32(&f[0]) == 0xf9400400)
     assert!(setPageOffset(&f[0], 0xffc, 3).length() > 0)
-}
-
-/// Sorts `v` ascending (merge sort).
-fn sortU64(v: *Vec<u64>) {
-    local n: usize = v.length()
-    if n < 2 { return }
-    local tmp = Vec<u64>()
-    for i in 0..n { tmp.push(0) }
-    local width: usize = 1
-    while width < n {
-        local i: usize = 0
-        while i < n {
-            local mid: usize = i + width < n ? i + width : n
-            local hi: usize = i + 2 * width < n ? i + 2 * width : n
-            local a: usize = i
-            local b: usize = mid
-            local k: usize = i
-            while a < mid || b < hi {
-                if b >= hi || (a < mid && *v.get(a) <= *v.get(b)) {
-                    tmp.set(k, *v.get(a))
-                    a += 1
-                } else {
-                    tmp.set(k, *v.get(b))
-                    b += 1
-                }
-                k += 1
-            }
-            i = hi
-        }
-        for j in 0..n { v.set(j, *tmp.get(j)) }
-        width *= 2
-    }
-}
-
-/// Byte order of two names (the order of an export name table).
-fn lessThan(a: str, b: str) -> bool {
-    local n: usize = a.len < b.len ? a.len : b.len
-    for i in 0..n {
-        if a.ptr[i] != b.ptr[i] { return a.ptr[i] < b.ptr[i] }
-    }
-    return a.len < b.len
 }
 
 /// True for a short import member of an import library (Sig1 0, Sig2 0xffff).

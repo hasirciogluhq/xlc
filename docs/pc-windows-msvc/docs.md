@@ -55,11 +55,11 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; `/bigobj` objects are
   read, and written when an object has more sections than 16 bits can number; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
   short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
-  `/EXPORT`.
+  `/EXPORT` in every form, `/MERGE`, `/SECTION`, `/STACK`, `/HEAP`, `/ENTRY` and `/RELEASE` (docs/linker.md).
 - Missing:
   - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
     other features of the object). link.exe reads it to decide image flags.
-  - The other `/EXPORT` forms (ordinal, rename, PRIVATE), `/MERGE`, `/SECTION`, `/MANIFEST*`.
+  - `/MANIFEST*` and `/MANIFESTDEPENDENCY`.
 
 ## 4. Images (PE)
 
@@ -72,11 +72,11 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Missing:
   - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
   - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
-  - The header CheckSum of programs and DLLs (link.exe `/RELEASE`); drivers have it.
   - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
-  - A debug directory: CODEVIEW (RSDS: GUID, age, PDB path) and REPRO.
-  - Stack options: reserve and commit as link.exe writes (1 MiB / 4 KiB) once every frame is
-    probed (section 5); today 8 MiB committed.
+  - The REPRO entry of the debug directory; the CODEVIEW one is there with -g.
+  - The stack link.exe writes without an option (1 MiB / 4 KiB) once every frame is probed (section 5); today
+    8 MiB committed, and `/STACK` changes it.
+- Differences: `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
 
 ## 5. Unwind data and exceptions
 
