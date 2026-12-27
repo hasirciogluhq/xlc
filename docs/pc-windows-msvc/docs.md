@@ -119,12 +119,16 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
 - Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA; `/SAFESEH` on i686, on by default, with NO_SEH for an
-  image without handlers; `/guard:cf` in the linker (`--link-arg /guard:cf` with `--crt`): the tables, so that
-  the checked calls of C objects and of Windows accept the functions of xlang. The tables are compared with
-  those of lld-link; no run on a Windows that enforces them yet.
+  image without handlers. `--guard=cf` (default `off`, as in cl.exe) checks the target of each call of xlang code
+  through a pointer, a vtable or an interface (docs/codegen.md, "Calls through a function value") and links with
+  `/guard:cf`: the tables, so that the checked calls of C objects and of Windows accept the functions of xlang.
+  `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration
+  (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls a wrong
+  target, which only Windows refuses, not Wine.
+- Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has
+  every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
 - Missing, each an option with the default of MSVC (section 12):
   - `/GS`, on by default: the cookie and its check in the functions of xlang.
-  - The check of `/guard:cf` before the indirect calls of xlang code, and its tables without `--crt`.
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
     would be wrong.
 

@@ -374,6 +374,35 @@ function winStack(target: string): E2eCase {
   });
 }
 
+/**
+ * win_guard.xl: calls whose targets control flow guard checks, without the C runtime. Windows ends the program that
+ * calls an address of no function; Wine checks nothing, so that part needs Windows.
+ */
+function winGuard(target: string): E2eCase {
+  return single(`${target}/win_guard`, async (env) => {
+    const dir = await env.dir(`win-guard-${target}`);
+    for (const level of ["-O0", "-O3"]) {
+      for (const wrong of [false, true]) {
+        const bin = join(dir, `win_guard${level}${wrong ? "-wrong" : ""}.exe`);
+        const define = wrong ? ["-D", "WRONG"] : [];
+        const b = await env.build([env.src("win_guard.xl"), level, "--target", target, "--guard=cf", ...define, "-o", bin]);
+        if (b.code !== 0) return bad(`build ${level}`, b.output);
+        if (env.has("llvm-readobj")) {
+          const image = await readobj(["--file-headers", "--coff-load-config"], bin);
+          for (const want of [/CHARACTERISTICS_GUARD_CF/, /GuardFlags \[ \(0x10500\)/, /GuardCFFunctionCount: [1-9]/, /GuardCFCheckFunction: 0x[1-9]/]) {
+            if (!want.test(image)) return bad(`${level}: the image has no ${want}`, image);
+          }
+        }
+        if (!runsHere(env, target)) continue;
+        const code = (await runProgram([bin])).code >>> 0;
+        // STATUS_STACK_BUFFER_OVERRUN: what a fast fail ends with.
+        if (code !== (wrong ? 0xc0000409 : 42)) return bad(`${level}${wrong ? ", a wrong target" : ""}: exit ${code}`);
+      }
+    }
+    return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
 /** win_crt_dll.xl: a DLL with the C runtime, whose `@init` hook runs after the runtime started, and its program. */
 function crtDll(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
   return single(`${target}/crt-dll-${mode}`, async (env) => {
@@ -591,7 +620,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   if (env.os === "windows") cases.push(heldOutput);
   if (env.os === "windows") cases.push(msvcLink(env.winArm ? ARM64 : X64));
   const all = [X64, X86, ARM64];
-  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack));
+  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));

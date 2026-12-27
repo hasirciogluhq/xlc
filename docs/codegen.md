@@ -163,6 +163,10 @@ relies on, each with its source. Keep it current with every codegen change.
   `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
   a drop glue. A `@naked` function gets none: its address is used as it is.
   test/unit/c_function_type.test.xl, test/e2e/bare/cortex_m.xl.
+- `--guard=cf` (Windows, not for the kernel) checks the target of each call through a function value, a vtable or an
+  interface. x86-64 calls or jumps through the word `__guard_dispatch_icall_fptr` with the target in rax; arm64 (x15)
+  and i686 (ecx) call through `__guard_check_icall_fptr` first (docs/pc-windows-msvc/layouts.md, section 8). The
+  calls of the hook table in the boot code are not checked.
 - In a whole program (no units, one object) a pointer that is one function everywhere becomes a
   direct call (mir/opt/fnparams.xl). At `-O3` a call that gives a known function to a parameter
   calls a copy of the callee, down the chain of callees. A copy is a body and a HIR function named

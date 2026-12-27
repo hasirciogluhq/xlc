@@ -132,6 +132,6 @@ sc delete hello
 
 ## Not there
 
-- i686 drivers, control flow guard, and `/GS` for xlang code.
+- i686 drivers, control flow guard (`--guard=cf` is refused), and `/GS` for xlang code.
 - KMDF: such a driver starts in the library WdfDriverEntry.lib of the WDK, which wants to be the entry itself.
 - A package for minifilters. The declarations of fltmgr.sys are all it needs.
