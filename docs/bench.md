@@ -103,13 +103,21 @@ skipped.
 - The JSON of `--json` and `--record` keeps every statistic (n, min, max, mean, median, stddev)
   and every sample of all of these.
 
+## Report
+
+The report of `bench compare` (the terminal, `--markdown` and results.md) opens with a summary: xl
+against each other language (geometric means, cases slower by more than 5%, the worst case) and the
+five cases furthest behind the fastest other language. Then comes one table per measurement, a
+column per language. No table has more than 7 columns: a wider one is split into parts, and a
+column without any value is left out. `bun test tools/harness` checks this.
+
 ## History
 
 bench/history keeps runs of `bench compare`, one folder per run:
 
 ```
 bench/history/NAME/meta.json      what made the results
-bench/history/NAME/results.md     the tables
+bench/history/NAME/results.md     the report: a summary, then one table per measurement
 bench/history/NAME/results.json   the numbers
 bench/history/NAME/vs-OLD.md      NAME against the older record OLD, by `bench_full`
 ```

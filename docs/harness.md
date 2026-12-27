@@ -306,7 +306,8 @@ crash and a hang are failures. `--reduce` cuts the program down while it fails t
   one process at a time, the languages taking turns: WARMUP times unmeasured and RUNS times, Python
   P times. `--base XLC` measures a second xlc in the same turns, with `--base-json`,
   `--base-markdown` and `--base-record` for its results. `--history DIR` keeps the records in DIR,
-  not in bench/history. An unsteady run is not recorded (docs/bench.md). The tables give the
+  not in bench/history. An unsteady run is not recorded (docs/bench.md). After a summary, the
+  tables, none wider than 7 columns, give the
   compiler's wall time, CPU time and peak memory; the binary, stripped, its code and its data; the
   xlc stages; the time each case measured itself and its ratios; the CPU time, memory, page faults
   and context switches each case measured itself; and the wall time, CPU time and peak memory of

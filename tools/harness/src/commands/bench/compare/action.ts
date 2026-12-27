@@ -11,7 +11,7 @@ import { type SeriesFlags, writeJson } from "../shared/options";
 import { discoverPrograms } from "../shared/discover";
 import { CmpFailure, type CmpResult, findTools, type Lang, measureCmp, noise } from "./measure";
 import { checkRecordName, recordMeta, writeRecord } from "./record";
-import { allTables, compareJson, renderMarkdown, renderText } from "./report";
+import { allTables, compareJson, markdownReport, renderText } from "./report";
 
 export interface CompareOptions extends SeriesFlags {
   xlc?: string;
@@ -70,16 +70,15 @@ export async function benchCompare({ opts, args, toolchain }: Context<CompareOpt
     log.error(e.message);
     return 1;
   }
-  const tables = allTables(results);
-  for (const t of tables) await log.print(renderText(t));
+  for (const t of allTables(results)) await log.print(renderText(t));
   if (opts.markdown) {
-    await write(hostPath(opts.markdown), tables.map(renderMarkdown).join("\n"));
+    await write(hostPath(opts.markdown), markdownReport(results));
     log.note(`wrote ${opts.markdown}`);
   }
   await writeJson(opts.json, compareJson(results));
   if (base) {
     await writeJson(opts.baseJson, compareJson(baseResults));
-    if (opts.baseMarkdown) await write(hostPath(opts.baseMarkdown), allTables(baseResults).map(renderMarkdown).join("\n"));
+    if (opts.baseMarkdown) await write(hostPath(opts.baseMarkdown), markdownReport(baseResults));
   }
   for (const r of results) for (const c of r.differ) log.error(`${r.name}/${c}: the languages print different checksums`);
   const differ = results.some((r) => r.differ.length > 0);
@@ -103,7 +102,7 @@ export async function benchCompare({ opts, args, toolchain }: Context<CompareOpt
     const meta = await recordMeta(s.name, opts.note, s.xlc, tools, settings);
     const dir = await writeRecord(history, s.name, {
       "meta.json": `${JSON.stringify(meta, null, 2)}\n`,
-      "results.md": allTables(s.results).map(renderMarkdown).join("\n"),
+      "results.md": markdownReport(s.results),
       "results.json": `${JSON.stringify(compareJson(s.results), null, 2)}\n`,
     });
     log.note(`recorded ${dir}`);
