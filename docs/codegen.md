@@ -75,7 +75,8 @@ relies on, each with its source. Keep it current with every codegen change.
   is the same bytes for every thread count (checked on every target).
 - **Body shape, all selectors.** func.xl lays out the blocks reached from block 0 in block order
   (a jump to the block laid out next is left out; a branch tests the inverse condition when its
-  true target comes next), then the landing pad's blocks after the epilog. stmt.xl generates
+  true target comes next; when neither target does, the 64-bit selectors test for the jump back to the
+  start of a loop, so a turn takes one jump), then the landing pad's blocks after the epilog. stmt.xl generates
   `place = rvalue` (scalar: value, then place; aggregate: the place's address first, then the
   value, built in place when no operand reads the destination). Calls are only terminators, so no
   call happens inside an expression; call.xl writes a memory result straight to the destination.
