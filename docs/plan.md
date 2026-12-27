@@ -62,14 +62,14 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 The items follow each other. Times are ms on macOS arm64.
 
-- 1.1 The std pin of tools/harness/toolchain.json moves from v1.11.0 to v2.3.0.
-- 1.2 `bench_langs` with all of bench/cmp. Each case that misses the rule of 1 percent becomes an item here.
-- 1.3 A `HashMap` lookup takes about 262 instructions a hit, Rust 77 (hashmap/lookup-hit 102, Rust 60): about
+- 1.1 `bench_langs` with all of bench/cmp. Each case that misses the rule of 1 percent becomes an item here.
+- 1.2 A `HashMap` lookup takes about 262 instructions a hit, Rust 77 (hashmap/lookup-hit 102, Rust 60): about
   200 of them in the caller, where the hash is inlined and its constants are made in the loop; `find` saves
   10 registers and loads the fields of the map again.
-- Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort,
-  float constants before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no
-  effect (xlc and bench/cmp have none).
+- Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a
+  comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants before the
+  loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
+  none).
 
 ### 2. The Windows MSVC targets
 
@@ -80,17 +80,12 @@ The items follow each other. Times are ms on macOS arm64.
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
-- 3.1 Compiler bug: two generic methods of one name in a class (`fn put<T>` and `fn put<K, V>`) crash the
-  compiler when one is called.
-- 3.2 xl-std: `std/meta` reads the `base` line of a class. Until then `equality` and `hashKey` of
+- 3.1 xl-std: `std/meta` reads the `base` line of a class. Until then `equality` and `hashKey` of
   `std/derive` skip the fields of a base without an error, so two different values are equal and one key
   of a `HashMap`; `display` leaves them out; `clone` and `defaultValue` refuse every class. It needs the
   first release of xlc that writes the line.
-- 3.3 Compiler bug: a macro called without `!` compiles and does nothing, so `assert(false)` passes. The name
-  of a macro in any other place than `name!(...)` becomes an error.
-- 3.4 `define name(...) { ... }` is an error and `define` means a constant only. It needs the xl-std release
-  with `macro assert`, and the std pin of tools/harness/toolchain.json on it.
-- 3.5 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+- 3.2 `define name(...) { ... }` is an error and `define` means a constant only.
+- 3.3 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
 
 ### 4. Verification (docs/verification.md)

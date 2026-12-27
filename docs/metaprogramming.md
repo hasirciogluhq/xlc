@@ -59,6 +59,9 @@ macro forward(f: ident, args: expr...) { f(args...) }
     loop of the program, so it stands anywhere in the body: between statements, items or fields,
     or inside an expression. A `local` in it is fresh in every round.
 - A call that names neither a macro nor an `@macro fn` in scope is E0004.
+- The name of a macro (`macro`, `define name(...)` or `@macro fn`) in any other place than `name!(...)` is
+  E0803: a call without `!`, a value, a type, the target of a function alias. So an `@macro fn` is never
+  called as a function, also not by another one. A local or a parameter of the name hides the macro.
 
 ## Function macros
 
