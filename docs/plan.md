@@ -3,16 +3,18 @@
 The one plan of this repository: what is left to build, in the order it is built. A finished item is
 deleted from this file. No other document holds steps, tasks or progress.
 
+- The steps are numbered from 1 in the order they are built. When a step is finished or moved, the
+  steps are numbered again.
 - Each step lands with the tests that fail without it and keeps the self-host fixpoint
   (docs/harness.md).
 - Generated code MUST be at most 1 percent slower than the fastest other language in every case of
   `bench_langs` (docs/quick.md).
-- What steps 8 and 9 name in xl-std waits. What step 2 names there goes into a 2.x release of it.
+- What a step names in xl-std does not wait for the steps before it. It goes into a 2.x release.
 - Until the stable v1 release xlc keeps no backward compatibility.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
   Rosetta, Windows x86-64 with `kr`. Linux MAY be checked in the local container (CLAUDE.md, "Tests").
   Windows arm64 is written with them and runs only in CI. i686, arm32 and the full check of Linux
-  follow in step 10. CI is the last check.
+  follow in step 6. CI is the last check.
 
 ## Measurements
 
@@ -35,15 +37,15 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
-### 2. Speed of generated code
+### 1. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
 "C" were measured on C code with the same instructions, not on output of xlc.
 
-- 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
+- 1.1 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
   to 63 (with src/mir/opt/decide.xl), Rust 13. Left: a copy of the callee per comparison when a program sorts one type in
   several ways.
-- 2.10 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
+- 1.2 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants
   before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
@@ -56,60 +58,29 @@ In xl-std, for a 2.x release (none of it is in v2.1.0):
 - `HashMap` gets one table with a control byte per slot. The default hash stays safe against chosen keys (HashDoS) and
   gets fast; a weak hash is no default. Prototype with SipHash: lookup-hit 86, Rust 60.
 - `Allocator.realloc` for a `Vec` that grows (vec/push-grow 58, C 15; not tried).
-- A faster stable sort (not proven to be the cause of what 2.9 leaves).
+- A faster stable sort (not proven to be the cause of what 1.1 leaves).
 - Not speed: a panic prints its frames from the backtrace table (docs/codegen.md, "Backtrace table").
 
-### 8. Metaprogramming (docs/metaprogramming.md)
+### 2. Build cache and `--serve`
 
-- xl-std: `std/derive` has `equality`, `display` and `hashKey`; `clone` and `default` are missing.
-- xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
-  constant only.
-- The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
-  first release that has them.
+Built together with step 3. The slices of both steps are built in the order of their numbers. Each works from
+end to end and lands with its tests and documents. What a slice names in `xl` or xl-lsp is done in their
+repositories and needs a release of xlc.
 
-### 9. Verification (docs/verification.md)
-
-- Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
-- The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
-  repository), with the first release that has them.
-- `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
-- Refinement types (`type Index = usize where it < N`), if at all.
-
-### 10. The other systems and CPUs
-
-- arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
-  calls as jumps (src/codegen/common/tail.xl).
-- arm32 copies several words at once.
-- Windows on i686: every program with std exits 255 under `kr`, also an empty `main`. The cause is not known.
-- Windows on arm64 and i686: what steps 1 to 9 changed still has to be run; what fails is fixed.
-- Linux on x86-64, arm64, i686 and arm32: what steps 1 to 9 changed is checked and fixed.
-
-### 11. CI
-
-- One full CI run on every host; what fails is fixed until it is green.
-
-### 12. The Windows MSVC targets
-
-- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables, security features, the PDB comparison, i686. Built beside steps 8 to 11.
-
-### 13. Build cache and `--serve`
-
-Built with step 14 after step 2, before steps 8 to 12. The slices of both steps are built in the order of their
-numbers. Each works from end to end and lands with its tests and documents. What a slice names in `xl`
-or xl-lsp is done in their repositories and needs a release of xlc.
-
-- 13.4 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
+- 2.1 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
   and `xl build` give xlc the same options (xlang repository).
-- 13.6 Left of the speed of `--serve`: the first check of a program with a lent `switch` sums up all its functions
+- 2.2 Left of the speed of `--serve`: the first check of a program with a lent `switch` sums up all its functions
   (src/lower/lent.xl `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and
   is split.
-- xl-lsp for `--serve` is released right after xlc 1.0.0-rc.24.
-- 13.7 Incremental at `-O2` and `-O3`. The key of a module holds the bodies inlined into it, and code
+- 2.3 The release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.24 or newer.
+- 2.4 Incremental at `-O2` and `-O3`, after step 1. The key of a module holds the bodies inlined into it, and code
   nothing reaches is left out at link time. The program is not slower or larger than without the cache.
-- 13.8 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
+- 2.5 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
   that has it.
 
-### 14. Plugins
+### 3. Plugins
+
+Starts after step 1: the passes join the pipeline that step 1 changes.
 
 xlc gives the support only: no pass is built in and xlc knows no pass by name. The plugin's author
 chooses the names, the options and what the pass does, such as `flatten`, `virtualize`, `obfuscate` or
@@ -148,24 +119,59 @@ fn check() -> bool { ... }
 
 Slices:
 
-- 14.1 `@pass` on the MIR of one function, both optimization stages: definition, use, `ctx`, cache key, the
+- 3.1 `@pass` on the MIR of one function, both optimization stages: definition, use, `ctx`, cache key, the
   MIR verifier after each pass, an option that turns passes off, a step limit that fits passes, and the
   names in `--serve`. The example is `flatten`, and its time is measured.
-- 14.2 Passes that add functions and data to a module. The examples are `encryptStrings` and `virtualize`.
-- 14.3 The `link` stage: symbols and sections of the program. The example hides names.
-- 14.4 External tool: `xl build` runs a tool on the linked file (xlang repository; xlc runs no program).
+- 3.2 Passes that add functions and data to a module. The examples are `encryptStrings` and `virtualize`.
+- 3.3 The `link` stage: symbols and sections of the program. The example hides names.
+- 3.4 External tool: `xl build` runs a tool on the linked file (xlang repository; xlc runs no program).
   Only the project's own manifest can name a tool, never a dependency. On macOS the file is signed again.
-- 14.5 `--plugin` with a shared library: macOS, then Windows. Linux last: the released xlc must be able to
+- 3.5 `--plugin` with a shared library: macOS, then Windows. Linux last: the released xlc must be able to
   load one there. The hash of the file goes into the cache key.
-- 14.6 The whole of steps 13 and 14 on Windows x64 with `kr`, on Linux in the container, then in CI.
+- 3.6 The whole of steps 2 and 3 on Windows x64 with `kr`, on Linux in the container, then in CI.
 
-E2e tests of 14.1 to 14.5: the changed program gives the same result as the plain one, also with
+E2e tests of 3.1 to 3.5: the changed program gives the same result as the plain one, also with
 unwinding, `-O0` and `-O3`, a cold and a warm cache; an unmarked function is unchanged; a failing tool and
 a pass that returns bad MIR stop the build with a clear error. The examples live in test/.
 
-### 15. Shorter compiler source
+### 4. Metaprogramming (docs/metaprogramming.md)
 
-No change of behavior. One commit per directory, each proven by a self-build and the same output.
+- xl-std: `std/derive` has `equality`, `display` and `hashKey`; `clone` and `default` are missing.
+- xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
+  constant only.
+- The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+  first release that has them.
+
+### 5. Verification (docs/verification.md)
+
+- Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
+- The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
+  repository), with the first release that has them.
+- `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
+- Refinement types (`type Index = usize where it < N`), if at all.
+
+### 6. The other systems and CPUs
+
+- arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
+  calls as jumps (src/codegen/common/tail.xl).
+- arm32 copies several words at once.
+- Windows on i686: every program with std exits 255 under `kr`, also an empty `main`. The cause is not known.
+- Windows on arm64 and i686: what the steps before this one changed still has to be run; what fails is fixed.
+- Linux on x86-64, arm64, i686 and arm32: what the steps before this one changed is checked and fixed.
+
+### 7. CI
+
+- One full CI run on every host; what fails is fixed until it is green.
+
+### 8. The Windows MSVC targets
+
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables,
+  security features, the PDB comparison, i686. It depends on no other step and MAY be built beside steps 4 to 7.
+
+### 9. Shorter compiler source
+
+No change of behavior. One commit per directory, each proven by a self-build and the same output. It is
+last because it touches files that every other step changes.
 
 - src/codegen, src/link, src/driver, src/query, src/serve, src/cli and src/cli.xl: delete the initial
   values in `init` that repeat zero bytes ("Values not given", docs/ownership.md).
