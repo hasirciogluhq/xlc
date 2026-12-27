@@ -55,9 +55,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; `/bigobj` objects are
   read, and written when an object has more sections than 16 bits can number; `@feat.00` in every object; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
   short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
-  `/EXPORT` in every form, `/MERGE`, `/SECTION`, `/STACK`, `/HEAP`, `/ENTRY` and `/RELEASE` (docs/linker.md).
-- Missing:
-  - `/MANIFEST*` and `/MANIFESTDEPENDENCY`.
+  `/EXPORT` in every form, `/MERGE`, `/SECTION`, `/STACK`, `/HEAP`, `/ENTRY`, `/RELEASE` and
+  `/MANIFESTDEPENDENCY` (docs/linker.md).
 
 ## 4. Images (PE)
 
@@ -66,14 +65,17 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   MAY differ where the loader does not care; every difference is listed here.
 - Today: programs and DLLs for the three machines; imports written without import libraries;
   exports; `/OPT:REF` and `/OPT:ICF`, on by default without -g; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
-  library of a DLL.
+  library of a DLL; resources from `.res` files and `/MANIFEST:EMBED`; the CODEVIEW (with -g) and REPRO entries
+  of the debug directory.
+- The entry of a program with the C runtime is `mainCRTStartup` under every subsystem, because `@entry`
+  defines the C `main`. `--link-arg /entry:WinMainCRTStartup` starts a `WinMain` of a C object.
 - Missing:
-  - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
-  - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
-  - The REPRO entry of the debug directory; the CODEVIEW one is there with -g.
-  - The stack link.exe writes without an option (1 MiB / 4 KiB) once every frame is probed (section 5); today
-    8 MiB committed, and `/STACK` changes it.
-- Differences: `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
+  - `/MANIFESTINPUT`, which merges XML files, and the `.manifest` file link.exe writes next to an image
+    without `/MANIFEST:EMBED`. EFI_APPLICATION MAY follow.
+- Differences:
+  - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
+  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB. 4 KiB of it are committed on
+    x86-64, as link.exe does, and all of it on arm64 and i686, whose frames are not probed (section 5).
 
 ## 5. Unwind data and exceptions
 
@@ -104,8 +106,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
     `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
     destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
-  - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
+  - x86-64 probes with its own `xl$chkstk`; arm64 and i686 have no probe and commit the whole stack.
 - Missing:
+  - The stack probes of arm64 and i686.
   - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.

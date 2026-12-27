@@ -136,3 +136,24 @@ lld/COFF/Writer.cpp (`createSEHTable`, `createGuardCFTables`).
   table, on i386 not for a REL32. The entry and the exported functions are in it too. Every function in the table
   is aligned to 16 bytes.
 - `/SAFESEH` needs the bit 1 of `@feat.00` in every object. With no handler at all the image has NO_SEH.
+
+## 9. Resources and the debug directory
+
+Sources: https://learn.microsoft.com/en-us/windows/win32/menurc/resourceheader,
+https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-rsrc-section, and LLVM 23.1.7,
+llvm/lib/Object/WindowsResource.cpp, lld/COFF/DriverUtils.cpp (`createDefaultXml`) and lld/COFF/Writer.cpp.
+
+- A `.res` file is a list of resources, each at a multiple of 4: u32 size of the data, u32 size of the header,
+  the type, the name, padding to 4, u32 DataVersion, u16 MemoryFlags, u16 LanguageId, u32 Version, u32
+  Characteristics, the data. A type or name is 0xffff and a u16 number, or a UTF-16 text with a 0 at its end.
+  The first resource is empty: header 32 bytes, type 0, name 0.
+- `.rsrc`: a tree of directories by type, name and language. A directory is u32 Characteristics, u32 TimeDateStamp,
+  u16 MajorVersion, u16 MinorVersion, u16 number of entries with a text, u16 number of the others, then the
+  entries, texts first, each group ascending. An entry is the id, or 0x80000000 and the offset of the text
+  (u16 length, UTF-16), then the offset of a data entry, or 0x80000000 and the offset of a directory. Offsets
+  count from the start of `.rsrc`.
+- A data entry is u32 RVA, u32 size, u32 code page (0), u32 0. The data starts at multiples of 8.
+- Order: the directories by level, the data entries, the texts, padding to 4 (`.rsrc$01`); the data (`.rsrc$02`).
+- A manifest has type 24. The one the linker makes has language 1033.
+- Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO. The REPRO entry has the size and both
+  addresses 0 and comes after CODEVIEW.

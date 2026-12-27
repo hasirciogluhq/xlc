@@ -377,8 +377,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
-  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
-  probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
+  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved, of which x86-64 commits 4 KiB and arm64 and
+  i686 all (their code has no stack probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
   TERMINAL_SERVER_AWARE (what lld-link writes without `/subsystem`); its entry is
   `_DllMainCRTStartup`. The time stamp is a hash of the image, as `lld-link /Brepro` writes it.
 - Import library of a DLL (`importLibrary`, written by the driver as `out.lib`): a COFF archive
@@ -388,7 +388,12 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   `\x7f<dll>_NULL_THUNK_DATA`), then one short import member per export (code or data, name type
   NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
   bytes lld-link writes.
-- Not done: resources.
+- Resources (link/resources.xl): a `.res` file is an input like an object, known by its first bytes. All of them
+  become one COFF object with `.rsrc$01` and `.rsrc$02`, as cvtres.exe makes, so `.rsrc` needs no other care.
+  Two resources with the same type, name and language are an error, and so are two objects of cvtres.exe.
+- `--link-arg /MANIFEST:EMBED[,ID=N]` adds a manifest as a resource, ID 1 in a program and 2 in a DLL, with what
+  `/MANIFESTUAC` and `/MANIFESTDEPENDENCY` say. Without it no manifest is written.
+- The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left
@@ -450,7 +455,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - Checked by hand against `lld-link`: win_api.xl for x86-64, i686 and arm64, and the xlc image
   for x86-64 and arm64. The disassembly is the same once import thunks and slots are named,
   except the thunk area (lld-link's order and padding); the input bytes of `.rdata` and `.data`,
-  the base relocations and the imports are the same. lld-link adds a debug directory. The DLL
+  the base relocations and the imports are the same. A DLL with six resources has the same tree and debug directory in
+  llvm-readobj; lld-link starts the data at a multiple of 16, not 8, and has the texts in the order of the
+  `.res` file. The DLL
   win_data_lib.xl on the three machines: the same exports, `.text`, `.data`, base relocations
   and unwind data; the import library has lld-link's member bytes; a program links against
   either linker's import library with either linker. two_objects.xl against two_objects_lib.xl

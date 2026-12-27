@@ -624,8 +624,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `.rdata$*` into `.rdata` sorted by the part after `$`, the objects of one group in link order,
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
-- Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved and
-  committed (no `__chkstk` probes), the image's time stamp a hash of its content (the same
+- Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved
+  (committed from the start where the code has no probes: arm64 and i686), the image's time stamp a hash of its content (the same
   objects link to the same bytes), the import tables of kernel32 and every `@library` DLL
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
