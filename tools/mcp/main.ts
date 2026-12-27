@@ -15,7 +15,7 @@ const server = new McpServer(
     instructions:
       "Quick checks of the xlc compiler in this repository. They build the compiler from the tree by themselves and take one heavy step at a time. " +
       "Every call is a job: it answers when the job ends or after wait_s, and then goes on in the background (job_status, job_log, job_stop). " +
-      "While editing use run, asm, check and unit with patterns; cross with [ref:HEAD, current] when the output must not change; selfhost or smoke before a commit. " +
+      "While editing use run, asm, check, unit with patterns, and prove for `@proof` and `ensures`; cross with [ref:HEAD, current] when the output must not change; selfhost or smoke only before a commit, never after a small edit. " +
       "bench_quick, bench_langs (xl against Rust, Go, C, C++, Python) and bench_full only when a measurement is asked for.",
   },
 );

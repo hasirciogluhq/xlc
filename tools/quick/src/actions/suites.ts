@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "pathe";
 import { z } from "zod";
 import { compiler, harness, HOST_X64 } from "../compiler";
+import { SUITE_NAMES } from "../../../harness/src/commands/unit/suites";
 import type { Result } from "../job";
 import { root } from "../paths";
 import { ALL_TARGETS, compilerSpec, passed, runner } from "../program";
@@ -46,21 +47,24 @@ function verdictOf(r: Ran, name: string): { ok: boolean; line: string; failures:
   return { ok: passed(r), line, failures };
 }
 
+/** Runs the harness commands of `parts` beside each other, for each CPU in turn. */
 async function suite(
   ctx: JobContext,
   a: { compiler: string; cpu: ("arm64" | "x64")[]; timeout_s: number },
-  args: (xlc: string) => string[],
+  parts: (xlc: string) => string[][],
   windows = false,
 ): Promise<Result> {
   const rows: ReturnType<typeof verdictOf>[] = [];
   for (const c of a.cpu) {
     const xlc = await compiler(ctx, a.compiler, c === "x64" ? HOST_X64 : undefined);
     await ctx.lock("heavy", async () => {
-      const argv = args(xlc.path);
-      ctx.step(`${argv[0]} on ${c}`);
-      const r = await harness(ctx, argv, { env: suiteEnv(windows), timeoutMs: a.timeout_s * 1000, idleMs: 60_000 });
-      const v = verdictOf(r, argv[0]!);
-      rows.push({ ...v, line: `${c}: ${v.line}` });
+      const all = parts(xlc.path);
+      ctx.step(`${all[0]![0]} on ${c}`);
+      rows.push(...await Promise.all(all.map(async (argv) => {
+        const r = await harness(ctx, argv, { env: suiteEnv(windows), timeoutMs: a.timeout_s * 1000, idleMs: 60_000 });
+        const v = verdictOf(r, argv[0]!);
+        return { ...v, line: `${c}: ${v.line}` };
+      })));
     });
   }
   // A pattern that matches nothing is a mistake, not a pass.
@@ -70,14 +74,25 @@ async function suite(
 
 const patternsArg = z.array(z.string()).default([]).describe("run the tests whose path holds one of them");
 
+type UnitSuite = (typeof SUITE_NAMES)[number];
+
+/** The commands of a unit run. The proofs are one long case that uses one core, so they run beside the rest. */
+function unitParts(xlc: string, jobs: number, suites: readonly UnitSuite[], patterns: readonly string[]): string[][] {
+  const of = (names: readonly UnitSuite[]) => ["unit", xlc, "-j", String(jobs), ...names.flatMap((n) => ["--suite", n]), ...patterns];
+  // With patterns most suites are empty, and an empty command would count as a mistake.
+  if (patterns.length > 0) return [of(suites)];
+  const others = suites.filter((n) => n !== "proofs");
+  return [...(others.length ? [of(others)] : []), ...(suites.includes("proofs") ? [of(["proofs"])] : [])];
+}
+
 export const unit = define({
   name: "unit",
-  summary: "Unit tests of test/unit by pattern: only what a change touches. The whole suite needs all: true and is for the end of the work.",
-  schema: { patterns: patternsArg, all: z.boolean().default(false), compiler: compilerSpec.default("current"), cpu, jobs, timeout_s: timeout(600) },
+  summary: "Unit tests by pattern or by suite: only what a change touches. suites: [source] runs every `@test fn` of src in about 2 seconds; for proofs use prove. The whole suite needs all: true and is for the end of the work.",
+  schema: { patterns: patternsArg, suites: z.array(z.enum(SUITE_NAMES)).default([]).describe("only these suites"), all: z.boolean().default(false), compiler: compilerSpec.default("current"), cpu, jobs, timeout_s: timeout(600) },
   positional: "patterns",
   run(ctx, a) {
-    if (a.patterns.length === 0 && !a.all) throw new CheckError("give patterns, or all: true for the whole suite");
-    return suite(ctx, a, (xlc) => ["unit", xlc, "-j", String(a.jobs), ...a.patterns]);
+    if (a.patterns.length === 0 && a.suites.length === 0 && !a.all) throw new CheckError("give patterns or suites, or all: true for the whole suite");
+    return suite(ctx, a, (xlc) => unitParts(xlc, a.jobs, a.suites.length ? a.suites : SUITE_NAMES, a.patterns));
   },
 });
 
@@ -88,7 +103,7 @@ export const e2e = define({
   positional: "patterns",
   run(ctx, a) {
     if (a.patterns.length === 0) throw new CheckError("give patterns: the whole e2e suite runs in CI only");
-    return suite(ctx, a, (xlc) => ["e2e", xlc, "-j", String(a.jobs), ...a.patterns], a.windows);
+    return suite(ctx, a, (xlc) => [["e2e", xlc, "-j", String(a.jobs), ...a.patterns]], a.windows);
   },
 });
 
@@ -96,14 +111,14 @@ export const native = define({
   name: "native",
   summary: "The instruction encoders against the system assembler: after a change under src/codegen/*/encode.",
   schema: { compiler: compilerSpec.default("released"), timeout_s: timeout(300) },
-  run: (ctx, a) => suite(ctx, { ...a, cpu: ["arm64"] }, (xlc) => ["native", "--xlc", xlc]),
+  run: (ctx, a) => suite(ctx, { ...a, cpu: ["arm64"] }, (xlc) => [["native", "--xlc", xlc]]),
 });
 
 export const selfhost = define({
   name: "selfhost",
   summary: "The self-host fixpoint: the compiler builds itself twice with the same bytes, also with one thread and at -O0. The main check of a change to the compiler.",
   schema: { compiler: compilerSpec.default("current"), cpu, jobs, timeout_s: timeout(900) },
-  run: (ctx, a) => suite(ctx, a, (xlc) => ["selfhost", "--only", "chain", "-j", String(a.jobs), xlc]),
+  run: (ctx, a) => suite(ctx, a, (xlc) => [["selfhost", "--only", "chain", "-j", String(a.jobs), xlc]]),
 });
 
 const STEPS = ["levels", "hosts", "cross", "determinism", "fixpoint", "unit", "e2e"] as const;
@@ -111,7 +126,7 @@ const STEPS = ["levels", "hosts", "cross", "determinism", "fixpoint", "unit", "e
 export const smoke = define({
   name: "smoke",
   summary:
-    "A little of everything, one after the other, before a commit: a build, the mini program at every level with the MIR verifier and on macOS arm64, macOS x64 and Windows x64, " +
+    "Before a commit only, never after a small edit (then: run, asm, prove, or unit with patterns). A little of everything, one after the other: a build, the mini program at every level with the MIR verifier and on macOS arm64, macOS x64 and Windows x64, " +
     "objects for every target, thread determinism and the self-host fixpoint. steps chooses among them and adds the whole unit suite (unit) and the e2e tests of patterns (e2e): one call for the end of the work.",
   schema: {
     compiler: compilerSpec.default("current"),
@@ -122,8 +137,9 @@ export const smoke = define({
     windows: z.boolean().default(true),
   },
   async run(ctx, a) {
-    const steps: { step: string; ok: boolean; summary: string; data?: unknown }[] = [];
+    const steps: { step: string; ok: boolean; s: number; summary: string; data?: unknown }[] = [];
     const one = async (step: string, body: () => Promise<Result>) => {
+      const t0 = Bun.nanoseconds();
       let r: Result;
       try {
         r = await body();
@@ -131,7 +147,7 @@ export const smoke = define({
         if (!(e instanceof CheckError) || ctx.stopping) throw e;
         r = { ok: false, summary: e.message };
       }
-      steps.push({ step, ok: r.ok, summary: r.summary, ...(r.ok ? {} : { data: r.data }) });
+      steps.push({ step, ok: r.ok, s: Number(((Bun.nanoseconds() - t0) / 1e9).toFixed(1)), summary: r.summary, ...(r.ok ? {} : { data: r.data }) });
       return r.ok;
     };
     const c = { compilers: [a.compiler], flags: [] as string[], std: true };
@@ -147,9 +163,9 @@ export const smoke = define({
       if (wants("hosts")) await one("hosts",() => runVariants(ctx, { ...program, targets: ["macos-arm64", "macos-x64", ...(windows ? (["windows-x64"] as const) : [])], levels: ["-O0", "-O3"] }, MINI_FILE));
       if (wants("cross")) await one("cross",() => crossBuild(ctx, { ...c, targets: ALL_TARGETS, levels: ["-O0", "-O3"] }));
       if (wants("determinism")) await one("determinism",() => determinismOf(ctx, { compiler: a.compiler, jobs: [1, 8], repeat: 2, target: "macos-arm64", level: "-O3" }));
-      if (wants("fixpoint")) await one("fixpoint", () => suite(ctx, own, (xlc) => ["selfhost", "--only", "chain", "-j", j, xlc]));
-      if (wants("unit")) await one("unit", () => suite(ctx, own, (xlc) => ["unit", xlc, "-j", j]));
-      if (wants("e2e")) await one("e2e", () => suite(ctx, own, (xlc) => ["e2e", xlc, "-j", j, ...a.patterns]));
+      if (wants("fixpoint")) await one("fixpoint", () => suite(ctx, own, (xlc) => [["selfhost", "--only", "chain", "-j", j, xlc]]));
+      if (wants("unit")) await one("unit", () => suite(ctx, own, (xlc) => unitParts(xlc, a.jobs, SUITE_NAMES, [])));
+      if (wants("e2e")) await one("e2e", () => suite(ctx, own, (xlc) => [["e2e", xlc, "-j", j, ...a.patterns]]));
     }
     const bad = steps.filter((s) => !s.ok);
     return { ok: bad.length === 0, summary: bad.length ? `fails: ${bad.map((s) => s.step).join(", ")}` : `${steps.length} steps pass`, data: { steps } };

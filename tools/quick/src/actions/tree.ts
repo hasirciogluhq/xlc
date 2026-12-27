@@ -1,12 +1,13 @@
-// The tree and the tool itself: build, doctor, clean.
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+// The tree and the tool itself: build, doctor, usage, clean.
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "pathe";
 import { z } from "zod";
 import { compiler, HOST_X64 } from "../compiler";
-import { ended, listJobs } from "../job";
+import { ended, listJobs, outputFile } from "../job";
 import { dirs, logDir, root } from "../paths";
 import { compilerSpec } from "../program";
+import { usageOf } from "../usage";
 import { define } from "./define";
 
 export const build = define({
@@ -45,6 +46,25 @@ export const doctor = define({
       disk: existsSync(dirs.state) ? (await text(["du", "-sh", dirs.state])).split("\t")[0] : "0",
     };
     return { ok: true, summary: `load ${data.load} of ${data.cpus} CPUs, ${running.length} other jobs, ${data.disk} in .mcp`, data };
+  },
+});
+
+export const usage = define({
+  name: "usage",
+  summary: "How the past jobs of this tool were used: runs, failures, times and builds per check, and the common errors. Use it before the tools are changed, to see where time goes.",
+  schema: {
+    days: z.number().int().min(1).default(7).describe("the jobs started in this many days"),
+  },
+  async run(ctx, a) {
+    const since = Date.now() - a.days * 86_400_000;
+    const jobs = listJobs()
+      .filter((j) => j.id !== ctx.job.id && j.startedAt >= since)
+      .map((job) => ({ job, log: existsSync(outputFile(job.id)) ? readFileSync(outputFile(job.id), "utf8") : "" }));
+    const data = usageOf(jobs);
+    const runs = data.checks.reduce((n, c) => n + c.runs, 0);
+    const total = data.checks.reduce((s, c) => s + c.total_s, 0);
+    const top = data.checks[0];
+    return { ok: true, summary: `${runs} jobs in ${a.days} days, ${total.toFixed(0)} s in total${top ? `, most in ${top.name} (${top.total_s} s)` : ""}`, data };
   },
 });
 

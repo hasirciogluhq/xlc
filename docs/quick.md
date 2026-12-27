@@ -35,9 +35,13 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
   their instruction counts, for one compiler or several side by side.
 - `cross`: objects for every target; two compilers must write the same bytes.
 - `determinism`: many builds with different thread counts; all must be the same bytes.
-- `unit`, `e2e`, `native`, `selfhost`: the harness's suites; `unit` and `e2e` by pattern.
-- `smoke`: a little of all of these, before a commit. `--steps levels,unit,e2e` chooses; `unit` is the
-  whole suite, `e2e` takes `--patterns`.
+- `unit`, `e2e`, `native`, `selfhost`: the harness's suites; `unit` and `e2e` by pattern. `unit --suites source`
+  runs every `@test fn` of src and nothing else.
+- `prove`: the `@proof` functions and `ensures` clauses (docs/verification.md) of files and the modules they
+  import, or of a program as text; a failure comes with its counterexample. Without either it takes the
+  changed files of src that hold a proof. `--all` proves all of src.
+- `smoke`: a little of all of these, before a commit and not after a small edit; each step says how long
+  it took. `--steps levels,unit,e2e` chooses; `unit` is the whole suite, `e2e` takes `--patterns`.
 - `bench_quick`: the mini program, the compilers taking turns. `bench_compiler`: how fast they
   compile (`--inputs hello,mini,self`, `--jobs 1`) and how large they are. A case counts as faster or slower when its best and its median time both moved by more
   than 5 percent.
@@ -50,6 +54,7 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
   current` compares the tree with the last release and writes only to .mcp/logs. With patterns it is
   a trial and writes nothing under bench/ either.
 - `doctor`, `clean`: the state of the machine and of .mcp.
+- `usage`: runs, failures and times of the past jobs per check, and their common errors (`--days 7`).
 
 A compiler is named `current` (the tree now), `released` (the pin), `rc.N`, `ref:GITREF` or a path.
 `@2` after `current` or `ref:X` builds it once more by itself.

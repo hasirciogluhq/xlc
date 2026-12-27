@@ -9,7 +9,9 @@ import { join } from "pathe";
 const state = mkdtempSync(join(tmpdir(), "quick-test-"));
 process.env.XLC_QUICK_STATE = state;
 const { ended, listJobs, readJob, readOutput, startJob, stopJob, waitJob } = await import("./src/job");
+const { readProofs } = await import("./src/proofs");
 const { processes } = await import("./src/procs");
+const { usageOf } = await import("./src/usage");
 afterAll(() => rmSync(state, { recursive: true, force: true }));
 
 const SPIN = "@entry fn main() -> i32 {\n    local x: u64 = 1\n    while x != 0 { x = x * 3 | 1 }\n    return 0\n}\n";
@@ -61,3 +63,39 @@ test("jobs started at once build the tree once and all end well", async () => {
   expect(ids.filter((id) => readOutput(id).text.includes("harness/main.ts build")).length).toBe(1);
   expect(listJobs().length).toBeGreaterThanOrEqual(6);
 }, 120_000);
+
+const proof = (claim: string) => `from "std/testing" import assert\n@proof fn halves() {\n    local a = __builtin_any<u32>()\n    assert!(${claim})\n}\n`;
+
+test("prove tells a proof that holds from one that fails, and refuses a program without one", async () => {
+  const [holds, fails, none] = await Promise.all([proof("a / 2 <= a"), proof("a / 2 < a"), "fn f() {}\n"].map((source) => go({ source, compiler: "released" }, "prove")));
+  expect(holds!.state).toBe("ok");
+  expect(fails!.state).toBe("failed");
+  expect(why(fails!)).toContain("E0796");
+  expect(none!.state).toBe("failed");
+  expect(why(none!)).toContain("no proof");
+}, 120_000);
+
+test("usage counts the ended jobs per check and their errors", () => {
+  const job = (action: string, state: "ok" | "failed" | "running", ms: number, error?: string) => ({ id: "x", action, args: {}, state, startedAt: 1000, endedAt: state === "running" ? undefined : 1000 + ms, error });
+  const built = "-- harness build: exit 0, 1500 ms\n-- harness build: exit 1, 500 ms\n";
+  const u = usageOf([
+    { job: job("run", "ok", 1000), log: built },
+    { job: job("run", "failed", 3000, "bad\nmore"), log: "" },
+    { job: job("run", "failed", 2000, "bad"), log: "" },
+    { job: job("unit", "failed", 10_000, "worse"), log: "" },
+    { job: job("unit", "running", 0), log: built },
+  ]);
+  expect(u.checks).toEqual([
+    { name: "unit", runs: 1, failed: 1, median_s: 10, total_s: 10, builds: 0, build_s: 0 },
+    { name: "run", runs: 3, failed: 2, median_s: 2, total_s: 6, builds: 1, build_s: 2 },
+  ]);
+  expect(u.errors).toEqual([
+    { check: "run", error: "bad", count: 2 },
+    { check: "unit", error: "worse", count: 1 },
+  ]);
+});
+
+test("the lines of --verify are read", () => {
+  const r = readProofs("proof a: ok (3 checks)\nfn b: fails\nproof c: ok (1 checks), but no input gets to its end\n2 of 3 proved\n");
+  expect(r).toEqual({ proved: 2, total: 3, open: ["fn b: fails"], vacuous: ["proof c: ok (1 checks), but no input gets to its end"] });
+});

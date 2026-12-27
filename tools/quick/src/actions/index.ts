@@ -2,16 +2,17 @@ import type { Action } from "./define";
 import { benchCompiler, benchLangs, benchQuick } from "./bench";
 import { benchFull } from "./bench-full";
 import { asm, check, cross, determinism, dump, run } from "./programs";
+import { prove } from "./prove";
 import { e2e, native, selfhost, smoke, unit } from "./suites";
-import { build, clean, doctor } from "./tree";
+import { build, clean, doctor, usage } from "./tree";
 
 export type { Action } from "./define";
 
 export const actions: readonly Action[] = [
   build, run, check, dump, asm, cross, determinism,
-  unit, e2e, native, selfhost, smoke,
+  unit, prove, e2e, native, selfhost, smoke,
   benchQuick, benchLangs, benchCompiler, benchFull,
-  doctor, clean,
+  doctor, usage, clean,
 ];
 
 export function findAction(name: string): Action {
