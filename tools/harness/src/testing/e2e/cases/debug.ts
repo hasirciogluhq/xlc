@@ -85,6 +85,32 @@ const macVars = (name: string, flags: string[]): E2eCase =>
     return ok();
   });
 
+/** `-O3`: the pointers of an inlined call are variables of the type they point to, in registers. */
+const macPointers = (name: string, flags: string[]): E2eCase =>
+  single(`debug_pointers/${name}`, async (env) => {
+    const bin = await program(env, name, ["-O3", ...flags], "debug_pointers");
+    if (typeof bin !== "string") return bin;
+    const v = await exec("inspect", ["dwarfdump", "--verify", `${bin}.dSYM`]);
+    if (v.code !== 0) return bad("dwarfdump --verify", v.output);
+    for (const [variable, type, place] of [["p", "Pair", /DW_OP_reg[^,]*, DW_OP_piece 0x4, DW_OP_reg[^,]*, DW_OP_piece 0x4/], ["total", "i32", /DW_OP_reg/]] as const) {
+      const d = await exec("inspect", ["dwarfdump", "--name", variable, `${bin}.dSYM`]);
+      if (!d.output.includes(`"${type}")`) || !place.test(d.output)) return bad(`\`${variable}\` is not shown as its ${type}`, d.output);
+    }
+    return ok();
+  });
+
+/** `-O3`: gdb shows what the pointers of an inlined call point to. */
+const linuxPointers = single("debug_pointers/native", async (env) => {
+  const bin = await program(env, "native", ["-O3"], "debug_pointers");
+  if (typeof bin !== "string") return bin;
+  const show = ["-ex", "print p", "-ex", "print total"];
+  const g = await exec("inspect", ["gdb", "-nx", "-batch", "-ex", "break debug_pointers.xl:16", "-ex", "run", ...show, "-ex", "continue", ...show, bin]);
+  for (const want of ["= {x = 5, y = 1}", "= {x = 6, y = 6}", "= 11"]) {
+    if (!g.output.includes(want)) return bad(`gdb does not show \`${want}\``, g.output);
+  }
+  return ok();
+});
+
 /** `-O2`: gdb shows the variables of `work` each time the loop comes round. */
 const linuxVars = single("debug_vars/native", async (env) => {
   const bin = await program(env, "native", ["-O2"], "debug_vars");
@@ -140,10 +166,10 @@ export function debugCases(env: E2eEnv): E2eCase[] {
   if (env.os === "macos") {
     if (!env.hasAll("lldb", "dwarfdump")) return [skipCase("debug_lines", "needs lldb and dwarfdump")];
     const intel = ["--target", "x86_64-apple-darwin"];
-    return [macLines("native", []), macLines("incremental", []), macLines("x86_64", intel), macVars("native", []), macVars("x86_64", intel)];
+    return [macLines("native", []), macLines("incremental", []), macLines("x86_64", intel), macVars("native", []), macVars("x86_64", intel), macPointers("native", []), macPointers("x86_64", intel)];
   }
   if (env.os === "linux") {
-    return env.has("gdb") ? [linuxLines("native"), linuxLines("incremental"), linuxVars] : [skipCase("debug_lines", "needs gdb")];
+    return env.has("gdb") ? [linuxLines("native"), linuxLines("incremental"), linuxVars, linuxPointers] : [skipCase("debug_lines", "needs gdb")];
   }
   if (env.os === "windows") return existsSync(CDB) ? [windowsLines, windowsVars, ...(env.winArm ? [] : [windowsCpp])] : [skipCase("debug_lines", "needs cdb")];
   return [];
