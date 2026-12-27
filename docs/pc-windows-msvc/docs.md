@@ -52,15 +52,11 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Contract: link.exe and lld-link accept every object xlc writes; xlc reads every object and
   archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
   no other tool can read them).
-- Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; COMDAT; weak
-  externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
+- Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; `/bigobj` objects are
+  read, and written when an object has more sections than 16 bits can number; `@feat.00` in every object; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
   short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
-  `/EXPORT`.
-- Missing:
-  - `/bigobj` objects (ANON_OBJECT_HEADER_BIGOBJ, 32-bit section numbers), read and write.
-  - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
-    other features of the object). link.exe reads it to decide image flags.
-  - The other `/EXPORT` forms (ordinal, rename, PRIVATE), `/MERGE`, `/SECTION`, `/MANIFEST*`.
+  `/EXPORT` in every form, `/MERGE`, `/SECTION`, `/STACK`, `/HEAP`, `/ENTRY`, `/RELEASE` and
+  `/MANIFESTDEPENDENCY` (docs/linker.md).
 
 ## 4. Images (PE)
 
@@ -68,16 +64,18 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   header fields and flags link.exe writes for the matching options. Section order and padding
   MAY differ where the loader does not care; every difference is listed here.
 - Today: programs and DLLs for the three machines; imports written without import libraries;
-  exports; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
-  library of a DLL.
+  exports; `/OPT:REF` and `/OPT:ICF`, on by default without -g; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
+  library of a DLL; resources from `.res` files and `/MANIFEST:EMBED`; the CODEVIEW (with -g) and REPRO entries
+  of the debug directory.
+- The entry of a program with the C runtime is `mainCRTStartup` under every subsystem, because `@entry`
+  defines the C `main`. `--link-arg /entry:WinMainCRTStartup` starts a `WinMain` of a C object.
 - Missing:
-  - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
-  - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
-  - The header CheckSum of programs and DLLs (link.exe `/RELEASE`); drivers have it.
-  - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
-  - A debug directory: CODEVIEW (RSDS: GUID, age, PDB path) and REPRO.
-  - Stack options: reserve and commit as link.exe writes (1 MiB / 4 KiB) once every frame is
-    probed (section 5); today 8 MiB committed.
+  - `/MANIFESTINPUT`, which merges XML files, and the `.manifest` file link.exe writes next to an image
+    without `/MANIFEST:EMBED`. EFI_APPLICATION MAY follow.
+- Differences:
+  - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
+  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB. 4 KiB of it are committed on
+    x86-64, as link.exe does, and all of it on arm64 and i686, whose frames are not probed (section 5).
 
 ## 5. Unwind data and exceptions
 
@@ -108,8 +106,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
     `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
     destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
-  - x86-64 probes with its own `xl$chkstk`; arm64 has no probe and commits the whole stack.
+  - x86-64 probes with its own `xl$chkstk`; arm64 and i686 have no probe and commit the whole stack.
 - Missing:
+  - The stack probes of arm64 and i686.
   - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
@@ -120,10 +119,15 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   tables: `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/GS` (security cookie and checks),
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
-- Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA. CFG names are resolved to 0.
-- Missing: `/GS`, `/guard:cf`, `/CETCOMPAT`, `/SAFESEH`. Each is an option; every default is
-  MSVC's (section 12): `/GS` and `/SAFESEH` on, `/guard:cf` and `/CETCOMPAT` off unless
-  given.
+- Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA; `/SAFESEH` on i686, on by default, with NO_SEH for an
+  image without handlers; `/guard:cf` in the linker (`--link-arg /guard:cf` with `--crt`): the tables, so that
+  the checked calls of C objects and of Windows accept the functions of xlang. The tables are compared with
+  those of lld-link; no run on a Windows that enforces them yet.
+- Missing, each an option with the default of MSVC (section 12):
+  - `/GS`, on by default: the cookie and its check in the functions of xlang.
+  - The check of `/guard:cf` before the indirect calls of xlang code, and its tables without `--crt`.
+  - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
+    would be wrong.
 
 ## 7. Debug information
 
@@ -134,9 +138,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
 - Today, with link.exe: it takes the debug information of an x64 and an arm64 object of xlc, and
   cdb shows the lines and the variables from the PDB it writes.
+- `/NATVIS` and `/SOURCELINK` put their files into the PDB. The streams are compared with those of lld-link; no
+  debugger of Microsoft has read them yet.
 - Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
-  frame data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
-  (section 11).
+  frame data of i686 objects; the comparison with link.exe (section 11).
 
 ## 8. C runtime
 
@@ -148,8 +153,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     vcruntime140.dll and the api-ms-win-crt-* sets. Needs a sysroot.
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
-- Today: `none`, `static` and `dynamic`, only for programs.
-- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in a DLL.
+- Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
+  been run.
+- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in an i686 DLL, whose `DllMain`
+  is stdcall.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 

@@ -69,7 +69,14 @@ Source: LLVM, llvm/include/llvm/BinaryFormat/COFF.h. The PE specification names 
   `/guard:cf` 0x800, `/guard:ehcont` 0x4000, `/kernel` 0x40000000.
 - `/bigobj` header, 56 bytes: u16 0, u16 0xffff, u16 version (2 or more), u16 machine, u32 time stamp,
   the UUID c7 a1 ba d1 ee ba a9 4b af 20 fa f6 6a a4 dc b8, four unused u32, u32 section count, u32
-  file offset of the symbols, u32 symbol count.
+  file offset of the symbols, u32 symbol count. The section headers follow it.
+- A `/bigobj` symbol record has 20 bytes: the section number is an i32 at byte 12, the type is at 16, the
+  storage class at 18, the count of auxiliary records at 19. An auxiliary record has the 18 bytes of a plain
+  one and 2 more; the section an associative COMDAT section goes with has its high 16 bits at byte 16.
+- A plain object holds at most 65279 sections (0xfeff); of its u16 section numbers the ones above are the
+  negative ones, -1 for an absolute symbol.
+- A section name is `/` and the decimal offset in the string table, or `//` and 6 base64 digits, the
+  highest first, when the offset is above 9999999.
 
 ## 5. Images
 
@@ -110,3 +117,61 @@ Source: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 - xwin names the architectures x86_64, aarch64 and x86; with `--preserve-ms-arch-notation` x64, arm64
   and x86 (https://github.com/Jake-Shadle/xwin).
 - The NuGet paths are those of version 10.0.26100.6584. Every package needs its license accepted.
+
+## 8. Tables of the load configuration
+
+Sources: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#load-configuration-layout,
+https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers, and LLVM 23.1.7,
+lld/COFF/Writer.cpp (`createSEHTable`, `createGuardCFTables`).
+
+- `_load_config_used` of the C runtime (`__load_config_used` on i386) is the directory. Its fields refer to
+  names the linker defines: a table and a count each, `__safe_se_handler_`, `__guard_fids_`, `__guard_iat_`,
+  `__guard_longjmp_`, `__guard_eh_cont_` with `table` or `count`; and `__guard_flags`.
+- A table is u32 RVAs, ascending, each once. An object lists the entries as u32 indexes into its symbol
+  table, in `.sxdata`, `.gfids$y`, `.giats$y`, `.gljmp$y` and `.gehcont$y`.
+- `__guard_flags`: CF_INSTRUMENTED 0x100, CF_FUNCTION_TABLE_PRESENT 0x400, CF_LONGJUMP_TABLE_PRESENT 0x10000,
+  EH_CONTINUATION_TABLE_PRESENT 0x400000. Without /guard:cf it is 0x100 when an object has the bit 0x800 of
+  `@feat.00`, else 0.
+- `/guard:cf`: of an object without that bit, each function (symbol type 0x20) that a relocation names is in the
+  table, on i386 not for a REL32. The entry and the exported functions are in it too. Every function in the table
+  is aligned to 16 bytes.
+- `/SAFESEH` needs the bit 1 of `@feat.00` in every object. With no handler at all the image has NO_SEH.
+
+## 9. Resources and the debug directory
+
+Sources: https://learn.microsoft.com/en-us/windows/win32/menurc/resourceheader,
+https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-rsrc-section, and LLVM 23.1.7,
+llvm/lib/Object/WindowsResource.cpp, lld/COFF/DriverUtils.cpp (`createDefaultXml`) and lld/COFF/Writer.cpp.
+
+- A `.res` file is a list of resources, each at a multiple of 4: u32 size of the data, u32 size of the header,
+  the type, the name, padding to 4, u32 DataVersion, u16 MemoryFlags, u16 LanguageId, u32 Version, u32
+  Characteristics, the data. A type or name is 0xffff and a u16 number, or a UTF-16 text with a 0 at its end.
+  The first resource is empty: header 32 bytes, type 0, name 0.
+- `.rsrc`: a tree of directories by type, name and language. A directory is u32 Characteristics, u32 TimeDateStamp,
+  u16 MajorVersion, u16 MinorVersion, u16 number of entries with a text, u16 number of the others, then the
+  entries, texts first, each group ascending. An entry is the id, or 0x80000000 and the offset of the text
+  (u16 length, UTF-16), then the offset of a data entry, or 0x80000000 and the offset of a directory. Offsets
+  count from the start of `.rsrc`.
+- A data entry is u32 RVA, u32 size, u32 code page (0), u32 0. The data starts at multiples of 8.
+- Order: the directories by level, the data entries, the texts, padding to 4 (`.rsrc$01`); the data (`.rsrc$02`).
+- A manifest has type 24. The one the linker makes has language 1033.
+- Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO. The REPRO entry has the size and both
+  addresses 0 and comes after CODEVIEW.
+
+## 10. Files of the user in the PDB
+
+Sources: LLVM 23.1.7, llvm/lib/DebugInfo/PDB/Native (PDBFileBuilder.cpp, NamedStreamMap.cpp) and
+llvm/include/llvm/DebugInfo/PDB/Native (HashTable.h, RawTypes.h); for Source Link,
+https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Symbols/NativeSymbolModule.cs.
+
+- Stream 1 finds a stream by name: u32 bytes of names, the names, then a hash table from the offset of a name to
+  the stream. The hash is the low 16 bits of the string hash of `/names`.
+- A hash table: u32 entries, u32 places, u32 words and the bits of the places in use, the same for deleted places,
+  then key and value of each entry in the order of the places. The next free place is taken. A table with N
+  places has at most N * 2 / 3 entries.
+- Source Link: the JSON file as it is, in the stream `sourcelink`, or several in `sourcelink$1`, `sourcelink$2`.
+- Natvis: the file as it is, in the stream `/src/files/` with the path in small letters and with `\`.
+  `/src/headerblock` lists them: u32 version 19980827, u32 size of the stream, 56 zero bytes, a hash table. The key
+  and, in its low 16 bits, the hash are the offset of that path in `/names`. The value is 40 bytes: u32 40, u32
+  version, u32 CRC-32 with start 0 and no inversion, u32 size of the file, u32 path as given (an offset in
+  `/names`), u32 object name (1), u32 the key again, u8 compression, u8 virtual, 10 zero bytes.

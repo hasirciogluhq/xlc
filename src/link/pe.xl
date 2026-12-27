@@ -34,25 +34,34 @@
 //   may load anywhere (DYNAMIC_BASE; arm64 Windows requires it).
 // The time stamp is a hash of the image (as lld-link /Brepro), so the same inputs give the same
 // bytes. With `debug` the CodeView sections of the objects go into a PDB (pdb.xl), and `.rdata` gets
-// the debug directory that names it. Not done: exports by ordinal or under another name, resources, `/safeseh`
-// and control flow guard tables, anonymous (/bigobj, /GL) objects.
+// the debug directory that names it.
 // See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 from "std" import String, Vec, HashMap, format
 from "std/str" import toLowerAscii, fromParts, join
 from "std/testing" import assert
-from "../util/algo/sort" import sortIdsByString, argsortU64
+from "../util/algo/sort" import sortIdsByString, argsortU64, sortU64
 from "../util/bits/bits" import alignUp, fitsSigned
 from "arm64" import pagesBetween, withAdr, adrOf, withImm12, withWords, wordsOf, reaches, accessScale, isScaled, byteOffset,
     withPageOffset
 from "bytes" import u8At, le16, le32, le64, cstrAt, sliceAt, put16, put32, put64, patch16, patch32, fill, putField
-from "pdb" import PdbWriter, PdbContribution, pdbSign, linkerModule
+from "pdb" import PdbWriter, PdbFile, PdbContribution, pdbSign, linkerModule
 from "pdbtypes" import PdbModule, noPdb
-from "symbols" import coffName, definedSymbols, coffDefined
+from "coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTERNAL, CLASS_STATIC, CLASS_WEAK_EXTERNAL, SECTION_UNDEFINED, SECTION_ABSOLUTE,
+    coffHeader, coffSection, coffSym, rvaReloc
+from "symbols" import coffDefined, coffAliases
 from "imports" import PeImports
+from "peoptions" import PeOptions, Taken, Choice, GUARD_CF, GUARD_LONGJMP, GUARD_EHCONT, directivesOf
+from "resources" import Resources, isResourceFile
+from "fold" import FoldSection, reachable, equalSections
+from "guard" import GuardTables, tableBytes, FEATURE_SAFESEH, FEATURE_GUARD_CF, FEATURE_GUARD_EHCONT, GUARD_INSTRUMENTED,
+    GUARD_FUNCTION_TABLE, GUARD_LONGJMP_TABLE, GUARD_EHCONT_TABLE, IMAGE_NO_SEH, IMAGE_GUARD_CF, TABLE_HANDLERS,
+    TABLE_FUNCTIONS, TABLE_LONGJMP, TABLE_EHCONT
 from "archive" import ArMember, ArEntry, readArchive, memberBytes, isArchive, writeArchive, AR_COFF
 
 export const PE_AMD64: u32 = 0x8664
 export const PE_I386: u32 = 0x14c
+/// The relocation of an i386 call.
+const I386_REL32: u32 = 0x14
 export const PE_ARM64: u32 = 0xaa64
 
 const SCN_CNT_CODE: u32 = 0x20
@@ -61,7 +70,6 @@ const SCN_CNT_UNINIT: u32 = 0x80
 const SCN_LNK_INFO: u32 = 0x200
 const SCN_LNK_REMOVE: u32 = 0x800
 const SCN_LNK_COMDAT: u32 = 0x1000
-const SCN_NRELOC_OVFL: u32 = 0x01000000
 const SCN_DISCARDABLE: u32 = 0x02000000
 const SCN_NOT_PAGED: u32 = 0x08000000
 const SCN_EXECUTE: u32 = 0x20000000
@@ -80,6 +88,8 @@ const OUT_FPTABLE: u32 = 4
 const OUT_PDATA: u32 = 5
 /// The result of `outOf` for a section with a name of its own; those come after `.pdata`, `.reloc` after them.
 const OUT_OWN: u32 = 6
+/// The output section of an input section that the image does without.
+const OUT_NONE: u32 = 0xffffffff
 
 /// A section of the image.
 class PeOutput {
@@ -89,6 +99,7 @@ class PeOutput {
     size: u64
     raw: u64            ///< its bytes in the file
     fileOff: u64
+    padded: bool        ///< holds code only: int3 fills its gaps, not zeros
 
     fn init(self, name: str, chars: u32) {
         self.name = String(name)
@@ -102,7 +113,10 @@ class PeOutput {
 const SYNTH_RVA: u32 = 1
 const SYNTH_ABS: u32 = 2
 
-/// The debug directory's one entry, and the fields before the name in what it points at.
+/// The entry of a DLL. The C runtime has one of the same name; i386 puts more around it.
+export const DLL_ENTRY: str = "_DllMainCRTStartup"
+
+/// An entry of the debug directory, and the fields before the name in what the CodeView one points at.
 const DEBUG_DIR: u64 = 28
 const DEBUG_NAME: u64 = 24
 
@@ -148,11 +162,10 @@ export class PeLinker {
     imageBase: u64
     fileName: Vec<String>
     fileData: Vec<String>
+    fileTables: Vec<CoffTables>
     fileSecBase: Vec<usize>
-    fileSecCount: Vec<usize>
     fileSymBase: Vec<usize>
-    fileStrtab: Vec<usize>
-    secMap: Vec<i64>
+    secMap: Vec<i64>            // per section of each file, from `fileSecBase`, its input section; -1 for none
     // Input sections.
     isFile: Vec<u32>
     isIdx: Vec<u32>
@@ -162,10 +175,10 @@ export class PeLinker {
     isAlign: Vec<u64>
     isRva: Vec<u64>
     isUninit: Vec<bool>
+    isWith: Vec<u32>            // the section of its file it goes with, a COMDAT one; 0 for none
     // Flat symbols (aux records included, so a relocation's index maps directly).
     symValue: Vec<u64>
-    symSection: Vec<u32>
-    symClass: Vec<u32>
+    symSection: Vec<i32>
     symFile: Vec<u32>
     symGlobal: Vec<i64>
     globals: Vec<PeGlobal>
@@ -175,6 +188,7 @@ export class PeLinker {
     localSlots: Vec<i64>        // the flat definition each local slot points at
     // Output sections: OUT_TEXT to OUT_PDATA, the ones with a name of their own and, from `layout` on, `.reloc`.
     outs: Vec<PeOutput>
+    home: [u32; 3]              // OUT_TEXT, OUT_RDATA, OUT_DATA -> the section they went into (`mergeSections`)
     // Synthesized parts (RVAs).
     thunkRva: u64
     thunkSize: u64
@@ -187,12 +201,16 @@ export class PeLinker {
     localRva: u64
     baseRelocs: Vec<u64>        // RVA << 4 | type
     relocAbs: bool              // the relocation applied names an absolute symbol
-    // Exports: the `/EXPORT` directives of the objects, then sorted by export name.
-    exportSyms: Vec<String>     // the symbol, as the object spells it
-    exportData: Vec<bool>
-    expNames: Vec<String>       // sorted export names
-    expSym: Vec<String>         // their symbols
-    expIsData: Vec<bool>
+    options: PeOptions          ///< the directives of the objects and what the command line adds
+    applied: usize              // of `options.alternates`, `includes` and `exports`: what `applyOptions` has seen
+    appliedIncludes: usize
+    appliedExports: usize
+    guards: GuardTables         ///< the tables of /SAFESEH and /guard:cf
+    resources: Resources        ///< of the `.res` files
+    runtimeEntry: bool          ///< the entry of the DLL has to come from the C runtime
+    natvis: Vec<PdbFile>        ///< for the PDB
+    sourceLinks: Vec<String>
+    imageFlags: u32            ///< what they add to DllCharacteristics
     expRva: u64
     expSize: u64
     outName: String             // the image's file name (the DLL name of its exports)
@@ -205,10 +223,6 @@ export class PeLinker {
     lazyData: Vec<String>
     lazyDone: Vec<bool>
     lazyByName: HashMap<String, u32>
-    // `/DEFAULTLIB` directives in order (lowercase, `.lib` added) and the `/NODEFAULTLIB` ones;
-    // the driver loads them (`defaultLibs`).
-    defaultLibs: Vec<String>
-    noDefaultLibs: Vec<String>
     tlsRva: u64                 // `_tls_used`: the TLS directory
     tlsSize: u64
     loadCfgRva: u64             // `_load_config_used`: the load configuration directory
@@ -220,6 +234,7 @@ export class PeLinker {
     cvFile: Vec<u32>            // the CodeView sections: the object, the section, whether it holds types
     cvSec: Vec<u32>
     cvTypes: Vec<bool>
+    cvWith: Vec<i64>            // the section it goes with, or -1
     debugRva: u64
     error: String
 
@@ -229,6 +244,7 @@ export class PeLinker {
         self.globalIds = HashMap<String, u32>()
         self.comdats = HashMap<String, u32>()
         self.imports = PeImports()
+        self.guards = GuardTables()
         self.outs.push(PeOutput(".text", SCN_CNT_CODE | SCN_EXECUTE | SCN_READ))
         self.outs.push(PeOutput(".rdata", SCN_CNT_INIT | SCN_READ))
         self.outs.push(PeOutput(".data", SCN_CNT_INIT | SCN_READ | SCN_WRITE))
@@ -270,27 +286,10 @@ export class PeLinker {
     // -------------------------------------------------------------------------------------------
     // Input.
 
-    fn secHdr(self, f: usize, i: usize) -> usize {
-        local b = self.fileData.get(f).asStr()
-        return 20 + le16(b, 16) as usize + (i - 1) * 40
-    }
+    /// Where the header of section `i`, counted from 1, of file `f` lies.
+    fn secHdr(self, f: usize, i: usize) -> usize { return self.fileTables.get(f).sectionHeader(i) }
 
-    /// The name of section `i` (1-based) of file `f`.
-    fn secName(self, f: usize, i: usize) -> String {
-        local b = self.fileData.get(f).asStr()
-        local h = self.secHdr(f, i)
-        local raw = sliceAt(b, h, 8)
-        local e: usize = 0
-        while e < raw.len && raw.ptr[e] != 0 { e += 1 }
-        local n = sliceAt(raw, 0, e)
-        if n.len > 1 && n.ptr[0] == b'/' {
-            local off: usize = 0
-            for k in 1..n.len { off = off * 10 + (n.ptr[k] - b'0') as usize }
-            local strtab = sliceAt(b, *self.fileStrtab.get(f), b.len)
-            return String(cstrAt(strtab, off))
-        }
-        return String(n)
-    }
+    fn secName(self, f: usize, i: usize) -> String { return self.fileTables.get(f).sectionName(self.fileData.get(f).asStr(), i) }
 
     fn setMachine(self, name: str, machine: u32) -> bool {
         // IMAGE_FILE_MACHINE_UNKNOWN: an object with no code of its own (some library members).
@@ -316,6 +315,7 @@ export class PeLinker {
             local err = self.imports.readList(b)
             return err.length() == 0 || self.fail(format("{}: {}", name, err.asStr()))
         }
+        if isResourceFile(b) { return self.resources.read(b) || self.fail(format("{}: a damaged resource file", name)) }
         if isArchive(b) {
             local members = Vec<ArEntry>()
             if !readArchive(b, &members) { return self.fail(format("{}: malformed archive", name)) }
@@ -335,16 +335,15 @@ export class PeLinker {
                     self.imports.alias(self.cName(sym).asStr(), imp.asStr())
                 } else if !isImportDescriptor(m) {
                     // An object member: read later, when it defines a name still undefined. A
-                    // member that is no object of the link's machine is not read: an anonymous
-                    // object (/bigobj, /GL; machine 0, then 0xffff), an object of another machine
-                    // (ARM64EC in an arm64 library) or another kind of file. It is an error only
-                    // if a name only it defines is needed (then that name stays undefined).
-                    if m.len >= 4 && le16(m, 0) == 0 && le16(m, 2) == 0xffff { continue }
-                    local mm: u32 = m.len >= 20 ? le16(m, 0) : 0
-                    if mm != 0 && self.machine != 0 && mm != self.machine { continue }
+                    // member that is no object of the link's machine is not read: a /GL object, an
+                    // object of another machine (ARM64EC in an arm64 library) or another kind of
+                    // file. It is an error only if a name only it defines is needed (then that
+                    // name stays undefined).
+                    local t = CoffTables { }
+                    if !readTables(m, &t) || (t.machine != 0 && self.machine != 0 && t.machine != self.machine) { continue }
                     local syms = Vec<String>()
-                    local ok = mm == 0 ? coffDefined(m, &syms) : definedSymbols(m, &syms)
-                    if !ok { continue }
+                    if !coffDefined(m, &syms) { continue }
+                    if syms.length() == 0 { syms = coffAliases(m) }
                     local id: u32 = self.lazyName.length() as u32
                     self.lazyName.push(format("{}({})", name, e.name.asStr()))
                     self.lazyData.push(String(m))
@@ -395,30 +394,27 @@ export class PeLinker {
     fn addObject(self, name: str, data: String) -> bool {
         local b = data.asStr()
         if b.len < 20 { return self.fail(format("{}: not a COFF object", name)) }
-        if le16(b, 0) == 0 && le16(b, 2) == 0xffff {
-            return self.fail(format("{}: an anonymous object (/bigobj or /GL) is not supported", name))
+        if isAnonymous(b) && !isBigObject(b) {
+            return self.fail(format("{}: not a COFF object: only the compiler that made it reads it (cl.exe /GL)", name))
         }
-        if !self.setMachine(name, le16(b, 0)) { return false }
-        local nsec: usize = le16(b, 2) as usize
-        local symptr: usize = le32(b, 8) as usize
-        local nsyms: usize = le32(b, 12) as usize
-        if 20 + le16(b, 16) as usize + nsec * 40 > b.len || symptr + nsyms * 18 > b.len {
-            return self.fail(format("{}: headers outside the file", name))
-        }
+        local t = CoffTables { }
+        if !readTables(b, &t) { return self.fail(format("{}: headers outside the file", name)) }
+        if !self.setMachine(name, t.machine) { return false }
         local f: usize = self.fileName.length()
         self.fileName.push(String(name))
         self.fileData.push(data)
-        self.fileStrtab.push(symptr + nsyms * 18)
+        self.fileTables.push(t)
+        self.guards.features.push(0)
         self.fileSecBase.push(self.secMap.length())
-        self.fileSecCount.push(nsec + 1)
-        for i in 0..nsec + 1 { self.secMap.push(-1) }
+        for i in 0..t.sections + 1 { self.secMap.push(-1) }
         self.fileSymBase.push(self.symValue.length())
-        return self.readFile(f, nsec, symptr, nsyms)
+        return self.readFile(f)
     }
 
-    fn readFile(self, f: usize, nsec: usize, symptr: usize, nsyms: usize) -> bool {
+    fn readFile(self, f: usize) -> bool {
         local b = self.fileData.get(f).asStr()
-        local strtab = sliceAt(b, symptr + nsyms * 18, b.len)
+        local t = *self.fileTables.get(f)
+        local nsec = t.sections
         // COMDAT decisions: the leader of a COMDAT section is the first symbol after its section
         // symbol with that section number; the selection is in the section symbol's aux record.
         local keep = Vec<bool>()
@@ -430,31 +426,28 @@ export class PeLinker {
         local secSym = Vec<i64>()
         for i in 0..nsec + 1 { secSym.push(-1) }
         local i: usize = 0
-        while i < nsyms {
-            local s: usize = symptr + i * 18
-            local sec: u32 = le16(b, s + 12)
-            local cls: u32 = u8At(b, s + 16)
-            local naux: usize = u8At(b, s + 17) as usize
-            if sec > 0 && sec as usize <= nsec {
-                local chars: u32 = le32(b, self.secHdr(f, sec as usize) + 36)
+        while i < t.symbols {
+            local s = t.symbol(b, i)
+            if s.section > 0 && s.section as usize <= nsec {
+                local sec = s.section as usize
+                local chars: u32 = le32(b, self.secHdr(f, sec) + 36)
                 if (chars & SCN_LNK_COMDAT) != 0 {
-                    if *secSym.get(sec as usize) < 0 && cls == 3 && naux > 0 && le32(b, s + 8) == 0 {
-                        secSym.set(sec as usize, i as i64)
-                        local sel: u32 = u8At(b, s + 18 + 14)
-                        if sel == 5 { assoc.set(sec as usize, le16(b, s + 18 + 12)) }
-                    } else if *secSym.get(sec as usize) >= 0 && *assoc.get(sec as usize) == 0 && *secSym.get(sec as usize) != -2 {
+                    if *secSym.get(sec) < 0 && s.class_ == 3 && s.aux > 0 && s.value == 0 {
+                        secSym.set(sec, i as i64)
+                        if t.selection(b, i) == 5 { assoc.set(sec, t.associated(b, i)) }
+                    } else if *secSym.get(sec) >= 0 && *assoc.get(sec) == 0 && *secSym.get(sec) != -2 {
                         // The leader.
-                        local key = coffName(b, s, strtab)
+                        local key = t.name(b, i)
                         if self.comdats.containsKey(key.clone()) {
-                            keep.set(sec as usize, false)
+                            keep.set(sec, false)
                         } else {
                             self.comdats.put(key, f as u32)
                         }
-                        secSym.set(sec as usize, -2)
+                        secSym.set(sec, -2)
                     }
                 }
             }
-            i += 1 + naux
+            i += 1 + s.aux
         }
         for k in 1..nsec + 1 {
             local a: u32 = *assoc.get(k)
@@ -470,23 +463,21 @@ export class PeLinker {
                 if !self.directives(f, sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize)) { return false }
                 continue
             }
-            if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             local name = self.secName(f, k)
+            // The symbols of the control flow guard and safe SEH tables; `collectTargets` reads them.
+            if self.guards.take(f as u32, k as u32, &name) { continue }
+            if (chars & (SCN_LNK_REMOVE | SCN_LNK_INFO)) != 0 { continue }
             // `.debug$P`: the types of the object of a precompiled header.
             local types = name.equals(".debug$T") || name.equals(".debug$P")
             if self.debug && (types || name.equals(".debug$S")) {
                 self.cvFile.push(f as u32)
                 self.cvSec.push(k as u32)
                 self.cvTypes.push(types)
+                self.cvWith.push(*assoc.get(k) == 0 ? -1 : *assoc.get(k) as i64)
             }
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
-            // Control flow guard and safe SEH tables, volatile metadata and checksums: read only
-            // by a linker that writes those tables, which this one does not.
-            if name.startsWith(".gfids") || name.startsWith(".giats") || name.startsWith(".gljmp") ||
-                name.startsWith(".gehcont") || name.startsWith(".sxdata") || name.startsWith(".voltbl") ||
-                name.startsWith(".chks64") {
-                continue
-            }
+            // Volatile metadata and checksums are for a linker that writes those tables, which this one does not.
+            if name.startsWith(".voltbl") || name.startsWith(".chks64") { continue }
             local out: u32 = outOf(name.asStr(), chars)
             if out == OUT_OWN { out = self.ownOutput(name.asStr(), chars) }
             if self.isDriver && (chars & SCN_EXECUTE) != 0 && (chars & SCN_WRITE) != 0 {
@@ -504,37 +495,38 @@ export class PeLinker {
             self.isAlign.push(align)
             self.isRva.push(0)
             self.isUninit.push((chars & SCN_CNT_UNINIT) != 0 || le32(b, h + 20) == 0)
+            self.isWith.push(*assoc.get(k))
             self.secMap.set(base + k, id)
         }
         // Symbols.
         local j: usize = 0
-        while j < nsyms {
-            local s: usize = symptr + j * 18
-            local sec: u32 = le16(b, s + 12)
-            local cls: u32 = u8At(b, s + 16)
-            local naux: usize = u8At(b, s + 17) as usize
-            local value: u64 = le32(b, s + 8) as u64
+        while j < t.symbols {
+            local s = t.symbol(b, j)
+            local value = s.value as u64
             local flat: usize = self.symValue.length()
             self.symValue.push(value)
-            self.symSection.push(sec)
-            self.symClass.push(cls)
+            self.symSection.push(s.section)
             self.symFile.push(f as u32)
+            if s.section == SECTION_ABSOLUTE && s.class_ == CLASS_STATIC && t.name(b, j).equals("@feat.00") {
+                self.guards.features.set(f, s.value)
+            }
             local gid: i64 = -1
-            if cls == 2 || cls == 105 {
-                local g: u32 = self.global(coffName(b, s, strtab).asStr())
+            local inFile =s.section > 0 && s.section as usize <= nsec
+            if s.class_ == CLASS_EXTERNAL || s.class_ == CLASS_WEAK_EXTERNAL {
+                local g: u32 = self.global(t.name(b, j).asStr())
                 gid = g as i64
                 local gl: *PeGlobal = self.globals.get(g as usize)
-                if cls == 105 {
+                if s.class_ == CLASS_WEAK_EXTERNAL {
                     // The alias is a symbol of this file: its flat index.
-                    if naux > 0 && gl.weakAlias < 0 {
-                        gl.weakAlias = (*self.fileSymBase.get(f) + le32(b, s + 18) as usize) as i64
+                    if s.aux > 0 && gl.weakAlias < 0 {
+                        gl.weakAlias = (*self.fileSymBase.get(f) + le32(b, t.symbolRecord(j + 1)) as usize) as i64
                     }
-                } else if sec == 0 {
+                } else if s.section == SECTION_UNDEFINED {
                     if value > gl.common { gl.common = value }
-                } else if sec == 0xffff || (sec as usize <= nsec && *self.secMap.get(base + sec as usize) >= 0) {
+                } else if s.section == SECTION_ABSOLUTE || (inFile && *self.secMap.get(base + s.section as usize) >= 0) {
                     if gl.def < 0 {
                         gl.def = flat as i64
-                    } else if sec as usize <= nsec && *keep.get(sec as usize) {
+                    } else if inFile && *keep.get(s.section as usize) {
                         local other: u32 = *self.symFile.get(gl.def as usize)
                         return self.fail(format("duplicate symbol `{}` in {} and {}", gl.name.asStr(),
                             self.fileName.get(other as usize).asStr(), self.fileName.get(f).asStr()))
@@ -542,14 +534,13 @@ export class PeLinker {
                 }
             }
             self.symGlobal.push(gid)
-            for a in 0..naux {
+            for a in 0..s.aux {
                 self.symValue.push(0)
-                self.symSection.push(0)
-                self.symClass.push(0)
+                self.symSection.push(SECTION_UNDEFINED)
                 self.symFile.push(f as u32)
                 self.symGlobal.push(-1)
             }
-            j += 1 + naux
+            j += 1 + s.aux
         }
         return true
     }
@@ -602,105 +593,77 @@ export class PeLinker {
         return String(name)
     }
 
-    /// The linker directives of file `f` (`.drectve`, options separated by spaces, an argument
-    /// maybe quoted). Kept: `/EXPORT:sym` and `/EXPORT:sym,DATA` (codegen/coff writes these),
-    /// `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (`defaultLibs`), `/ALTERNATENAME:X=Y` and
-    /// `/INCLUDE:sym` (the MSVC C runtime's objects carry them). Every other option, such as
-    /// `/FAILIFMISMATCH` or `/MERGE`, is ignored.
+    /// Takes the linker directives of file `f`, the text of its `.drectve` section. An option that xlc does not
+    /// take, such as `/FAILIFMISMATCH`, is ignored.
     fn directives(self, f: usize, text: str) -> bool {
-        local i: usize = 0
-        // A UTF-8 byte order mark may start the text.
-        if text.len >= 3 && text.ptr[0] == 0xef && text.ptr[1] == 0xbb && text.ptr[2] == 0xbf { i = 3 }
-        while i < text.len {
-            while i < text.len && (text.ptr[i] == b' ' || text.ptr[i] == 0 || text.ptr[i] == b'\t' ||
-                text.ptr[i] == b'\r' || text.ptr[i] == b'\n') {
-                i += 1
-            }
-            local opt = String()
-            local quoted = false
-            while i < text.len && (quoted || (text.ptr[i] != b' ' && text.ptr[i] != 0 && text.ptr[i] != b'\t' &&
-                text.ptr[i] != b'\r' && text.ptr[i] != b'\n')) {
-                if text.ptr[i] == b'"' {
-                    quoted = !quoted
-                } else {
-                    opt.push(text.ptr[i])
-                }
-                i += 1
-            }
-            if opt.length() < 2 { continue }
-            local colon = opt.find(":")
-            if colon < 0 { continue }
-            local key = toLowerAscii(opt.slice(1, colon as usize - 1).asStr())
-            local arg = opt.slice(colon as usize + 1, opt.length() - colon as usize - 1)
-            if key.equals("defaultlib") {
-                local lib = libFileName(arg.asStr())
-                local seen = false
-                for d in self.defaultLibs { if d.equals(&lib) { seen = true } }
-                if !seen { self.defaultLibs.push(lib) }
-                continue
-            }
-            if key.equals("nodefaultlib") {
-                self.noDefaultLibs.push(libFileName(arg.asStr()))
-                continue
-            }
-            if key.equals("alternatename") {
-                local eq = arg.find("=")
-                if eq <= 0 { continue }
-                local name = self.global(arg.slice(0, eq as usize).asStr())
-                local target = self.global(arg.slice(eq as usize + 1, arg.length() - eq as usize - 1).asStr())
-                local gl: *PeGlobal = self.globals.get(name as usize)
-                if gl.alt < 0 { gl.alt = target as i64 }
-                continue
-            }
-            if key.equals("include") {
-                local g = self.global(arg.asStr())
-                self.globals.get(g as usize).referenced = true
-                continue
-            }
-            if !key.equals("export") { continue }
-            local rest = arg
-            local data = false
-            local cut = rest.find(",")
-            if cut >= 0 {
-                local tail = toLowerAscii(rest.slice(cut as usize + 1, rest.length() - cut as usize - 1).asStr())
-                if !tail.equals("data") {
-                    return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
-                }
-                data = true
-                rest = rest.slice(0, cut as usize)
-            }
-            if rest.find("=") >= 0 {
-                return self.fail(format("{}: unsupported export option `{}`", self.fileName.get(f).asStr(), opt.asStr()))
-            }
-            local seen = false
-            for s in self.exportSyms { if s.equals(&rest) { seen = true } }
-            if !seen {
-                self.exportSyms.push(rest)
-                self.exportData.push(data)
+        for opt in directivesOf(text) {
+            if self.options.take(opt.asStr(), self.machine == PE_I386) == Taken.Malformed {
+                return self.fail(format("{}: the linker option `{}` is not valid", self.fileName.get(f), opt))
             }
         }
+        self.applyOptions()
         return true
     }
 
-    /// Checks that every export is defined and sorts the exports by name (the export name drops
-    /// the leading `_` of an i386 symbol, as lld-link does for a directive).
-    fn resolveExports(self) -> bool {
-        for s, k in self.exportSyms {
-            local g = self.globalIds.get(s.clone())
-            local ok = false
-            if g.isSome() {
-                local gl: *PeGlobal = self.globals.get(*g.unwrap() as usize)
-                ok = gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0
-            }
-            if !ok { return self.fail(format("the exported symbol `{}` is not defined", s.asStr())) }
-            local name = self.cName(s.asStr())
-            local at: usize = self.expNames.length()
-            while at > 0 && lessThan(name.asStr(), self.expNames.get(at - 1).asStr()) { at -= 1 }
-            self.expNames.insert(at, name)
-            self.expSym.insert(at, s.clone())
-            self.expIsData.insert(at, *self.exportData.get(k))
+    /// Brings the names that new options give into the link, so that library members that define them are read.
+    /// Called after an option was taken.
+    fn applyOptions(self) {
+        for k in self.applied..self.options.alternates.length() {
+            local pair = self.options.alternates.get(k)
+            local name = self.global(pair.name.asStr())
+            local other = self.global(pair.other.asStr())
+            local gl = self.globals.get(name as usize)
+            if gl.alt < 0 { gl.alt = other as i64 }
         }
+        self.applied = self.options.alternates.length()
+        for k in self.appliedIncludes..self.options.includes.length() { self.require(self.options.includes.get(k).asStr()) }
+        self.appliedIncludes = self.options.includes.length()
+        for k in self.appliedExports..self.options.exports.all.length() {
+            local symbol = self.options.exports.all.get(k).symbol.clone()
+            if symbol.length() == 0 { continue }
+            self.global(symbol.asStr())
+            // The command line may leave out the `_` of a C name.
+            if self.machine == PE_I386 { self.global(format("_{}", symbol).asStr()) }
+        }
+        self.appliedExports = self.options.exports.all.length()
+    }
+
+    /// For a DLL with the C runtime, called when the objects are there and before the libraries are read: the
+    /// `_DllMainCRTStartup` of the runtime becomes the entry. It starts the runtime and calls `DllMain`, which is
+    /// what xlc writes as the weak `_DllMainCRTStartup`: a function of the same form that runs the hooks.
+    fn runtimeStartsDll(self) -> bool {
+        local entry = self.globals.get(self.global(DLL_ENTRY) as usize)
+        local body = entry.weakAlias
+        entry.weakAlias = -1
+        entry.referenced = true
+        self.runtimeEntry = true
+        if body < 0 { return true }
+        local main = self.globals.get(self.global("DllMain") as usize)
+        if main.resolved() { return self.fail(String("an object defines `DllMain`: with it the `@init` functions of the DLL would not run")) }
+        main.weakAlias = body
         return true
+    }
+
+    /// The defined global `name`, or -1.
+    fn definedGlobal(self, name: *String) -> i64 {
+        local g = self.globalIds.get(name.clone())
+        if g.isNone() { return -1 }
+        local gl = self.globals.get(*g.unwrap() as usize)
+        return gl.def >= 0 || gl.common > 0 || gl.weakAlias >= 0 ? *g.unwrap() as i64 : -1
+    }
+
+    /// Checks that every export is defined, and sorts and numbers them.
+    fn resolveExports(self) -> bool {
+        for e in self.options.exports.all {
+            if e.symbol.length() == 0 || self.definedGlobal(&e.symbol) >= 0 { continue }
+            local decorated = format("_{}", e.symbol.asStr())
+            if self.machine != PE_I386 || self.definedGlobal(&decorated) < 0 {
+                return self.fail(format("the exported symbol `{}` is not defined", e.symbol.asStr()))
+            }
+            e.symbol = decorated
+        }
+        local err = self.options.exports.settle()
+        return err.length() == 0 || self.fail(err)
     }
 
     fn resolveImports(self) -> bool {
@@ -766,7 +729,6 @@ export class PeLinker {
             count += 1
         }
         if count > 0 { return self.fail(format("{} undefined symbol(s):{}", count, missing.asStr())) }
-        self.importForThreads()
         for imp in self.imports.all {
             if !self.isDriver || !imp.used || !isUserMode(&imp.dll) { continue }
             return self.fail(format("a driver cannot import `{}` of {}: Windows does not load that library in the kernel", imp.name.asStr(), imp.dll.asStr()))
@@ -787,13 +749,214 @@ export class PeLinker {
     }
 
     // -------------------------------------------------------------------------------------------
+    // Sections the image does without.
+
+    /// `/OPT:REF` and `/OPT:ICF`: drops the COMDAT sections nothing reaches, and those equal to another one. Only
+    /// COMDAT sections can go, as in link.exe: the others are what the author of an object put there.
+    fn dropSections(self, entry: str) {
+        local o = &self.options
+        // With a PDB everything stays, unless an option says otherwise.
+        local unreached = o.dropUnreached == Choice.On || (o.dropUnreached == Choice.Default && !self.debug)
+        if unreached { self.dropUnreached(entry) }
+        if o.foldEqual == Choice.On || (o.foldEqual == Choice.Default && unreached) { self.foldEqual() }
+    }
+
+    fn dropUnreached(self, entry: str) {
+        local to = self.pointers()
+        local roots = Vec<u32>()
+        local names = Vec<String>()
+        names.push(String(entry))
+        for name in ["_tls_used", "_load_config_used"] { names.push(format("{}{}", self.machine == PE_I386 ? "_" : "", *name)) }
+        for name in self.options.includes { names.push(name.clone()) }
+        for e in self.options.exports.all { names.push(e.symbol.clone()) }
+        for name in names {
+            local g = self.globalIds.get(name.clone())
+            local is = g.isNone() ? -1 : self.homeOf(self.globals.get(*g.unwrap() as usize))
+            if is >= 0 { roots.push(is as u32) }
+        }
+        for is in 0..self.isFile.length() { if !self.isComdat(is) { roots.push(is as u32) } }
+        local live = reachable(&to, &roots)
+        for at, k in self.secMap { if *at >= 0 && !*live.get(*at as usize) { self.secMap.set(k, -1) } }
+        for alive, is in live { if !*alive { self.isOut.set(is, OUT_NONE) } }
+        // An import that only dropped sections named is not imported.
+        for imp in self.imports.all {
+            imp.used = false
+            imp.thunk = false
+        }
+        for alive, is in live {
+            if !*alive { continue }
+            for flat in self.namedBy(is) {
+                local g = *self.symGlobal.get(*flat as usize)
+                if g < 0 { continue }
+                local gl = self.globals.get(g as usize)
+                if gl.imp < 0 && !(gl.def >= 0 || gl.weakAlias >= 0) && gl.alt >= 0 { gl = self.globals.get(gl.alt as usize) }
+                if gl.imp < 0 { continue }
+                local imp = self.imports.all.get(gl.imp as usize)
+                imp.used = true
+                if !gl.impSlot { imp.thunk = true }
+            }
+        }
+    }
+
+    /// Functions, their unwind data and the vtables of C++ may be shared; other data may not, a program can tell
+    /// its addresses apart.
+    fn foldEqual(self) {
+        local all = Vec<FoldSection>()
+        local vtables = self.vtables()
+        local to = self.pointers()
+        for targets, is in to {
+            local s = FoldSection { may: self.isComdat(is) && *self.isOut.get(is) != OUT_NONE, text: String(), to: Vec<u32>() }
+            local h = self.secHdr(*self.isFile.get(is) as usize, *self.isIdx.get(is) as usize)
+            local b = self.fileData.get(*self.isFile.get(is) as usize).asStr()
+            local chars = le32(b, h + 36)
+            local name = self.isName.get(is)
+            local unwind = name.startsWith(".pdata") || name.startsWith(".xdata")
+            if (chars & SCN_WRITE) != 0 || !((chars & SCN_EXECUTE) != 0 || unwind || *vtables.get(is)) { s.may = false }
+            if s.may {
+                put32(&s.text, chars)
+                s.text.append(name)
+                s.text.push(0)
+                put32(&s.text, le32(b, h + 16))
+                s.text.append(sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize))
+                self.relocationText(is, &s.text)
+                // With the relocations known this tells how many sections go with it.
+                put32(&s.text, targets.length() as u32)
+                for t in targets { s.to.push(*t) }
+            }
+            all.push(s)
+        }
+        local first = equalSections(&all)
+        for at, k in self.secMap { if *at >= 0 { self.secMap.set(k, *first.get(*at as usize) as i64) } }
+        for at, is in first {
+            if *at as usize == is { continue }
+            self.isOut.set(is, OUT_NONE)
+            if *self.isAlign.get(is) > *self.isAlign.get(*at as usize) { self.isAlign.set(*at as usize, *self.isAlign.get(is)) }
+        }
+    }
+
+    /// Appends what has to be the same about the relocations of the input section `is`: where they are, their types and
+    /// the symbol, or its place in its section when that is a section of the image.
+    fn relocationText(self, is: usize, out: *String) {
+        local f = *self.isFile.get(is) as usize
+        local b = self.fileData.get(f).asStr()
+        local relocs = self.fileTables.get(f).relocations(b, *self.isIdx.get(is) as usize)
+        for flat, r in self.namedBy(is) {
+            out.append(sliceAt(b, relocs.at + r * 10, 4))
+            out.append(sliceAt(b, relocs.at + r * 10 + 8, 2))
+            local at = self.definition(*flat as usize)
+            if self.sectionOfSymbol(at) >= 0 {
+                put64(out, *self.symValue.get(at as usize))
+                out.push(0)
+            } else {
+                local g = *self.symGlobal.get(*flat as usize)
+                put64(out, g >= 0 ? g as u64 : *flat as u64)
+                out.push(g >= 0 ? 1 : 2)
+            }
+        }
+    }
+
+    /// Marks the input sections with a vtable of C++, by the name cl.exe gives it.
+    fn vtables(self) -> Vec<bool> {
+        local out = Vec<bool>()
+        for _ in 0..self.isFile.length() { out.push(false) }
+        for gl in self.globals {
+            if gl.def < 0 || !gl.name.startsWith("??_7") { continue }
+            local is = self.sectionOfSymbol(gl.def)
+            if is >= 0 { out.set(is as usize, true) }
+        }
+        return out
+    }
+
+    /// For each input section the ones its relocations name, then the ones that go with it.
+    fn pointers(self) -> Vec<Vec<u32>> {
+        local parts = Vec<Vec<u32>>()
+        for is in 0..self.isFile.length() { parts.push(Vec<u32>()) }
+        for with, is in self.isWith {
+            local at = *with == 0 ? -1 : *self.secMap.get(*self.fileSecBase.get(*self.isFile.get(is) as usize) + *with as usize)
+            if at >= 0 && at != is as i64 { parts.get(at as usize).push(is as u32) }
+        }
+        local out = Vec<Vec<u32>>()
+        for own, is in parts {
+            local to = Vec<u32>()
+            for flat in self.namedBy(is) {
+                local at = self.homeOfSymbol(*flat as usize)
+                if at >= 0 { to.push(at as u32) }
+            }
+            for part in own { to.push(*part) }
+            out.push(to)
+        }
+        return out
+    }
+
+    /// The flat symbols that the relocations of the input section `is` name, in order.
+    fn namedBy(self, is: usize) -> Vec<u32> {
+        local out = Vec<u32>()
+        if *self.isOut.get(is) == OUT_NONE { return out }
+        local f = *self.isFile.get(is) as usize
+        local b = self.fileData.get(f).asStr()
+        local relocs = self.fileTables.get(f).relocations(b, *self.isIdx.get(is) as usize)
+        for r in 0..relocs.count { out.push(*self.fileSymBase.get(f) as u32 + le32(b, relocs.at + r * 10 + 4)) }
+        return out
+    }
+
+    /// The input section that a reference to the flat symbol `flat` needs, or -1.
+    fn homeOfSymbol(self, flat: usize) -> i64 {
+        local g = *self.symGlobal.get(flat)
+        return g < 0 ? self.sectionOfSymbol(flat as i64) : self.homeOf(self.globals.get(g as usize))
+    }
+
+    /// The input section that defines `gl`, or the X of `gl`, an `__imp_X` that the image defines; or -1.
+    fn homeOf(self, gl: *PeGlobal) -> i64 {
+        if gl.def < 0 && gl.slot >= 0 { return self.sectionOfSymbol(self.definition(*self.localSlots.get(gl.slot as usize) as usize)) }
+        if gl.def >= 0 { return self.sectionOfSymbol(gl.def) }
+        if gl.synth > 0 || gl.imp >= 0 { return -1 }
+        if gl.weakAlias >= 0 { return self.sectionOfSymbol(self.definition(gl.weakAlias as usize)) }
+        local other = gl.alt >= 0 ? self.globals.get(gl.alt as usize) : nil
+        return other != nil && other.def >= 0 ? self.sectionOfSymbol(other.def) : -1
+    }
+
+    fn isComdat(self, is: usize) -> bool {
+        local f = *self.isFile.get(is) as usize
+        return (le32(self.fileData.get(f).asStr(), self.secHdr(f, *self.isIdx.get(is) as usize) + 36) & SCN_LNK_COMDAT) != 0
+    }
+
+    /// True for the section `k` of the object `f` when the input section `is` holds its own bytes and not equal ones.
+    fn isOwn(self, is: usize, f: usize, k: usize) -> bool {
+        return *self.isFile.get(is) as usize == f && *self.isIdx.get(is) as usize == k
+    }
+
+    // -------------------------------------------------------------------------------------------
     // Layout.
 
     fn ptrSize(self) -> u64 { return self.wide ? 8 : 4 }
 
     fn thunkBytes(self) -> u64 { return self.machine == PE_ARM64 ? 12 : 8 }
 
+    /// Does the `/MERGE` options, then gives the sections the flags of the `/SECTION` ones. A section that goes
+    /// into another takes what the linker adds to it along, and the flags of that other section count. The
+    /// sections the loader and the C runtime find by their place stay as they are.
+    fn mergeSections(self) {
+        for at in 0..self.home.len as u32 { self.home[at] = at }
+        for out in self.outs { out.padded = (out.chars & SCN_EXECUTE) != 0 }
+        for out, i in self.outs {
+            if i as u32 >= OUT_TLS && i as u32 < OUT_OWN { continue }
+            local name = self.options.mergedName(out.name.asStr())
+            if name.equals(&out.name) { continue }
+            local into: i64 = -1
+            for other, k in self.outs { if other.name.equals(&name) { into = k as i64 } }
+            if into < 0 {
+                out.name = name
+                continue
+            }
+            self.outs.get(into as usize).padded = false
+            for at in 0..self.isOut.length() { if *self.isOut.get(at) == i as u32 { self.isOut.set(at, into as u32) } }
+            for at in 0..self.home.len { if self.home[at] == i as u32 { self.home[at] = into as u32 } }
+        }
+        for out in self.outs { out.chars = self.options.flagsOf(&out.name, out.chars) }
+    }
+
     fn layout(self) -> bool {
+        self.mergeSections()
         // Input sections of each output section in name order (stable).
         if self.isDriver && !self.driverFlags() { return false }
         local addr: u64 = SECTION_ALIGN
@@ -808,7 +971,7 @@ export class PeLinker {
                 self.isRva.set(is, rva + size)
                 size += *self.isSize.get(is)
             }
-            if o == OUT_TEXT {
+            if o == self.home[OUT_TEXT as usize] {
                 local n: u64 = 0
                 for imp in self.imports.all { if imp.thunk { n += 1 } }
                 if n > 0 { size = alignUp(size, 16) }
@@ -816,7 +979,7 @@ export class PeLinker {
                 self.thunkSize = n * self.thunkBytes()
                 size += self.thunkSize
             }
-            if o == OUT_RDATA {
+            if o == self.home[OUT_RDATA as usize] {
                 size = alignUp(size, 8)
                 self.impRva = rva + size
                 local dl = self.imports.dlls()
@@ -837,22 +1000,21 @@ export class PeLinker {
                 self.localRva = alignUp(names, w)
                 size = (self.localRva + (self.localSlots.length() as u64) * w) - rva
                 self.impSize = self.localRva - self.impRva
-                // The export directory (40 bytes), the image name, the address, name pointer and
-                // ordinal tables, the names; packed, as lld-link lays them out.
-                local ne: u64 = self.expNames.length() as u64
-                if ne > 0 {
+                self.expSize = self.exportDirectory().length() as u64
+                if self.expSize > 0 {
                     self.expRva = alignUp(rva + size, 4)
-                    local e: u64 = 40 + self.outName.length() as u64 + 1 + ne * 10
-                    for s in self.expNames { e += s.length() as u64 + 1 }
-                    self.expSize = e
-                    size = self.expRva + e - rva
+                    size = self.expRva + self.expSize - rva
                 }
-                if self.debug {
-                    self.debugRva = alignUp(rva + size, 4)
-                    size = self.debugRva + DEBUG_DIR + DEBUG_NAME + self.pdbName.length() as u64 + 1 - rva
+                for table in self.guards.all {
+                    if table.targets.length() == 0 { continue }
+                    table.rva = alignUp(rva + size, 4)
+                    size = table.rva + table.bytes() - rva
                 }
+                self.debugRva = alignUp(rva + size, 4)
+                size = self.debugRva + self.debugEntries() - rva
+                if self.debug { size += DEBUG_NAME + self.pdbName.length() as u64 + 1 }
             }
-            if o == OUT_DATA {
+            if o == self.home[OUT_DATA as usize] {
                 for gl in self.globals {
                     if gl.def >= 0 || gl.common == 0 { continue }
                     size = alignUp(size, 16)
@@ -884,12 +1046,11 @@ export class PeLinker {
     // Addresses.
 
     fn defRva(self, flat: usize) -> u64 {
-        local sec: u32 = *self.symSection.get(flat)
+        local sec = *self.symSection.get(flat)
         local value: u64 = *self.symValue.get(flat)
-        if sec == 0xffff { return value - self.imageBase }   // absolute: an RVA relative to nothing
-        if sec == 0 || sec >= 0xff00 { return 0 }
+        if sec == SECTION_ABSOLUTE { return value - self.imageBase }   // an RVA relative to nothing
         local f: usize = *self.symFile.get(flat) as usize
-        if sec as usize >= *self.fileSecCount.get(f) { return 0 }
+        if sec <= 0 || sec as usize > self.fileTables.get(f).sections { return 0 }
         local is: i64 = *self.secMap.get(*self.fileSecBase.get(f) + sec as usize)
         if is < 0 { return 0 }
         return *self.isRva.get(is as usize) + value
@@ -926,7 +1087,7 @@ export class PeLinker {
             if gl.def < 0 { return false }
             at = gl.def as usize
         }
-        return *self.symSection.get(at) == 0xffff
+        return *self.symSection.get(at) == SECTION_ABSOLUTE
     }
 
     fn thunkOf(self, k: usize) -> u64 {
@@ -972,22 +1133,15 @@ export class PeLinker {
 
     fn relocations(self, f: usize, mode: u32, image: *u8) -> bool {
         local b = self.fileData.get(f).asStr()
-        local nsec: usize = *self.fileSecCount.get(f) - 1
+        local t = self.fileTables.get(f)
         local base: usize = *self.fileSecBase.get(f)
         local symBase: usize = *self.fileSymBase.get(f)
-        for k in 1..nsec + 1 {
+        for k in 1..t.sections + 1 {
             local is: i64 = *self.secMap.get(base + k)
-            if is < 0 { continue }
-            local h = self.secHdr(f, k)
-            local relptr: usize = le32(b, h + 24) as usize
-            local nrel: usize = le16(b, h + 32) as usize
-            local first: usize = 0
-            if (le32(b, h + 36) & SCN_NRELOC_OVFL) != 0 && nrel == 0xffff {
-                nrel = le32(b, relptr) as usize
-                first = 1
-            }
-            for r in first..nrel {
-                local e: usize = relptr + r * 10
+            if is < 0 || !self.isOwn(is as usize, f, k) { continue }
+            local relocs = t.relocations(b, k)
+            for r in 0..relocs.count {
+                local e: usize = relocs.at + r * 10
                 local off: u64 = le32(b, e) as u64
                 local sym: usize = symBase + le32(b, e + 4) as usize
                 local rtype: u32 = le16(b, e + 8)
@@ -1054,7 +1208,7 @@ export class PeLinker {
                 return String()
             }
             if rtype == 7 { return set32(f, s as i64 + sx32(rd32(f))) }   // DIR32NB
-            if rtype == 0x14 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
+            if rtype == I386_REL32 { return set32(f, s as i64 + sx32(rd32(f)) - (p as i64 + 4)) }   // REL32
             if rtype == 0xa { return self.setSection(f, s) }
             if rtype == 0xb { return set32(f, self.secrel(s) + sx32(rd32(f))) }
             return format("relocation type {} is not supported", rtype)
@@ -1132,11 +1286,17 @@ export class PeLinker {
         self.imageBase = self.isDll ? (self.wide ? 0x180000000 : 0x10000000) : (self.wide ? 0x140000000 : 0x400000)
         // The entry may come from a library (the C runtime's mainCRTStartup).
         self.require(entry)
+        // No object names the load configuration: the linker takes it from the C runtime when it is there.
+        local config = String(self.machine == PE_I386 ? "__load_config_used" : "_load_config_used")
+        if !self.isDriver && self.lazyByName.containsKey(config.clone()) { self.global(config.asStr()) }
         if !self.pullMembers() { return String() }
-        if !self.addThreadDirectory() { return String() }
+        if !self.addThreadDirectory() || !self.addResources() { return String() }
         self.defineSynthetic()
         if !self.resolveImports() { return String() }
         if !self.resolveExports() { return String() }
+        self.dropSections(entry)
+        self.importForThreads()
+        if !self.collectTargets(entry) { return String() }
         if !self.layout() { return String() }
         // The TLS and load configuration directories: structures the C runtime defines.
         local tls = self.globalIds.get(String(self.machine == PE_I386 ? "__tls_used" : "_tls_used"))
@@ -1155,6 +1315,10 @@ export class PeLinker {
             return String()
         }
         local eg: *PeGlobal = self.globals.get(*ef.unwrap() as usize)
+        if self.runtimeEntry && eg.def < 0 {
+            self.fail(format("the C runtime does not define the entry `{}`", entry))
+            return String()
+        }
         local entryRva: u64 = eg.def >= 0 ? self.defRva(eg.def as usize) : self.symRva(eg.weakAlias as usize)
         // File offsets: headers, then each non-empty section (the reloc section's size is known
         // only after the relocations, so it is last and sized afterwards).
@@ -1176,13 +1340,13 @@ export class PeLinker {
         // x86 code pads with int3.
         if self.machine != PE_ARM64 {
             for out in self.outs {
-                if (out.chars & SCN_EXECUTE) == 0 { continue }
+                if !out.padded { continue }
                 for k in 0..out.size as usize { p[out.fileOff as usize + k] = 0xcc }
             }
         }
         // Contents.
         for is in 0..self.isFile.length() {
-            if *self.isUninit.get(is) { continue }
+            if *self.isUninit.get(is) || *self.isOut.get(is) == OUT_NONE { continue }
             local f: usize = *self.isFile.get(is) as usize
             local b = self.fileData.get(f).asStr()
             local h = self.secHdr(f, *self.isIdx.get(is) as usize)
@@ -1198,12 +1362,13 @@ export class PeLinker {
         // The load configuration's size is its first field.
         if self.loadCfgRva > 0 { self.loadCfgSize = rd32(&p[self.fileOff(self.loadCfgRva)]) as u64 }
         self.writeImports(p)
-        self.writeExports(p)
+        self.writeGuardTables(p)
+        self.putBytes(p, self.expRva, &self.exportDirectory())
         for f in 0..self.fileName.length() {
             if !self.relocations(f, 1, p) { return String() }
         }
         self.sortFunctions(p)
-        if self.debug { self.writeDebugDirectory(p) }
+        self.writeDebugDirectory(p)
         // The base relocation section.
         local relocs = self.baseRelocTable()
         local relocRva: u64 = SECTION_ALIGN
@@ -1227,20 +1392,22 @@ export class PeLinker {
         if self.debug {
             put64(&guid, hashBytes(image.asStr()))
             put64(&guid, hashBytes(self.pdb.asStr()))
-            local at = self.fileOff(self.debugRva + DEBUG_DIR)
+            local at = self.fileOff(self.debugRva + self.debugEntries())
             for k in 0..16 as usize { p[at + 4 + k] = guid.at(k) }
         }
         // The time stamp: a hash of the image with a zero stamp (as lld-link /Brepro).
         local hsh = hashBytes(image.asStr())
         local stamp: u32 = ((hsh ^ (hsh >> 32)) & 0xffffffff) as u32
         wr32(&p[0x40 + 4 + 4], stamp)
-        if self.debug {
-            wr32(&p[self.fileOff(self.debugRva) + 4], stamp)
-            pdbSign(&self.pdb, stamp, &guid)
+        local entry: u64 = 0
+        while entry < self.debugEntries() {
+            wr32(&p[self.fileOff(self.debugRva + entry) + 4], stamp)
+            entry += DEBUG_DIR
         }
-        // The loader refuses a driver whose CheckSum is wrong. link.exe writes it with /RELEASE only, so
-        // programs and DLLs keep 0.
-        if self.isDriver { wr32(&p[0x40 + 24 + CHECKSUM_AT], imageCheckSum(image.asStr())) }
+        if self.debug { pdbSign(&self.pdb, stamp, &guid) }
+        // The loader refuses a driver whose CheckSum is wrong. link.exe writes it for the native subsystem
+        // and with /RELEASE; the others keep 0.
+        if self.isDriver || self.options.release || (self.subsystem == 1 && !self.isDll) { wr32(&p[0x40 + 24 + CHECKSUM_AT], imageCheckSum(image.asStr())) }
         return image
     }
 
@@ -1262,23 +1429,33 @@ export class PeLinker {
         }
     }
 
-    /// The debug directory: one CodeView entry, then what it points at: `RSDS`, the GUID (set
-    /// last), the age and the name of the PDB, which a debugger looks for beside the image too.
+    /// The bytes of the debug directory: a REPRO entry, with a PDB a CodeView one before it.
+    fn debugEntries(self) -> u64 { return self.debug ? 2 * DEBUG_DIR : DEBUG_DIR }
+
+    /// The debug directory, then what the CodeView entry points at: `RSDS`, the GUID (set
+    /// last), the age and the name of the PDB, which a debugger looks for beside the image too. The REPRO entry
+    /// (16) says that the time stamps are a hash and no time; it points at nothing.
     fn writeDebugDirectory(self, p: *u8) {
         local out = String()
-        local data = DEBUG_NAME + self.pdbName.length() as u64 + 1
+        local at = self.debugRva + self.debugEntries()
+        if self.debug {
+            fill(&out, 12, 0)
+            put32(&out, 2)
+            put32(&out, (DEBUG_NAME + self.pdbName.length() as u64 + 1) as u32)
+            put32(&out, at as u32)
+            put32(&out, self.fileOff(at) as u32)
+        }
         fill(&out, 12, 0)
-        put32(&out, 2)
-        put32(&out, data as u32)
-        put32(&out, (self.debugRva + DEBUG_DIR) as u32)
-        put32(&out, self.fileOff(self.debugRva + DEBUG_DIR) as u32)
-        out.append("RSDS")
-        fill(&out, 16, 0)
-        put32(&out, 1)
-        out.append(&self.pdbName)
-        out.push(0)
-        local at = self.fileOff(self.debugRva)
-        for k in 0..out.length() { p[at + k] = out.at(k) }
+        put32(&out, 16)
+        fill(&out, 12, 0)
+        if self.debug {
+            out.append("RSDS")
+            fill(&out, 16, 0)
+            put32(&out, 1)
+            out.append(&self.pdbName)
+            out.push(0)
+        }
+        self.putBytes(p, self.debugRva, &out)
     }
 
     /// Fills `pdb`: a module per object, what each gave to the image, the module of the linker, and
@@ -1287,6 +1464,8 @@ export class PeLinker {
         local w = PdbWriter(self.machine)
         w.sections = sections
         w.types.findPdb = self.findPdb
+        for f in self.natvis { w.natvis.push(f.clone()) }
+        for text in self.sourceLinks { w.sourceLinks.push(text.clone()) }
         for name in self.fileName {
             local m = PdbModule(fileOnly(name.asStr()))
             m.path = name.clone()
@@ -1294,6 +1473,9 @@ export class PeLinker {
         }
         for file, i in self.cvFile {
             local f = *file as usize
+            // The records of a function that went with its section.
+            local with = *self.cvWith.get(i)
+            if with >= 0 && *self.secMap.get(*self.fileSecBase.get(f) + with as usize) < 0 { continue }
             local bytes = self.codeView(f, *self.cvSec.get(i) as usize)
             if *self.cvTypes.get(i) {
                 w.modules.get(f).types = bytes
@@ -1331,15 +1513,9 @@ export class PeLinker {
         local b = self.fileData.get(f).asStr()
         local h = self.secHdr(f, k)
         local out = String(sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize))
-        local relptr: usize = le32(b, h + 24) as usize
-        local nrel: usize = le16(b, h + 32) as usize
-        local first: usize = 0
-        if (le32(b, h + 36) & SCN_NRELOC_OVFL) != 0 && nrel == 0xffff {
-            nrel = le32(b, relptr) as usize
-            first = 1
-        }
-        for r in first..nrel {
-            local e: usize = relptr + r * 10
+        local relocs = self.fileTables.get(f).relocations(b, k)
+        for r in 0..relocs.count {
+            local e: usize = relocs.at + r * 10
             local at = le32(b, e) as usize
             local sym: usize = *self.fileSymBase.get(f) + le32(b, e + 4) as usize
             local rtype: u32 = le16(b, e + 8)
@@ -1360,6 +1536,23 @@ export class PeLinker {
         self.globals.get(g as usize).referenced = true
     }
 
+    /// Adds the object with the resources of the `.res` files and the manifest.
+    fn addResources(self) -> bool {
+        local m = &self.options.manifest
+        if m.embed { self.resources.addManifest(&m.text(), m.id != 0 ? m.id as u32 : self.isDll ? 2 : 1) }
+        if self.resources.all.length() > 0 {
+            local err = String()
+            local object = self.resources.object(self.machine, &err)
+            if err.length() > 0 { return self.fail(err) }
+            if !self.addObject("(resources)", object) { return false }
+            self.guards.features.set(self.guards.features.length() - 1, FEATURE_SAFESEH)
+        }
+        // Each object with resources (cvtres.exe makes one of a `.res` file) has a whole tree, and an image has one.
+        local trees = 0
+        for name in self.isName { if name.equals(".rsrc$01") { trees += 1 } }
+        return trees < 2 || self.fail(String("more than one object holds resources: give their `.res` files instead"))
+    }
+
     /// Adds the TLS directory and the index word of an image with thread-locals that no C runtime gives them
     /// to (its `tlssup.obj` defines both).
     fn addThreadDirectory(self) -> bool {
@@ -1372,9 +1565,170 @@ export class PeLinker {
         return self.addObject("(thread-locals)", threadDirectory(self.machine, align))
     }
 
+    /// The global `name`, a C name, or nil when no object names it.
+    fn cGlobal(self, name: str) -> *PeGlobal {
+        local g = self.globalIds.get(format("{}{}", self.machine == PE_I386 ? "_" : "", name))
+        return g.isNone() ? nil : self.globals.get(*g.unwrap() as usize)
+    }
+
+    /// What the tables of /SAFESEH and /guard:cf hold: the symbols the objects list and, of an object without
+    /// the data of /guard:cf, every function that a relocation names, as lld-link does.
+    fn collectTargets(self, entry: str) -> bool {
+        local o = &self.options
+        if self.machine == PE_I386 && o.safeSeh != Choice.Off {
+            for bits, f in self.guards.features {
+                if o.safeSeh != Choice.On || (*bits & FEATURE_SAFESEH) != 0 { continue }
+                return self.fail(format("{}: /safeseh: the object does not say which handlers it has", self.fileName.get(f)))
+            }
+            // Without the table every handler is allowed, so one object that lists none leaves it out.
+            if self.guards.allHave(FEATURE_SAFESEH) {
+                self.listed(TABLE_HANDLERS, FEATURE_SAFESEH)
+                if self.guards.all.get(TABLE_HANDLERS).targets.length() == 0 { self.imageFlags |= IMAGE_NO_SEH }
+            }
+        }
+        local flags = self.cGlobal("__guard_flags")
+        if o.guard == 0 {
+            local instrumented = false
+            for bits in self.guards.features { if (*bits & FEATURE_GUARD_CF) != 0 { instrumented = true } }
+            if instrumented && flags != nil { flags.synthValue = GUARD_INSTRUMENTED as u64 }
+            return true
+        }
+        local config = self.cGlobal("_load_config_used")
+        if config == nil || !config.resolved() {
+            return self.fail(String("/guard:cf needs the load configuration of the C runtime (--crt)"))
+        }
+        for t in TABLE_FUNCTIONS..TABLE_LONGJMP { self.listed(t, FEATURE_GUARD_CF) }
+        if (o.guard & GUARD_LONGJMP) != 0 { self.listed(TABLE_LONGJMP, FEATURE_GUARD_CF) }
+        if (o.guard & GUARD_EHCONT) != 0 { self.listed(TABLE_EHCONT, FEATURE_GUARD_EHCONT) }
+        for bits, f in self.guards.features { if (*bits & FEATURE_GUARD_CF) == 0 { self.addressTaken(f) } }
+        self.addNamed(&String(entry))
+        for e in o.exports.all { if e.symbol.length() > 0 { self.addNamed(&e.symbol) } }
+        local functions = self.guards.all.get(TABLE_FUNCTIONS)
+        functions.settle()
+        // The check reads the table by 16 bytes, so each of its functions starts at such an address.
+        for target in functions.targets {
+            local is = self.sectionOfSymbol(self.definition(*target as usize))
+            if is >= 0 && *self.isAlign.get(is as usize) < 16 { self.isAlign.set(is as usize, 16) }
+        }
+        self.imageFlags |= IMAGE_GUARD_CF
+        if flags != nil {
+            flags.synthValue = (GUARD_INSTRUMENTED | GUARD_FUNCTION_TABLE | ((o.guard & GUARD_LONGJMP) != 0 ? GUARD_LONGJMP_TABLE : 0) |
+                ((o.guard & GUARD_EHCONT) != 0 ? GUARD_EHCONT_TABLE : 0)) as u64
+        }
+        return true
+    }
+
+    /// Adds the symbols that the objects with the bits `feature` list for `table`.
+    fn listed(self, table: usize, feature: u32) {
+        local t = self.guards.all.get(table)
+        for list in self.guards.lists {
+            local f = list.file as usize
+            if list.table != table || (*self.guards.features.get(f) & feature) == 0 { continue }
+            local b = self.fileData.get(f).asStr()
+            local h = self.secHdr(f, list.section as usize)
+            for k in 0..le32(b, h + 16) as usize / 4 {
+                local index = le32(b, le32(b, h + 20) as usize + k * 4) as usize
+                if index >= self.fileTables.get(f).symbols { continue }
+                local flat = *self.fileSymBase.get(f) + index
+                local at = self.definition(flat)
+                // A function of a dropped section has no address.
+                if at >= 0 && self.sectionOfSymbol(at) < 0 { continue }
+                t.targets.push(at >= 0 ? at as u64 : flat as u64)
+            }
+        }
+        t.settle()
+    }
+
+    /// Adds every function that a relocation of the object `f` names to the table of functions.
+    fn addressTaken(self, f: usize) {
+        local b = self.fileData.get(f).asStr()
+        local tables = self.fileTables.get(f)
+        for k in 1..tables.sections + 1 {
+            if *self.secMap.get(*self.fileSecBase.get(f) + k) < 0 { continue }
+            local relocs = tables.relocations(b, k)
+            for r in 0..relocs.count {
+                local at = relocs.at + r * 10
+                // An i386 call is relative; on the other machines an address may be computed that way too.
+                if self.machine == PE_I386 && le16(b, at + 8) == I386_REL32 { continue }
+                self.addFunction((*self.fileSymBase.get(f) + le32(b, at + 4) as usize) as i64)
+            }
+        }
+    }
+
+    /// `addFunction` for the global `name`.
+    fn addNamed(self, name: *String) {
+        local g = self.definedGlobal(name)
+        if g < 0 { return }
+        local gl = self.globals.get(g as usize)
+        self.addFunction(gl.def >= 0 ? gl.def : gl.weakAlias)
+    }
+
+    /// Adds the flat symbol `flat` to the table of functions when it is code: a function or the thunk of an import.
+    fn addFunction(self, flat: i64) {
+        if flat < 0 { return }
+        local at = self.definition(flat as usize)
+        if at < 0 {
+            local g = *self.symGlobal.get(flat as usize)
+            if g < 0 { return }
+            local gl = self.globals.get(g as usize)
+            if gl.imp >= 0 && !gl.impSlot { self.guards.all.get(TABLE_FUNCTIONS).targets.push(flat as u64) }
+            return
+        }
+        local is = self.sectionOfSymbol(at)
+        if is < 0 { return }
+        local f = *self.symFile.get(at as usize) as usize
+        local b = self.fileData.get(f).asStr()
+        if !self.fileTables.get(f).symbol(b, at as usize - *self.fileSymBase.get(f)).function { return }
+        if (le32(b, self.secHdr(f, *self.isIdx.get(is as usize) as usize) + 36) & SCN_EXECUTE) == 0 { return }
+        self.guards.all.get(TABLE_FUNCTIONS).targets.push(at as u64)
+    }
+
+    /// The flat symbol that defines the flat symbol `flat`, through its alias; -1 when none does.
+    fn definition(self, flat: usize) -> i64 {
+        local at = flat
+        // An alias may name another one; no chain is longer than this.
+        for _ in 0..16 {
+            local g = *self.symGlobal.get(at)
+            if g < 0 { return at as i64 }
+            local gl = self.globals.get(g as usize)
+            if gl.def < 0 && gl.weakAlias < 0 && gl.imp < 0 && gl.alt >= 0 { gl = self.globals.get(gl.alt as usize) }
+            if gl.def >= 0 { return gl.def }
+            if gl.def <= -2 || gl.synth > 0 || gl.imp >= 0 || gl.weakAlias < 0 { return -1 }
+            at = gl.weakAlias as usize
+        }
+        return -1
+    }
+
+    /// The input section that holds the flat symbol `flat`, or -1.
+    fn sectionOfSymbol(self, flat: i64) -> i64 {
+        if flat < 0 { return -1 }
+        local section = *self.symSection.get(flat as usize)
+        local f = *self.symFile.get(flat as usize) as usize
+        if section <= 0 || section as usize > self.fileTables.get(f).sections { return -1 }
+        return *self.secMap.get(*self.fileSecBase.get(f) + section as usize)
+    }
+
+    /// Writes the tables, whose addresses are known by now, and gives the load configuration their places.
+    fn writeGuardTables(self, p: *u8) {
+        for table in self.guards.all {
+            if table.targets.length() == 0 { continue }
+            local rvas = Vec<u64>()
+            for target in table.targets { rvas.push(self.symRva(*target as usize)) }
+            local bytes = tableBytes(&rvas)
+            self.putBytes(p, table.rva, &bytes)
+            local list = self.cGlobal(table.name.asStr())
+            if list != nil {
+                list.synth = SYNTH_RVA
+                list.synthValue = table.rva
+            }
+            local count = self.cGlobal(table.count.asStr())
+            if count != nil { count.synthValue = bytes.length() as u64 / 4 }
+        }
+    }
+
     /// Defines the names lld-link defines when nothing else does:`__ImageBase` (RVA 0) and the
     /// control flow guard and safe SEH table names the C runtime's load configuration refers to
-    /// (absolute 0: no such tables are written). The i386 spellings add a `_`.
+    /// (absolute 0 until `writeGuardTables` finds a table to write). The i386 spellings add a `_`.
     fn defineSynthetic(self) {
         local p: str = self.machine == PE_I386 ? "_" : ""
         local names: [str; 13] = ["__ImageBase", "__guard_fids_count", "__guard_fids_table", "__guard_flags",
@@ -1469,39 +1823,20 @@ export class PeLinker {
         }
     }
 
-    /// Writes the export directory and its tables. Ordinals are 1-based in name order.
-    fn writeExports(self, p: *u8) {
-        local n: u64 = self.expNames.length() as u64
-        if n == 0 { return }
-        local d: usize = self.fileOff(self.expRva)
-        local nameRva: u64 = self.expRva + 40
-        local eat: u64 = nameRva + self.outName.length() as u64 + 1
-        local npt: u64 = eat + n * 4
-        local ords: u64 = npt + n * 4
-        wr32(&p[d + 12], nameRva as u32)
-        wr32(&p[d + 16], 1)
-        wr32(&p[d + 20], n as u32)
-        wr32(&p[d + 24], n as u32)
-        wr32(&p[d + 28], eat as u32)
-        wr32(&p[d + 32], npt as u32)
-        wr32(&p[d + 36], ords as u32)
-        local o: usize = self.fileOff(nameRva)
-        for i in 0..self.outName.length() { p[o + i] = self.outName.at(i) }
-        local names: u64 = ords + n * 2
-        for k in 0..n as usize {
-            local gl: *PeGlobal = self.globals.get(*self.globalIds.get(self.expSym.get(k).clone()).unwrap() as usize)
-            local rva: u64 = gl.def >= 0 ? self.defRva(gl.def as usize)
-                : gl.def <= -2 ? (-2 - gl.def) as u64 : self.symRva(gl.weakAlias as usize)
-            wr32(&p[self.fileOff(eat + (k as u64) * 4)], rva as u32)
-            wr32(&p[self.fileOff(npt + (k as u64) * 4)], names as u32)
-            local q: usize = self.fileOff(ords + (k as u64) * 2)
-            p[q] = (k & 0xff) as u8
-            p[q + 1] = ((k >> 8) & 0xff) as u8
-            local nm = self.expNames.get(k)
-            local s: usize = self.fileOff(names)
-            for i in 0..nm.length() { p[s + i] = nm.at(i) }
-            names += nm.length() as u64 + 1
+    /// The export directory for the address `expRva`. Before the layout the addresses in it mean nothing, but its
+    /// length is right.
+    fn exportDirectory(self) -> String {
+        local rvas = Vec<u32>()
+        for e in self.options.exports.all {
+            rvas.push(e.symbol.length() == 0 ? 0 : self.globalRva(self.definedGlobal(&e.symbol) as usize, 0) as u32)
         }
+        return self.options.exports.directory(self.expRva as u32, self.outName.asStr(), &rvas)
+    }
+
+    /// Copies `bytes` into the image `p` at the address `rva`.
+    fn putBytes(self, p: *u8, rva: u64, bytes: *String) {
+        local at = self.fileOff(rva)
+        for k in 0..bytes.length() { p[at + k] = bytes.at(k) }
     }
 
     /// The import library of the DLL just linked: for each export a short import member (the
@@ -1523,27 +1858,35 @@ export class PeLinker {
         local thunk = ArMember(String(dll), nullThunk(self.machine, base.asStr()))
         thunk.symbols.push(format("\x7f{}_NULL_THUNK_DATA", base.asStr()))
         members.push(thunk)
-        for k in 0..self.expNames.length() {
-            local sym = self.expSym.get(k)
-            local data = *self.expIsData.get(k)
+        for e in self.options.exports.all {
+            if e.hidden { continue }
+            // Who imports the export names it as the option does.
+            local sym = e.importName()
+            local names = e.exportAs ? sym.length() + self.outName.length() + e.name.length() + 3 : sym.length() + self.outName.length() + 2
             local m = String()
             put16(&m, 0)
             put16(&m, 0xffff)
             put16(&m, 0)
             put16(&m, self.machine)
             put32(&m, 0)
-            put32(&m, (sym.length() + 1 + self.outName.length() + 1) as u32)
-            put16(&m, 0)
-            // Type: code 0 or data 1; name type NAME (1), or NOPREFIX (2) for an i386 `_name`.
-            local nameType: u32 = self.machine == PE_I386 ? 2 : 1
-            put16(&m, (data ? 1 : 0) | (nameType << 2))
+            put32(&m, names as u32)
+            put16(&m, e.asked)
+            // Type: code 0 or data 1; the name type (`shortImportName`): ORDINAL 0, NAME 1, NOPREFIX 2 for an
+            // i386 `_name`, NAME_EXPORTAS 4 with the name after the DLL.
+            local prefixed = self.machine == PE_I386 && e.symbol.startsWith("_") && e.symbol.find("@") < 0
+            local nameType: u32 = e.nameless ? 0 : e.exportAs ? 4 : prefixed ? 2 : 1
+            put16(&m, (e.data ? 1 : 0) | (nameType << 2))
             m.append(sym.asStr())
             m.push(0)
             m.append(dll)
             m.push(0)
+            if e.exportAs {
+                m.append(&e.name)
+                m.push(0)
+            }
             local member = ArMember(String(dll), m)
             member.symbols.push(format("__imp_{}", sym.asStr()))
-            if !data { member.symbols.push(sym.clone()) }
+            if !e.data { member.symbols.push(sym.clone()) }
             members.push(member)
         }
         return writeArchive(&members, AR_COFF)
@@ -1558,7 +1901,6 @@ export class PeLinker {
     fn baseRelocTable(self) -> String {
         local v = Vec<u64>()
         for x in self.baseRelocs { v.push(*x) }
-        // Sort (insertion would be slow for big images; a simple merge sort).
         sortU64(&v)
         local out = String()
         local i: usize = 0
@@ -1634,30 +1976,24 @@ export class PeLinker {
         // A DLL: WINDOWS_GUI, what lld-link writes when no subsystem is given (the loader does not
         // read it for a DLL).
         put16(out, self.isDll ? 2 : self.subsystem)
-        // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, FORCE_INTEGRITY when asked, and
+        // HIGH_ENTROPY_VA (64-bit), DYNAMIC_BASE, NX_COMPAT, `imageFlags`, FORCE_INTEGRITY when asked, and
         // TERMINAL_SERVER_AWARE for a program.
-        put16(out, (wide ? 0x160 : 0x140) | (self.integrityCheck ? 0x80 : 0) | (self.isDll || self.isDriver ? 0 : 0x8000))
-        // Stack 8 MiB reserved and committed (no `__chkstk` probes: driver/link.xl), heap 1 MiB/4 KiB. A
-        // driver runs on the stacks of the kernel; it has link.exe's 1 MiB/4 KiB.
-        if self.isDriver {
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-        } else if wide {
-            put64(out, 0x800000)
-            put64(out, 0x800000)
-            put64(out, 0x100000)
-            put64(out, 0x1000)
-        } else {
-            put32(out, 0x800000)
-            put32(out, 0x800000)
-            put32(out, 0x100000)
-            put32(out, 0x1000)
+        put16(out, (wide ? 0x160 : 0x140) | self.imageFlags | (self.integrityCheck ? 0x80 : 0) | (self.isDll || self.isDriver ? 0 : 0x8000))
+        // Stack 8 MiB, heap 1 MiB/4 KiB. A driver runs on the stacks of the kernel; it has link.exe's 1 MiB/4 KiB.
+        // `/STACK` counts for a program only.
+        local o = &self.options
+        local given = o.stackReserve != 0 && !self.isDll
+        local stack: u64 = given ? o.stackReserve : self.isDriver ? 0x100000 : 0x800000
+        // Only x86-64 code touches the pages of a large frame in order (`xl$chkstk`), which makes Windows commit
+        // them one after the other. On the other machines the whole stack is committed from the start.
+        local commit: u64 = given && o.stackCommit != 0 ? o.stackCommit
+            : self.isDriver || self.machine == PE_AMD64 ? 0x1000 : stack
+        for v in [stack, commit, o.heapReserve != 0 ? o.heapReserve : 0x100000, o.heapCommit != 0 ? o.heapCommit : 0x1000] {
+            if wide { put64(out, *v) } else { put32(out, *v as u32) }
         }
         put32(out, 0)
         put32(out, 16)
-        // Data directories: 0 export, 1 import, 3 exception, 5 base relocations, 6 debug, 9 TLS, 10 load
+        // Data directories: 0 export, 1 import, 2 resources, 3 exception, 5 base relocations, 6 debug, 9 TLS, 10 load
         // configuration, 12 IAT.
         for d in 0..16 {
             local rva: u64 = 0
@@ -1677,9 +2013,16 @@ export class PeLinker {
                     size = table.size
                 }
             }
-            if d == 6 && self.debug {
+            if d == 2 {
+                for table in self.outs {
+                    if !table.name.equals(".rsrc") { continue }
+                    rva = table.rva
+                    size = table.size
+                }
+            }
+            if d == 6 {
                 rva = self.debugRva
-                size = DEBUG_DIR
+                size = self.debugEntries()
             }
             if d == 9 && self.tlsSize > 0 {
                 rva = self.tlsRva
@@ -1750,7 +2093,7 @@ export fn outOf(name: str, chars: u32) -> u32 {
     if base == ".pdata" { return OUT_PDATA }
     if base == ".tls" { return OUT_TLS }
     if base == ".fptable" { return OUT_FPTABLE }
-    if base.len > 0 && base[0] != b'.' && base[0] != b'_' { return OUT_OWN }
+    if base == ".rsrc" || (base.len > 0 && base[0] != b'.' && base[0] != b'_') { return OUT_OWN }
     if (chars & SCN_EXECUTE) != 0 { return OUT_TEXT }
     if (chars & SCN_WRITE) != 0 { return OUT_DATA }
     return OUT_RDATA
@@ -1782,17 +2125,6 @@ export fn imageCheckSum(s: str) -> u32 {
     if s.len % 2 != 0 { sum += s[s.len - 1] as u64 }
     while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
     return (sum + s.len as u64) as u32
-}
-
-/// The file name of the library a `/DEFAULTLIB` directive names: lowercase, `.lib` added when the
-/// name has no extension.
-export fn libFileName(name: str) -> String {
-    local n = toLowerAscii(name)
-    local slash = n.findLast("/")
-    local back = n.findLast("\\")
-    local base: i64 = slash > back ? slash : back
-    if n.findLast(".") <= base { n.append(".lib") }
-    return n
 }
 
 /// `path` without its directory, so the same objects give the same PDB wherever they are.
@@ -1854,47 +2186,6 @@ fn setPageOffset(f: *u8, target: u64, scale: u32) -> String {
     assert!(setPageOffset(&f[0], 0xffc, 3).length() > 0)
 }
 
-/// Sorts `v` ascending (merge sort).
-fn sortU64(v: *Vec<u64>) {
-    local n: usize = v.length()
-    if n < 2 { return }
-    local tmp = Vec<u64>()
-    for i in 0..n { tmp.push(0) }
-    local width: usize = 1
-    while width < n {
-        local i: usize = 0
-        while i < n {
-            local mid: usize = i + width < n ? i + width : n
-            local hi: usize = i + 2 * width < n ? i + 2 * width : n
-            local a: usize = i
-            local b: usize = mid
-            local k: usize = i
-            while a < mid || b < hi {
-                if b >= hi || (a < mid && *v.get(a) <= *v.get(b)) {
-                    tmp.set(k, *v.get(a))
-                    a += 1
-                } else {
-                    tmp.set(k, *v.get(b))
-                    b += 1
-                }
-                k += 1
-            }
-            i = hi
-        }
-        for j in 0..n { v.set(j, *tmp.get(j)) }
-        width *= 2
-    }
-}
-
-/// Byte order of two names (the order of an export name table).
-fn lessThan(a: str, b: str) -> bool {
-    local n: usize = a.len < b.len ? a.len : b.len
-    for i in 0..n {
-        if a.ptr[i] != b.ptr[i] { return a.ptr[i] < b.ptr[i] }
-    }
-    return a.len < b.len
-}
-
 /// True for a short import member of an import library (Sig1 0, Sig2 0xffff).
 fn isShortImport(m: str) -> bool {
     // Version 0; an anonymous object has the same signature and version 1 or 2.
@@ -1943,52 +2234,6 @@ fn isImportDescriptor(m: str) -> bool {
         if sliceAt(m, h, 7) != ".idata$" { return false }
     }
     return true
-}
-
-/// The 32-bit image-relative relocation type of `machine` (ADDR32NB, DIR32NB).
-fn rvaReloc(machine: u32) -> u32 {
-    return machine == PE_AMD64 ? 3 : machine == PE_I386 ? 7 : 2
-}
-
-/// A COFF file header.
-fn coffHeader(out: *String, machine: u32, nsec: u32, symptr: u32, nsyms: u32) {
-    put16(out, machine)
-    put16(out, nsec)
-    put32(out, 0)
-    put32(out, symptr)
-    put32(out, nsyms)
-    put16(out, 0)
-    put16(out, machine == PE_I386 ? 0x100 : 0)   // IMAGE_FILE_32BIT_MACHINE
-}
-
-/// A COFF section header of an object.
-fn coffSection(out: *String, name: str, size: u32, raw: u32, rel: u32, nrel: u32, chars: u32) {
-    putField(out, name, 8, 0)
-    put32(out, 0)
-    put32(out, 0)
-    put32(out, size)
-    put32(out, raw)
-    put32(out, rel)
-    put32(out, 0)
-    put16(out, nrel)
-    put16(out, 0)
-    put32(out, chars)
-}
-
-/// A symbol record with no aux record: `name` short (up to 8 bytes) or, with `name` empty, the
-/// string table offset `off`.
-fn coffSym(out: *String, name: str, off: u32, sec: u32, cls: u32) {
-    if name.len > 0 {
-        putField(out, name, 8, 0)
-    } else {
-        put32(out, 0)
-        put32(out, off)
-    }
-    put32(out, 0)
-    put16(out, sec)
-    put16(out, 0)
-    out.push(cls as u8)
-    out.push(0)
 }
 
 /// The import descriptor object of an import library: `.idata$2` (the directory entry, its

@@ -544,7 +544,8 @@ u32      0
   docs/linker.md); no archiver is run.
 - Every output is linked by xlc's own linkers (src/driver/link.xl, src/link, docs/linker.md); no
   system tool runs. `--link-arg` takes only `-LDIR`, `-lNAME`, `-Wl,-rpath,DIR` (not Windows),
-  `/libpath:DIR` (Windows) and input file paths; any other option is an error.
+  `/libpath:DIR` and some options of link.exe (Windows; docs/linker.md) and input file paths; any other option
+  is an error.
 - macOS: a program and a dylib are linked by the Mach-O linker (src/link/macho.xl), arm64 and
   x86-64, `@library` imports included. `@library("System")` and its parts (`c`, `m`, `pthread`,
   `dl`) add no load command: libSystem is loaded anyway. `--crt` loads the SDK's libc++, binds
@@ -630,8 +631,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `.rdata$*` into `.rdata` sorted by the part after `$`, the objects of one group in link order,
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
-- Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved and
-  committed (no `__chkstk` probes), the image's time stamp a hash of its content (the same
+- Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved
+  (committed from the start where the code has no probes: arm64 and i686), the image's time stamp a hash of its content (the same
   objects link to the same bytes), the import tables of kernel32 and every `@library` DLL
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and
@@ -677,8 +678,9 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
 - The rules of the kernel (`target.kernel`: a driver, and `--kernel` with `--emit=obj|static|unit`): a
   `syscall`, a `@threadLocal`, a `--cpu` with AVX and a frame over 12288 bytes (`KERNEL_STACK`) are errors.
   Where other targets trap (a failed check without a `panic` role, code that must not run) the code is a fast
-  fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The object holds the absolute
-  symbol `@feat.00` with the bit 0x40000000. A driver is built without `--import std`: the roles of xl-std
+  fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The absolute
+  symbol `@feat.00`, which every COFF object holds, has the bit 0x40000000 here (and the bit 1 on i686: the
+  code has no SEH handler). A driver is built without `--import std`: the roles of xl-std
   allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
@@ -688,8 +690,10 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   CRT's `mainCRTStartup` (exe_main.obj of libcmt or msvcrt) is the entry: it initializes the
   CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
-  so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`
-  calls a `DllMain` the objects lack). The e2e suite 3c-x86 links exit.xl with `--crt` for
+  so ours would stay. With `--emit=shared` the entry is the CRT's
+  `_DllMainCRTStartup`, and the linker gives it our weak function of that name as the `DllMain` it calls, so the
+  hooks run in a started CRT (`runtimeStartsDll` in link/pe.xl). An object with a `DllMain` of its own is refused,
+  and so is i686, whose `DllMain` is stdcall. test/e2e/win_crt_dll.xl has it. The e2e suite 3c-x86 links exit.xl with `--crt` for
   x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
   i686 on Windows, arm64
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from

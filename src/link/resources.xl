@@ -1,0 +1,342 @@
+// The resources of a PE image: icons, version information, dialogs, the manifest. A resource compiler (rc.exe,
+// llvm-rc) writes them into a `.res` file; the image has them in `.rsrc`, a tree by type, name and language.
+// `Resources.object` makes a COFF object of them, as cvtres.exe does, so the linker lays them out like any other
+// section. docs/pc-windows-msvc/layouts.md, section 9.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "bytes" import le16, le32, put16, put32, patch32, alignTo, sliceAt
+from "coff" import coffHeader, coffSection, coffSym, rvaReloc, CLASS_STATIC
+from "../util/algo/sort" import argsortBy
+
+/// The type of a manifest, and the language of the one the linker makes: US English.
+const RT_MANIFEST: u32 = 24
+const LANGUAGE: u32 = 1033
+
+/// Set in an offset: it leads to a directory, or to a text and not to an id.
+const HIGH: u32 = 0x80000000
+
+/// What starts a `.res` file: a resource with nothing in it, type 0 and name 0.
+const RES_START: [u32; 4] = [0, 32, 0xffff, 0xffff]
+
+/// The type or the name of a resource: a text or a number.
+class ResId {
+    text: String        ///< UTF-16LE; "" for a number
+    id: u32
+
+    fn clone(self) -> ResId { return ResId { text: self.text.clone(), id: self.id } }
+
+    /// Texts come before numbers, each by its value.
+    fn compare(self, o: *ResId) -> i32 {
+        if (self.text.length() == 0) != (o.text.length() == 0) { return self.text.length() > 0 ? -1 : 1 }
+        local n = self.text.length() < o.text.length() ? self.text.length() : o.text.length()
+        local k: usize = 0
+        while k < n {
+            local a = le16(self.text.asStr(), k)
+            local b = le16(o.text.asStr(), k)
+            if a != b { return a < b ? -1 : 1 }
+            k += 2
+        }
+        if self.text.length() != o.text.length() { return self.text.length() < o.text.length() ? -1 : 1 }
+        return self.id == o.id ? 0 : self.id < o.id ? -1 : 1
+    }
+}
+
+class Resource {
+    kind: ResId
+    name: ResId
+    language: u32
+    data: String
+}
+
+fn byPlace(a: *Resource, b: *Resource) -> i32 {
+    local kind = a.kind.compare(&b.kind)
+    if kind != 0 { return kind }
+    local name = a.name.compare(&b.name)
+    return name != 0 ? name : a.language == b.language ? 0 : a.language < b.language ? -1 : 1
+}
+
+/// True for the contents of a `.res` file.
+export fn isResourceFile(b: str) -> bool {
+    if b.len < 32 { return false }
+    for v, i in RES_START { if le32(b, i * 4) != *v { return false } }
+    return true
+}
+
+export class Resources {
+    all: Vec<Resource>
+
+    /// Takes every resource of the `.res` file `b`; false when it is damaged.
+    fn read(self, b: str) -> bool {
+        local at: usize = 32
+        while at + 8 <= b.len {
+            local size = le32(b, at) as usize
+            local header = le32(b, at + 4) as usize
+            // The header has its two sizes, two ids of 4 bytes at least and 16 more bytes.
+            if header < 32 || header > b.len - at || size > b.len - at - header { return false }
+            local r = Resource { kind: ResId { }, name: ResId { }, language: 0, data: String(sliceAt(b, at + header, size)) }
+            local head = sliceAt(b, at, header)
+            local p = readId(head, 8, &r.name)
+            r.kind = r.name.clone()
+            r.name = ResId { }
+            if p == 0 { return false }
+            p = readId(head, p, &r.name)
+            if p == 0 { return false }
+            // After the ids, on 4 bytes: the version of the data, the memory flags, the language.
+            p = (p + 3) & ~(3 as usize)
+            if p + 16 > header { return false }
+            r.language = le16(head, p + 6)
+            self.all.push(r)
+            at = (at + header + size + 3) & ~(3 as usize)
+        }
+        return true
+    }
+
+    /// Adds the manifest `xml` as the resource `id`: 1 for a program, 2 for a DLL.
+    fn addManifest(self, xml: *String, id: u32) {
+        self.all.push(Resource { kind: ResId { text: String(), id: RT_MANIFEST }, name: ResId { text: String(), id: id },
+            language: LANGUAGE, data: xml.clone() })
+    }
+
+    /// The object with all the resources for `machine`: the tree in `.rsrc$01`, what the resources hold in
+    /// `.rsrc$02`. `error` is set when two have the same type, name and language.
+    fn object(self, machine: u32, error: *String) -> String {
+        local order = argsortBy(&self.all, byPlace)
+        // Where each type and each name starts in `order`.
+        local types = Vec<usize>()
+        local names = Vec<usize>()
+        for at, k in order {
+            local r = self.all.get(*at as usize)
+            local before: *Resource = k == 0 ? nil : self.all.get(*order.get(k - 1) as usize)
+            if before != nil && byPlace(before, r) == 0 {
+                *error = format("two resources have the type {}, the name {} and the language {}", shown(&r.kind), shown(&r.name), r.language)
+                return String()
+            }
+            local newType = before == nil || before.kind.compare(&r.kind) != 0
+            if newType { types.push(k) }
+            if newType || before.name.compare(&r.name) != 0 { names.push(k) }
+        }
+        local count = order.length()
+        local tree = self.tree(&order, &types, &names)
+        local contents = String()
+        local relocs = String()
+        // One symbol for each resource: where it starts in `.rsrc$02`.
+        local starts = Vec<u32>()
+        for r in self.all {
+            alignTo(&contents, 8)
+            starts.push(contents.length() as u32)
+            contents.append(&r.data)
+        }
+        alignTo(&contents, 8)
+        local entries = 16 * (1 + types.length() + names.length()) + 8 * (types.length() + names.length() + count)
+        for at, k in order {
+            put32(&relocs, (entries + 16 * k) as u32)
+            put32(&relocs, 0)
+            put16(&relocs, rvaReloc(machine))
+            // The place in `.rsrc$02` is the addend.
+            patch32(&tree, entries + 16 * k, *starts.get(*at as usize))
+        }
+        local out = String()
+        local treeAt: u32 = 20 + 2 * 40
+        local relocsAt = treeAt + tree.length() as u32
+        local contentsAt = relocsAt + relocs.length() as u32
+        coffHeader(&out, machine, 2, contentsAt + contents.length() as u32, 1)
+        // More relocations than 16 bits count would need another form (IMAGE_SCN_LNK_NRELOC_OVFL).
+        if count >= 0xffff { *error = String("more than 65534 resources") }
+        coffSection(&out, ".rsrc$01", tree.length() as u32, treeAt, relocsAt, count as u32, 0x40300040)
+        coffSection(&out, ".rsrc$02", contents.length() as u32, contentsAt, 0, 0, 0x40400040)
+        out.append(&tree)
+        out.append(&relocs)
+        out.append(&contents)
+        coffSym(&out, "$R", 0, 2, CLASS_STATIC)
+        put32(&out, 4)
+        return out
+    }
+
+    /// The three levels of directories, then the data entries, then the texts. `types` and `names` say where a
+    /// new type and a new name starts in `order`.
+    fn tree(self, order: *Vec<u32>, types: *Vec<usize>, names: *Vec<usize>) -> String {
+        local count = order.length()
+        local nameTables = 16 + 8 * types.length()
+        local languageTables = nameTables + 16 * types.length() + 8 * names.length()
+        local entries = languageTables + 16 * names.length() + 8 * count
+        local texts = String()
+        local textsAt = entries + 16 * count
+        local out = String()
+        self.table(&out, types, 0, types.length(), order, false)
+        // How many names come before the type, and how many of the type.
+        local first: usize = 0
+        for t, i in types {
+            put32(&out, idWord(&self.all.get(*order.get(*t) as usize).kind, &texts, textsAt))
+            put32(&out, HIGH | (nameTables + 16 * i + 8 * first) as u32)
+            first = endOf(types, i, names, first)
+        }
+        first = 0
+        for _, i in types {
+            local end = endOf(types, i, names, first)
+            self.table(&out, names, first, end, order, true)
+            for n in first..end {
+                put32(&out, idWord(&self.all.get(*order.get(*names.get(n)) as usize).name, &texts, textsAt))
+                put32(&out, HIGH | (languageTables + 16 * n + 8 * *names.get(n)) as u32)
+            }
+            first = end
+        }
+        for n, i in names {
+            local end = i + 1 < names.length() ? *names.get(i + 1) : count
+            tableHead(&out, 0, end - *n)
+            for k in *n..end {
+                put32(&out, self.all.get(*order.get(k) as usize).language)
+                put32(&out, (entries + 16 * k) as u32)
+            }
+        }
+        for at in order {
+            put32(&out, 0)
+            put32(&out, self.all.get(*at as usize).data.length() as u32)
+            put32(&out, 0)
+            put32(&out, 0)
+        }
+        out.append(&texts)
+        alignTo(&out, 4)
+        return out
+    }
+
+    /// The head of the directory whose entries start at `starts[first..end]` in `order`: types, or names.
+    fn table(self, out: *String, starts: *Vec<usize>, first: usize, end: usize, order: *Vec<u32>, names: bool) {
+        local texts: usize = 0
+        for k in first..end {
+            local r = self.all.get(*order.get(*starts.get(k)) as usize)
+            if (names ? r.name.text.length() : r.kind.text.length()) > 0 { texts += 1 }
+        }
+        tableHead(out, texts, end - first - texts)
+    }
+}
+
+/// The index in `names` after the last name of the type `types[i]`, whose names start at `first`.
+fn endOf(types: *Vec<usize>, i: usize, names: *Vec<usize>, first: usize) -> usize {
+    if i + 1 == types.length() { return names.length() }
+    local at = first
+    while *names.get(at) < *types.get(i + 1) { at += 1 }
+    return at
+}
+
+/// The head of a directory with `texts` entries whose id is a text and `numbers` others.
+fn tableHead(out: *String, texts: usize, numbers: usize) {
+    for _ in 0..3 { put32(out, 0) }
+    put16(out, texts as u32)
+    put16(out, numbers as u32)
+}
+
+/// The word of a directory entry for `id`: a number, or where its text, appended to `texts`, will be.
+fn idWord(id: *ResId, texts: *String, textsAt: usize) -> u32 {
+    if id.text.length() == 0 { return id.id }
+    local at = textsAt + texts.length()
+    put16(texts, (id.text.length() / 2) as u32)
+    texts.append(&id.text)
+    return HIGH | at as u32
+}
+
+/// Reads the id at `at`: 0xffff and a number, or a UTF-16 text that ends with a 0. Returns where it ends, 0
+/// when it does not end in `b`.
+fn readId(b: str, at: usize, out: *ResId) -> usize {
+    if le16(b, at) == 0xffff {
+        out.id = le16(b, at + 2)
+        return at + 4 <= b.len ? at + 4 : 0
+    }
+    local end = at
+    while end + 2 <= b.len {
+        if le16(b, end) == 0 {
+            out.text = String(sliceAt(b, at, end - at))
+            return end + 2
+        }
+        end += 2
+    }
+    return 0
+}
+
+/// `id` for a message.
+fn shown(id: *ResId) -> String {
+    if id.text.length() == 0 { return format("{}", id.id) }
+    local out = String()
+    for c, i in id.text.asStr() { if i % 2 == 0 { out.push(c >= 0x20 && c < 0x7f ? c : b'?') } }
+    return out
+}
+
+#if test
+/// Appends a resource to the `.res` file `b`. A type or name is a number, `7`, or a text.
+fn addTo(b: *String, kind: str, name: str, language: u32, data: str) {
+    local ids = String()
+    for id in [kind, name] {
+        if (*id)[0] >= b'0' && (*id)[0] <= b'9' {
+            put16(&ids, 0xffff)
+            put16(&ids, ((*id)[0] - b'0') as u32)
+        } else {
+            for c in *id { put16(&ids, c as u32) }
+            put16(&ids, 0)
+        }
+    }
+    alignTo(&ids, 4)
+    alignTo(b, 4)
+    put32(b, data.len as u32)
+    put32(b, (8 + ids.length() + 16) as u32)
+    b.append(&ids)
+    put32(b, 0)
+    put16(b, 0)
+    put16(b, language)
+    put32(b, 0)
+    put32(b, 0)
+    b.append(data)
+}
+
+fn emptyFile() -> String {
+    local b = String()
+    for v in RES_START { put32(&b, *v) }
+    for _ in 0..4 { put32(&b, 0) }
+    return b
+}
+
+/// The offset that the entry `k` of the directory at `at` leads to, without its high bit.
+fn follow(b: str, at: usize, k: usize) -> usize { return (le32(b, 100 + at + 16 + k * 8 + 4) & 0x7fffffff) as usize }
+
+@test fn theTreeLeadsToEachResource() {
+    local b = emptyFile()
+    addTo(&b, "3", "1", 1033, "icon")
+    addTo(&b, "ZOO", "b", 1033, "bee")
+    addTo(&b, "3", "1", 1031, "Bild")
+    addTo(&b, "ZOO", "a", 0, "ape")
+    local r = Resources { }
+    assert!(isResourceFile(b.asStr()) && r.read(b.asStr()) && r.all.length() == 4)
+    local err = String()
+    local obj = r.object(0x8664, &err)
+    local o = obj.asStr()
+    // The tree starts at 100. The root: one text (ZOO), then the number 3.
+    assert!(err.length() == 0 && le16(o, 100 + 12) == 1 && le16(o, 100 + 14) == 1)
+    assert!(le32(o, 100 + 16 + 8) == 3)
+    local text = (le32(o, 100 + 16) & 0x7fffffff) as usize
+    assert!(le16(o, 100 + text) == 3 && le16(o, 100 + text + 2) == b'Z' as u32)
+    // ZOO: a, then b. 3: one name with the languages 1031 and 1033.
+    local zoo = follow(o, 0, 0)
+    assert!(le16(o, 100 + zoo + 12) == 2 && le16(o, 100 + zoo + 14) == 0)
+    local icon = follow(o, follow(o, 0, 1), 0)
+    assert!(le16(o, 100 + icon + 14) == 2 && le32(o, 100 + icon + 16) == 1031 && le32(o, 100 + icon + 24) == 1033)
+    // The entry of the first one: its place in `.rsrc$02` (the third resource of the file) and its size.
+    local entry = follow(o, icon, 0)
+    local contents = le32(o, 20 + 40 + 20) as usize
+    assert!(le32(o, 100 + entry + 4) == 4)
+    assert!(sliceAt(o, contents + le32(o, 100 + entry) as usize, 4) == "Bild")
+}
+
+@test fn aResourceIsThereOnceAndWhole() {
+    local b = emptyFile()
+    addTo(&b, "3", "1", 1033, "one")
+    addTo(&b, "3", "1", 1033, "two")
+    local r = Resources { }
+    local err = String()
+    assert!(r.read(b.asStr()))
+    r.object(0x8664, &err)
+    assert!(err.find("the type 3, the name 1") >= 0)
+    local cut = Resources { }
+    assert!(!cut.read(b.asStr()[0..b.length() - 2]))
+    assert!(!isResourceFile("") && !isResourceFile(b.asStr()[1..b.length()]))
+    local none = Resources { }
+    assert!(none.read(emptyFile().asStr()) && none.all.length() == 0)
+}
+#endif

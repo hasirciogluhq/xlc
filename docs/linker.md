@@ -8,7 +8,7 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 
 - `--link-arg` takes `-LDIR` (a library directory), `-lNAME` (a library, searched as an
   `@library` one), `-Wl,-rpath,DIR` (a run path; not Windows), `/libpath:DIR` or `-libpath:DIR`
-  (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
+  (Windows), the options of link.exe under "Options of link.exe" below (Windows), and the path of an input file (an object, an archive, a shared object, a dylib or
   text stub, an import library). `-Wl,--image-base=ADDR` and `-Wl,-Tdata=ADDR` place the image of
   a target without an OS (docs/bare-metal.md). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
@@ -24,7 +24,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - src/link/symbols.xl: the object format of a file (ELF32, ELF64, Mach-O 64, COFF) and the
   global symbols it defines. A symbol counts when a linker could resolve a reference with it:
   global or weak binding with a section, common or absolute. A COFF weak external does not count
-  (lld-link loads no archive member for it).
+  (lld-link loads no archive member for it), except in an object that holds nothing else, such as the one of
+  libvcruntime that makes `_setjmp` another name of `_setjmpex` (`coffAliases`).
 - src/link/archive.xl: the `ar` writer and reader.
 - src/link/reloc.xl: the ELF relocation math per machine (the field each type writes, the
   implicit addend of a REL entry), pure functions over one field.
@@ -36,7 +37,8 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
 - src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
   function, `addFile` per object or import library, `pullMembers` while the driver loads the
-  `defaultLibs`, then `link`; `importLibrary` after a DLL).
+  default libraries, then `link`; `importLibrary` after a DLL). peoptions.xl reads the options of link.exe,
+  exports.xl holds the exports and writes their directory.
 
 ## Static archives
 
@@ -275,13 +277,14 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   still undefined and not satisfied by a weak external's alias, or the X of an `__imp_X` no
   import names; the loop runs until nothing more is read, so archive order does not matter.
   Sections with
-  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO, the `.debug*` and `.llvm*` sections and the
-  control flow guard, safe SEH, volatile metadata and checksum tables (`.gfids`, `.giats`,
-  `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
+  IMAGE_SCN_LNK_REMOVE or IMAGE_SCN_LNK_INFO, the `.debug*` and `.llvm*` sections and the volatile
+  metadata and checksum tables (`.voltbl`, `.chks64`) are dropped; the lists of control flow guard and safe
+  SEH (`.gfids`, `.giats`, `.gljmp`, `.gehcont`, `.sxdata`) are read for the tables below; a section with
   IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
-  machine 0 is read for any machine (libcmt's alias maps are such members). An anonymous object
-  (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file. An
-  archive member that is no object of the link's machine is not read: an anonymous object, an
+  machine 0 is read for any machine (libcmt's alias maps are such members). A /bigobj object is read as
+  a plain one (link/coff.xl knows the two headers). A /GL object (the same signature, another class) is
+  refused as an input file. An
+  archive member that is no object of the link's machine is not read: a /GL object, an
   object of another machine (ARM64EC in an arm64 library) or another kind of file; a name only
   it defines stays undefined. A short import of another machine is not read either. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
@@ -293,12 +296,33 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   imported by the ordinal N, and an `@library` import it does not hold is an error that names the function and
   the export one typing slip away. A library without a list is not checked: Windows finds a wrong name when it
   loads the image, and does not say which one it is. It is not the list of what the output exports (`/DEF`).
-- Directives (`.drectve`, options separated by blanks, an argument maybe quoted, a UTF-8 BOM
-  skipped): `/EXPORT:sym` and `/EXPORT:sym,DATA` (other export forms are refused);
-  `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; `defaultLibs`);
-  `/ALTERNATENAME:X=Y` (X takes Y's value when nothing defines or imports X); `/INCLUDE:sym`
-  (sym must be defined, and an archive member defining it is read). Other options, such as
-  `/FAILIFMISMATCH` and `/MERGE`, are ignored.
+- Options of link.exe (src/link/peoptions.xl), from the objects' directives (`.drectve`, options separated by
+  blanks, an argument maybe quoted, a UTF-8 BOM skipped) and from `--link-arg`, which counts first. A bad
+  argument is an error. An unknown option, such as `/FAILIFMISMATCH`, is ignored in a directive and an error in
+  `--link-arg`.
+  - `/EXPORT:[name=]sym[,@N[,NONAME]][,DATA][,PRIVATE][,EXPORTAS,name]` (src/link/exports.xl). `name=dll.sym`
+    is a forward. PRIVATE leaves the export out of the import library.
+  - `/DEFAULTLIB:lib` and `/NODEFAULTLIB:lib` (lowercase, `.lib` added; they count with `--crt` only).
+  - `/ALTERNATENAME:X=Y` (X takes Y's value when nothing defines or imports X); `/INCLUDE:sym` (sym must be
+    defined, and an archive member defining it is read).
+  - `/MERGE:from=to`: the section goes into `to`, which takes the name when there is no such section. The first
+    merge of a section counts. The tables of the linker go along with `.rdata`, and `to` keeps its flags.
+    `.rsrc` and `.reloc` are refused. `.tls`, `.fptable` and `.pdata` stay on their own, also for `/MERGE`.
+  - `/SECTION:name,[!]{DEKPRSW}[,ALIGN=N]`: the flags of the section; the alignment is read and not used.
+  - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
+    commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
+  - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
+  - `/OPT:REF`, `NOREF`, `ICF[=N]`, `NOICF` (`dropSections`; src/link/fold.xl holds the graph). REF drops the
+    COMDAT sections that nothing reaches from the entry, the exports, the `/INCLUDE` names, the TLS and load
+    configuration directories and the sections that are no COMDAT, and the imports only they name. ICF keeps one of
+    equal COMDAT sections: functions, `.pdata`, `.xdata` and the vtables of C++ (`??_7`), so two functions may
+    have one address, as with link.exe. Both are on by default, and off with `-g`. ICF follows REF.
+  - `/SAFESEH[:NO]` (i686): the table of handlers and NO_SEH in an image without any. By default they are left
+    out when an object does not have the bit of `@feat.00`; with `/SAFESEH` that is an error.
+  - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
+    (src/link/guard.xl). It needs `--crt`, whose load configuration names the tables. The indirect calls of
+    xlang code are not checked.
+- The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
@@ -314,7 +338,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   relocation, arm64 `adrp`/`ldr`/`br x16`); `__imp_X` is the slot itself. `__imp_X` of a name
   the image defines is a slot in `.rdata` holding its address (a GOT access of the object).
 - Exports: the `/EXPORT` symbols of all objects, each defined (a weak external through its
-  alias), sorted by export name (an i386 `_name` exports as `name`), ordinals 1.. in that order.
+  alias), sorted by export name (an i386 `_name` exports as `name`). An export without an ordinal of its own
+  gets the next one after the highest one given, in that order; the lowest ordinal is the base. Two exports
+  with the same ordinal are an error.
   The export directory, the image's file name, the address, name pointer and ordinal tables and
   the names follow the import area in `.rdata`, packed as lld-link lays them out. A program has
   one too when its objects name exports (lld-link does the same).
@@ -351,8 +377,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
-  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and committed (the code has no stack
-  probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
+  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved, of which x86-64 commits 4 KiB and arm64 and
+  i686 all (their code has no stack probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
   TERMINAL_SERVER_AWARE (what lld-link writes without `/subsystem`); its entry is
   `_DllMainCRTStartup`. The time stamp is a hash of the image, as `lld-link /Brepro` writes it.
 - Import library of a DLL (`importLibrary`, written by the driver as `out.lib`): a COFF archive
@@ -362,10 +388,14 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   `\x7f<dll>_NULL_THUNK_DATA`), then one short import member per export (code or data, name type
   NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
   bytes lld-link writes.
-- Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
-  sections, such as the weak-definition thunks of a library object; they stay here), exports by
-  ordinal, under another name or PRIVATE, resources, `/safeseh` and control flow guard tables,
-  anonymous objects.
+- Resources (link/resources.xl): a `.res` file is an input like an object, known by its first bytes. All of them
+  become one COFF object with `.rsrc$01` and `.rsrc$02`, as cvtres.exe makes, so `.rsrc` needs no other care.
+  Two resources with the same type, name and language are an error, and so are two objects of cvtres.exe.
+- `--link-arg /MANIFEST:EMBED[,ID=N]` adds a manifest as a resource, ID 1 in a program and 2 in a DLL, with what
+  `/MANIFESTUAC` and `/MANIFESTDEPENDENCY` say. Without it no manifest is written.
+- The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash.
+- `--link-arg /NATVIS:FILE` and `/SOURCELINK:FILE` put a file into the PDB as a named stream; without `-g` they do
+  nothing. Both may be given more than once.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left
@@ -427,7 +457,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - Checked by hand against `lld-link`: win_api.xl for x86-64, i686 and arm64, and the xlc image
   for x86-64 and arm64. The disassembly is the same once import thunks and slots are named,
   except the thunk area (lld-link's order and padding); the input bytes of `.rdata` and `.data`,
-  the base relocations and the imports are the same. lld-link adds a debug directory. The DLL
+  the base relocations and the imports are the same. A DLL with six resources has the same tree and debug directory in
+  llvm-readobj; lld-link starts the data at a multiple of 16, not 8, and has the texts in the order of the
+  `.res` file. The DLL
   win_data_lib.xl on the three machines: the same exports, `.text`, `.data`, base relocations
   and unwind data; the import library has lld-link's member bytes; a program links against
   either linker's import library with either linker. two_objects.xl against two_objects_lib.xl
