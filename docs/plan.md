@@ -86,9 +86,11 @@ The items follow each other. Times are ms on macOS arm64.
   `std/derive` skip the fields of a base without an error, so two different values are equal and one key
   of a `HashMap`; `display` leaves them out; `clone` and `defaultValue` refuse every class. It needs the
   first release of xlc that writes the line.
-- 3.3 xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
-  constant only.
-- 3.4 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+- 3.3 Compiler bug: a macro called without `!` compiles and does nothing, so `assert(false)` passes. The name
+  of a macro in any other place than `name!(...)` becomes an error.
+- 3.4 `define name(...) { ... }` is an error and `define` means a constant only. It needs the xl-std release
+  with `macro assert`, and the std pin of tools/harness/toolchain.json on it.
+- 3.5 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
 
 ### 4. Verification (docs/verification.md)
