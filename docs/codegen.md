@@ -163,6 +163,12 @@ relies on, each with its source. Keep it current with every codegen change.
   `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
   a drop glue. A `@naked` function gets none: its address is used as it is.
   test/unit/c_function_type.test.xl, test/e2e/bare/cortex_m.xl.
+- In a whole program (no units, one object) a pointer that is one function everywhere becomes a
+  direct call (mir/opt/fnparams.xl). At `-O3` a call that gives a known function to a parameter
+  calls a copy of the callee, down the chain of callees. A copy is a body and a HIR function named
+  `f$fpN`; its symbol has that name, and `-g` and the backtrace table show `f` (`sourceName`,
+  hir/abi.xl). Limits: a body of cost 400, 8 copies of a function, and in all 2000 plus a twentieth
+  of the cost of the program.
 
 ## arm64 calling convention and registers
 

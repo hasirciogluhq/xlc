@@ -42,10 +42,7 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
 "C" were measured on C code with the same instructions, not on output of xlc.
 
-- 1.1 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
-  to 63 (with src/mir/opt/decide.xl), Rust 13. Left: a copy of the callee per comparison when a program sorts one type in
-  several ways.
-- 1.2 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
+- 1.1 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants
   before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
@@ -58,7 +55,7 @@ In xl-std, for a 2.x release (none of it is in v2.1.0):
 - `HashMap` gets one table with a control byte per slot. The default hash stays safe against chosen keys (HashDoS) and
   gets fast; a weak hash is no default. Prototype with SipHash: lookup-hit 86, Rust 60.
 - `Allocator.realloc` for a `Vec` that grows (vec/push-grow 58, C 15; not tried).
-- A faster stable sort (not proven to be the cause of what 1.1 leaves).
+- A faster stable sort: sort10/std-sort 63, Rust 13.
 - Not speed: a panic prints its frames from the backtrace table (docs/codegen.md, "Backtrace table").
 
 ### 2. Build cache and `--serve`

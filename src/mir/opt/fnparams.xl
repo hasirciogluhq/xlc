@@ -1,25 +1,46 @@
-// fnparams: a function pointer that is the same function in the whole program becomes that function.
+// fnparams: a call through a function pointer whose function is known becomes a call of that function.
 //
 // `v.sort()` gives `mergeSort<u64>` its comparison, which goes on to `mergeRuns<u64>`. Each of them exists once per
-// element type and mostly gets one comparison, but calls it through a pointer, which nothing inlines. The pass runs
-// before the inliner:
+// element type, and calls the comparison through a pointer, which nothing inlines. The pass runs before the inliner
+// and needs every call of a function in sight, so the caller asks only for a whole program. Two steps:
 //
-//   mergeRuns(.., cmp)    c = (cmp)(a, b)     ->     c = compareDefault<u64>(a, b)
+//   1. A pointer that is the same function in the whole program becomes that function:
 //
-// Every local of a function pointer type has one state: what all its assignments give, and for a parameter what all
-// calls give. That needs every call of a function in sight, so the caller asks only for a whole program, and a
-// parameter of a pinned function (exported, a hook, or named by a table or a value) is never known.
-from "std" import Vec
+//        mergeRuns(.., cmp)    c = (cmp)(a, b)     ->     c = compareDefault<u64>(a, b)
+//
+//      Every local of a function pointer type has one state: what all its assignments give, and for a parameter
+//      what all calls give. A parameter of a pinned function (exported, a hook, or named by a table or a value) is
+//      never known.
+//   2. At -O3, a call that gives a known function to a parameter the callee calls through (itself or in its own
+//      callees) calls a copy of the callee instead, in which the parameter is that function:
+//
+//        mergeSort<u64>(p, n, less)     ->     mergeSort<u64>$fp1(p, n, less)
+//
+//      The calls of a copy are treated alike, so the copies reach down the chain of callees, and the inliner then
+//      sees direct calls. Calls with equal functions share a copy. The original stays for the other calls; with none
+//      left it is not optimized or generated. A copy is a body and a HIR function of its own, named after its
+//      original (`COPY_MARK`), which is the name `-g` and a backtrace show.
+from "std" import Vec, String, format
 from "std/str" import startsWith
 #if test
-from "std" import String
 from "std/testing" import assert
 from "../../session/session" import mirAfter
 #endif
-from "../../util/sym" import Sym, noSym
-from "../model" import Body, Operand, Place, OK_CONSTANT, CK_FUNCTION, RK_USE, TK_CALL, CL_DIRECT, CL_INDIRECT, CALL_C
+from "../../util/sym" import Sym, sym, noSym
+from "../../util/strindex" import StrIndex
+from "../../hir/abi" import XlcHirFunction, COPY_MARK, asBoundary, view
+from "../model" import Body, Operand, Place, OK_CONSTANT, CK_FUNCTION, RK_USE, TK_CALL, TK_DROP, CL_DIRECT,
+    CL_INDIRECT, CL_BUILTIN, BI_ASM, CALL_C, isImageWord
 from "context" import OptContext
-from "cfg" import countUses
+from "cfg" import countUses, costOf
+
+/// A body that costs more is not copied.
+const MOST_COPIED: u32 = 400
+/// The most copies of one function.
+const MOST_COPIES: u32 = 8
+/// What all copies of a program may cost: this much, and the cost of its bodies divided by GROWTH_SHARE.
+const GROWTH_FLOOR: u32 = 2000
+const GROWTH_SHARE: u32 = 20
 
 const S_UNSEEN: u8 = 0   ///< nothing gives it a value yet
 const S_ONE: u8 = 1      ///< everything gives `function`
@@ -89,13 +110,39 @@ class Pointers {
         return changed
     }
 
-    /// The calls in body `i`: the arguments they give and the results they leave.
-    fn calls(self, i: usize) -> bool {
+    /// What the calls in body `i` leave in its pointers: nothing known.
+    fn results(self, i: usize) -> bool {
         local changed = false
         for blk in self.cx.module.bodies.get(i).blocks {
             local t = &blk.terminator
+            if t.kind != TK_CALL || !t.hasDestination || !t.destination.isLocal() { continue }
+            if self.give(i, t.destination.localId as usize, many()) { changed = true }
+        }
+        return changed
+    }
+
+    /// Adds body `i`, a copy just made, in which parameter `p` of `known` is its function and no other parameter is
+    /// known, and rewrites it.
+    fn adopt(self, i: usize, known: *Vec<Known>) {
+        local states = statesOf(self.cx.module.bodies.get(i), false)
+        for p in 0..self.cx.module.bodies.get(i).paramCount as usize {
+            if p < states.length() && states.get(p).state != S_MANY { states.set(p, many()) }
+        }
+        for k in known {
+            states.set(k.param as usize, Held { state: S_ONE, function: k.function })
+        }
+        self.held.push(states)
+        self.results(i)
+        while self.assignments(i) {}
+        self.rewrite(i)
+    }
+
+    /// The calls in body `i`: the arguments they give and the results they leave.
+    fn calls(self, i: usize) -> bool {
+        local changed = self.results(i)
+        for blk in self.cx.module.bodies.get(i).blocks {
+            local t = &blk.terminator
             if t.kind != TK_CALL { continue }
-            if t.hasDestination && t.destination.isLocal() && self.give(i, t.destination.localId as usize, many()) { changed = true }
             local j = t.callee.kind == CL_DIRECT ? self.cx.indexOf(t.callee.name.asStr()) : -1
             if j < 0 || self.held.get(j as usize).length() == 0 { continue }
             for p in 0..self.cx.module.bodies.get(j as usize).paramCount as usize {
@@ -164,6 +211,269 @@ fn statesOf(b: *Body, pinned: bool) -> Vec<Held> {
     return out
 }
 
+/// A parameter of a callee and the function a call gives it.
+struct Known {
+    param: u32
+    function: Sym
+}
+
+const NO_SOURCE: i64 = -1   ///< nothing gives the local a value yet
+const NO_PARAM: i64 = -2    ///< it holds more than one thing, or something else than a parameter
+
+/// Joins `source` into slot `id` of `out`; true when that changes it.
+fn join(out: *Vec<i64>, id: usize, source: i64) -> bool {
+    local had = *out.get(id)
+    if source == NO_SOURCE || had == source || had == NO_PARAM { return false }
+    out.set(id, had == NO_SOURCE ? source : NO_PARAM)
+    return true
+}
+
+/// Per local of `b`: the parameter whose pointer it surely holds (NO_SOURCE, NO_PARAM).
+fn sourcesOf(b: *Body) -> Vec<i64> {
+    local out = Vec<i64>()
+    local states = statesOf(b, false)
+    for id in 0..b.locals.length() {
+        local open = id < states.length() && states.get(id).state != S_MANY
+        out.push(!open ? NO_PARAM : id < b.paramCount as usize ? id as i64 : NO_SOURCE)
+    }
+    for blk in b.blocks {
+        local t = &blk.terminator
+        if t.kind == TK_CALL && t.hasDestination && t.destination.isLocal() {
+            out.set(t.destination.localId as usize, NO_PARAM)
+        }
+    }
+    local again = true
+    while again {
+        again = false
+        for blk in b.blocks {
+            for s in blk.statements {
+                if !s.place.isLocal() { continue }
+                local from0 = NO_PARAM
+                if s.value.kind == RK_USE {
+                    local o = s.value.operands.get(0)
+                    if o.kind != OK_CONSTANT && o.place.isLocal() { from0 = *out.get(o.place.localId as usize) }
+                }
+                if join(&out, s.place.localId as usize, from0) { again = true }
+            }
+        }
+    }
+    return out
+}
+
+/// The parameter whose pointer operand `o` passes on, by `sources`; negative for none.
+fn paramOf(sources: *Vec<i64>, o: *Operand) -> i64 {
+    return o.kind != OK_CONSTANT && o.place.isLocal() ? *sources.get(o.place.localId as usize) : NO_PARAM
+}
+
+/// The copies of the bodies for the functions their calls give.
+class Copies {
+    pointers: *Pointers
+    wanted: Vec<Vec<bool>>    ///< per body and parameter: a call goes through it, here or in a callee
+    made: StrIndex            ///< original and functions -> the body of its copy
+    count: Vec<u32>           ///< per body: how many copies it has
+    records: Vec<XlcHirFunction> ///< the HIR functions of the copies
+    functions: StrIndex       ///< function name -> its index in the HIR
+    room: u32                 ///< what copies may still cost
+
+    fn init(self, pointers: *Pointers) {
+        self.pointers = pointers
+        local cx = pointers.cx
+        local total: u32 = 0
+        for b, i in cx.module.bodies {
+            local none = Vec<bool>()
+            for p in 0..b.paramCount { none.push(false) }
+            self.wanted.push(none)
+            self.count.push(0)
+            if *cx.active.get(i) { total += costOf(b) }
+        }
+        self.room = GROWTH_FLOOR + total / GROWTH_SHARE
+        self.want()
+        if !self.any() { return }
+        for i in 0..cx.hir.functionCount as usize {
+            self.functions.put(view(cx.hir.functions[i].name), i as u32)
+        }
+    }
+
+    fn any(self) -> bool {
+        for w in self.wanted {
+            for p in w {
+                if p { return true }
+            }
+        }
+        return false
+    }
+
+    /// Fills `wanted`: the parameters the bodies call through, and those they pass on to such a parameter.
+    fn want(self) {
+        local cx = self.pointers.cx
+        local sources = Vec<Vec<i64>>()
+        for b, i in cx.module.bodies {
+            local of = self.pointers.held.get(i).length() > 0 && *cx.active.get(i) ? sourcesOf(b) : Vec<i64>()
+            sources.push(of)
+        }
+        local again = true
+        while again {
+            again = false
+            for b, i in cx.module.bodies {
+                local of = sources.get(i)
+                if of.length() == 0 { continue }
+                for blk in b.blocks {
+                    local t = &blk.terminator
+                    if t.kind != TK_CALL { continue }
+                    if t.callee.kind == CL_INDIRECT && t.callee.index != CALL_C {
+                        if self.mark(i, paramOf(of, &t.callee.value)) { again = true }
+                    }
+                    local j = t.callee.kind == CL_DIRECT ? cx.indexOf(t.callee.name.asStr()) : -1
+                    if j < 0 { continue }
+                    for a, q in t.args {
+                        if q < self.wanted.get(j as usize).length() && *self.wanted.get(j as usize).get(q) {
+                            if self.mark(i, paramOf(of, a)) { again = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks parameter `p` of body `i` wanted; true when it was not. A negative `p` is none.
+    fn mark(self, i: usize, p: i64) -> bool {
+        if p < 0 || *self.wanted.get(i).get(p as usize) { return false }
+        self.wanted.get(i).set(p as usize, true)
+        return true
+    }
+
+    /// Redirects the calls of every active body, the copies made on the way included; true when one was.
+    fn redirectAll(self) -> bool {
+        local cx = self.pointers.cx
+        local changed = false
+        local i: usize = 0
+        while i < cx.module.bodies.length() {
+            if *cx.active.get(i) {
+                for bi in 0..cx.module.bodies.get(i).blocks.length() {
+                    local name = self.target(i, bi)
+                    if name.isEmpty() { continue }
+                    cx.module.bodies.get(i).blocks.get(bi).terminator.callee.name = name
+                    changed = true
+                }
+            }
+            i++
+        }
+        return changed
+    }
+
+    /// The name of the copy the call that ends block `bi` of body `i` goes to; empty when it keeps its callee.
+    fn target(self, i: usize, bi: usize) -> Sym {
+        local cx = self.pointers.cx
+        local t = &cx.module.bodies.get(i).blocks.get(bi).terminator
+        if t.kind != TK_CALL || t.callee.kind != CL_DIRECT { return noSym() }
+        local j = cx.indexOf(t.callee.name.asStr())
+        if j < 0 || !*cx.active.get(j as usize) { return noSym() }
+        local want = self.wanted.get(j as usize)
+        local known = Vec<Known>()
+        local key = String(t.callee.name.asStr())
+        for a, p in t.args {
+            if p >= want.length() || !*want.get(p) || a.kind != OK_CONSTANT || a.constant.kind != CK_FUNCTION { continue }
+            known.push(Known { param: p as u32, function: a.constant.text })
+            key.append(format("|{}={}", p, a.constant.text.asStr()).asStr())
+        }
+        if known.length() == 0 { return noSym() }
+        local had = self.made.find(key.asStr())
+        if had >= 0 { return cx.module.bodies.get(had as usize).name }
+        local at = self.copy(j as usize, &known)
+        if at < 0 { return noSym() }
+        self.made.put(key.asStr(), at as u32)
+        return cx.module.bodies.get(at as usize).name
+    }
+
+    /// Whether body `j`, HIR function `f`, may be copied within the limits.
+    fn mayCopy(self, j: usize, f: *XlcHirFunction) -> bool {
+        local b = self.pointers.cx.module.bodies.get(j)
+        if f.naked != 0 || f.isEntry != 0 || f.isInit != 0 || f.isFini != 0 || f.registered != 0 { return false }
+        for blk in b.blocks {
+            local t = &blk.terminator
+            // Code that names itself or stands once in the image is not doubled.
+            if t.kind == TK_CALL && t.callee.kind == CL_BUILTIN &&
+                (t.callee.builtin == BI_ASM || isImageWord(t.callee.builtin)) {
+                return false
+            }
+        }
+        local cost = costOf(b)
+        return *self.count.get(j) < MOST_COPIES && cost <= MOST_COPIED && cost <= self.room
+    }
+
+    /// Adds a copy of body `j` for `known`; its index, -1 when the limits refuse it.
+    fn copy(self, j: usize, known: *Vec<Known>) -> i64 {
+        local cx = self.pointers.cx
+        local found = self.functions.find(cx.module.bodies.get(j).name.asStr())
+        if found < 0 { return -1 }
+        local record = cx.hir.functions[found as usize]
+        if !self.mayCopy(j, &record) { return -1 }
+        self.room -= costOf(cx.module.bodies.get(j))
+        local number = *self.count.get(j) + 1
+        self.count.set(j, number)
+        local b = cx.module.bodies.get(j).clone()
+        local name = sym(format("{}{}{}", b.name.asStr(), COPY_MARK, number).asStr())
+        b.name = name
+        local at = cx.module.bodies.length()
+        cx.module.bodies.push(b)
+        cx.addBodies()
+        record.name = asBoundary(&name)
+        // The link name, when the function has one of its own, must differ too. A copy is called only from
+        // here, by the convention of the program.
+        if record.symbol.len > 0 {
+            local symbol = sym(format("{}{}{}", view(record.symbol), COPY_MARK, number).asStr())
+            record.symbol = asBoundary(&symbol)
+        }
+        record.exported = 0
+        record.exportC = 0
+        self.records.push(record)
+        self.wanted.push(Vec<bool>())
+        self.count.push(0)
+        self.pointers.adopt(at, known)
+        return at as i64
+    }
+
+    /// Gives the module of the HIR the functions of the copies.
+    fn publish(self) {
+        if self.records.length() == 0 { return }
+        local cx = self.pointers.cx
+        local m = cx.hir
+        local all = Vec<XlcHirFunction>()
+        all.reserve(m.functionCount as usize + self.records.length())
+        for i in 0..m.functionCount as usize { all.push(m.functions[i]) }
+        for f in self.records { all.push(*f) }
+        cx.opts.functions = all
+        m.functions = cx.opts.functions.data
+        m.functionCount = cx.opts.functions.length() as u32
+    }
+
+    /// Makes the originals that have copies and no call left inactive: nothing optimizes or generates them.
+    fn retire(self, pinned: *Vec<bool>) {
+        local cx = self.pointers.cx
+        local again = true
+        while again {
+            again = false
+            local called = Vec<bool>()
+            for i in 0..cx.module.bodies.length() { called.push(false) }
+            for b, i in cx.module.bodies {
+                if !*cx.active.get(i) { continue }
+                for blk in b.blocks {
+                    local t = &blk.terminator
+                    local name = t.kind == TK_DROP ? t.glue : t.kind == TK_CALL && t.callee.kind == CL_DIRECT ? t.callee.name : noSym()
+                    local j = name.isEmpty() ? -1 : cx.indexOf(name.asStr())
+                    if j >= 0 && j as usize != i { called.set(j as usize, true) }
+                }
+            }
+            for j in 0..pinned.length() {
+                if *self.count.get(j) > 0 && *cx.active.get(j) && !*pinned.get(j) && !*called.get(j) {
+                    cx.active.set(j, false)
+                    again = true
+                }
+            }
+        }
+    }
+}
+
 /// `fnparams`: true when a body changed. `pinned` names the bodies that may be called from out of sight.
 export fn functionParams(cx: *OptContext, pinned: *Vec<bool>) -> bool {
     local pointers = Pointers(cx, pinned)
@@ -172,6 +482,13 @@ export fn functionParams(cx: *OptContext, pinned: *Vec<bool>) -> bool {
     local changed = false
     for i in 0..cx.module.bodies.length() {
         if pointers.rewrite(i) { changed = true }
+    }
+    if cx.opts.level < 3 { return changed }
+    local copies = Copies(&pointers)
+    if copies.redirectAll() {
+        copies.publish()
+        copies.retire(pinned)
+        changed = true
     }
     return changed
 }
@@ -196,7 +513,7 @@ export fn f(p: *u64, n: usize) -> i32 { return outer(p, n, less) }
 }
 
 /// Whether function `name` of `mir` calls through a pointer.
-fn callsPointer(mir: String, name: str) -> bool {
+fn callsPointer(mir: *String, name: str) -> bool {
     local start = String("fn ")
     start.append(name)
     start.append(" ")
@@ -206,19 +523,107 @@ fn callsPointer(mir: String, name: str) -> bool {
 }
 
 @test fn theOneFunctionIsCalledDirectly() {
-    assert!(!callsPointer(walkWith(""), "walk"))
+    local mir = walkWith("")
+    assert!(!callsPointer(&mir, "walk") && !mir.contains("$fp"))
 }
 
-@test fn twoFunctionsStayAPointer() {
-    assert!(callsPointer(walkWith("export fn g(p: *u64, n: usize) -> i32 { return outer(p, n, more) }"), "walk"))
+@test fn twoFunctionsGetACopyEach() {
+    local mir = walkWith("export fn g(p: *u64, n: usize) -> i32 { return outer(p, n, more) }")
+    // `outer` is copied too, so that its copy can name the copy of `walk`.
+    assert!(!callsPointer(&mir, "walk$fp1") && !callsPointer(&mir, "walk$fp2") && !mir.contains("walk$fp3"))
+    assert!(mir.contains("walk$fp1(") && mir.contains("walk$fp2("))
+    // Nothing calls the originals: they are left as they were.
+    assert!(callsPointer(&mir, "walk"))
+}
+
+@test fn equalFunctionsShareACopy() {
+    local mir = walkWith("""
+export fn g(p: *u64, n: usize) -> i32 { return outer(p, n, more) }
+export fn h(p: *u64, n: usize) -> i32 { return outer(p, n + 1, more) + outer(p, n, less) }
+""")
+    assert!(mir.contains("walk$fp2") && !mir.contains("walk$fp3") && !mir.contains("outer$fp3"))
 }
 
 @test fn aFunctionCalledThroughAPointerKeepsItsParameter() {
-    assert!(callsPointer(walkWith("export fn g() -> fn(*u64, usize, fn(*u64, *u64) -> i32) -> i32 { return walk }"), "walk"))
+    local mir = walkWith("export fn g() -> fn(*u64, usize, fn(*u64, *u64) -> i32) -> i32 { return walk }")
+    assert!(callsPointer(&mir, "walk") && !callsPointer(&mir, "walk$fp1"))
+}
+
+@test fn anUnknownFunctionStaysAPointerBesideTheCopies() {
+    local mir = walkWith("export fn g(p: *u64, n: usize, c: fn(*u64, *u64) -> i32) -> i32 { return outer(p, n, c) + outer(p, n, more) }")
+    assert!(callsPointer(&mir, "walk") && !callsPointer(&mir, "walk$fp1") && !callsPointer(&mir, "walk$fp2"))
+}
+
+@test fn anExportedFunctionIsCopiedForItsKnownCallers() {
+    local mir = walkWith("""
+@noinline export fn each(p: *u64, cmp: fn(*u64, *u64) -> i32) -> i32 { return cmp(p, p) }
+export fn g(p: *u64) -> i32 { return each(p, more) }
+""")
+    assert!(callsPointer(&mir, "each") && mir.contains("each$fp1("))
+}
+
+@test fn aRecursionThroughACopyStaysInIt() {
+    local mir = walkWith("""
+@noinline fn down(p: *u64, n: usize, a: fn(*u64, *u64) -> i32, b: fn(*u64, *u64) -> i32) -> i32 {
+    if n == 0 { return 0 }
+    local x = a(p, p)
+    return down(p, n - 1, b, a) - x
+}
+export fn g(p: *u64, n: usize) -> i32 { return down(p, n, less, more) }
+""")
+    // (less, more) and (more, less) call each other.
+    assert!(!callsPointer(&mir, "down$fp1") && !callsPointer(&mir, "down$fp2") && !mir.contains("down$fp3"))
+}
+
+@test fn whatACallReturnsIsNotTheParameterInACopy() {
+    local mir = walkWith("""
+@noinline fn pick() -> fn(*u64, *u64) -> i32 { return more }
+@noinline fn choose(p: *u64, cmp: fn(*u64, *u64) -> i32) -> i32 {
+    local by = cmp
+    if *p > 0 { by = pick() }
+    return by(p, p) + cmp(p, p)
+}
+export fn g(p: *u64) -> i32 { return choose(p, less) + choose(p, more) }
+""")
+    // `cmp(p, p)` is direct in the copy and inlined; `by` may hold what `pick` returned.
+    assert!(callsPointer(&mir, "choose$fp1"))
+}
+
+@test fn theCopiesOfAFunctionAreLimited() {
+    local more = String()
+    for i in 0..MOST_COPIES + 2 {
+        more.append(format("fn c{}(a: *u64, b: *u64) -> i32 {{ return {} }}\n", i, i).asStr())
+        more.append(format("export fn g{}(p: *u64, n: usize) -> i32 {{ return walk(p, n, c{}) }}\n", i, i).asStr())
+    }
+    local mir = walkWith(more.asStr())
+    assert!(mir.contains("walk$fp8") && !mir.contains("walk$fp9") && callsPointer(&mir, "walk"))
+}
+
+/// A function `name` that calls its parameter `calls` times, and a caller that gives it `less` and `more`.
+fn caller(out: *String, name: str, calls: u32) {
+    out.append(format("@noinline fn {}(p: *u64, cmp: fn(*u64, *u64) -> i32) -> i32 {{\n    local sum: i32 = 0\n", name).asStr())
+    for i in 0..calls { out.append(format("    sum += cmp(&p[{}], p)\n", i).asStr()) }
+    out.append(format("    return sum\n}}\nexport fn use_{}(p: *u64) -> i32 {{ return {}(p, less) + {}(p, more) }}\n", name, name, name).asStr())
+}
+
+@test fn aLargeBodyIsNotCopied() {
+    local more = String()
+    // A call costs more than two, so this is above MOST_COPIED and far below the room of all copies.
+    caller(&more, "big", MOST_COPIED / 2)
+    local mir = walkWith(more.asStr())
+    assert!(callsPointer(&mir, "big") && !mir.contains("big$fp"))
+}
+
+@test fn theGrowthOfAllCopiesIsLimited() {
+    local more = String()
+    for i in 0..12 as u32 { caller(&more, format("many{}", i).asStr(), MOST_COPIED / 8) }
+    local mir = walkWith(more.asStr())
+    assert!(mir.contains("many0$fp1") && !mir.contains("many11$fp1"))
 }
 
 @test fn anExportedFunctionKeepsItsParameter() {
     local text = "export fn each(p: *u64, cmp: fn(*u64) -> i32) -> i32 { return cmp(p) }\n@entry fn main() -> i32 { return 0 }\n"
-    assert!(callsPointer(mirAfter(text, "opt"), "each"))
+    local mir = mirAfter(text, "opt")
+    assert!(callsPointer(&mir, "each"))
 }
 #endif
