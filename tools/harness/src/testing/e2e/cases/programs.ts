@@ -2,7 +2,7 @@
 // output checked. Then a lowering error in an executable build, and compile-time evaluation on a
 // 1 MB stack.
 import { join } from "pathe";
-import { exists } from "../../../lib/fs";
+import { exists, mkdirs, sha256File, write } from "../../../lib/fs";
 import { bad, type E2eCase, ok, single, skipCase, tail } from "../check";
 import { exec, runProgram } from "../env";
 
@@ -115,6 +115,33 @@ const lazyLib = single("lazy_lib", async (env) => {
   return ok();
 });
 
+/**
+ * The directory of the source is not in the output: a failed contract names its file by the module. Only the
+ * backtrace table holds paths, so it is off.
+ */
+const sourceDirectory = single("source_directory", async (env) => {
+  const work = await env.dir("source_directory");
+  const digests: string[] = [];
+  for (const name of ["a", "longer"]) {
+    const dir = join(work, name);
+    await mkdirs(join(dir, "part"));
+    await write(join(dir, "part", "half.xl"), "export fn half(x: i32) -> i32\n    requires x > 0\n{\n    return x / 2\n}\n");
+    await write(
+      join(dir, "main.xl"),
+      'from "part/half" import half\nregister(panic) fn stop(m: *u8) -> never { while true { } }\n' +
+        "fn twice(x: i32) -> i32\n    ensures result >= x\n{\n    return x + x\n}\n" +
+        "export(c) fn run(x: i32) -> i32 { return half(twice(x)) }\n",
+    );
+    const out = join(dir, "out.o");
+    const b = await env.build([join(dir, "main.xl"), "--emit=obj", "--backtrace=off", "-o", out]);
+    if (b.code !== 0) return bad("build", b.output);
+    const text = Buffer.from(await Bun.file(out).arrayBuffer()).toString("latin1");
+    if (!text.includes("requires x > 0 (part/half.xl:2:")) return bad("the message does not name part/half.xl");
+    digests.push(await sha256File(out));
+  }
+  return digests[0] === digests[1] ? ok() : bad("the same source in another directory gives other bytes");
+});
+
 /** `--log=PATH` writes a JSON record of the run with its stages and exit code (src/cli/log.xl). */
 const logRecord = single("log_record", async (env) => {
   const dir = await env.dir("log_record");
@@ -162,5 +189,6 @@ export function programCases(windows: boolean): E2eCase[] {
     lazyLib,
     logRecord,
     ctStack,
+    sourceDirectory,
   ];
 }
