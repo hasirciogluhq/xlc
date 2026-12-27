@@ -355,6 +355,28 @@ function crt(mode: "static" | "dynamic", target: string, dir: string, msdir: str
   });
 }
 
+/** win_crt_dll.xl: a DLL with the C runtime, whose `@init` hook runs after the runtime started, and its program. */
+function crtDll(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
+  return single(`${target}/crt-dll-${mode}`, async (env) => {
+    const lib = await crtLib(env, dir, msdir);
+    if (!lib) return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
+    const work = await env.dir(`crt-dll-${mode}-${target}`);
+    const dll = join(work, "crt_dll.dll");
+    const bin = join(work, "crt_dll_host.exe");
+    const splat = Bun.env.XLC_WIN_CRT;
+    const where = splat ? ["--sysroot", splat] : [];
+    const src = env.src("win_crt_dll.xl");
+    const allow = ["--allow", "W0301", "--target", target];
+    const d = await env.build([src, "-Ddll", "--emit=shared", `--crt=${mode}`, ...where, ...allow, "-o", dll], { env: { LIB: splat ? "" : lib } });
+    if (d.code !== 0) return bad("the DLL", d.output);
+    const b = await env.build([src, join(work, "crt_dll.lib"), ...allow, "-o", bin]);
+    if (b.code !== 0) return bad("the program", b.output);
+    if (!runsHere(env, target)) return ok(` (linked; run skipped: needs ${target.startsWith("aarch64-") ? "Windows on Arm" : "Windows"})`);
+    const r = await runProgram([bin], { cwd: work });
+    return r.code === 42 ? ok() : bad(`exit ${r.code}, want 42`, r.output);
+  });
+}
+
 /**
  * Section 3e: win_syscall_args.xl makes NT system calls of six and eight arguments whose results
  * show where the kernel found each one. Linked from any host; run on Windows x64 (not under the
@@ -554,6 +576,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
+    cases.push(crtDll(mode, X64, "x86_64", "x64"), crtDll(mode, ARM64, "aarch64", "arm64"));
   }
   return cases;
 }

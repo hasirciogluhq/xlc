@@ -153,8 +153,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     vcruntime140.dll and the api-ms-win-crt-* sets. Needs a sysroot.
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
-- Today: `none`, `static` and `dynamic`, only for programs.
-- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in a DLL.
+- Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
+  been run.
+- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in an i686 DLL, whose `DllMain`
+  is stdcall.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 

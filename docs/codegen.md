@@ -683,8 +683,10 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   CRT's `mainCRTStartup` (exe_main.obj of libcmt or msvcrt) is the entry: it initializes the
   CRT, calls `main` with the real argc/argv and passes the result to `exit`. A weak
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
-  so ours would stay. `--crt` with `--emit=shared` is refused (the CRT's `_DllMainCRTStartup`
-  calls a `DllMain` the objects lack). The e2e suite 3c-x86 links exit.xl with `--crt` for
+  so ours would stay. With `--emit=shared` the entry is the CRT's
+  `_DllMainCRTStartup`, and the linker gives it our weak function of that name as the `DllMain` it calls, so the
+  hooks run in a started CRT (`runtimeStartsDll` in link/pe.xl). An object with a `DllMain` of its own is refused,
+  and so is i686, whose `DllMain` is stdcall. test/e2e/win_crt_dll.xl has it. The e2e suite 3c-x86 links exit.xl with `--crt` for
   x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
   i686 on Windows, arm64
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
