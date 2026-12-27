@@ -4,6 +4,7 @@ import { join } from "pathe";
 import { z } from "zod";
 import { compiler, compilers, type Compiler } from "../compiler";
 import type { Result } from "../job";
+import { readPasses } from "../passes";
 import {
   ALL_TARGETS, build, compilerSpec, errorText, exeSuffix, flags, level, MINI, passed, runner, sourceArgs, sourceFile,
   std, type Target, target, withoutTimes,
@@ -183,10 +184,11 @@ export const dump = define({
   name: "dump",
   summary:
     "What the compiler makes of a program between the source and the machine code: ast, expanded, hir, mir (after a pass) or layout. " +
-    "calls: the calls each function still makes after the optimizer (or after pass), and the size of its MIR: what was not inlined.",
+    "calls: the calls each function still makes after the optimizer (or after pass), and the size of its MIR: what was not inlined. " +
+    "passes: how many functions each optimizer pass changed: whether a pass does anything to a program at all.",
   schema: {
     ...sourceArgs,
-    kind: z.enum(["ast", "expanded", "hir", "mir", "calls", "layout"]).default("mir"),
+    kind: z.enum(["ast", "expanded", "hir", "mir", "calls", "layout", "passes"]).default("mir"),
     pass: z.string().optional().describe("mir: the pass after which it is printed; `opt`: optimized"),
     function: z.string().optional().describe("a regular expression on the first line of a block, such as `fn main`"),
     compiler: compilerSpec.default("current"),
@@ -198,9 +200,18 @@ export const dump = define({
   async run(ctx, a) {
     const c = await compiler(ctx, a.compiler);
     const pass = a.pass ?? (a.kind === "calls" ? "opt" : undefined);
-    const kind = a.kind === "mir" || a.kind === "calls" ? `--dump-mir${pass ? `=${pass}` : ""}` : `--dump-${a.kind}`;
+    const kind = a.kind === "passes" ? "--time-passes" : a.kind === "mir" || a.kind === "calls" ? `--dump-mir${pass ? `=${pass}` : ""}` : `--dump-${a.kind}`;
     const r = await build(ctx, c, sourceFile(ctx, a), { level: a.level, flags: [kind, ...a.flags], std: a.std, out: join(ctx.dir, "none") });
     if (!passed(r)) return { ok: false, summary: `the compiler: ${describe(r)}`, data: { output: errorText(r, 4000), stack: r.stack } };
+    if (a.kind === "passes") {
+      const all = [...readPasses(r.stderr)].flatMap(([name, p]) => (p.changed === undefined ? [] : [[name.replace("opt/", ""), p.changed] as const]));
+      const did = all.filter(([, n]) => n > 0);
+      return {
+        ok: all.length > 0,
+        summary: `${did.length} of ${all.length} passes changed something`,
+        data: { changed: Object.fromEntries(did), nothing: all.filter(([, n]) => n === 0).map(([name]) => name).join(", ") },
+      };
+    }
     const found = blocks(r.stdout, a.function);
     if (a.kind === "calls") {
       const rows = found.filter((b) => b.startsWith("fn ")).map(callsOf);

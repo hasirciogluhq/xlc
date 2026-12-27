@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "nod
 import { join } from "pathe";
 import { z } from "zod";
 import { findAction } from "./actions";
+import { diskRefusal, freeGb } from "./disk";
 import { type Job, killProgram, type Live, outputFile, readJob, type Result, writeJob } from "./job";
 import { type LockName, withLock } from "./lock";
 import { logDir, scratchDir } from "./paths";
@@ -243,6 +244,8 @@ export async function runWorker(id: string): Promise<void> {
   process.on("SIGINT", onStop);
   try {
     const action = findAction(job.action);
+    const refusal = diskRefusal(job.action, freeGb());
+    if (refusal) throw new CheckError(refusal);
     keep = action.keepsFiles ?? false;
     const result: Result = await action.run(ctx, z.object(action.schema).strict().parse(job.args));
     ctx.log(`== ${result.ok ? "ok" : "FAILED"}: ${result.summary}`);

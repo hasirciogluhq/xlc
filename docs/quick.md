@@ -31,7 +31,8 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
 - `run`: a program in every combination of compilers, targets and levels; all must exit and print
   the same. The main check.
 - `check`: the diagnostics. `dump`: AST, HIR, MIR, layout, and with `--kind calls` the calls each
-  function still makes and the size of its MIR. `asm`: the machine code of functions and
+  function still makes and the size of its MIR. `--kind passes` counts the functions each optimizer
+  pass changed, which shows a pass that does nothing. `asm`: the machine code of functions and
   their instruction counts, for one compiler or several side by side.
 - `cross`: objects for every target; two compilers must write the same bytes.
 - `determinism`: many builds with different thread counts; all must be the same bytes.
@@ -42,9 +43,13 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
   changed files of src that hold a proof. `--all` proves all of src.
 - `smoke`: a little of all of these, before a commit and not after a small edit; each step says how long
   it took. `--steps levels,unit,e2e` chooses; `unit` is the whole suite, `e2e` takes `--patterns`.
-- `bench_quick`: the mini program, the compilers taking turns. `bench_compiler`: how fast they
-  compile (`--inputs hello,mini,self`, `--jobs 1`) and how large they are. A case counts as faster or slower when its best and its median time both moved by more
-  than 5 percent.
+- `bench_quick`: the mini program, the compilers taking turns. `bench_quick vec sort10` times every
+  case of those programs of bench/cmp instead, in CPU time, in under a minute. A case counts as
+  faster or slower when its best and its median time both moved by more than 5 percent; a program
+  with such a case is measured a second time, and both rounds together decide.
+- `bench_compiler`: how fast compilers compile (`--inputs hello,mini,self`, `--jobs 1`) and how
+  large they are. `--passes` adds the time of each phase and optimizer pass and the number of
+  functions it changed: `bench_compiler --inputs self --levels -O3 --passes`.
 - `bench_langs`: where xl stands against Rust, Go, C, C++ and Python, by category, in about ten
   seconds. It measures the mini program; `--full` measures all of bench/cmp and takes minutes.
   Patterns choose categories (`bench_langs hashmap,vec`). It records nothing.
@@ -53,7 +58,8 @@ bun tools/quick/main.ts smoke --detach  # then: jobs, status ID, log ID, wait ID
   fits. `--old rc.17` names the other side and measures it when it has no record; two releases that both need it are measured in turns. `bench_full
   current` compares the tree with the last release and writes only to .mcp/logs. With patterns it is
   a trial and writes nothing under bench/ either.
-- `doctor`, `clean`: the state of the machine and of .mcp.
+- `doctor`, `clean`: the state of the machine and of .mcp. With less than 1 GB of disk free, only
+  `doctor`, `clean` and `usage` start; `clean --builds` frees the kept compilers.
 - `usage`: runs, failures and times of the past jobs per check, and their common errors (`--days 7`).
 
 A compiler is named `current` (the tree now), `released` (the pin), `rc.N`, `ref:GITREF` or a path.

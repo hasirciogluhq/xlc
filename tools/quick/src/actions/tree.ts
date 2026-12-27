@@ -4,6 +4,7 @@ import { cpus, loadavg } from "node:os";
 import { join } from "pathe";
 import { z } from "zod";
 import { compiler, HOST_X64 } from "../compiler";
+import { freeGb } from "../disk";
 import { ended, listJobs, outputFile } from "../job";
 import { dirs, logDir, root } from "../paths";
 import { compilerSpec } from "../program";
@@ -26,7 +27,7 @@ export const build = define({
 
 export const doctor = define({
   name: "doctor",
-  summary: "The state of this machine and of the tool: load, tools on PATH, the tree, running jobs, disk use of .mcp.",
+  summary: "The state of this machine and of the tool: load, tools on PATH, the tree, running jobs, disk use of .mcp, free disk space.",
   schema: {},
   async run(ctx) {
     const text = async (argv: string[]) => (await ctx.exec(argv, { quiet: true })).stdout.trimEnd();
@@ -45,7 +46,8 @@ export const doctor = define({
       compilers: existsSync(dirs.compilers) ? readdirSync(dirs.compilers).filter((d) => !d.startsWith(".")) : [],
       disk: existsSync(dirs.state) ? (await text(["du", "-sh", dirs.state])).split("\t")[0] : "0",
     };
-    return { ok: true, summary: `load ${data.load} of ${data.cpus} CPUs, ${running.length} other jobs, ${data.disk} in .mcp`, data };
+    const free = freeGb();
+    return { ok: true, summary: `load ${data.load} of ${data.cpus} CPUs, ${running.length} other jobs, ${data.disk} in .mcp, ${free} GB of disk free`, data: { ...data, freeGb: free } };
   },
 });
 

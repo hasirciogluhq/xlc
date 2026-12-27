@@ -9,6 +9,8 @@ import { join } from "pathe";
 const state = mkdtempSync(join(tmpdir(), "quick-test-"));
 process.env.XLC_QUICK_STATE = state;
 const { ended, listJobs, readJob, readOutput, startJob, stopJob, waitJob } = await import("./src/job");
+const { diskRefusal } = await import("./src/disk");
+const { leastPasses, readPasses } = await import("./src/passes");
 const { readProofs } = await import("./src/proofs");
 const { processes } = await import("./src/procs");
 const { usageOf } = await import("./src/usage");
@@ -94,6 +96,31 @@ test("usage counts the ended jobs per check and their errors", () => {
     { check: "unit", error: "worse", count: 1 },
   ]);
 });
+
+test("the lines of --time-passes are read, and the least time of several builds is kept", () => {
+  const a = readPasses("time-passes:\n  load                    317.1 ms\n  opt/gvn                 772.8 ms  (7515 bodies changed)\n");
+  expect([...a]).toEqual([["load", { ms: 317.1, changed: undefined }], ["opt/gvn", { ms: 772.8, changed: 7515 }]]);
+  const b = readPasses("  load   300.0 ms\n  opt/apart   0.1 ms  (0 bodies changed)\n");
+  expect([...leastPasses([a, b])].map(([n, p]) => [n, p.ms])).toEqual([["load", 300], ["opt/gvn", 772.8], ["opt/apart", 0.1]]);
+});
+
+test("a full disk stops the checks, but not the ones that look or clean", () => {
+  expect(diskRefusal("unit", 0.4)).toContain("0.4 GB");
+  expect(diskRefusal("unit", 5)).toBeUndefined();
+  expect(diskRefusal("clean", 0)).toBeUndefined();
+});
+
+test("dump passes shows whether a pass does anything", async () => {
+  const j = await go({ kind: "passes", compiler: "released", source: "@entry fn main(argc: i32, argv: **u8) -> i32 {\n    local a = argc * 2\n    local b = a\n    return b - a\n}\n" }, "dump");
+  expect(j.state).toBe("ok");
+  expect(j.result!.summary).toMatch(/^[1-9]\d* of \d+ passes/);
+}, 60_000);
+
+test("bench_quick refuses a program that bench/cmp does not have", async () => {
+  const j = await go({ programs: ["nothing"], compilers: ["released"] }, "bench_quick");
+  expect(j.state).toBe("failed");
+  expect(j.error).toContain("no program nothing");
+}, 60_000);
 
 test("the lines of --verify are read", () => {
   const r = readProofs("proof a: ok (3 checks)\nfn b: fails\nproof c: ok (1 checks), but no input gets to its end\n2 of 3 proved\n");
