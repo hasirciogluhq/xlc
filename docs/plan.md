@@ -136,7 +136,13 @@ a pass that returns bad MIR stop the build with a clear error. The examples live
 
 ### 4. Metaprogramming (docs/metaprogramming.md)
 
-- xl-std: `std/derive` has `equality`, `display` and `hashKey`; `clone` and `default` are missing.
+- Compiler bug: on x86-64 a scalar local without a value whose address is taken is not zero, at `-O0` and `-O3`.
+- Compiler bug: in overloads with different type parameters (`make<T>`, then `make<K, V>`) the body of the second
+  does not know its own names (E0706).
+- The description of a class that an attribute function gets names no base class. `equality` and `hashKey` of
+  `std/derive` (xl-std) skip the fields of a base without an error, so two different values are equal and one key of a
+  `HashMap`; `display` leaves them out. `clone` and `defaultValue` refuse every class. With the base in the
+  description, all five handle it.
 - xl-std writes `macro assert(...)`; then `define name(...) { ... }` is an error and `define` means a
   constant only.
 - The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
