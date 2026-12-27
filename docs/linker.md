@@ -394,6 +394,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--link-arg /MANIFEST:EMBED[,ID=N]` adds a manifest as a resource, ID 1 in a program and 2 in a DLL, with what
   `/MANIFESTUAC` and `/MANIFESTDEPENDENCY` say. Without it no manifest is written.
 - The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash.
+- `--link-arg /NATVIS:FILE` and `/SOURCELINK:FILE` put a file into the PDB as a named stream; without `-g` they do
+  nothing. Both may be given more than once.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left

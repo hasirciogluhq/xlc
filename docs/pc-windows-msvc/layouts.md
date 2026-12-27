@@ -157,3 +157,21 @@ llvm/lib/Object/WindowsResource.cpp, lld/COFF/DriverUtils.cpp (`createDefaultXml
 - A manifest has type 24. The one the linker makes has language 1033.
 - Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO. The REPRO entry has the size and both
   addresses 0 and comes after CODEVIEW.
+
+## 10. Files of the user in the PDB
+
+Sources: LLVM 23.1.7, llvm/lib/DebugInfo/PDB/Native (PDBFileBuilder.cpp, NamedStreamMap.cpp) and
+llvm/include/llvm/DebugInfo/PDB/Native (HashTable.h, RawTypes.h); for Source Link,
+https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Symbols/NativeSymbolModule.cs.
+
+- Stream 1 finds a stream by name: u32 bytes of names, the names, then a hash table from the offset of a name to
+  the stream. The hash is the low 16 bits of the string hash of `/names`.
+- A hash table: u32 entries, u32 places, u32 words and the bits of the places in use, the same for deleted places,
+  then key and value of each entry in the order of the places. The next free place is taken. A table with N
+  places has at most N * 2 / 3 entries.
+- Source Link: the JSON file as it is, in the stream `sourcelink`, or several in `sourcelink$1`, `sourcelink$2`.
+- Natvis: the file as it is, in the stream `/src/files/` with the path in small letters and with `\`.
+  `/src/headerblock` lists them: u32 version 19980827, u32 size of the stream, 56 zero bytes, a hash table. The key
+  and, in its low 16 bits, the hash are the offset of that path in `/names`. The value is 40 bytes: u32 40, u32
+  version, u32 CRC-32 with start 0 and no inversion, u32 size of the file, u32 path as given (an offset in
+  `/names`), u32 object name (1), u32 the key again, u8 compression, u8 virtual, 10 zero bytes.

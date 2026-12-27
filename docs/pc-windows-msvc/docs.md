@@ -138,9 +138,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   objects too, `/Zi` and `/Yu` ones included; cdb reads them in the e2e tests on Windows x86-64.
 - Today, with link.exe: it takes the debug information of an x64 and an arm64 object of xlc, and
   cdb shows the lines and the variables from the PDB it writes.
+- `/NATVIS` and `/SOURCELINK` put their files into the PDB. The streams are compared with those of lld-link; no
+  debugger of Microsoft has read them yet.
 - Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
-  frame data of i686 objects; `/SOURCELINK` and `.natvis` files in the PDB; the comparison with link.exe
-  (section 11).
+  frame data of i686 objects; the comparison with link.exe (section 11).
 
 ## 8. C runtime
 
