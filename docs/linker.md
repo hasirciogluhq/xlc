@@ -312,7 +312,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
     `.rsrc` and `.reloc` are refused. `.tls`, `.fptable` and `.pdata` stay on their own, also for `/MERGE`.
   - `/SECTION:name,[!]{DEKPRSW}[,ALIGN=N]`: the flags of the section; the alignment is read and not used.
   - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
-    commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
+    commit commits 4 KiB.
   - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
   - `/OPT:REF`, `NOREF`, `ICF[=N]`, `NOICF` (`dropSections`; src/link/fold.xl holds the graph). REF drops the
     COMDAT sections that nothing reaches from the entry, the exports, the `/INCLUDE` names, the TLS and load
@@ -379,8 +379,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
-  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved, of which x86-64 commits 4 KiB and arm64 and
-  i686 all (their code has no stack probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
+  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and 4 KiB
+  committed, OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
   TERMINAL_SERVER_AWARE (what lld-link writes without `/subsystem`); its entry is
   `_DllMainCRTStartup`. The time stamp is a hash of the image, as `lld-link /Brepro` writes it.
 - Import library of a DLL (`importLibrary`, written by the driver as `out.lib`): a COFF archive

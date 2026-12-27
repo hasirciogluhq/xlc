@@ -614,9 +614,12 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   bytes below sp are reserved, no red zone; sp 16-aligned with alignment faults enabled; non-variadic
   parameter passing is AAPCS64; variadic calls use no FP/SIMD registers, all arguments go as if on
   a stack whose first 64 bytes are x0-x7 (not implemented: no variadic C calls are emitted).
-- Stack probes: a frame of 4 KiB or more must touch each page in order (`__chkstk`, x15 = size /
-  16). The selector emits none; instead the link commits the whole stack
-  (`/stack:8388608,8388608`), so no guard page can be skipped.
+- Stack probes: Windows commits a stack page by page, when the page above the last one is touched, so a large
+  frame touches each of its pages in order. A function with a frame of 3584 bytes or more (`PROBED_FRAME`)
+  calls a probe behind its own code, with the contract of `__chkstk` (x15 = size / 16; x16 and x17 change), and
+  then does `sub sp, sp, x15, lsl #4` (arm64/isel/probe.xl). The unwind data has the call as a `nop` and the
+  `sub` as `alloc_l`. The probe has no unwind data: to Windows it is a leaf. i686 has the loop behind the
+  function too, reached by a jump from the place of `sub esp` (i686/isel/probe.xl).
 - System calls: see "System calls" (a constant number, `svc #number`).
 - Entry: `mainCRTStartup` (data.xl `emitWinStart`): argc/argv from the `register(args)`
   function when present, else 0/NULL; calls `main` (init, entry, fini) and passes the result to
@@ -632,7 +635,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   so from its own `$xlhka` word to its own `$xlhkz` word every object sees the entries of all,
   and the program's entry comes after those of the objects it links.
 - Link: xlc's own PE linker ("Linking"): entry `mainCRTStartup`, 8 MiB of stack reserved
-  (committed from the start where the code has no probes: arm64 and i686), the image's time stamp a hash of its content (the same
+  and 4 KiB committed, the image's time stamp a hash of its content (the same
   objects link to the same bytes), the import tables of kernel32 and every `@library` DLL
   written directly, so no Windows SDK is needed and any host links. A DLL's entry is
   `_DllMainCRTStartup`; its exports are the `/EXPORT` directives of the objects ("Entry and

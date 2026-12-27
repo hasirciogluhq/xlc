@@ -74,8 +74,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     without `/MANIFEST:EMBED`. EFI_APPLICATION MAY follow.
 - Differences:
   - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
-  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB. 4 KiB of it are committed on
-    x86-64, as link.exe does, and all of it on arm64 and i686, whose frames are not probed (section 5).
+  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB.
 
 ## 5. Unwind data and exceptions
 
@@ -106,9 +105,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
     `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
     destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
-  - x86-64 probes with its own `xl$chkstk`; arm64 and i686 have no probe and commit the whole stack.
+  - Every target probes a large frame with code of its own: x86-64 in `xl$chkstk`, arm64 and i686 behind the
+    function (docs/codegen.md, "Stack probes").
 - Missing:
-  - The stack probes of arm64 and i686.
   - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
