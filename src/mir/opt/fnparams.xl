@@ -1,0 +1,224 @@
+// fnparams: a function pointer that is the same function in the whole program becomes that function.
+//
+// `v.sort()` gives `mergeSort<u64>` its comparison, which goes on to `mergeRuns<u64>`. Each of them exists once per
+// element type and mostly gets one comparison, but calls it through a pointer, which nothing inlines. The pass runs
+// before the inliner:
+//
+//   mergeRuns(.., cmp)    c = (cmp)(a, b)     ->     c = compareDefault<u64>(a, b)
+//
+// Every local of a function pointer type has one state: what all its assignments give, and for a parameter what all
+// calls give. That needs every call of a function in sight, so the caller asks only for a whole program, and a
+// parameter of a pinned function (exported, a hook, or named by a table or a value) is never known.
+from "std" import Vec
+from "std/str" import startsWith
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/sym" import Sym, noSym
+from "../model" import Body, Operand, Place, OK_CONSTANT, CK_FUNCTION, RK_USE, TK_CALL, CL_DIRECT, CL_INDIRECT, CALL_C
+from "context" import OptContext
+from "cfg" import countUses
+
+const S_UNSEEN: u8 = 0   ///< nothing gives it a value yet
+const S_ONE: u8 = 1      ///< everything gives `function`
+const S_MANY: u8 = 2     ///< not known
+
+/// What a local holds as far as is known.
+struct Held {
+    state: u8
+    function: Sym
+}
+
+/// The states of the locals of all bodies.
+class Pointers {
+    cx: *OptContext
+    held: Vec<Vec<Held>>   ///< per body and local; empty for a body without a local of a function pointer type
+    any: bool              ///< whether some body has one
+
+    fn init(self, cx: *OptContext, pinned: *Vec<bool>) {
+        self.cx = cx
+        self.any = false
+        for b, i in cx.module.bodies {
+            self.held.push(statesOf(b, *pinned.get(i)))
+            if self.held.get(i).length() > 0 { self.any = true }
+        }
+    }
+
+    /// What operand `o` of body `i` holds.
+    fn valueOf(self, i: usize, o: *Operand) -> Held {
+        if o.kind == OK_CONSTANT && o.constant.kind == CK_FUNCTION { return Held { state: S_ONE, function: o.constant.text } }
+        if o.kind == OK_CONSTANT || !o.place.isLocal() || self.held.get(i).length() == 0 { return many() }
+        return *self.held.get(i).get(o.place.localId as usize)
+    }
+
+    /// Notes that local `id` of body `i` may get `value`; true when that changes its state.
+    fn give(self, i: usize, id: usize, value: Held) -> bool {
+        if self.held.get(i).length() == 0 { return false }
+        local to = self.held.get(i).get(id)
+        if to.state == S_MANY || value.state == S_UNSEEN { return false }
+        if to.state == S_ONE && value.state == S_ONE && to.function.equals(&value.function) { return false }
+        *to = to.state == S_UNSEEN ? value : many()
+        return true
+    }
+
+    /// Goes through the program until no state changes. Each changes twice at most.
+    fn solve(self) {
+        local again = true
+        while again {
+            again = false
+            for i in 0..self.held.length() {
+                if self.assignments(i) { again = true }
+                if self.calls(i) { again = true }
+            }
+        }
+    }
+
+    /// The statements of body `i` that write one of its pointers.
+    fn assignments(self, i: usize) -> bool {
+        if self.held.get(i).length() == 0 { return false }
+        local changed = false
+        for blk in self.cx.module.bodies.get(i).blocks {
+            for s in blk.statements {
+                if !s.place.isLocal() { continue }
+                local value = s.value.kind == RK_USE ? self.valueOf(i, s.value.operands.get(0)) : many()
+                if self.give(i, s.place.localId as usize, value) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    /// The calls in body `i`: the arguments they give and the results they leave.
+    fn calls(self, i: usize) -> bool {
+        local changed = false
+        for blk in self.cx.module.bodies.get(i).blocks {
+            local t = &blk.terminator
+            if t.kind != TK_CALL { continue }
+            if t.hasDestination && t.destination.isLocal() && self.give(i, t.destination.localId as usize, many()) { changed = true }
+            local j = t.callee.kind == CL_DIRECT ? self.cx.indexOf(t.callee.name.asStr()) : -1
+            if j < 0 || self.held.get(j as usize).length() == 0 { continue }
+            for p in 0..self.cx.module.bodies.get(j as usize).paramCount as usize {
+                local value = p < t.args.length() ? self.valueOf(i, t.args.get(p)) : many()
+                if self.give(j as usize, p, value) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    /// Puts the function in place of operand `o` of body `i` when it is a local that holds one; true when it did.
+    fn put(self, i: usize, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT { return false }
+        local known = self.valueOf(i, o)
+        if known.state != S_ONE { return false }
+        local id = o.place.localId as usize
+        o.kind = OK_CONSTANT
+        o.place = Place()
+        o.constant.kind = CK_FUNCTION
+        o.constant.text = known.function
+        o.constant.typeName = self.cx.module.bodies.get(i).locals.get(id).typeName
+        return true
+    }
+
+    /// `put` for every operand of body `i`; its calls through a known function become direct.
+    fn rewrite(self, i: usize) -> bool {
+        if self.held.get(i).length() == 0 { return false }
+        local changed = false
+        for blk in self.cx.module.bodies.get(i).blocks {
+            for s in blk.statements {
+                for o in s.value.operands {
+                    if self.put(i, o) { changed = true }
+                }
+            }
+            local t = &blk.terminator
+            if self.put(i, &t.operand) { changed = true }
+            for a in t.args {
+                if self.put(i, a) { changed = true }
+            }
+            if t.kind != TK_CALL || t.callee.kind != CL_INDIRECT || t.callee.index == CALL_C { continue }
+            if !self.put(i, &t.callee.value) { continue }
+            t.callee.kind = CL_DIRECT
+            t.callee.name = t.callee.value.constant.text
+            t.callee.value = Operand()
+            changed = true
+        }
+        return changed
+    }
+}
+
+fn many() -> Held { return Held { state: S_MANY, function: noSym() } }
+
+/// The states the locals of `b` start with; empty when none has a function pointer type.
+fn statesOf(b: *Body, pinned: bool) -> Vec<Held> {
+    local out = Vec<Held>()
+    local any = false
+    for l in b.locals {
+        if startsWith(l.typeName.asStr(), "fn(") { any = true }
+    }
+    if !any || b.blocks.length() == 0 { return out }
+    local u = countUses(b)
+    for l, id in b.locals {
+        local known = startsWith(l.typeName.asStr(), "fn(") && !u.isTaken(id as u32) && (id >= b.paramCount as usize || !pinned)
+        out.push(known ? Held { state: S_UNSEEN, function: noSym() } : many())
+    }
+    return out
+}
+
+/// `fnparams`: true when a body changed. `pinned` names the bodies that may be called from out of sight.
+export fn functionParams(cx: *OptContext, pinned: *Vec<bool>) -> bool {
+    local pointers = Pointers(cx, pinned)
+    if !pointers.any { return false }
+    pointers.solve()
+    local changed = false
+    for i in 0..cx.module.bodies.length() {
+        if pointers.rewrite(i) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// The optimized MIR of a program whose `walk` calls its parameter; `more` is another function of it.
+fn walkWith(more: str) -> String {
+    local text = String("""
+fn less(a: *u64, b: *u64) -> i32 { return *a < *b ? -1 : 1 }
+fn more(a: *u64, b: *u64) -> i32 { return *a > *b ? -1 : 1 }
+@noinline fn walk(p: *u64, n: usize, cmp: fn(*u64, *u64) -> i32) -> i32 {
+    local sum: i32 = 0
+    for i in 1..n { sum += cmp(&p[i], &p[i - 1]) }
+    return sum
+}
+@noinline fn outer(p: *u64, n: usize, cmp: fn(*u64, *u64) -> i32) -> i32 { return walk(p, n, cmp) - 1 }
+export fn f(p: *u64, n: usize) -> i32 { return outer(p, n, less) }
+@entry fn main() -> i32 { return 0 }
+""")
+    text.append(more)
+    return mirAfter(text.asStr(), "opt")
+}
+
+/// Whether function `name` of `mir` calls through a pointer.
+fn callsPointer(mir: String, name: str) -> bool {
+    local start = String("fn ")
+    start.append(name)
+    start.append(" ")
+    local parts = mir.split(start.asStr())
+    assert!(parts.length() == 2)
+    return parts.get(1).split("\nfn ").get(0).contains("call (")
+}
+
+@test fn theOneFunctionIsCalledDirectly() {
+    assert!(!callsPointer(walkWith(""), "walk"))
+}
+
+@test fn twoFunctionsStayAPointer() {
+    assert!(callsPointer(walkWith("export fn g(p: *u64, n: usize) -> i32 { return outer(p, n, more) }"), "walk"))
+}
+
+@test fn aFunctionCalledThroughAPointerKeepsItsParameter() {
+    assert!(callsPointer(walkWith("export fn g() -> fn(*u64, usize, fn(*u64, *u64) -> i32) -> i32 { return walk }"), "walk"))
+}
+
+@test fn anExportedFunctionKeepsItsParameter() {
+    local text = "export fn each(p: *u64, cmp: fn(*u64) -> i32) -> i32 { return cmp(p) }\n@entry fn main() -> i32 { return 0 }\n"
+    assert!(callsPointer(mirAfter(text, "opt"), "each"))
+}
+#endif

@@ -46,11 +46,14 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
   a page that is not mapped. Large.
 - 2.8 A struct field or the cell before stays in a register over a loop: vec/pop-all 45 to 14, dp/levenshtein 25 to 13,
   vec/reverse 36 to 22, sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
-- 2.9 A comparison given as a function is called directly in a copy of the callee: sort10/std-sort 88 to 59, Rust 13.
-- 2.10 Smaller: a loop with no effect is removed; a conditional count is vectorized; iterator options live in registers
-  (hashmap/iterate 154 to 113); unswitching.
+- 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
+  to 72, Rust 13. Left: a copy of the callee per comparison when a program sorts one type in several ways, and the rest of
+  the way to 59.
+- 2.10 Smaller: a conditional count is vectorized; iterator options live in registers (hashmap/iterate 154 to 113);
+  unswitching.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants
-  before the loop (numeric/mandelbrot stays at 43 on arm64).
+  before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
+  none).
 
 In xl-std, for a 2.x release (none of it is in v2.1.0):
 
