@@ -13,6 +13,8 @@ export const run = defineCommand<RunOptions>({
   options: (c) =>
     c
       .option("--xlc <file>", "the compiler (default: $XLC, else the released xlc)")
-      .option("-f, --flag <flag>", "a flag for xlc; repeat it for more", collect, []),
+      .option("-f, --flag <flag>", "a flag for xlc; repeat it for more", collect, [])
+      .option("--no-cache", "build the program also when build/harness/run has it")
+      .option("--raw", "give the program stdin, stdout and stderr as they are, without the clock", false),
   action: runProgram,
 });

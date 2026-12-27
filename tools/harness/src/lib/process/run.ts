@@ -27,6 +27,11 @@ export async function run(argv: readonly string[], opts: SpawnOptions = {}): Pro
   return finish();
 }
 
+/** Runs a command on the harness's own stdin, stdout and stderr, byte for byte, and gives its exit status. */
+export async function statusRaw(argv: readonly string[], opts: SpawnOptions = {}): Promise<number> {
+  return (await launch(argv, opts, "inherit").finish()).code;
+}
+
 /** Runs a command and gives its exit status. */
 export async function status(argv: readonly string[], opts: SpawnOptions = {}): Promise<number> {
   return (await run(argv, opts)).code;

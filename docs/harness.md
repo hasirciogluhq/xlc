@@ -106,8 +106,13 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
 - `build [-o FILE] [--xlc XLC] [xlc flags]`: build src/main.xl with the stdlib at `-O3` (a `-O`
   in the xlc flags overrides it). Default: build/xlc with the released xlc. A start line, and an end line with the wall time, CPU time and peak
   memory of the build.
-- `run [--xlc XLC] [-f FLAG]... FILE [args]`: build FILE with the stdlib and run it with the
-  args. The compiler is `--xlc`, else XLC, else the released xlc.
+- `run [--xlc XLC] [-f FLAG]... [--no-cache] [--raw] FILE [args]`: build FILE with the stdlib and run it with the
+  args. The compiler is `--xlc`, else XLC, else the released xlc; the program finds its path in XLC. The
+  program is kept in build/harness/run and not built again while the compiler, the stdlib, the flags and all
+  .xl files below the folder of FILE are the same. A program is built each time when it has warnings, when a
+  file there imports a path with `..`, when a flag is no `-O`, `-g`, `-D`, `-U` or `--test`, or when the folder
+  has more than 2000 entries. The newest 16 programs and those used in the last hour stay. `--raw` gives the
+  program the stdin, stdout and stderr of the harness, without the clock.
 - `unit [XLC] [-j N] [--source] [--suite S]... [--slowest [N]] [patterns]`: the unit tests
   (below). XLC defaults to $XLC, else build/xlc. A pattern keeps the files whose path holds it.
 - `e2e [XLC] [-j N] [--slowest [N]] [patterns]`: the e2e tests (below). XLC defaults to $XLC,
