@@ -93,11 +93,10 @@ The items follow each other. Times are ms on macOS arm64.
 
 ### 4. Verification (docs/verification.md)
 
-- 4.1 Property-based testing: generators and shrinking in std/testing (xl-std), the clauses as the oracle.
-- 4.2 The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
+- 4.1 The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
   repository), with the first release that has them.
-- 4.3 `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
-- 4.4 Refinement types (`type Index = usize where it < N`), if at all.
+- 4.2 `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
+- 4.3 Refinement types (`type Index = usize where it < N`), if at all.
 
 ### 5. `--serve` and the editor tools
 
