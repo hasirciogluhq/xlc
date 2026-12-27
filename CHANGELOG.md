@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0-rc.26](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.25...v1.0.0-rc.26) (2026-12-27)
+
+
+### Performance
+
+* **codegen:** a branch back to the start of a loop is one jump ([4eda112](https://github.com/hasirciogluhq/xlc/commit/4eda1124eecd6fb9500a49fa8d6cf7db30a534a3))
+* **mir:** a field that a store may change is read once, behind a test before the loop ([41f08ac](https://github.com/hasirciogluhq/xlc/commit/41f08ac05b873401807c0b3b133a669029a9b794))
+
 ## [1.0.0-rc.25](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.24...v1.0.0-rc.25) (2026-12-27)
 
 
