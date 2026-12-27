@@ -1,0 +1,229 @@
+// Where the tables of a COFF object lie. An object has one of two headers: the 20-byte one with 16-bit
+// section numbers, or the 56-byte one of cl.exe /bigobj with 32-bit numbers and symbol records that are two
+// bytes longer. Everything that reads an object asks here, so no other file knows the two apart.
+// See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-file-header-object-and-image
+// The /bigobj form: docs/pc-windows-msvc/layouts.md, section 4.
+from "std" import String
+from "std/testing" import assert
+from "bytes" import u8At, le16, le32, cstrAt, sliceAt
+#if test
+from "bytes" import put16, put32, patch32, fill, putField
+#endif
+
+/// The section numbers of a symbol that is in no section.
+export const SECTION_UNDEFINED: i32 = 0
+export const SECTION_ABSOLUTE: i32 = -1
+
+/// The storage classes of the symbols other objects can see.
+export const CLASS_EXTERNAL: u32 = 2
+export const CLASS_WEAK_EXTERNAL: u32 = 105
+
+/// The most sections the 16-bit numbers can name; the ones above are reserved.
+export const MOST_SECTIONS: u32 = 0xfeff
+
+const HEADER: usize = 20
+const BIG_HEADER: usize = 56
+const SECTION_HEADER: usize = 40
+const SCN_NRELOC_OVFL: u32 = 0x01000000
+/// The class of the 56-byte header, {D1BAA1C7-BAEE-4BA9-AF20-FAF66AA4DCB8}. A header with another class is an
+/// object only its own compiler reads (cl.exe /GL).
+const BIG_CLASS: [u8; 16] = [0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8]
+
+/// One symbol record.
+export struct CoffSymbol {
+    value: u32
+    section: i32        ///< from 1; SECTION_UNDEFINED, SECTION_ABSOLUTE or, for a debug record, -2
+    class_: u32
+    aux: usize          ///< the auxiliary records after it
+}
+
+/// Where the relocations of a section lie, 10 bytes each: the offset, the symbol record, the type (u16).
+export struct CoffRelocs {
+    at: usize
+    count: usize
+}
+
+/// The tables of one object, filled by `readTables`.
+export class CoffTables {
+    machine: u32
+    sections: usize     ///< how many
+    sectionsAt: usize
+    symbols: usize      ///< how many records, the auxiliary ones included
+    symbolsAt: usize
+    big: bool
+
+    fn recordBytes(self) -> usize { return self.big ? 20 : 18 }
+
+    fn stringsAt(self) -> usize { return self.symbolsAt + self.symbols * self.recordBytes() }
+
+    /// Where the header of section `i`, counted from 1, lies.
+    fn sectionHeader(self, i: usize) -> usize { return self.sectionsAt + (i - 1) * SECTION_HEADER }
+
+    /// The name of section `i`: up to 8 bytes, or `/` and the decimal offset in the string table, or `//` and
+    /// the offset in base64 when it has more than 7 digits.
+    fn sectionName(self, b: str, i: usize) -> String {
+        local n = cstrAt(sliceAt(b, self.sectionHeader(i), 8), 0)
+        if n.len < 2 || n[0] != b'/' { return String(n) }
+        return String(cstrAt(sliceAt(b, self.stringsAt(), b.len), nameOffset(n)))
+    }
+
+    /// The relocations of section `i`. A u16 counts them; more than fit it are counted in the first entry.
+    fn relocations(self, b: str, i: usize) -> CoffRelocs {
+        local h = self.sectionHeader(i)
+        local at = le32(b, h + 24) as usize
+        local count = le16(b, h + 32) as usize
+        if count != 0xffff || (le32(b, h + 36) & SCN_NRELOC_OVFL) == 0 { return CoffRelocs { at: at, count: count } }
+        local all = le32(b, at) as usize
+        return CoffRelocs { at: at + 10, count: all > 0 ? all - 1 : 0 }
+    }
+
+    /// Where symbol record `i`, counted from 0, lies.
+    fn symbolRecord(self, i: usize) -> usize { return self.symbolsAt + i * self.recordBytes() }
+
+    /// Symbol record `i` of `b`, the file.
+    fn symbol(self, b: str, i: usize) -> CoffSymbol {
+        local s = self.symbolRecord(i)
+        local tail = s + (self.big ? 16 : 14)
+        // Of the 16-bit numbers only those above the last section number count as negative.
+        local small = le16(b, s + 12)
+        local section: i32 = self.big ? le32(b, s + 12) as i32 : small <= MOST_SECTIONS ? small as i32 : small as i16 as i32
+        return CoffSymbol { value: le32(b, s + 8), section: section, class_: u8At(b, tail + 2), aux: u8At(b, tail + 3) as usize }
+    }
+
+    /// The selection of the COMDAT section that symbol `i` describes in its auxiliary record.
+    fn selection(self, b: str, i: usize) -> u32 { return u8At(b, self.symbolRecord(i + 1) + 14) }
+
+    /// The section that the one symbol `i` describes goes with (selection ASSOCIATIVE).
+    fn associated(self, b: str, i: usize) -> u32 {
+        local aux = self.symbolRecord(i + 1)
+        return le16(b, aux + 12) | (self.big ? le16(b, aux + 16) << 16 : 0)
+    }
+
+    fn name(self, b: str, i: usize) -> String {
+        return coffName(b, self.symbolRecord(i), sliceAt(b, self.stringsAt(), b.len))
+    }
+}
+
+/// True for a file with the signature of an anonymous object: a /bigobj object, a /GL object or a short import.
+export fn isAnonymous(b: str) -> bool { return b.len >= HEADER && le16(b, 0) == 0 && le16(b, 2) == 0xffff }
+
+/// True for an object with the /bigobj header.
+export fn isBigObject(b: str) -> bool {
+    if !isAnonymous(b) || b.len < BIG_HEADER || le16(b, 4) < 2 { return false }
+    for v, i in BIG_CLASS { if b[12 + i] != *v { return false } }
+    return true
+}
+
+/// Finds the tables of the object `b`. False when it is no COFF object or a table lies outside the file; the
+/// machine is not looked at.
+export fn readTables(b: str, out: *CoffTables) -> bool {
+    out.big = isBigObject(b)
+    if b.len < HEADER || (isAnonymous(b) && !out.big) { return false }
+    out.machine = le16(b, out.big ? 6 : 0)
+    out.sections = out.big ? le32(b, 44) as usize : le16(b, 2) as usize
+    out.sectionsAt = out.big ? BIG_HEADER : HEADER + le16(b, 16) as usize
+    out.symbolsAt = le32(b, out.big ? 48 : 8) as usize
+    out.symbols = le32(b, out.big ? 52 : 12) as usize
+    return out.sectionsAt + out.sections * SECTION_HEADER <= b.len && out.stringsAt() <= b.len
+}
+
+/// The value of the base64 digit `c`; 0 for another byte.
+fn digit64(c: u8) -> usize {
+    if c >= b'A' && c <= b'Z' { return (c - b'A') as usize }
+    if c >= b'a' && c <= b'z' { return (c - b'a') as usize + 26 }
+    if c >= b'0' && c <= b'9' { return (c - b'0') as usize + 52 }
+    return c == b'+' ? 62 : c == b'/' ? 63 : 0
+}
+
+/// The offset in the string table that the name field `n` of a section gives, `/12` or `//AAmJaA`.
+fn nameOffset(n: str) -> usize {
+    local wide = n[1] == b'/'
+    local off: usize = 0
+    for k in (wide ? 2 : 1)..n.len { off = wide ? off * 64 + digit64(n[k]) : off * 10 + (n[k] - b'0') as usize }
+    return off
+}
+
+@test fn aLongSectionNameGivesItsOffset() {
+    assert!(nameOffset("/12") == 12 && nameOffset("/9999999") == 9999999 && nameOffset("//AAmJaA") == 10000000)
+}
+
+/// The name of the symbol record at `s`: inline (8 bytes, NUL-padded) or, when its first 4 bytes are 0, at the
+/// offset in its last 4 bytes into the string table.
+export fn coffName(b: str, s: usize, strtab: str) -> String {
+    if le32(b, s) == 0 { return String(cstrAt(strtab, le32(b, s + 4) as usize)) }
+    return String(cstrAt(sliceAt(b, s, 8), 0))
+}
+
+#if test
+/// An object with no sections whose one symbol is `f`, in section `section` of a file that claims `sections`.
+fn oneSymbol(big: bool, sections: u32, section: u32) -> String {
+    local b = String()
+    if big {
+        put32(&b, 0xffff0000)
+        put16(&b, 2)
+        put16(&b, 0x8664)
+        put32(&b, 0)
+        for v in BIG_CLASS { b.push(*v) }
+        fill(&b, 16, 0)
+        put32(&b, sections)
+        put32(&b, 56 + sections * 40)
+        put32(&b, 2)
+    } else {
+        put16(&b, 0x8664)
+        put16(&b, sections)
+        put32(&b, 0)
+        put32(&b, 20 + sections * 40)
+        put32(&b, 2)
+        put32(&b, 0)
+    }
+    fill(&b, (sections * 40) as usize, 0)
+    putField(&b, "f", 8, 0)
+    put32(&b, 7)
+    if big { put32(&b, section) } else { put16(&b, section) }
+    put16(&b, 0x20)
+    b.push(2)
+    b.push(1)
+    // The auxiliary record: associated with section 0x10002, or with 2 where the high half does not count.
+    fill(&b, 12, 0)
+    put16(&b, 2)
+    b.push(5)
+    b.push(0)
+    put16(&b, 1)
+    fill(&b, big ? 2 : 0, 0)
+    return b
+}
+
+@test fn bothFormsOfAnObjectGiveTheSameSymbol() {
+    local t = CoffTables { }
+    local small = oneSymbol(false, 2, 1)
+    assert!(readTables(small.asStr(), &t) && !t.big && t.sections == 2 && t.sectionHeader(2) == 60)
+    local s = t.symbol(small.asStr(), 0)
+    assert!(s.value == 7 && s.section == 1 && s.class_ == CLASS_EXTERNAL && s.aux == 1)
+    assert!(t.name(small.asStr(), 0).equals("f") && t.selection(small.asStr(), 0) == 5 && t.associated(small.asStr(), 0) == 2)
+    local big = oneSymbol(true, 2, 70000)
+    assert!(readTables(big.asStr(), &t) && t.big && t.machine == 0x8664 && t.sectionHeader(2) == 96)
+    s = t.symbol(big.asStr(), 0)
+    assert!(s.value == 7 && s.section == 70000 && s.class_ == CLASS_EXTERNAL && s.aux == 1)
+    assert!(t.name(big.asStr(), 0).equals("f") && t.selection(big.asStr(), 0) == 5 && t.associated(big.asStr(), 0) == 0x10002)
+}
+
+@test fn aSectionNumberAboveTheLastIsNegative() {
+    local t = CoffTables { }
+    for big in [false, true] {
+        local b = oneSymbol(*big, 1, *big ? 0xffffffff : 0xffff)
+        assert!(readTables(b.asStr(), &t) && t.symbol(b.asStr(), 0).section == SECTION_ABSOLUTE)
+    }
+    local far = oneSymbol(false, 40000, 40000)
+    assert!(readTables(far.asStr(), &t) && t.symbol(far.asStr(), 0).section == 40000)
+}
+
+@test fn whatIsNoObjectHasNoTables() {
+    local t = CoffTables { }
+    assert!(!readTables("", &t) && !readTables("not an object, only some text", &t))
+    // A cut file, and an anonymous object of another class.
+    local big = oneSymbol(true, 2, 1)
+    assert!(!readTables(big.asStr()[0..60], &t))
+    patch32(&big, 12, 0)
+    assert!(isAnonymous(big.asStr()) && !isBigObject(big.asStr()) && !readTables(big.asStr(), &t))
+}
+#endif

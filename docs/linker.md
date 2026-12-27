@@ -279,9 +279,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   control flow guard, safe SEH, volatile metadata and checksum tables (`.gfids`, `.giats`,
   `.gljmp`, `.gehcont`, `.sxdata`, `.voltbl`, `.chks64`) are dropped; a section with
   IMAGE_SCN_LNK_NRELOC_OVFL has its relocation count in the first relocation entry. An object of
-  machine 0 is read for any machine (libcmt's alias maps are such members). An anonymous object
-  (/bigobj, /GL: the short import signature with version 1 or 2) is refused as an input file. An
-  archive member that is no object of the link's machine is not read: an anonymous object, an
+  machine 0 is read for any machine (libcmt's alias maps are such members). A /bigobj object is read as
+  a plain one (link/coff.xl knows the two headers). A /GL object (the same signature, another class) is
+  refused as an input file. An
+  archive member that is no object of the link's machine is not read: a /GL object, an
   object of another machine (ARM64EC in an arm64 library) or another kind of file; a name only
   it defines stays undefined. A short import of another machine is not read either. A short
   import member of an archive declares one import, by the name its name type gives (NAME,
@@ -364,8 +365,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   bytes lld-link writes.
 - Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
   sections, such as the weak-definition thunks of a library object; they stay here), exports by
-  ordinal, under another name or PRIVATE, resources, `/safeseh` and control flow guard tables,
-  anonymous objects.
+  ordinal, under another name or PRIVATE, resources, `/safeseh` and control flow guard tables.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left

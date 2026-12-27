@@ -69,7 +69,14 @@ Source: LLVM, llvm/include/llvm/BinaryFormat/COFF.h. The PE specification names 
   `/guard:cf` 0x800, `/guard:ehcont` 0x4000, `/kernel` 0x40000000.
 - `/bigobj` header, 56 bytes: u16 0, u16 0xffff, u16 version (2 or more), u16 machine, u32 time stamp,
   the UUID c7 a1 ba d1 ee ba a9 4b af 20 fa f6 6a a4 dc b8, four unused u32, u32 section count, u32
-  file offset of the symbols, u32 symbol count.
+  file offset of the symbols, u32 symbol count. The section headers follow it.
+- A `/bigobj` symbol record has 20 bytes: the section number is an i32 at byte 12, the type is at 16, the
+  storage class at 18, the count of auxiliary records at 19. An auxiliary record has the 18 bytes of a plain
+  one and 2 more; the section an associative COMDAT section goes with has its high 16 bits at byte 16.
+- A plain object holds at most 65279 sections (0xfeff); of its u16 section numbers the ones above are the
+  negative ones, -1 for an absolute symbol.
+- A section name is `/` and the decimal offset in the string table, or `//` and 6 base64 digits, the
+  highest first, when the offset is above 9999999.
 
 ## 5. Images
 

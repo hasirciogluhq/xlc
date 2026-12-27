@@ -52,12 +52,11 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Contract: link.exe and lld-link accept every object xlc writes; xlc reads every object and
   archive cl.exe, lib.exe and link.exe write, except `/GL` objects (they hold MSVC's own IR and
   no other tool can read them).
-- Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; COMDAT; weak
-  externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
+- Today: COFF writer for the three machines; regular and NRELOC_OVFL relocations; `/bigobj` objects are
+  read, and written when an object has more sections than 16 bits can number; COMDAT; weak externals; `.drectve`; `.pdata` in the order of the code (LNK1223 otherwise); the reader takes
   short imports and the directives `/DEFAULTLIB`, `/NODEFAULTLIB`, `/ALTERNATENAME`, `/INCLUDE`,
   `/EXPORT`.
 - Missing:
-  - `/bigobj` objects (ANON_OBJECT_HEADER_BIGOBJ, 32-bit section numbers), read and write.
   - `@feat.00` (the absolute symbol whose bits declare SAFESEH, `/guard:cf`, `/kernel` and
     other features of the object). link.exe reads it to decide image flags.
   - The other `/EXPORT` forms (ordinal, rename, PRIVATE), `/MERGE`, `/SECTION`, `/MANIFEST*`.
