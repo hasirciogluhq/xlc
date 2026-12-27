@@ -62,21 +62,21 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 The items follow each other. Times are ms on macOS arm64.
 
-- 1.1 Small enums and tuples, such as the options of an iterator, live in registers
-  (hashmap/iterate 154 to 113 by hand). Unswitching, if real programs gain by it.
-- 1.2 xl-std, a 2.x release: a `HashMap` with a control byte per slot and a hash that stays safe
-  against chosen keys, a heap that keeps large blocks and grows them, a faster stable sort, a
-  `Vec.truncate` without a walk, and a panic that prints its stack (docs/codegen.md, "Backtrace table").
-- 1.3 The std pin of tools/harness/toolchain.json moves from v1.11.0 to that release.
-- 1.4 `bench_langs` with all of bench/cmp. Each case that misses the rule of 1 percent becomes an item here.
-- Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort,
+- 1.1 The std pin of tools/harness/toolchain.json moves from v1.11.0 to v2.3.0.
+- 1.2 `bench_langs` with all of bench/cmp. Each case that misses the rule of 1 percent becomes an item here.
+- 1.3 A `HashMap` lookup takes about 262 instructions a hit, Rust 77 (hashmap/lookup-hit 102, Rust 60): about
+  200 of them in the caller, where the hash is inlined and its constants are made in the loop; `find` saves
+  10 registers and loads the fields of the map again.
+- Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort,
   float constants before the loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no
   effect (xlc and bench/cmp have none).
 
 ### 2. The Windows MSVC targets
 
-- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: image and object parity, own import tables,
-  security features, the PDB comparison, i686.
+- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: own import tables with `--crt=ucrt`, security
+  features (`/GS`, guard checks before the calls of xlang), stack probes on arm64 and i686, the comparison
+  with link.exe and the PDB comparison on a Windows runner, i686.
+- src/link/pe.xl is over 2300 lines and is split.
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
