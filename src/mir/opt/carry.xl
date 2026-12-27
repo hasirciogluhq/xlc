@@ -1,0 +1,356 @@
+// carry: an element of an array that a loop reads again, though the turn before has just had it, stays in a local.
+// A load takes about four cycles, and in these loops every turn waits for the load of the turn before.
+//
+//   best    `if a[j] < a[m] { m = j }`. The loop writes no memory, and `m` only ever becomes the counter `j`
+//           whose element the first block of the loop loads. The local `v` is `a[m]` at every point: `v = a[m]`
+//           before the loop, and `v = a[j]` behind `m = j`.
+//   before  `a[j] = x` ends a turn, and the next one reads `a[j - 1]`. The local `v` is `a[j - 1]` until
+//           the store, and then `x`: what `a[j - 1]` will be in the next turn. The loop stores nothing else.
+//
+// Both take innermost loops of branches and jumps with one block that jumps back. The load before the loop
+// cannot fault: the first turn surely makes the same one.
+from "std" import Vec
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/collections/vecs" import filled
+from "../../codegen/common/layout" import K_INT, K_FLOAT
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Projection, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY,
+    RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, OK_COPY, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Cfg, Uses, buildCfg, blocksOfLoop, countUses, mayLoop
+from "loops" import headers, preheader, samePlace
+from "widen" import Writer, copyOf, use_
+
+/// The most blocks of a loop worth a look.
+const BLOCK_LIMIT: usize = 24
+
+/// An innermost loop and what it writes.
+class Loop {
+    b: *Body
+    u: *Uses
+    head: u32
+    last: u32            ///< the one block that jumps back
+    blocks: Vec<u32>
+    inLoop: Vec<bool>
+    defs: Vec<u32>       ///< per local: how many statements of the loop write it
+    stores: usize        ///< how many write memory
+
+    fn init(self, b: *Body, u: *Uses, head: u32, inLoop: Vec<bool>) {
+        self.b = b
+        self.u = u
+        self.head = head
+        self.last = head
+        self.inLoop = inLoop
+        self.defs = filled<u32>(b.locals.length(), 0)
+        self.stores = 0
+        for x, bi in self.inLoop { if *x { self.blocks.push(bi as u32) } }
+    }
+
+    fn block(self, bi: u32) -> *BasicBlock { return self.b.blocks.get(bi as usize) }
+
+    fn defCount(self, id: u32) -> u32 { return *self.defs.get(id as usize) }
+
+    /// Reads the loop; false when it is none for this pass.
+    fn read(self) -> bool {
+        if self.blocks.length() < 2 || self.blocks.length() > BLOCK_LIMIT { return false }
+        local jumps = 0
+        for bi in self.blocks {
+            local t = &self.block(*bi).terminator
+            if (t.kind != TK_GOTO && t.kind != TK_BRANCH) || t.hasUnwind { return false }
+            for to in t.targets {
+                if *to != self.head { continue }
+                jumps += 1
+                self.last = *bi
+            }
+            for s in self.block(*bi).statements { if !self.take(s) { return false } }
+        }
+        if jumps != 1 || self.last == self.head { return false }
+        // Behind the last block the turn is over.
+        for to in self.block(self.last).terminator.targets {
+            if *to != self.head && *self.inLoop.get(*to as usize) { return false }
+        }
+        return true
+    }
+
+    /// Notes what statement `s` writes: false when the pass does not know it.
+    fn take(self, s: *Statement) -> bool {
+        local k = s.value.kind
+        if k != RK_USE && k != RK_UNARY && k != RK_BINARY && k != RK_CAST { return false }
+        if s.place.projections.length() > 0 {
+            self.stores += 1
+            return true
+        }
+        if self.u.isTaken(s.place.localId) { return false }
+        self.defs.set(s.place.localId as usize, self.defCount(s.place.localId) + 1)
+        return true
+    }
+
+    /// Whether `p` is `base[i]`, an element of register type of an array the loop does not change, without a check.
+    fn isElement(self, cx: *OptContext, p: *Place) -> bool {
+        if p.projections.length() != 1 || self.defCount(p.localId) > 0 || self.u.isTaken(p.localId) { return false }
+        local pr = p.projections.get(0)
+        if pr.kind != PK_INDEX || pr.checked || self.u.isTaken(pr.index) { return false }
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        local k = cx.lay.kind(pr.typeName.asStr())
+        return ty.len > 1 && (ty.ptr[0] == b'*' || (ty.ptr[0] == b'[' && ty.ptr[1] == b']')) && (k == K_INT || k == K_FLOAT)
+    }
+
+    /// The new local `v` with the value of `p` before the loop; -1 when nothing can stand there. `back` is
+    /// taken from the index first.
+    fn loadBefore(self, g: *Cfg, p: *Place, back: *Operand) -> i64 {
+        local ph = preheader(self.b, g, self.head, &self.inLoop)
+        if ph < 0 { return -1 }
+        local w = Writer(self.b, self.block(self.last).statements.get(0).clone())
+        w.at = ph as u32
+        local from_ = p.clone()
+        local pr = from_.projections.get(0)
+        if back != nil { pr.index = w.binary(w.typeOf(pr.index).asStr(), pr.index, "-", back.clone()) }
+        local ty = pr.typeName.clone()
+        return w.hold(ty.asStr(), placeOperand(OK_COPY, from_)) as i64
+    }
+}
+
+/// Inserts `to = o` as statement `at` of block `bi`, like the statement `like`.
+fn insertCopy(b: *Body, bi: u32, at: usize, to: u32, o: Operand, like: *Statement) {
+    local s = Statement()
+    s.span = like.span
+    s.scope = like.scope
+    s.place = placeOf(to)
+    s.value = use_(b.locals.get(to as usize).typeName.asStr(), o)
+    b.blocks.get(bi as usize).statements.insert(at, s)
+}
+
+// ---- best ---------------------------------------------------------------------------------------
+
+/// The local every write to `m` in the loop copies, a counter that only the last block changes; -1 when there is none.
+fn copiedCounter(l: *Loop, m: u32) -> i64 {
+    local j: i64 = -1
+    for bi in l.blocks {
+        for s in l.block(*bi).statements {
+            if s.place.localId != m || !s.place.isLocal() { continue }
+            local o = s.value.operands.get(0)
+            if *bi == l.head || *bi == l.last || s.value.kind != RK_USE || o.kind == OK_CONSTANT || !o.place.isLocal() ||
+                (j >= 0 && j != o.place.localId as i64) { return -1 }
+            j = o.place.localId as i64
+        }
+    }
+    if j < 0 || j == m as i64 || l.u.isTaken(j as u32) || l.defCount(j as u32) != 1 { return -1 }
+    for s in l.block(l.last).statements { if s.place.isLocal() && s.place.localId == j as u32 { return j } }
+    return -1
+}
+
+/// The first statement of the first block that reads `p`; -1 when none does.
+fn readInHead(l: *Loop, p: *Place) -> i64 {
+    for s, si in l.block(l.head).statements {
+        for o in s.value.operands { if o.kind != OK_CONSTANT && samePlace(&o.place, p) { return si as i64 } }
+    }
+    return -1
+}
+
+/// Lets the loop read `v` for `p`.
+fn readLocal(l: *Loop, p: *Place, v: u32) {
+    for bi in l.blocks {
+        for s in l.block(*bi).statements {
+            for o in s.value.operands { if o.kind != OK_CONSTANT && samePlace(&o.place, p) { *o = copyOf(v) } }
+        }
+    }
+}
+
+/// Keeps the best element in a local.
+fn carryBest(cx: *OptContext, g: *Cfg, l: *Loop) -> bool {
+    if l.stores > 0 { return false }
+    for s in l.block(l.head).statements {
+        for o in s.value.operands {
+            if o.kind == OK_CONSTANT || !l.isElement(cx, &o.place) { continue }
+            local best = o.place.clone()
+            local m = best.projections.get(0).index
+            local j = l.defCount(m) > 0 ? copiedCounter(l, m) : -1
+            if j < 0 || !l.b.locals.get(m as usize).typeName.equals(&l.b.locals.get(j as usize).typeName) { continue }
+            local now = best.clone()
+            now.projections.get(0).index = j as u32
+            local at = readInHead(l, &now)
+            if at < 0 { continue }
+            local v = l.loadBefore(g, &best, nil)
+            if v < 0 { return false }
+            local like = l.block(l.head).statements.get(at as usize).clone()
+            local w = Writer(l.b, like.clone())
+            local c = w.temp(now.projections.get(0).typeName.asStr())
+            readLocal(l, &best, v as u32)
+            // The other reads of `a[j]` stay: gvn has left one in a turn.
+            for x in l.block(l.head).statements.get(at as usize).value.operands {
+                if x.kind != OK_CONSTANT && samePlace(&x.place, &now) { *x = copyOf(c) }
+            }
+            insertCopy(l.b, l.head, at as usize, c, placeOperand(OK_COPY, now), &like)
+            for bi in l.blocks {
+                local si: usize = 0
+                while si < l.block(*bi).statements.length() {
+                    local x = l.block(*bi).statements.get(si).clone()
+                    si += 1
+                    if !x.place.isLocal() || x.place.localId != m { continue }
+                    insertCopy(l.b, *bi, si, v as u32, copyOf(c), &x)
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+// ---- before -------------------------------------------------------------------------------------
+
+/// Whether `s` is `x = y op c` with a constant; `y` and `c` are its operands then.
+fn stepsBy(s: *Statement, op: str) -> bool {
+    local v = &s.value
+    return s.place.isLocal() && v.kind == RK_BINARY && !v.checked && v.op.asStr() == op && v.operands.get(0).kind != OK_CONSTANT &&
+        v.operands.get(0).place.isLocal() && v.operands.get(1).kind == OK_CONSTANT && v.operands.get(1).constant.kind == CK_INT
+}
+
+/// The step `c` of `j = j + c`, the one write to `j`, behind statement `after` of the last block; nil when there is none.
+fn stepOf(l: *Loop, j: u32, after: usize) -> *Operand {
+    if l.defCount(j) != 1 || l.u.isTaken(j) { return nil }
+    for s, si in l.block(l.last).statements {
+        if si > after && s.place.isLocal() && s.place.localId == j && stepsBy(s, "+") && s.value.operands.get(0).place.localId == j &&
+            s.value.operands.get(1).constant.intBits != 0 { return s.value.operands.get(1) }
+    }
+    return nil
+}
+
+/// Whether statement `s` of block `blk`, number `at`, reads the element `step` before `store` by its operand `o`.
+fn readsBefore(l: *Loop, blk: *BasicBlock, at: usize, o: *Operand, store: *Place, step: u64) -> bool {
+    if o.kind == OK_CONSTANT || o.place.projections.length() != 1 || o.place.localId != store.localId { return false }
+    local pr = o.place.projections.get(0)
+    local to = store.projections.get(0)
+    if pr.kind != PK_INDEX || pr.checked || l.defCount(pr.index) != 1 || !pr.typeName.equals(&to.typeName) { return false }
+    for k in 0..at {
+        local s = blk.statements.get(k)
+        if s.place.isLocal() && s.place.localId == pr.index {
+            return stepsBy(s, "-") && s.value.operands.get(0).place.localId == to.index && s.value.operands.get(1).constant.intBits == step
+        }
+    }
+    return false
+}
+
+/// Whether every turn passes block `bi`: with no other way out than the last block, those that dominate it.
+fn everyTurn(g: *Cfg, l: *Loop, bi: u32) -> bool {
+    for x in l.blocks {
+        if *x == l.last { continue }
+        for to in l.block(*x).terminator.targets { if !*l.inLoop.get(*to as usize) { return false } }
+    }
+    return g.dominates(bi, l.last)
+}
+
+/// Keeps the element the turn before stored in a local.
+fn carryBefore(cx: *OptContext, g: *Cfg, l: *Loop) -> bool {
+    if l.stores != 1 { return false }
+    local at: i64 = -1
+    for s, si in l.block(l.last).statements { if !s.place.isLocal() { at = si as i64 } }
+    if at < 0 { return false }
+    local store = l.block(l.last).statements.get(at as usize).clone()
+    if !l.isElement(cx, &store.place) { return false }
+    local step = stepOf(l, store.place.projections.get(0).index, at as usize)
+    if step == nil { return false }
+    local back = step.clone()
+
+    local sure = false
+    local reads = Vec<*Operand>()
+    for bi in l.blocks {
+        local blk = l.block(*bi)
+        for s, si in blk.statements {
+            for o in s.value.operands {
+                if !readsBefore(l, blk, si, o, &store.place, back.constant.intBits) { continue }
+                // Behind the store the local is the element of the next turn.
+                if *bi == l.last && si as i64 > at { return false }
+                reads.push(o)
+                if !sure { sure = everyTurn(g, l, *bi) }
+            }
+        }
+    }
+    if !sure { return false }
+    // Before the loop gets a block: that may move the others, but not their statements.
+    local v = l.loadBefore(g, &store.place, &back)
+    if v < 0 { return false }
+    for o in reads { **o = copyOf(v as u32) }
+    // `v = x; a[j] = v`: the value may still read the old `v`.
+    local statements = &l.block(l.last).statements
+    local value = statements.get(at as usize).clone()
+    value.place = placeOf(v as u32)
+    statements.get(at as usize).value = use_(store.place.projections.get(0).typeName.asStr(), copyOf(v as u32))
+    statements.insert(at as usize, value)
+    return true
+}
+
+/// Notes in `seen` the index of `p` when it is `base[i]`, per base and one higher: true when the base had another one.
+fn secondIndex(p: *Place, seen: *Vec<u32>) -> bool {
+    if p.projections.length() != 1 { return false }
+    local pr = p.projections.get(0)
+    if pr.kind != PK_INDEX || pr.checked { return false }
+    local before = *seen.get(p.localId as usize)
+    seen.set(p.localId as usize, pr.index + 1)
+    return before != 0 && before != pr.index + 1
+}
+
+/// Whether `b` names two elements of one array. Few bodies do, and only they need the graph.
+fn hasTwoElements(b: *Body) -> bool {
+    local seen = filled<u32>(b.locals.length(), 0)
+    for blk in b.blocks {
+        for s in blk.statements {
+            if secondIndex(&s.place, &seen) { return true }
+            for o in s.value.operands { if o.kind != OK_CONSTANT && secondIndex(&o.place, &seen) { return true } }
+        }
+    }
+    return false
+}
+
+/// `carry`.
+export fn carry(b: *Body, cx: *OptContext) -> bool {
+    // The 32-bit targets have no register to spare for the local.
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) || !hasTwoElements(b) { return false }
+    local g = buildCfg(b)
+    local heads = headers(&g)
+    local changed = false
+    for h in heads {
+        local inLoop = blocksOfLoop(b, &g, *h)
+        local inner = false
+        for x in heads { if *x != *h && *inLoop.get(*x as usize) { inner = true } }
+        if inner { continue }
+        local u = countUses(b)
+        local l = Loop(b, &u, *h, inLoop)
+        if !l.read() || (!carryBest(cx, &g, &l) && !carryBefore(cx, &g, &l)) { continue }
+        changed = true
+        g = buildCfg(b)
+    }
+    return changed
+}
+
+#if test
+/// The MIR of a loop with `turn` as its body after the pass.
+fn after(turn: str) -> String {
+    return mirAfter(String("""
+export fn f(a: *u64, b: *u64, n: usize) -> u64 {
+    local m: usize = 0
+    local s: u64 = 0
+    for j in 1..n { TURN }
+    return s + m as u64
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("TURN", turn).asStr(), "carry")
+}
+
+@test fn theBestElementStaysInALocal() {
+    assert!(!after("if a[j] < a[m] { m = j }").contains("< copy _0["))
+    assert!(after("if a[j] < a[m] {\n m = j\n b[0] = 7 }").contains("< copy _0["))
+    assert!(after("if a[j] < a[m] { m = j + 1 }").contains("< copy _0["))
+}
+
+@test fn theElementBeforeStaysInALocal() {
+    // The one load of `a` is before the loop.
+    assert!(after("if b[j] > 9 { s += b[n] }\n a[j] = a[j - 1] * 3 + s").split("copy _0[").length() == 2)
+    // A second store, and a way out before the load.
+    for turn in ["if b[j] > 9 { b[n] = s }\n a[j] = a[j - 1] * 3 + s", "if b[j] > 9 { break }\n a[j] = a[j - 1] * 3 + s"] {
+        assert!(after(*turn).contains("copy _0[_8] * "))
+    }
+}
+#endif
