@@ -2,6 +2,7 @@
 //
 //   p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24          ->     *(p as *u32)
 //   q[0] = x as u8; q[1] = (x >> 8) as u8               ->     *(q as *u16) = x as u16
+//   q[0] = 97; q[1] = 98                                ->     *(q as *u16) = 25185
 //
 // The bytes in the opposite order take a `bswap` (common/bitops.xl). Only for a target that loads and stores at any
 // address (common/unaligned.xl); all of them are little-endian.
@@ -73,7 +74,8 @@ class Join {
     size: u64
     swapped: bool
     shift: u64         ///< a load: the zero bits below the bytes; a store: the bits of `source` below them
-    source: u32        ///< a store: the local with the value
+    source: u32        ///< a store: the local with the value; NONE when it stores `constant`
+    constant: u64
     root: u32
     elem: Sym          ///< the type of the elements when `root` is a slice; else none
     frame: bool
@@ -90,6 +92,7 @@ class Join {
         self.swapped = swapped
         self.shift = 0
         self.source = NONE
+        self.constant = 0
         self.root = NONE
         self.elem = noSym()
         self.frame = false
@@ -528,6 +531,10 @@ class Joiner {
     fn findStores(self, si: usize) {
         local w: Access = *self.writes.get(self.writes.length() - 1)
         if !w.spot.ok || w.size >= 8 || self.cx.lay.scalar(placeType(self.b, w.place)).kind != KIND_INT { return }
+        if self.isConstant(&w) {
+            self.findConstants(si, &w)
+            return
+        }
         local byte = self.values.get(w.value as usize).bytes[0]
         if byte == ZERO { return }
         local turns = w.size == 1 && (self.cx.opts.bitOps & HAS_BSWAP) != 0
@@ -537,6 +544,62 @@ class Joiner {
             if size > 2 && turns && self.takeStores(si, &w, byte, size, true) { return }
             size /= 2
         }
+    }
+
+    fn isConstant(self, p: *Access) -> bool { return p.value != NONE && self.values.get(p.value as usize).base == NONE }
+
+    /// Notes the join when store `w` of statement `si` is the last one of constants that lie side by side.
+    fn findConstants(self, si: usize, w: *Access) {
+        local size = self.cx.opts.ptrBytes as u64
+        while size > w.size {
+            // `w` is the highest of them, or any other.
+            local before = size - w.size
+            while true {
+                if self.takeConstants(si, w, w.spot.off - before, size) { return }
+                if before < w.size { break }
+                before -= w.size
+            }
+            size /= 2
+        }
+    }
+
+    /// Joins the stores of constants that write the `size` bytes from `start` on, of which `w` is the last.
+    fn takeConstants(self, si: usize, w: *Access, start: u64, size: u64) -> bool {
+        local j = Join(si, true, size, false)
+        local done: u64 = 0     // how many bytes; no two parts share one
+        local i = self.writes.length()
+        while done < size {
+            if i == 0 { return false }
+            i -= 1
+            local p = self.writes.get(i)
+            if si - p.at > REACH { return false }
+            if !sameBase(&p.spot, &w.spot) { continue }
+            local rel = p.spot.off - start
+            if rel >= size && start - p.spot.off >= p.size { continue }
+            if rel >= size || rel + p.size > size || !self.isConstant(p) { return false }
+            for part in j.parts {
+                if !self.apart(p, self.writes.get(*part as usize)) { return false }
+            }
+            local bits = self.values.get(p.value as usize).add & (~(0 as u64) >> (64 - 8 * p.size))
+            j.constant |= bits << (8 * rel)
+            done += p.size
+            j.parts.push(i as u32)
+            j.low = p.at
+        }
+        return self.settle(j, start, w)
+    }
+
+    /// Notes `j`, whose stores from `start` on are found and end with `w`, when nothing sees them apart.
+    fn settle(self, j: Join, start: u64, w: *Access) -> bool {
+        for at in self.panics {
+            if *at > j.low { return false }
+        }
+        if !self.keptByWrites(&j) || !self.unread(&j) { return false }
+        local spot = w.spot
+        spot.off = start
+        if !self.reach(&j, &spot, w.place) { return false }
+        self.found.push(j)
+        return true
     }
 
     /// Joins the stores that write `size` bytes of the value that has `byte`, the lowest byte of store `w`.
@@ -565,15 +628,7 @@ class Joiner {
             j.parts.push(i as u32)
             j.low = p.at
         }
-        for at in self.panics {
-            if *at > j.low { return false }
-        }
-        if !self.keptByWrites(&j) || !self.unread(&j) || !self.keep(&j, valueOf(byte), first) { return false }
-        local spot = w.spot
-        spot.off = start
-        if !self.reach(&j, &spot, w.place) { return false }
-        self.found.push(j)
-        return true
+        return self.keep(&j, valueOf(byte), first) && self.settle(j, start, w)
     }
 
     /// Whether store `p` writes the bytes of `value` from number `k` on.
@@ -725,6 +780,10 @@ class Joiner {
         local s = self.at(j.at)
         local ty = format("u{}", 8 * j.size)
         local to = deref(w.cast(self.address(w, j), format("*{}", &ty).asStr()), ty.asStr())
+        if j.stores && j.source == NONE {
+            w.push(to, use_(ty.asStr(), w.constant(ty.asStr(), j.constant)))
+            return
+        }
         if j.stores {
             local v = j.source
             if j.shift != 0 { v = w.binary("u64", self.as_(w, v, "u64"), ">>", w.constant("u64", j.shift)) }
@@ -790,16 +849,20 @@ fn noSpot() -> Spot { return Spot { ok: false, frame: false, root: NONE, by: NON
 /// Whether `s` is an integer or a pointer of whole bytes.
 fn isWhole(s: Scalar) -> bool { return (s.kind == KIND_INT || s.kind == KIND_PTR) && s.bits >= 8 }
 
-/// Whether `blk` may hold a form: a shift by whole bytes, and two narrow stores or an operator that joins. Most blocks
-/// stop here.
+/// Whether `blk` may hold a form: two narrow stores of constants, or a shift by whole bytes, and two narrow stores or an
+/// operator that joins. Most blocks stop here.
 fn mayHold(cx: *OptContext, b: *Body, blk: *BasicBlock) -> bool {
     local shifts: u32 = 0
+    local constants: u32 = 0
     local stores: u32 = 0
     local joins: u32 = 0
     for s in blk.statements {
         if !s.place.isLocal() {
             local t: Scalar = cx.lay.scalar(placeType(b, &s.place))
-            if t.kind == KIND_INT && t.bits < 64 { stores += 1 }
+            if t.kind == KIND_INT && t.bits < 64 {
+                stores += 1
+                if s.value.kind == RK_USE && s.value.operands.get(0).kind == OK_CONSTANT { constants += 1 }
+            }
         }
         if s.value.kind != RK_BINARY || s.value.checked { continue }
         local op = s.value.op.asStr()
@@ -807,7 +870,7 @@ fn mayHold(cx: *OptContext, b: *Body, blk: *BasicBlock) -> bool {
         local k = s.value.operands.get(1)
         if (op == "<<" || op == ">>") && k.kind == OK_CONSTANT && k.constant.intBits != 0 && k.constant.intBits % 8 == 0 { shifts += 1 }
     }
-    return shifts > 0 && (joins > 0 || stores > 1)
+    return constants > 1 || (shifts > 0 && (joins > 0 || stores > 1))
 }
 
 /// `join`.
@@ -913,6 +976,18 @@ const LOAD4: str = "p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | (p[
     assert!(joins("p: *u16, x: u64", "p[0] = (x >> 32) as u16\np[1] = (x >> 48) as u16\nreturn 0", 32))
     local big = after("p: *u8, x: u32", "p[0] = (x >> 24) as u8\np[1] = (x >> 16) as u8\np[2] = (x >> 8) as u8\np[3] = x as u8\nreturn 0")
     assert!(big.contains(" as *u32") && big.contains(OP_BSWAP))
+}
+
+@test fn storedConstantsBecomeOneStore() {
+    assert!(joins("p: *u8", "p[0] = 1\np[1] = 2\nreturn 0", 16))
+    assert!(after("p: *u8", "p[1] = 2\np[0] = 1\nreturn 0").contains("const 513"))
+    assert!(joins("p: *u8", "p[2] = 1\np[0] = 2\np[3] = 0\np[1] = 4\nreturn 0", 32))
+    assert!(after("p: *i16", "p[0] = -1\np[1] = 2\nreturn 0").contains("const 196607"))
+    // A gap, a byte written twice, a value that is not known, and one that is read in between.
+    assert!(stays("p: *u8", "p[0] = 1\np[2] = 2\nreturn 0"))
+    assert!(stays("p: *u8, x: u8", "p[0] = x\np[1] = 2\nreturn 0"))
+    assert!(stays("p: *u8, q: *u8", "p[0] = 1\nlocal r = *q\np[1] = 2\nreturn r as u64"))
+    assert!(stays("p: *u8, q: *u8", "p[0] = 1\n*q = 7\np[1] = 2\nreturn 0"))
 }
 
 @test fn otherStoredBytesStay() {

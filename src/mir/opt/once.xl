@@ -3,7 +3,8 @@
 // `while i + 8 <= n { ... i += 8 }` over the bytes of one number is such a loop once the inliner has put 8 for
 // `n`. Its jump kept `i` a variable, and with it every address in the loop. The pass takes loops that start with
 // their test and have one jump back. It follows the values of the test from the constants the loop is entered
-// with; the operations are those const-prop folds.
+// with; the operations are those const-prop folds. A write that gives a local the constant it surely has goes too,
+// and with it the tests that only lead to it.
 //
 //   bb1: c = i + 8 <= 8; if c bb2 else bb3        bb1: c = i + 8 <= 8; if c bb2 else bb3
 //   bb2: ...; i = i + 8; goto bb1           ->    bb2: ...; i = i + 8; c = i + 8 <= 8; goto bb3
@@ -13,52 +14,71 @@ from "std" import String, format
 from "std/testing" import assert
 from "../../session/session" import mirAfter
 #endif
-from "../model" import Body, BasicBlock, Constant, Operand, Statement, OK_CONSTANT, CK_INT, CK_BOOL, RK_USE, RK_BINARY, RK_CAST,
+from "../model" import Body, BasicBlock, Constant, Operand, Statement, Terminator, OK_CONSTANT, CK_INT, CK_BOOL, RK_USE, RK_BINARY, RK_CAST,
     TK_GOTO, TK_BRANCH, constantOperand
 from "context" import OptContext
 from "cfg" import Cfg, Uses, buildCfg, blocksOfLoop, countUses, countStatement, countTerminator, mayLoop, noUses
 from "constprop" import foldRvalue
+from "copyprop" import deadStores
+from "simplify" import simplifyCfg
 from "loops" import headers, landsAt
 
 /// The most statements the pass goes back through for one value.
 const MOST_STEPS: u32 = 6
-/// The most blocks before a loop that may only test whether it runs at all.
-const MOST_TESTS: usize = 3
+/// The most blocks before a loop that may stand between it and the constants it starts with.
+const MOST_TESTS: usize = 4
 
-/// The one block that enters block `to` of `b`, the block `skipped` left out; -1 for none or several.
-fn entryOf(b: *Body, to: u32, skipped: u32) -> i64 {
-    local found: i64 = -1
-    for bi in 0..b.blocks.length() {
-        if bi as u32 == skipped { continue }
-        local succ = b.blocks.get(bi).terminator.successors()
-        for k in 0..succ.length() {
-            if *succ.get(k) != to { continue }
-            if found >= 0 { return -1 }
-            found = bi as i64
-        }
+fn goesTo(t: *Terminator, block: u32) -> bool {
+    local succ = t.successors()
+    for k in 0..succ.length() {
+        if *succ.get(k) == block { return true }
     }
-    return found
+    return false
+}
+
+/// The last statement of `blk` that writes local `id`, or a part of it; nil when there is none.
+fn lastWrite(blk: *BasicBlock, id: u32) -> *Statement {
+    local si = blk.statements.length()
+    while si > 0 {
+        si -= 1
+        local s = blk.statements.get(si)
+        if s.place.localId == id { return s }
+    }
+    return nil
 }
 
 /// The value local `id` of `b` surely has where the loop at block `head` is entered, whose jump back is in block
-/// `back`: a constant that the one block before the loop sets. False when it is not known.
+/// `back`: every way there sets the same constant last. False when it is not known.
 export fn startOf(b: *Body, head: u32, back: u32, id: u32, out: *u64) -> bool {
-    local from_ = entryOf(b, head, back)
-    for hop in 0..MOST_TESTS {
-        if from_ < 0 { return false }
-        local blk = b.blocks.get(from_ as usize)
-        if blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH { return false }
-        local si = blk.statements.length()
-        while si > 0 {
-            si -= 1
-            local s = blk.statements.get(si)
-            if s.place.localId != id { continue }
+    local known = false
+    // `seen`: the blocks before the loop that leave the local alone. The head joins them only when a way out of the
+    // loop comes back to it, and then the jump back counts.
+    local seen = Vec<u32>()
+    local at = head
+    local next: usize = 0
+    while true {
+        // The function is entered at block 0 with no write at all.
+        if at == 0 || (b.hasPad && b.padBlock == at) { return false }
+        for blk, bi in b.blocks {
+            local p = bi as u32
+            local t = &blk.terminator
+            if next == 0 && p == back || !goesTo(t, at) || seen.contains(&p) { continue }
+            if t.kind != TK_GOTO && t.kind != TK_BRANCH { return false }
+            local s = lastWrite(blk, id)
+            if s == nil {
+                if seen.length() == MOST_TESTS { return false }
+                seen.push(p)
+                continue
+            }
             local o = s.value.kind == RK_USE ? s.value.operands.get(0) : nil
             if !s.place.isLocal() || o == nil || o.kind != OK_CONSTANT || o.constant.kind != CK_INT { return false }
+            if known && *out != o.constant.intBits { return false }
             *out = o.constant.intBits
-            return true
+            known = true
         }
-        from_ = entryOf(b, from_ as u32, from_ as u32)
+        if next == seen.length() { return known }
+        at = *seen.get(next)
+        next += 1
     }
     return false
 }
@@ -165,7 +185,7 @@ fn backOf(b: *Body, g: *Cfg, head: u32, inLoop: *Vec<bool>) -> i64 {
 }
 
 /// Whether block `blk` ends in a test of a value against a constant, as the loops of this pass do.
-fn testsConstant(blk: *BasicBlock) -> bool {
+export fn testsConstant(blk: *BasicBlock) -> bool {
     local t = &blk.terminator
     if t.kind != TK_BRANCH || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() { return false }
     local si = blk.statements.length()
@@ -186,13 +206,64 @@ fn anyTestsConstant(b: *Body) -> bool {
     return false
 }
 
-/// `once`: true when a loop went.
+/// Takes away the one statement of a block that sets a local to the constant it has on every way there: the block
+/// is then empty, and so may be the test that leads to it. True when one went.
+fn dropRepeats(b: *Body) -> bool {
+    local changed = false
+    for blk, bi in b.blocks {
+        if blk.terminator.kind != TK_GOTO || blk.statements.length() != 1 { continue }
+        local s = blk.statements.get(0)
+        if !s.place.isLocal() || s.value.kind != RK_USE { continue }
+        local o = s.value.operands.get(0)
+        local v: u64 = 0
+        if o.kind != OK_CONSTANT || o.constant.kind != CK_INT || !startOf(b, bi as u32, bi as u32, s.place.localId, &v) ||
+            v != o.constant.intBits || countUses(b).isTaken(s.place.localId) { continue }
+        blk.statements.clear()
+        changed = true
+    }
+    return changed
+}
+
+/// Whether a branch goes either straight to a block or there through one that only writes locals nobody reads.
+fn hidesTest(b: *Body) -> bool {
+    local u = noUses(0)
+    local counted = false
+    for blk in b.blocks {
+        local t = &blk.terminator
+        if t.kind != TK_BRANCH || t.targets.length() != 2 { continue }
+        for side in 0..2 as usize {
+            local over = b.blocks.get(*t.targets.get(side) as usize)
+            if over.terminator.kind != TK_GOTO || over.statements.length() == 0 ||
+                *over.terminator.targets.get(0) != *t.targets.get(1 - side) || !over.statements.get(0).place.isLocal() { continue }
+            if !counted {
+                u = countUses(b)
+                counted = true
+            }
+            local dead = true
+            for s in over.statements {
+                if !s.place.isLocal() || u.readCount(s.place.localId) > 0 || u.isTaken(s.place.localId) { dead = false }
+            }
+            if dead { return true }
+        }
+    }
+    return false
+}
+
+/// `once`: true when a loop or a repeated write went.
 export fn once(b: *Body, cx: *OptContext) -> bool {
-    if !anyTestsConstant(b) || !mayLoop(b) { return false }
+    local changed = dropRepeats(b)
+    if changed || hidesTest(b) {
+        // Each round may leave one more test of a chain (`a && b`) with nothing to decide.
+        for round in 0..MOST_TESTS {
+            local dead = deadStores(b, cx)
+            if !simplifyCfg(b) && !dead { break }
+        }
+        changed = true
+    }
+    if !anyTestsConstant(b) || !mayLoop(b) { return changed }
     local g = buildCfg(b)
     local heads = headers(&g)
     local u = countUses(b)
-    local changed = false
     for h in heads {
         local head = *h
         if !testsConstant(b.blocks.get(head as usize)) || landsAt(b, head) { continue }
@@ -255,6 +326,49 @@ fn jumps(mir: String) -> bool {
     // A start that is not known.
     assert!(jumps(wordsOf("p[0] as usize", "8")))
     assert!(jumps(wordsOf("0", "8000")))
+}
+
+/// Whether a loop `while i < 3` is one, when `i` starts as `a` or, by a test, as `b`.
+fn loopsFrom(a: str, b: str) -> bool {
+    return mirAfter(format("""
+export fn f(p: *u64, q: *u64, c: bool) -> u64 {{
+    local h: u64 = 7
+    local i: usize = {}
+    if c {{
+        p[9] = 1
+        i = {}
+    }}
+    while i < 3 {{
+        h = (h ^ p[i]) * 31
+        i += 1
+    }}
+    return h
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", a, b).asStr(), "opt").contains(" + const 1")
+}
+
+@test fn everyWayToTheLoopMustAgreeOnTheStart() {
+    assert!(!loopsFrom("0", "0"))
+    assert!(loopsFrom("0", "1"))
+    assert!(loopsFrom("0", "p[1] as usize"))
+}
+
+/// Whether a test is left when `i`, which is 0, is set to `v` behind it.
+fn testsBefore(v: str) -> bool {
+    return mirAfter(format("""
+export fn f(a: usize, c: usize) -> usize {{
+    local i: usize = 0
+    if a & 7 == 0 && c & 7 == 0 {{ i = {} }}
+    return i + a
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", v).asStr(), "opt").contains("branch")
+}
+
+@test fn aWriteThatChangesNothingGoesWithItsTests() {
+    assert!(!testsBefore("0"))
+    assert!(testsBefore("1"))
 }
 
 @test fn aCounterABranchOfTheTurnWritesIsNotKnown() {

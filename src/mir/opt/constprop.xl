@@ -9,7 +9,8 @@
 //                  (src/codegen/common/types.xl). The blocks are walked in their order, and a
 //                  folded value reaches the later blocks it dominates in the same walk. A branch
 //                  on a constant is left for simplify-cfg. A read of a `const` that holds one
-//                  literal is that literal.
+//                  literal is that literal, and so are the length of a text
+//                  literal and its byte at a constant index.
 //   inst-simplify  An integer identity becomes a use of the operand (`x + 0`, `x * 1`, `x | 0`,
 //                  `x & -1`, `x << 0`, ...), `x * 0` and `x & 0` become 0 when reading `x` cannot
 //                  trap, a multiplication by a power of two becomes a shift, an unsigned division
@@ -24,11 +25,15 @@
 // range of the target type. An f32 operand is rounded to f32 first, and an f32 result is the f64
 // result rounded once: for `+ - * /` that is the correctly rounded f32 result.
 from "std" import String, Vec
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
 from "../../util/sym" import sym
 from "../model" import Body, Place, Constant, Operand, Rvalue, Statement, Terminator,
     constantOperand, useRvalue, LK_TEMP, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, CK_FLOAT, CK_BOOL,
     RK_USE, RK_UNARY, RK_BINARY, RK_CAST, RK_AGGREGATE, RK_REPEAT, RK_SLICE, TK_BRANCH, TK_RETURN,
-    TK_CALL, CL_BUILTIN, CL_SYSCALL, CK_GLOBAL, PK_DEREF
+    TK_CALL, CL_BUILTIN, CL_SYSCALL, CK_GLOBAL, CK_STR, PK_DEREF, PK_FIELD, PK_INDEX
 from "../../hir/abi" import view, E_FLOAT_CONST, E_BOOL_CONST
 from "../../codegen/common/types" import Scalar, canonical, KIND_INT, KIND_BOOL, KIND_FLOAT
 from "../../codegen/common/layout" import K_INT
@@ -40,6 +45,7 @@ from "../../util/float/convert" import pow2, floatFits, floatToInt
 from "../../util/collections/vecs" import filled
 from "cfg" import Uses, countUses
 from "facts" import Facts, computeFacts, DomTree, buildGraph, buildDomTree
+from "memory" import Memory
 
 // ---- constants ---------------------------------------------------------------------------------
 
@@ -289,9 +295,13 @@ class Prop {
     single: Vec<i32>       ///< per local: the block of its one constant write, -1 none
     singleAt: Vec<u32>     ///< per local: the statement of that write
     cur: u32
+    facts: Facts           ///< for `mem`
+    mem: *Memory           ///< made at the first question; nil before it
     changed: bool
 
     fn init(self, cx: *OptContext, b: *Body) {
+        self.facts = Facts()
+        self.mem = nil
         self.cx = cx
         self.b = b
         self.u = countUses(b)
@@ -340,6 +350,8 @@ class Prop {
             return
         }
         if o.place.projections.length() != 0 {
+            self.textLength(o, bi)
+            self.textByte(o, bi)
             self.global(o, bi)
             return
         }
@@ -354,9 +366,51 @@ class Prop {
         self.changed = true
     }
 
+    /// `s.len` of a local that holds a text literal becomes the number of its bytes.
+    fn textLength(self, o: *Operand, bi: u32) {
+        local step = o.place.projections.get(0)
+        if o.place.projections.length() != 1 || step.kind != PK_FIELD || step.field != 1 {
+            return
+        }
+        local text = self.known(o.place.localId, bi)
+        if text == nil || text.kind != CK_STR {
+            return
+        }
+        local c = Constant()
+        if intResult(self.cx, step.typeName.asStr(), text.text.length() as u64, &c) {
+            *o = constantOperand(c)
+            self.changed = true
+        }
+    }
+
+    /// A byte of a text literal, read through a pointer at a constant index, becomes a constant.
+    fn textByte(self, o: *Operand, bi: u32) {
+        if o.kind == OK_CONSTANT || o.place.projections.length() != 1 { return }
+        local step = o.place.projections.get(0)
+        if step.kind != PK_INDEX || step.typeName.asStr() != "u8" { return }
+        local index = self.known(step.index, bi)
+        local k: u64 = 0
+        if index == nil || !intConst(self.cx, index, &k) { return }
+        if self.mem == nil {
+            // What a statement writes stays the same value while this pass runs, and stays where it is.
+            self.facts = computeFacts(self.b)
+            self.mem = new Memory(self.cx, self.b, &self.facts)
+        }
+        local byte = self.mem.textByte(o.place.localId, k)
+        local c = Constant()
+        if byte >= 0 && intResult(self.cx, "u8", byte as u64, &c) {
+            *o = constantOperand(c)
+            self.changed = true
+        }
+    }
+
+    fn drop(self) {
+        if self.mem != nil { delete self.mem }
+    }
+
     /// `*(&K)` of a `const K` with a scalar literal becomes the literal.
     fn global(self, o: *Operand, bi: u32) {
-        if o.place.projections.length() != 1 || o.place.projections.get(0).kind != PK_DEREF {
+        if o.kind == OK_CONSTANT || o.place.projections.length() != 1 || o.place.projections.get(0).kind != PK_DEREF {
             return
         }
         local a = self.known(o.place.localId, bi)
@@ -481,6 +535,46 @@ export fn constProp(b: *Body, cx: *OptContext) -> bool {
     }
     return p.changed
 }
+
+#if test
+@test fn theLengthOfALiteralIsAConstant() {
+    local mir = mirAfter("""
+fn pick(s: str) -> usize { return s.len as usize * 3 }
+export fn f() -> usize { return pick("abcd") }
+export fn g(c: bool) -> usize {
+    local s = "ab"
+    if c { s = "xyz" }
+    return s.len as usize
+}
+@entry fn main() -> i32 { return 0 }
+""", "opt")
+    assert!(mir.contains("return const 12"))
+    // Which text it is, nobody knows here.
+    assert!(mir.contains(".1"))
+}
+
+@test fn aByteOfALiteralIsAConstant() {
+    local mir = mirAfter("""
+fn pick(p: *u8, k: usize) -> u8 { return p[k] }
+export fn f() -> u8 { return pick("abcd".ptr, 2) }
+@entry fn main() -> i32 { return 0 }
+""", "opt")
+    assert!(mir.contains("return const 99"))
+    // Two texts, and a byte behind the end.
+    local other = mirAfter("""
+fn pick(p: *u8, k: usize) -> u8 { return p[k] }
+export fn g(c: bool) -> u8 {
+    local s = "ab"
+    if c { s = "xyz" }
+    return pick(s.ptr, 1)
+}
+export fn h() -> u8 { return pick("ab".ptr, 7) }
+@entry fn main() -> i32 { return 0 }
+""", "opt")
+    assert!(!other.contains("return const 98") && !other.contains("return const 121"))
+    assert!(other.split(".0[_").length() == 3)
+}
+#endif
 
 // ---- inst-simplify -----------------------------------------------------------------------------
 
