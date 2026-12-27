@@ -30,7 +30,7 @@ export const compilerSpec = z.string().describe("current (the tree now), release
 
 /** Every check of a program takes its source as text or as a file. */
 export const sourceArgs = {
-  source: z.string().optional().describe("the program as text; imports of the stdlib work"),
+  source: z.string().optional().describe("the program as text; imports of the stdlib work; one statement per line, no `;`; `@noinline fn` keeps a function apart"),
   file: z.string().optional().describe("or a file, relative to the repository"),
 };
 
