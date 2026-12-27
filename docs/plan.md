@@ -42,8 +42,6 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 
 - 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: it takes about 4% of the
   CPU time of a self-build at `-O3`, as much as a large pass, and changes few bodies.
-- 2.7 Search loops with an early exit compare 16 bytes per turn: 21 to 5. The reads are aligned, so that none crosses into
-  a page that is not mapped. Large.
 - 2.8 A struct field or the cell before stays in a register over a loop: dp/levenshtein 25 to 13, vec/reverse 34 to 22,
   sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
 - 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88

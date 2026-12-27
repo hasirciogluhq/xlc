@@ -1,0 +1,235 @@
+// search: a loop that looks for an element compares two vectors of them per turn.
+//
+//   bb1: c = p[i] == x; if c bb3 else bb2
+//   bb2: i = i + 1; d = i < n; if d bb1 else bb4
+//
+// It is a loop of two blocks: `head` ends in the compare that may leave the loop, `last` steps and jumps back. It
+// loads the elements of one array, writes no memory and compares with `==` or `!=` (common/vector.xl `compareLanes`).
+//
+// The loop may leave long before `n`, so the memory behind the element it finds may not exist. A turn therefore
+// reads one aligned block of 32 bytes (64 with AVX2) whose first element the loop surely reads: such a
+// block lies in one page. The new blocks before the loop are
+//
+//   entry    how many turns follow the first one; the old loop when they do not fill two blocks
+//   first    `head` and `last` once more, up to the first aligned element, with a counter of their own
+//   turns    compare a block; on when it has nothing that leaves the loop
+//   then     the counters move over the blocks without a hit, and the old loop finds the place in the next
+//            one, or ends: it makes one turn at least, so all it leaves behind it computes itself.
+from "std" import Vec
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/bits/bits" import log2Floor
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../../codegen/common/types" import Scalar, KIND_INT
+from "../../codegen/common/vector" import elemName, vectorWith
+from "../model" import Body, BasicBlock, Operand, Place, Statement, PK_DEREF, PK_INDEX, OK_CONSTANT, RK_ADDRESS_OF, RK_SLICE,
+    TK_BRANCH
+from "context" import OptContext
+from "cfg" import Uses, countUses, mayLoop
+from "loops" import landsAt
+from "vectorize" import Lanes, enterAt, entries
+from "widen" import Ending, Shape, Writer, copyOf, endingOf
+
+/// The blocks of such a loop.
+struct Search {
+    head: u32
+    last: u32
+    side: usize    ///< the target of `head` that leaves the loop
+}
+
+/// Whether block `i` ends in a branch by a local.
+fn branches(b: *Body, i: u32) -> bool {
+    local t = &b.blocks.get(i as usize).terminator
+    return t.kind == TK_BRANCH && t.targets.length() == 2 && t.operand.kind != OK_CONSTANT && t.operand.place.isLocal()
+}
+
+/// Whether block `head` starts a loop of two blocks that nothing else enters in the middle.
+fn findSearch(b: *Body, head: u32, out: *Search) -> bool {
+    if !branches(b, head) { return false }
+    local t = &b.blocks.get(head as usize).terminator
+    for side in 0..2 as usize {
+        local last = *t.targets.get(1 - side)
+        if last == head || *t.targets.get(side) == head || *t.targets.get(side) == last || !branches(b, last) { continue }
+        local back = &b.blocks.get(last as usize).terminator
+        if (*back.targets.get(0) == head) == (*back.targets.get(1) == head) || entries(b, last) != 1 || landsAt(b, head) ||
+            landsAt(b, last) { continue }
+        *out = Search { head: head, last: last, side: side }
+        return true
+    }
+    return false
+}
+
+/// Whether `p` may read memory that is not the frame of the function.
+fn reaches(p: *Place) -> bool {
+    for pr in p.projections { if pr.kind == PK_DEREF || pr.kind == PK_INDEX { return true } }
+    return false
+}
+
+/// Whether the statements of block `last` can run before their turn: they read no memory a hit in `head` may guard, and
+/// but for the counters and the condition only they read what they write.
+fn lastIsPlain(b: *Body, u: *Uses, sh: *Shape, last: *BasicBlock) -> bool {
+    local refs = Vec<u32>()
+    for s in last.statements {
+        if (s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE) && reaches(&s.value.place) { return false }
+        for o in s.value.operands { if o.kind != OK_CONSTANT && reaches(&o.place) { return false } }
+        statementRefs(s, false, &refs)
+    }
+    for s in last.statements {
+        local id = s.place.localId
+        if sh.ivs.contains(&id) || id == last.terminator.operand.place.localId { continue }
+        local n: u32 = 0
+        for r in refs { if *r == id { n += 1 } }
+        if n != u.readCount(id) { return false }
+    }
+    return true
+}
+
+/// The bits of all matches of a block, `hit`: whether one decides to leave the loop, or one that is missing.
+fn joinMatches(w: *Writer, lanes: *Lanes, parts: *Vec<u32>, hit: bool) -> u32 {
+    local word = Scalar { kind: KIND_INT, bits: 64, signed: false }
+    local vec = vectorWith(word, lanes.bits)
+    local op: str = hit ? "|" : "&"
+    local all = w.hold(vec.asStr(), copyOf(*parts.get(0)))
+    for i in 1..parts.length() { all = w.binary(vec.asStr(), all, op, copyOf(*parts.get(i))) }
+    return lanes.unary(w, hit ? "fold| " : "fold& ", elemName(word).asStr(), copyOf(all))
+}
+
+/// Writes the blocks before the loop; `statements` are those of both of its blocks.
+fn write(b: *Body, s: *Search, lanes: *Lanes, end: *Ending, statements: *Vec<Statement>) {
+    local sh = lanes.sh
+    local count = b.blocks.length()
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    local entry = w.block()
+    local fixed = Vec<u32>()
+    local more = lanes.firstTurn(&w, end, statements, &fixed)
+    w.check(more, ">=", w.constant("usize", 2 * lanes.turn), s.head)
+    local size = lanes.streams.get(0).elem.bits as u64 / 8
+    local bytes = lanes.turn * size
+    local at = lanes.streams.get(0).address
+    if size > 1 { w.check(w.word(at, "&", size - 1), "==", w.constant("usize", 0), s.head) }
+    // The bytes, then the elements, before the first aligned block.
+    local skip = w.word(w.binary("usize", w.hold("usize", w.constant("usize", 0)), "-", copyOf(at)), "&", bytes - 1)
+    w.binaryInto(at, "usize", at, "+", copyOf(skip))
+    local before = size > 1 ? w.word(skip, ">>", log2Floor(size) as u64) : w.hold("usize", copyOf(skip))
+    local turns = w.word(w.binary("usize", more, "-", copyOf(before)), ">>", log2Floor(lanes.turn) as u64)
+    local whole = w.hold("usize", copyOf(turns))
+    local none = w.compare(before, "==", w.constant("usize", 0))
+    local start = w.at
+
+    // The old turns, up to there. They write the locals of the loop, so its ways out find what they read.
+    local head = b.blocks.get(s.head as usize).clone()
+    local last = b.blocks.get(s.last as usize).clone()
+    local head1 = w.block()
+    local last1 = w.block()
+    head.terminator.targets.set(1 - s.side, last1)
+    local id = head.terminator.operand.place.localId
+    if sh.u.readCount(id) == 1 {
+        // A condition with one definition stays a compare and a jump in the selectors.
+        local own = w.temp(w.typeOf(id).asStr())
+        for x in head.statements { if x.place.isLocal() && x.place.localId == id { x.place.localId = own } }
+        head.terminator.operand.place.localId = own
+    }
+    b.blocks.set(head1 as usize, head)
+    for i in 0..last.statements.length() - 1 { b.blocks.get(last1 as usize).statements.push(last.statements.get(i).clone()) }
+    w.binaryInto(before, "usize", before, "-", w.constant("usize", 1))
+    local again = w.compare(before, "!=", w.constant("usize", 0))
+    local ready = w.block()
+    w.branch(last1, again, head1, ready)
+    w.branch(start, none, ready, head1)
+
+    lanes.splatSames(&w, statements)
+    local top = w.block()
+    w.goto_(ready, top)
+    lanes.body(&w, statements)
+    local m = *lanes.matchOf(&copyOf(id))
+    local hit = (s.side == 0) != m.differ
+    local bits = joinMatches(&w, lanes, lanes.values.get(id as usize), hit)
+    local found = w.compare(bits, "!=", w.constant("u64", hit ? 0 : ~(0 as u64)))
+    local next = w.block()
+    w.binaryInto(at, "usize", at, "+", w.constant("usize", bytes))
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local on = w.compare(turns, "!=", w.constant("usize", 0))
+    local then = w.block()
+    w.branch(top, found, then, next)
+    w.branch(next, on, top, then)
+
+    w.at = then
+    lanes.moveCounters(&w, w.word(w.binary("usize", whole, "-", copyOf(turns)), "<<", log2Floor(lanes.turn) as u64))
+    w.goto_(then, s.head)
+    // The edge of `last` stays: it is the jump back of the old loop.
+    local back = b.blocks.get(s.last as usize).terminator.clone()
+    enterAt(b, count, s.head, entry)
+    b.blocks.get(s.last as usize).terminator = back
+}
+
+/// Gives loop `s` its vector turns; false when it has no form for them.
+fn takeSearch(cx: *OptContext, b: *Body, s: *Search) -> bool {
+    local u = countUses(b)
+    local old = b.blocks.get(s.head as usize).clone()
+    local last = b.blocks.get(s.last as usize)
+    local id = old.terminator.operand.place.localId
+    // One block while the loop is read.
+    local whole = b.blocks.get(s.head as usize)
+    for x in last.statements { whole.statements.push(x.clone()) }
+    whole.terminator = last.terminator.clone()
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, &u, s.head)
+    sh.size = WIDE_BYTES
+    sh.findCounters()
+    local lanes = Lanes(&sh)
+    lanes.search = id as i64
+    local ok = sh.ok && sh.ivs.length() > 0 && lanes.read() && endingOf(&sh, &end) &&
+        sh.compare as usize + 1 == whole.statements.length() && u.readCount(last.terminator.operand.place.localId) == 1 &&
+        lastIsPlain(b, &u, &sh, last)
+    local statements = Vec<Statement>()
+    for x in b.blocks.get(s.head as usize).statements { statements.push(x.clone()) }
+    b.blocks.set(s.head as usize, old)
+    if !ok { return false }
+    write(b, s, &lanes, &end, &statements)
+    return true
+}
+
+/// `search`.
+export fn search(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local changed = false
+    for i in 1..b.blocks.length() {
+        local s = Search { head: 0, last: 0, side: 0 }
+        if findSearch(b, i as u32, &s) && takeSearch(cx, b, &s) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// Whether the loop `loop_` over `p`, `n` elements, has vectors after the pass.
+fn hasVectors(loop_: str) -> bool {
+    return mirAfter(String("""
+struct Text { at: *u8, size: usize }
+export fn f(p: *u8, w: *u16, q: *u64, t: *Text, n: usize, x: u8) -> usize {
+    local i: usize = 0
+    LOOP
+    return i
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("LOOP", loop_).asStr(), "search").contains("fold")
+}
+
+@test fn aSearchHasVectors() {
+    assert!(hasVectors("for k in 0..n { if p[k] == x { return k } }"))
+    assert!(hasVectors("while i < n && p[i] != 0 { i += 1 }"))
+    assert!(hasVectors("while i < n && p[i] == x { i += 1 }"))
+}
+
+@test fn otherSearchesStay() {
+    // No bound, two arrays, a store, elements without a compare of lanes, a bound the hit may guard.
+    assert!(!hasVectors("while p[i] != x { i += 1 }"))
+    assert!(!hasVectors("while i < n && p[i] == p[i + n] { i += 1 }"))
+    assert!(!hasVectors("while i < n && p[i] != x {\n p[i] = 3\n i += 1 }"))
+    assert!(!hasVectors("while i < n && w[i] != 9 { i += 1 }"))
+    assert!(!hasVectors("while p[i] != x {\n i += 1\n if i >= t.size { break } }"))
+}
+#endif
