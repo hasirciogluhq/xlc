@@ -47,8 +47,8 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 - 2.8 A struct field or the cell before stays in a register over a loop: dp/levenshtein 25 to 13, vec/reverse 34 to 22,
   sort10/selection 53 to 27. Correct aliasing is the hard part. Large.
 - 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
-  to 72, Rust 13. Left: a copy of the callee per comparison when a program sorts one type in several ways, and the rest of
-  the way to 59.
+  to 63 (with src/mir/opt/decide.xl), Rust 13. Left: a copy of the callee per comparison when a program sorts one type in
+  several ways.
 - 2.10 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
 - Tried without gain: a comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants

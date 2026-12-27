@@ -1,0 +1,282 @@
+// Tests whose outcome is known on some way to them, a part of simplify-cfg from -O1 on. An inlined comparison
+// function that gives -1, 0 or 1 leaves both forms behind:
+//
+//   bb1: c = a < b; if c bb2 else bb3
+//   bb2: r = -1; goto bb6
+//   bb3: d = b < a; if d bb4 else bb5
+//   bb4: r = 1; goto bb6
+//   bb5: r = 0; goto bb6
+//   bb6: t = r <= 0; if t bb7 else bb8
+//
+// `threadTests`: a jump from a block that sets `r` to a constant goes straight to the side the test takes, so
+// bb2 and bb5 go to bb7 and bb4 goes to bb8. A block that starts a loop keeps its ways in: entered behind its
+// test, the loop would start with another block.
+//
+// `skipTests`: when `a < b` holds, `b < a` does not, so bb1 may as well ask bb3 alone: its two ways then
+// end in the same block. One comparison is left.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../model" import Body, BasicBlock, Constant, Operand, Rvalue, Statement, OK_CONSTANT, CK_INT, CK_BOOL, RK_USE, RK_BINARY,
+    TK_GOTO, TK_BRANCH, constantOperand
+from "context" import OptContext
+from "cfg" import PredLists, Uses, buildCfg, countUses, noUses, predsOf
+from "constprop" import foldRvalue
+from "loops" import headers
+
+/// The one statement of block `blk` when it sets the bool the block then branches on, else nil.
+fn testOf(blk: *BasicBlock) -> *Statement {
+    local t = &blk.terminator
+    if blk.statements.length() != 1 || t.kind != TK_BRANCH || t.targets.length() != 2 || t.operand.kind == OK_CONSTANT ||
+        !t.operand.place.isLocal() { return nil }
+    local s = blk.statements.get(0)
+    local same = s.place.isLocal() && s.place.localId == t.operand.place.localId
+    return same && s.value.kind == RK_BINARY && !s.value.checked ? s : nil
+}
+
+/// The constant block `blk` leaves in the whole local `id`, else nil.
+fn leaves(blk: *BasicBlock, id: u32) -> *Constant {
+    local si = blk.statements.length()
+    while si > 0 {
+        si -= 1
+        local s = blk.statements.get(si)
+        if s.place.localId != id { continue }
+        if !s.place.isLocal() || s.value.kind != RK_USE || s.value.operands.get(0).kind != OK_CONSTANT { return nil }
+        return &s.value.operands.get(0).constant
+    }
+    return nil
+}
+
+/// The side, 0 or 1, that the test `s` takes behind block `blk`, which leaves a constant in the local it compares
+/// with another constant; -1 when that is not so.
+fn sideBehind(cx: *OptContext, blk: *BasicBlock, s: *Statement) -> i64 {
+    local first = s.value.operands.get(0).kind != OK_CONSTANT
+    local o = s.value.operands.get(first ? 0 : 1)
+    if o.kind == OK_CONSTANT || !o.place.isLocal() || s.value.operands.get(first ? 1 : 0).kind != OK_CONSTANT { return -1 }
+    local c = leaves(blk, o.place.localId)
+    if c == nil { return -1 }
+    local v = s.value.clone()
+    v.operands.set(first ? 0 : 1, constantOperand(c.clone()))
+    local r = Constant()
+    if !foldRvalue(cx, &v, &r) || r.kind != CK_BOOL { return -1 }
+    return r.boolValue ? 0 : 1
+}
+
+/// The uses of the locals, counted when they are first asked for: most bodies have nothing to decide.
+class LazyUses {
+    b: *Body
+    known: bool
+    u: Uses
+
+    fn init(self, b: *Body) {
+        self.b = b
+        self.known = false
+        self.u = noUses(0)
+    }
+
+    fn all(self) -> *Uses {
+        if !self.known {
+            self.u = countUses(self.b)
+            self.known = true
+        }
+        return &self.u
+    }
+
+    /// Whether a block may be passed by: what its test `s` sets is read by its branch alone, and only statements
+    /// change what it reads.
+    fn passable(self, s: *Statement) -> bool {
+        if self.all().readCount(s.place.localId) != 1 || self.all().isTaken(s.place.localId) { return false }
+        for o in s.value.operands {
+            if o.kind != OK_CONSTANT && (!o.place.isLocal() || self.all().isTaken(o.place.localId)) { return false }
+        }
+        return true
+    }
+}
+
+/// Whether every way into block `to` is a jump behind which the side of its test `s` is known. It rules out the
+/// loops that count, before the graph is built.
+fn allKnown(b: *Body, cx: *OptContext, preds: *PredLists, to: usize, s: *Statement) -> bool {
+    local ways = preds.get(to)
+    for k in 0..ways.length() {
+        local blk = b.blocks.get(*ways.get(k) as usize)
+        if blk.terminator.kind != TK_GOTO || sideBehind(cx, blk, s) < 0 { return false }
+    }
+    return ways.length() > 0
+}
+
+fn threadTests(b: *Body, cx: *OptContext, uses: *LazyUses) -> bool {
+    local found = Vec<usize>()
+    for blk, bi in b.blocks {
+        local s = bi == 0 || (b.hasPad && b.padBlock as usize == bi) ? nil : testOf(blk)
+        if s != nil && (s.value.operands.get(0).kind == OK_CONSTANT || s.value.operands.get(1).kind == OK_CONSTANT) { found.push(bi) }
+    }
+    if found.length() == 0 { return false }
+    local preds = predsOf(b)
+    local kept = Vec<usize>()
+    for to in found { if allKnown(b, cx, &preds, *to, testOf(b.blocks.get(*to))) { kept.push(*to) } }
+    if kept.length() == 0 { return false }
+    local g = buildCfg(b)
+    local heads = headers(&g)
+    local changed = false
+    // Every way in is a `goto`, so no two of these tests share one and the lists stay true.
+    for to in kept {
+        local test = b.blocks.get(*to)
+        local s = testOf(test)
+        if heads.contains(&(*to as u32)) || !uses.passable(s) { continue }
+        local ways = preds.get(*to)
+        for k in 0..ways.length() {
+            local blk = b.blocks.get(*ways.get(k) as usize)
+            blk.terminator.targets.set(0, *test.terminator.targets.get(sideBehind(cx, blk, s) as usize))
+        }
+        changed = true
+    }
+    return changed
+}
+
+/// What two values may be to each other, a bit each. Floats that are not ordered are neither less, equal nor greater.
+const LESS: u32 = 1
+const EQUAL: u32 = 2
+const GREATER: u32 = 4
+const UNORDERED: u32 = 8
+const ANY: u32 = 15
+
+/// For which relations of its operands the comparison `op` holds; 0 when it is none.
+fn relations(op: str) -> u32 {
+    switch {
+        case op == "<" { return LESS }
+        case op == "<=" { return LESS | EQUAL }
+        case op == ">" { return GREATER }
+        case op == ">=" { return GREATER | EQUAL }
+        case op == "==" { return EQUAL }
+        case op == "!=" { return LESS | GREATER | UNORDERED }
+        default { return 0 }
+    }
+}
+
+/// The same relations seen from the other operand.
+fn mirrored(r: u32) -> u32 {
+    return (r & (EQUAL | UNORDERED)) | ((r & LESS) != 0 ? GREATER : 0) | ((r & GREATER) != 0 ? LESS : 0)
+}
+
+/// The side, 0 or 1, a test that holds for `asked` takes when only the relations `left` are possible; -1 when both.
+fn sideFor(asked: u32, left: u32) -> i64 {
+    if (left & ~asked) == 0 { return 0 }
+    return (left & asked) == 0 ? 1 : -1
+}
+
+fn sameValue(x: *Operand, y: *Operand) -> bool {
+    if x.kind == OK_CONSTANT || y.kind == OK_CONSTANT {
+        return x.kind == y.kind && x.constant.kind == CK_INT && y.constant.kind == CK_INT && x.constant.intBits == y.constant.intBits
+    }
+    return x.place.isLocal() && y.place.isLocal() && x.place.localId == y.place.localId
+}
+
+/// The relations for which `s` holds, as those of the operands of `like`; 0 when it does not compare the same two.
+fn relationsLike(s: *Statement, like: *Statement) -> u32 {
+    local x = &s.value.operands
+    local y = &like.value.operands
+    if sameValue(x.get(0), y.get(0)) && sameValue(x.get(1), y.get(1)) { return relations(s.value.op.asStr()) }
+    if sameValue(x.get(0), y.get(1)) && sameValue(x.get(1), y.get(0)) { return mirrored(relations(s.value.op.asStr())) }
+    return 0
+}
+
+fn skipTests(b: *Body, uses: *LazyUses) -> bool {
+    local changed = false
+    for blk, bi in b.blocks {
+        local t = &blk.terminator
+        if t.kind != TK_BRANCH || t.targets.length() != 2 || blk.statements.length() == 0 || t.operand.kind == OK_CONSTANT { continue }
+        local s = blk.statements.last()
+        if !t.operand.place.isLocal() || !s.place.isLocal() || s.place.localId != t.operand.place.localId ||
+            s.value.kind != RK_BINARY { continue }
+        local holds = relations(s.value.op.asStr())
+        if holds == 0 { continue }
+        for side in 0..2 as usize {
+            // Behind `side` lies the end, behind the other one the second test.
+            local second = *t.targets.get(1 - side)
+            if second as usize == bi { continue }
+            local test = b.blocks.get(second as usize)
+            local s2 = testOf(test)
+            if s2 == nil { continue }
+            local asked = relationsLike(s2, s)
+            if asked == 0 { continue }
+            local taken = sideFor(asked, side == 0 ? holds : ANY & ~holds)
+            if taken < 0 || *test.terminator.targets.get(taken as usize) != *t.targets.get(side) || !uses.passable(s2) { continue }
+            t.kind = TK_GOTO
+            t.operand = Operand()
+            t.targets.clear()
+            t.targets.push(second)
+            changed = true
+            break
+        }
+    }
+    return changed
+}
+
+/// Both parts; true when a jump changed.
+export fn decideTests(b: *Body, cx: *OptContext) -> bool {
+    local uses = LazyUses(b)
+    local threaded = threadTests(b, cx, &uses)
+    return skipTests(b, &uses) || threaded
+}
+
+#if test
+/// The MIR of a function that calls a three-way comparison of two `ty` and returns `then` or 5.
+fn compared(ty: str, test: str) -> String {
+    local mir = mirAfter(format("""
+type T = {}
+fn order(a: T, b: T) -> i32 {{
+    if a < b {{ return -1 }}
+    if b < a {{ return 1 }}
+    return 0
+}}
+export fn f(a: T, b: T, p: *u64, q: *u64) {{
+    if order(a, b) {} {{ *p = 5 }} else {{ *q = 6 }}
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", ty, test).asStr(), "opt")
+    return String(mir.split("fn f ").get(1).split("fn main").get(0).asStr())
+}
+
+fn branches(mir: *String) -> usize { return mir.split("branch").length() - 1 }
+
+@test fn aThreeWayComparisonBecomesOne() {
+    for ty in ["u64", "i32", "f64"] {
+        for test in ["<= 0", "< 0", "> 0", ">= 0"] {
+            local mir = compared(*ty, *test)
+            assert!(branches(&mir) == 1 && !mir.contains("= const 1\n"))
+        }
+    }
+}
+
+@test fn aTestOfEqualityKeepsBothComparisons() {
+    local mir = compared("u64", "== 0")
+    assert!(branches(&mir) == 2)
+}
+
+@test fn aLoopKeepsItsTest() {
+    // The first turn is sure, but the block before the loop still goes to its test, bb1.
+    local mir = mirAfter("""
+export fn f(p: *u64) {
+    local i: usize = 0
+    while i < 9 {
+        p[i] = 3
+        i += 1
+    }
+}
+@entry fn main() -> i32 { return 0 }
+""", "bce")
+    assert!(mir.split("  bb1:").get(1).split("  bb2:").get(0).contains(" < const 9"))
+}
+
+@test fn relationsOfComparisons() {
+    // `a < b` rules `b < a` out, `a <= b` does not rule `b <= a` out.
+    assert!(sideFor(mirrored(relations("<")), relations("<")) == 1)
+    assert!(sideFor(mirrored(relations("<=")), relations("<=")) == -1)
+    // Not less is not greater or equal: the values may have no order.
+    assert!(sideFor(relations(">="), ANY & ~relations("<")) == -1)
+    assert!(sideFor(relations("!="), relations(">")) == 0)
+}
+#endif
