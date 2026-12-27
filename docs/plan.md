@@ -40,8 +40,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
 "C" were measured on C code with the same instructions, not on output of xlc.
 
-- 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: it takes about 4% of the
-  CPU time of a self-build at `-O3`, as much as a large pass, and changes few bodies.
 - 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
   to 63 (with src/mir/opt/decide.xl), Rust 13. Left: a copy of the callee per comparison when a program sorts one type in
   several ways.
