@@ -1,0 +1,263 @@
+// once: a loop that surely ends after its first turn loses its jump back, whatever its size.
+//
+// `while i + 8 <= n { ... i += 8 }` over the bytes of one number is such a loop once the inliner has put 8 for
+// `n`. Its jump kept `i` a variable, and with it every address in the loop. The pass takes loops that start with
+// their test and have one jump back. It follows the values of the test from the constants the loop is entered
+// with; the operations are those const-prop folds.
+//
+//   bb1: c = i + 8 <= 8; if c bb2 else bb3        bb1: c = i + 8 <= 8; if c bb2 else bb3
+//   bb2: ...; i = i + 8; goto bb1           ->    bb2: ...; i = i + 8; c = i + 8 <= 8; goto bb3
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../model" import Body, BasicBlock, Constant, Operand, Statement, OK_CONSTANT, CK_INT, CK_BOOL, RK_USE, RK_BINARY, RK_CAST,
+    TK_GOTO, TK_BRANCH, constantOperand
+from "context" import OptContext
+from "cfg" import Cfg, Uses, buildCfg, blocksOfLoop, countUses, countStatement, countTerminator, mayLoop, noUses
+from "constprop" import foldRvalue
+from "loops" import headers, landsAt
+
+/// The most statements the pass goes back through for one value.
+const MOST_STEPS: u32 = 6
+/// The most blocks before a loop that may only test whether it runs at all.
+const MOST_TESTS: usize = 3
+
+/// The one block that enters block `to` of `b`, the block `skipped` left out; -1 for none or several.
+fn entryOf(b: *Body, to: u32, skipped: u32) -> i64 {
+    local found: i64 = -1
+    for bi in 0..b.blocks.length() {
+        if bi as u32 == skipped { continue }
+        local succ = b.blocks.get(bi).terminator.successors()
+        for k in 0..succ.length() {
+            if *succ.get(k) != to { continue }
+            if found >= 0 { return -1 }
+            found = bi as i64
+        }
+    }
+    return found
+}
+
+/// The value local `id` of `b` surely has where the loop at block `head` is entered, whose jump back is in block
+/// `back`: a constant that the one block before the loop sets. False when it is not known.
+export fn startOf(b: *Body, head: u32, back: u32, id: u32, out: *u64) -> bool {
+    local from_ = entryOf(b, head, back)
+    for hop in 0..MOST_TESTS {
+        if from_ < 0 { return false }
+        local blk = b.blocks.get(from_ as usize)
+        if blk.terminator.kind != TK_GOTO && blk.terminator.kind != TK_BRANCH { return false }
+        local si = blk.statements.length()
+        while si > 0 {
+            si -= 1
+            local s = blk.statements.get(si)
+            if s.place.localId != id { continue }
+            local o = s.value.kind == RK_USE ? s.value.operands.get(0) : nil
+            if !s.place.isLocal() || o == nil || o.kind != OK_CONSTANT || o.constant.kind != CK_INT { return false }
+            *out = o.constant.intBits
+            return true
+        }
+        from_ = entryOf(b, from_ as u32, from_ as u32)
+    }
+    return false
+}
+
+/// A loop, and the statements every way from its entry to its second test runs: those of its test and of the
+/// block that jumps back. The blocks between them may branch and loop; what they write has no known value.
+class Path {
+    cx: *OptContext
+    b: *Body
+    u: *Uses
+    head: u32
+    back: u32                  ///< the block that jumps back; `head` itself in a loop of one block
+    between: Uses              ///< what the other blocks of the loop write
+    statements: Vec<*Statement>
+
+    fn init(self, cx: *OptContext, b: *Body, u: *Uses, head: u32, back: u32, inLoop: *Vec<bool>) {
+        self.cx = cx
+        self.b = b
+        self.u = u
+        self.head = head
+        self.back = back
+        self.between = noUses(b.locals.length())
+        for mine, i in *inLoop {
+            if !*mine || i as u32 == head || i as u32 == back { continue }
+            local blk = b.blocks.get(i)
+            for s in blk.statements { countStatement(b, &self.between, s) }
+            countTerminator(b, &self.between, &blk.terminator)
+        }
+        self.add(head)
+        if back != head {
+            self.add(back)
+            self.add(head)
+        }
+    }
+
+    fn add(self, block: u32) {
+        for s in self.b.blocks.get(block as usize).statements { self.statements.push(s) }
+    }
+
+    /// The constant `o` has when statement `at` of the path reads it; false when it is not known.
+    fn value(self, o: *Operand, at: usize, steps: u32, out: *Constant) -> bool {
+        if o.kind == OK_CONSTANT {
+            *out = o.constant.clone()
+            return true
+        }
+        if steps == 0 || !o.place.isLocal() || self.u.isTaken(o.place.localId) { return false }
+        local id = o.place.localId
+        if self.between.defCount(id) > 0 { return false }
+        local si = at
+        while si > 0 {
+            si -= 1
+            local s = *self.statements.get(si)
+            if s.place.localId == id { return s.place.isLocal() && self.result(s, si, steps - 1, out) }
+        }
+        local bits: u64 = 0
+        if !startOf(self.b, self.head, self.back, id, &bits) { return false }
+        out.kind = CK_INT
+        out.typeName = self.b.locals.get(id as usize).typeName
+        out.intBits = bits
+        return true
+    }
+
+    /// The constant statement `s`, number `at` of the path, computes.
+    fn result(self, s: *Statement, at: usize, steps: u32, out: *Constant) -> bool {
+        if s.value.kind != RK_USE && s.value.kind != RK_BINARY && s.value.kind != RK_CAST { return false }
+        local v = s.value.clone()
+        // The bound comes last and is mostly no constant, which ends the search at once.
+        local k = v.operands.length()
+        while k > 0 {
+            k -= 1
+            local c = Constant()
+            if !self.value(s.value.operands.get(k), at, steps, &c) { return false }
+            v.operands.set(k, constantOperand(c))
+        }
+        if v.kind != RK_USE { return foldRvalue(self.cx, &v, out) }
+        *out = v.operands.get(0).constant.clone()
+        return true
+    }
+
+    /// Where the second test surely leaves the loop to; -1 when it may go on.
+    fn leavesTo(self, inLoop: *Vec<bool>) -> i64 {
+        local t = &self.b.blocks.get(self.head as usize).terminator
+        local c = Constant()
+        if !self.value(&t.operand, self.statements.length(), MOST_STEPS, &c) || c.kind != CK_BOOL { return -1 }
+        local next = *t.targets.get(c.boolValue ? 0 : 1)
+        return *inLoop.get(next as usize) ? -1 : next as i64
+    }
+}
+
+/// The one block of the loop `inLoop` that jumps back to its test in block `head`, and only there; -1 when there
+/// is none or the loop does not start with a test.
+fn backOf(b: *Body, g: *Cfg, head: u32, inLoop: *Vec<bool>) -> i64 {
+    local t = &b.blocks.get(head as usize).terminator
+    if t.kind != TK_BRANCH || t.targets.length() != 2 || *t.targets.get(0) == *t.targets.get(1) { return -1 }
+    local found: i64 = -1
+    local preds = g.preds.get(head as usize)
+    for k in 0..preds.length() {
+        local p = *preds.get(k)
+        if !*inLoop.get(p as usize) { continue }
+        if found >= 0 || p != head && b.blocks.get(p as usize).terminator.kind != TK_GOTO { return -1 }
+        found = p as i64
+    }
+    return found
+}
+
+/// Whether block `blk` ends in a test of a value against a constant, as the loops of this pass do.
+fn testsConstant(blk: *BasicBlock) -> bool {
+    local t = &blk.terminator
+    if t.kind != TK_BRANCH || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() { return false }
+    local si = blk.statements.length()
+    while si > 0 {
+        si -= 1
+        local s = blk.statements.get(si)
+        if s.place.localId != t.operand.place.localId { continue }
+        return s.value.kind == RK_BINARY && (s.value.operands.get(0).kind == OK_CONSTANT || s.value.operands.get(1).kind == OK_CONSTANT)
+    }
+    return false
+}
+
+/// Whether a block of `b` passes `testsConstant`. Most bodies end here, before their graph is built.
+fn anyTestsConstant(b: *Body) -> bool {
+    for blk in b.blocks {
+        if testsConstant(blk) { return true }
+    }
+    return false
+}
+
+/// `once`: true when a loop went.
+export fn once(b: *Body, cx: *OptContext) -> bool {
+    if !anyTestsConstant(b) || !mayLoop(b) { return false }
+    local g = buildCfg(b)
+    local heads = headers(&g)
+    local u = countUses(b)
+    local changed = false
+    for h in heads {
+        local head = *h
+        if !testsConstant(b.blocks.get(head as usize)) || landsAt(b, head) { continue }
+        // A loop that went took an edge away.
+        if changed { g = buildCfg(b) }
+        local inLoop = blocksOfLoop(b, &g, head)
+        local back = backOf(b, &g, head, &inLoop)
+        if back < 0 { continue }
+        local path = Path(cx, b, &u, head, back as u32, &inLoop)
+        local next = path.leavesTo(&inLoop)
+        if next < 0 { continue }
+        local last = b.blocks.get(back as usize)
+        // What the second test computes may be read behind the loop.
+        if back != head as i64 {
+            for s in b.blocks.get(head as usize).statements { last.statements.push(s.clone()) }
+        }
+        last.terminator.kind = TK_GOTO
+        last.terminator.operand = Operand()
+        last.terminator.targets.clear()
+        last.terminator.targets.push(next as u32)
+        changed = true
+    }
+    return changed
+}
+
+#if test
+/// The MIR of a loop `while i + 8 <= n` that starts with `i` as `first`, called with `n`. Its turn also runs `more`.
+fn wordsOf(first: str, n: str, more: str = "") -> String {
+    return mirAfter(format("""
+fn mix(p: *u64, n: usize) -> u64 {{
+    local h: u64 = 7
+    local i: usize = {}
+    while i + 8 <= n {{
+        h = (h ^ p[i / 8]) * 31
+        {}
+        i += 8
+    }}
+    return h + i as u64
+}}
+export fn f(p: *u64, n: usize) -> u64 {{ return mix(p, {}) }}
+@entry fn main() -> i32 {{ return 0 }}
+""", first, more, n).asStr(), "opt")
+}
+
+/// Whether function `f` of `mir` jumps.
+fn jumps(mir: String) -> bool {
+    local parts = mir.split("fn f ")
+    return parts.length() != 2 || parts.get(1).split("fn main").get(0).contains("bb1:")
+}
+
+@test fn aLoopOfOneTurnHasNoJump() {
+    assert!(!jumps(wordsOf("0", "8")))
+    // A rest of bytes the loop leaves alone.
+    assert!(!jumps(wordsOf("0", "15")))
+    assert!(!jumps(wordsOf("16", "24")))
+}
+
+@test fn otherLoopsStay() {
+    assert!(jumps(wordsOf("0", "n")))
+    // A start that is not known.
+    assert!(jumps(wordsOf("p[0] as usize", "8")))
+    assert!(jumps(wordsOf("0", "8000")))
+}
+
+@test fn aCounterABranchOfTheTurnWritesIsNotKnown() {
+    assert!(jumps(wordsOf("8", "16", "if h > 9 { i = 0 }")))
+}
+#endif

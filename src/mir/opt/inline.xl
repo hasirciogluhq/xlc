@@ -88,6 +88,10 @@ const LARGE: u32 = 30
 const LARGE_IN_LOOP: u32 = 60
 /// The most constant arguments add to a limit.
 const MOST_GAIN: u32 = 45
+/// The cost limit at `-O3` of a callee that gets the bytes of a local (`&word as *u8`) and constants worth
+/// FOLDS: a hash of one number, called with its address and its size. Its loops go away.
+const KNOWN_LIMIT: u32 = 500
+const FOLDS: u32 = 5
 /// What callees above SMALL may add to a caller, however small it is.
 const ROOM: u32 = 400
 /// The most statements of each of the two blocks of a guard (`guardOf`).
@@ -342,6 +346,33 @@ fn addressLocals(b: *Body) -> Vec<bool> {
         }
     }
     return out
+}
+
+/// Per local of `b`: whether it holds the address of a whole local (`addresses`) as a pointer to another
+/// type, such as `&word as *u8`.
+fn castAddresses(b: *Body, addresses: *Vec<bool>) -> Vec<bool> {
+    local out = filled(b.locals.length(), false)
+    for blk in b.blocks {
+        for s in blk.statements {
+            if s.value.kind != RK_CAST || !s.place.isLocal() { continue }
+            local o = s.value.operands.get(0)
+            if o.kind != OK_CONSTANT && o.place.isLocal() && *addresses.get(o.place.localId as usize) {
+                out.set(s.place.localId as usize, true)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether an argument of `t` is a local `marked` names. The inliner may have added locals behind them.
+fn passes(t: *Terminator, marked: *Vec<bool>) -> bool {
+    for a in t.args {
+        if a.kind != OK_CONSTANT && a.place.isLocal() && (a.place.localId as usize) < marked.length() &&
+            *marked.get(a.place.localId as usize) {
+            return true
+        }
+    }
+    return false
 }
 
 /// Whether `b` has a `try`.
@@ -795,7 +826,7 @@ class CallGraph {
         local b = self.cx.module.bodies.get(j)
         local c = copyable(b) ? costOf(b) as i64 : -1
         self.cost.set(j, c)
-        if c > SMALL as i64 && c <= (LARGE_IN_LOOP + MOST_GAIN) as i64 {
+        if c > SMALL as i64 && c <= KNOWN_LIMIT as i64 {
             self.gains.set(j, gainsOf(b))
             self.borrowed.set(j, borrowedParams(b))
         }
@@ -817,16 +848,18 @@ class CallGraph {
         return false
     }
 
-    /// The cost limit of the call `t` of body `j`, `looped` in a loop.
-    fn limitOf(self, t: *Terminator, j: usize, looped: bool, freed: bool) -> u32 {
+    /// The cost limit of the call `t` of body `j`, `looped` in a loop, `ofBytes` with a cast address.
+    fn limitOf(self, t: *Terminator, j: usize, looped: bool, freed: bool, ofBytes: bool) -> u32 {
         if t.targets.length() == 0 {
             return SMALL
         }
         local gains = self.gains.get(j)
-        local gain: u32 = freed ? MOST_GAIN : 0
+        local known: u32 = 0
         for k in 0..gains.length() {
-            if t.args.get(k).kind == OK_CONSTANT { gain += *gains.get(k) }
+            if t.args.get(k).kind == OK_CONSTANT { known += *gains.get(k) }
         }
+        if ofBytes && known >= FOLDS && self.cx.opts.level >= 3 { return KNOWN_LIMIT }
+        local gain = freed ? MOST_GAIN : known
         local base = self.cx.opts.level < 3 ? SMALL : looped ? LARGE_IN_LOOP : LARGE
         return base + (gain < MOST_GAIN ? gain : MOST_GAIN)
     }
@@ -864,8 +897,8 @@ class CallGraph {
     }
 
     /// Whether the call `t` of body `j` from body `i` (`memOnly`: it has a `try`) is inlined. `room` is
-    /// what callees above SMALL may still add.
-    fn wants(self, i: u32, j: u32, t: *Terminator, looped: bool, room: u32, memOnly: bool, freed: bool) -> bool {
+    /// what callees above SMALL may still add. For `looped`, `freed` and `ofBytes` see `limitOf`.
+    fn wants(self, i: u32, j: u32, t: *Terminator, looped: bool, room: u32, memOnly: bool, freed: bool, ofBytes: bool) -> bool {
         local ji = j as usize
         local args = t.args.length()
         if i == j || *self.comp.get(i as usize) == *self.comp.get(ji) {
@@ -884,10 +917,10 @@ class CallGraph {
             return true
         }
         // A call that frees a local from memory is not held to `room`: the gain is there only when every
-        // call that borrows the local goes away.
-        if !memOnly && (freed || c <= room as i64) && self.gains.get(ji).length() == args &&
-            c <= self.limitOf(t, ji, looped, freed) as i64 {
-            return true
+        // call that borrows the local goes away. Neither is one of KNOWN_LIMIT, most of which folds away.
+        if !memOnly && self.gains.get(ji).length() == args {
+            local limit = self.limitOf(t, ji, looped, freed, ofBytes)
+            if (freed || limit == KNOWN_LIMIT || c <= room as i64) && c <= limit as i64 { return true }
         }
         // One call site: the callee goes away with the copy, unless an object of its own module
         // must keep it (`splitObjects`: every function of a module other than the root's is kept).
@@ -907,6 +940,7 @@ class CallGraph {
         local depth = Vec<u32>()
         if self.cx.opts.level >= 3 && self.succ.get(i as usize).length() > 0 { depth = loopDepths(b) }
         local addresses = addressLocals(b)
+        local casts = castAddresses(b, &addresses)
         for bi in 0..count {
             if size > CALLER_LIMIT {
                 break
@@ -933,7 +967,7 @@ class CallGraph {
             local looped = depth.length() > 0 && *depth.get(bi) > 0
             if !self.active(j as usize) { continue }
             local freed = self.frees(t, j as usize, &addresses)
-            if !self.wants(i, j as u32, t, looped, room, memOnly, freed) {
+            if !self.wants(i, j as u32, t, looped, room, memOnly, freed, passes(t, &casts)) {
                 if !memOnly && self.takeGuard(i, bi as u32, j as u32) {
                     size += 4
                     changed = true

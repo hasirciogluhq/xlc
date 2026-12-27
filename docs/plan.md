@@ -40,9 +40,8 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
 "C" were measured on C code with the same instructions, not on output of xlc.
 
-- 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: its cost in compile time
-  is not measured.
-- 2.6 The inliner takes `siphash13` into `hashU64`.
+- 2.1 `unborrow` (src/mir/opt/unborrow.xl) is in; hashmap/lookup-hit 394 to 205, Rust 60. Left: it takes about 4% of the
+  CPU time of a self-build at `-O3`, as much as a large pass, and changes few bodies.
 - 2.7 Search loops with an early exit compare 16 bytes per turn: 21 to 5. The reads are aligned, so that none crosses into
   a page that is not mapped. Large.
 - 2.8 A struct field or the cell before stays in a register over a loop: vec/pop-all 45 to 14, dp/levenshtein 25 to 13,
