@@ -35,11 +35,6 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ## Steps
 
-### 1. Compiler bugs
-
-- `-g` changes instructions: 72 of 252 functions of a test program differ with and without it. docs/codegen.md says that it
-  changes none.
-
 ### 2. Speed of generated code
 
 One item after the other: they all change src/mir/opt. The times are ms on macOS arm64, before and after. Those marked
@@ -102,7 +97,7 @@ In xl-std, for a 2.x release (none of it is in v2.1.0):
 
 ### 13. Build cache and `--serve`
 
-Built with step 14 after steps 1 and 2, before steps 8 to 12. The slices of both steps are built in the order of their
+Built with step 14 after step 2, before steps 8 to 12. The slices of both steps are built in the order of their
 numbers. Each works from end to end and lands with its tests and documents. What a slice names in `xl`
 or xl-lsp is done in their repositories and needs a release of xlc.
 
