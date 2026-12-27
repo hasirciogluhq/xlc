@@ -57,7 +57,7 @@ build/harness/:
   when;
 - build/harness/std/TAG/src: a shallow clone of the tag, checked against the pinned commit;
 - build/harness/units: the stdlib as a unit (docs/units.md), one per compiler binary and
-  configuration;
+  configuration; the newest 8 and those used in the last hour stay;
 - build/harness/tmp: scratch directories, on the device of the cache so their files move into
   it with a rename.
 
