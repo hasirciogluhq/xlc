@@ -15,7 +15,11 @@
 //     as many elements as fill a vector of the narrowest, or two of the widest on x86-64 and four on
 //     arm64, and a wider value takes several registers;
 //   - an integer that only collects (`s = s + x`, also & | ^) is not read otherwise. Each of its registers
-//     collects by itself, and they are joined after the loop. A sum of floats depends on the order and stays.
+//     collects by itself, and they are joined after the loop. A sum of floats depends on the order and stays;
+//   - an integer that only counts how often two elements are equal (`n = n + (x == y) as u64`) is not read
+//     otherwise. The matches of a turn are added to it at once, so no lane of a byte can overflow.
+//
+// `if x == y { n = n + 1 }` is brought into that form first, and put back when the loop gets no vectors.
 //
 // Checks before the vector turns send the loop to its old form when the store may meet what is read: a wide
 // turn reads all its elements before it writes one. That is right when the destination is at or before the
@@ -37,8 +41,8 @@ from "../../codegen/common/mirinfo" import statementRefs
 from "../../codegen/common/repeat" import WIDE_BYTES
 from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT, KIND_OTHER, canonical
 from "../../codegen/common/vector" import V_SPLAT, V_ZLOW, V_ZHIGH, V_SLOW, V_SHIGH, V_FOLD, V_PACK, vectorWith,
-    elemName, mulLanes
-from "../model" import Body, Statement, Terminator, Place, Operand, Rvalue, Projection, PK_FIELD, OK_CONSTANT, CK_INT,
+    elemName, mulLanes, compareLanes
+from "../model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Projection, PK_FIELD, OK_CONSTANT, CK_INT,
     CK_FLOAT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, OK_COPY, LK_TEMP, placeOperand
 from "context" import OptContext
 from "cfg" import Uses, countUses, reachableBlocks
@@ -49,7 +53,8 @@ from "rewrite" import mapPlace, mapOperand, mapRvalue
 from "widen" import Shape, Ending, Writer, endingOf, copyOf, use_, deref, endType, isWidened, V_STEP, V_OTHER, V_UNSEEN
 
 const V_LANES: u8 = 4     ///< a value with a vector form
-const V_COLLECT: u8 = 5   ///< a local that only collects
+const V_COLLECT: u8 = 5   ///< a local that only collects or counts
+const V_MATCH: u8 = 6     ///< whether two elements are equal, or that as a number
 
 /// The turns `unroll` puts in one, and the most statements of a loop it takes.
 const UNROLL: u64 = 4
@@ -108,8 +113,17 @@ class Collector {
     }
 }
 
+/// The element the `==` or `!=` that gives local `id` compares; `differ` for `!=`.
+struct Match {
+    id: u32
+    elem: Scalar
+    differ: bool
+}
+
 class Lanes {
     sh: *Shape
+    matches: Vec<Match>    ///< the locals in the state V_MATCH
+    counted: bool          ///< a local counts matches
     neon: bool
     bits: u32              ///< of a vector
     streams: Vec<Stream>
@@ -123,6 +137,7 @@ class Lanes {
 
     fn init(self, sh: *Shape) {
         self.sh = sh
+        self.counted = false
         self.neon = sh.cx.opts.fixedWidth
         self.bits = sh.cx.opts.vectorBits
         self.firstStep = 0
@@ -247,6 +262,47 @@ class Lanes {
         return false
     }
 
+    /// The match local `o` holds; nil when it holds none.
+    fn matchOf(self, o: *Operand) -> *Match {
+        if o.kind == OK_CONSTANT || !o.place.isLocal() { return nil }
+        for m in self.matches {
+            if m.id == o.place.localId { return m }
+        }
+        return nil
+    }
+
+    /// Whether statement `s` compares two elements, or makes a number of such a match.
+    fn compares(self, s: *Statement, at: usize) -> bool {
+        local v = &s.value
+        if v.kind != RK_CAST && v.kind != RK_BINARY { return false }
+        local x = v.operands.get(0)
+        if v.kind == RK_CAST {
+            local m = self.matchOf(x)
+            if m == nil || self.elemOf(self.sh.typeOf(s.place.localId)).kind != KIND_INT { return false }
+            self.matches.push(Match { id: s.place.localId, elem: m.elem, differ: m.differ })
+            return true
+        }
+        if v.checked { return false }
+        local differ = v.op.asStr() == "!="
+        local e: Scalar = self.elemOf(self.sh.operandType(x))
+        if (!differ && v.op.asStr() != "==") || !compareLanes(e, self.neon) { return false }
+        if !self.operand(x, at, 0, e) || !self.operand(v.operands.get(1), at, 1, e) { return false }
+        self.matches.push(Match { id: s.place.localId, elem: e, differ: differ })
+        return true
+    }
+
+    /// Which operand of `s` is the match when `s` counts, `n = n + match` or `n = match + n`; nil when it does not.
+    fn counts(self, s: *Statement) -> *Match {
+        local v = &s.value
+        if v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" { return nil }
+        for k in 0..2 as usize {
+            local n = v.operands.get(1 - k)
+            local m = self.matchOf(v.operands.get(k))
+            if m != nil && n.kind != OK_CONSTANT && n.place.isLocal() && n.place.localId == s.place.localId { return m }
+        }
+        return nil
+    }
+
     /// The one store of the loop.
     fn takeStore(self, s: *Statement, at: usize) -> bool {
         local ty = endType(self.sh.b, &s.place)
@@ -291,14 +347,24 @@ class Lanes {
             }
             sh.ok = true
             sh.loads.truncate(loads)
+            // First: the local that counts may be wider than the elements, and has no lanes.
+            if self.counts(s) != nil && self.reads(id as u32) == 1 && self.elemOf(sh.typeOf(id as u32)).kind == KIND_INT {
+                sh.state.set(id, V_COLLECT)
+                self.counted = true
+                continue
+            }
             if self.collects(s, si) {
                 sh.state.set(id, V_COLLECT)
+                continue
+            }
+            if self.compares(s, si) {
+                sh.state.set(id, V_MATCH)
                 continue
             }
             if !self.value(&s.value, sh.typeOf(id as u32), si) { return false }
             sh.state.set(id, V_LANES)
         }
-        if sh.compare < 0 || self.streams.length() == 0 || (sh.store < 0 && self.collectors.length() == 0) { return false }
+        if sh.compare < 0 || self.streams.length() == 0 || (sh.store < 0 && self.collectors.length() == 0 && !self.counted) { return false }
         local wide: u64 = (self.neon ? 4 : 2) * self.bits as u64 / self.most as u64
         local narrow: u64 = (self.bits / self.least) as u64
         self.turn = wide > narrow ? wide : narrow
@@ -443,6 +509,37 @@ class Lanes {
         return nil
     }
 
+    /// The registers of the match statement `s`, number `at`, computes: -1 in every lane where the elements are equal.
+    fn match_(self, w: *Writer, s: *Statement, at: usize) -> Vec<u32> {
+        local x = s.value.operands.get(0)
+        if s.value.kind == RK_CAST { return self.values.get(x.place.localId as usize).clone() }
+        local e = self.matchOf(&copyOf(s.place.localId)).elem
+        local a = self.lanes(w, x, at, 0, e)
+        local b = self.lanes(w, s.value.operands.get(1), at, 1, e)
+        e.signed = true
+        local out = Vec<u32>()
+        for i in 0..a.length() { out.push(w.binary(self.vectorOf(e).asStr(), *a.get(i), "==", copyOf(*b.get(i)))) }
+        return out
+    }
+
+    /// Adds the matches of a turn to the local statement `s` counts in. A turn has at most 64 elements, so their number
+    /// fits every element.
+    fn count(self, w: *Writer, s: *Statement) {
+        local m: Match = *self.counts(s)
+        local id = s.place.localId
+        local ty = w.typeOf(id)
+        local e = m.elem
+        e.signed = true
+        local parts = self.values.get(m.id as usize)
+        local sum = *parts.get(0)
+        for i in 1..parts.length() { sum = w.binary(self.vectorOf(e).asStr(), sum, "+", copyOf(*parts.get(i))) }
+        // Minus the number of equal elements.
+        local n = self.unary(w, format("{}+ ", V_FOLD).asStr(), elemName(e).asStr(), copyOf(sum))
+        if ty.asStr() != elemName(e).asStr() { n = w.cast(n, ty.asStr()) }
+        w.binaryInto(id, ty.asStr(), id, m.differ ? "+" : "-", copyOf(n))
+        if m.differ { w.binaryInto(id, ty.asStr(), id, "+", w.constant(ty.asStr(), self.turn)) }
+    }
+
     /// The statements of one vector turn.
     fn body(self, w: *Writer, statements: *Vec<Statement>) {
         local sh = self.sh
@@ -467,7 +564,11 @@ class Lanes {
             }
             local id = s.place.localId
             local state = *sh.state.get(id as usize)
-            if state == V_LANES {
+            if state == V_MATCH {
+                self.values.set(id as usize, self.match_(w, s, si))
+            } else if state == V_COLLECT && self.collectorOf(id) == nil {
+                self.count(w, s)
+            } else if state == V_LANES {
                 self.values.set(id as usize, self.compute(w, &s.value, sh.typeOf(id), si))
             } else if state == V_COLLECT {
                 local c = self.collectorOf(id)
@@ -933,6 +1034,121 @@ fn forwardCopies(b: *Body, i: usize) -> bool {
     return changed
 }
 
+/// Puts the vector turns before loop `i`; false when it has no vector form.
+fn takeLanes(cx: *OptContext, b: *Body, u: *Uses, i: u32) -> bool {
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, u, i)
+    sh.size = WIDE_BYTES
+    sh.findCounters()
+    if !sh.ok || sh.ivs.length() == 0 { return false }
+    local lanes = Lanes(&sh)
+    if !lanes.read() || !endingOf(&sh, &end) { return false }
+    lanes.rewrite(&end)
+    return true
+}
+
+/// The three blocks of a loop that counts by a branch: `head` ends in a compare and branches to `count`, which only
+/// adds 1, or straight to `last`, where `count` goes too and which jumps back to `head`.
+struct Diamond {
+    head: u32
+    count: u32
+    last: u32
+    side: usize    ///< the target of `head` that counts: 1 when the elements must not match
+}
+
+/// Whether block `head` starts such a loop, and nothing else enters its other blocks.
+fn findDiamond(b: *Body, u: *Uses, head: u32, out: *Diamond) -> bool {
+    local blk = b.blocks.get(head as usize)
+    local t = &blk.terminator
+    local n = blk.statements.length()
+    if t.kind != TK_BRANCH || t.targets.length() != 2 || n == 0 || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() { return false }
+    local c = blk.statements.get(n - 1)
+    local id = t.operand.place.localId
+    if !c.place.isLocal() || c.place.localId != id || c.value.kind != RK_BINARY || u.isTaken(id) || u.readCount(id) != 1 ||
+        (c.value.op.asStr() != "==" && c.value.op.asStr() != "!=") { return false }
+    for side in 0..2 as usize {
+        local count = *t.targets.get(side)
+        local last = *t.targets.get(1 - side)
+        if count == last || count == head || last == head || !addsOne(b.blocks.get(count as usize), last) { continue }
+        local back = &b.blocks.get(last as usize).terminator
+        if back.kind != TK_BRANCH || back.targets.length() != 2 || (*back.targets.get(0) == head) == (*back.targets.get(1) == head) ||
+            landsAt(b, count) || landsAt(b, last) || landsAt(b, head) || entries(b, count) != 1 || entries(b, last) != 2 { continue }
+        *out = Diamond { head: head, count: count, last: last, side: side }
+        return true
+    }
+    return false
+}
+
+/// Whether `blk` is `n = n + 1` and goes to `next`.
+fn addsOne(blk: *BasicBlock, next: u32) -> bool {
+    if blk.statements.length() != 1 || blk.terminator.kind != TK_GOTO || *blk.terminator.targets.get(0) != next { return false }
+    local s = blk.statements.get(0)
+    local v = &s.value
+    if !s.place.isLocal() || v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" { return false }
+    local x = v.operands.get(0)
+    local y = v.operands.get(1)
+    return x.kind != OK_CONSTANT && x.place.isLocal() && x.place.localId == s.place.localId && y.kind == OK_CONSTANT &&
+        y.constant.kind == CK_INT && y.constant.intBits == 1
+}
+
+/// Whether block `i` branches to a block that only adds 1 and joins the other way. Most bodies have none.
+fn branchesOverOne(b: *Body, i: usize) -> bool {
+    local t = &b.blocks.get(i).terminator
+    if t.kind != TK_BRANCH || t.targets.length() != 2 { return false }
+    local yes = *t.targets.get(0)
+    local no = *t.targets.get(1)
+    return addsOne(b.blocks.get(yes as usize), no) || addsOne(b.blocks.get(no as usize), yes)
+}
+
+/// How many edges go to block `to`.
+fn entries(b: *Body, to: u32) -> usize {
+    local n: usize = 0
+    for blk in b.blocks {
+        local succ = blk.terminator.successors()
+        for k in 0..succ.length() {
+            if *succ.get(k) == to { n += 1 }
+        }
+    }
+    return n
+}
+
+/// Makes loop `d` one block that adds the match as a number, and gives it vectors; without them it stays as it was.
+fn countMatches(cx: *OptContext, b: *Body, d: *Diamond) -> bool {
+    local head = b.blocks.get(d.head as usize).clone()
+    local count = b.blocks.get(d.count as usize).clone()
+    local last = b.blocks.get(d.last as usize).clone()
+    local locals = b.locals.length()
+
+    local add = count.statements.get(0).clone()
+    local w = Writer(b, add.clone())
+    w.at = d.head
+    local cond = head.terminator.operand.place.localId
+    if d.side == 1 {
+        local c = b.blocks.get(d.head as usize).statements.get(head.statements.length() - 1)
+        c.value.op = sym(c.value.op.asStr() == "==" ? "!=" : "==")
+    }
+    local one = w.cast(cond, w.typeOf(add.place.localId).asStr())
+    add.value.operands.set(1, copyOf(one))
+    local whole = b.blocks.get(d.head as usize)
+    whole.statements.push(add)
+    for s in last.statements { whole.statements.push(s.clone()) }
+    whole.terminator = last.terminator.clone()
+    // Nothing goes to the other two now.
+    b.blocks.get(d.count as usize).statements.clear()
+    local rest = b.blocks.get(d.last as usize)
+    rest.statements.clear()
+    rest.terminator = count.terminator.clone()
+    rest.terminator.targets.set(0, *last.terminator.targets.get(*last.terminator.targets.get(0) == d.head ? 1 : 0))
+
+    local u = countUses(b)
+    if takeLanes(cx, b, &u, d.head) { return true }
+    b.blocks.set(d.head as usize, head)
+    b.blocks.set(d.count as usize, count)
+    b.blocks.set(d.last as usize, last)
+    b.locals.truncate(locals)
+    return false
+}
+
 /// `vectorize`.
 export fn vectorize(b: *Body, cx: *OptContext) -> bool {
     if cx.opts.ptrBytes != 8 { return false }
@@ -940,6 +1156,15 @@ export fn vectorize(b: *Body, cx: *OptContext) -> bool {
     local changed = false
     local reached = Vec<bool>()
     for i in 1..n {
+        if branchesOverOne(b, i) {
+            if reached.length() == 0 { reached = reachableBlocks(b) }
+            local d = Diamond { head: 0, count: 0, last: 0, side: 0 }
+            local u = countUses(b)
+            if *reached.get(i) && findDiamond(b, &u, i as u32, &d) && countMatches(cx, b, &d) {
+                changed = true
+                continue
+            }
+        }
         if !candidate(b, i as u32) || landsAt(b, i as u32) { continue }
         if reached.length() == 0 { reached = reachableBlocks(b) }
         if !*reached.get(i) { continue }
@@ -951,17 +1176,11 @@ export fn vectorize(b: *Body, cx: *OptContext) -> bool {
             changed = true
             continue
         }
-        local end = Ending { side: 0, by: 0, equal: false }
-        local sh = Shape(cx, b, &u, i as u32)
-        sh.size = WIDE_BYTES
-        sh.findCounters()
-        if !sh.ok || sh.ivs.length() == 0 { continue }
-        local lanes = Lanes(&sh)
-        if lanes.read() && endingOf(&sh, &end) {
-            lanes.rewrite(&end)
+        if takeLanes(cx, b, &u, i as u32) {
             changed = true
             continue
         }
+        local end = Ending { side: 0, by: 0, equal: false }
         local plain = plainShape(cx, b, &u, i as u32, &end)
         if plain.ok && unroll(&plain, &end) { changed = true }
     }
@@ -975,6 +1194,34 @@ fn sumJumps(n: str) -> bool {
 export fn f(a: *f64, b: *f64) { for i in 0..N as usize { a[i] = a[i] + b[i] } }
 @entry fn main() -> i32 { return 0 }
 """).replace("N", n).asStr(), "opt").contains("branch")
+}
+
+/// The MIR of a loop with `turn` as its body, where `c` counts, after the pass.
+fn counted(turn: str) -> String {
+    return mirAfter(String("""
+struct Cell { a: u8, b: u8 }
+export fn f(p: *u8, q: *Cell, v: []u8, n: usize) -> u64 {
+    local c: u64 = 0
+    local at: *u8 = p
+    for i in 0..n { TURN }
+    return c + *at as u64
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("TURN", turn).asStr(), "vectorize")
+}
+
+@test fn aCountOfMatchesHasVectors() {
+    assert!(counted("if p[i] == 7 { c += 1 }").contains("fold+"))
+    assert!(counted("if p[i] != 7 { c += 1 }").contains("fold+"))
+    assert!(counted("c += (p[i] == 7) as u64").contains("fold+"))
+}
+
+@test fn aLoopWithoutVectorsKeepsItsBranch() {
+    // An address with a check among the statements, a step of two bytes, and more than one in a turn.
+    for turn in ["at = &v[i]\n if p[i] == 7 { c += 1 }", "if q[i].a == 7 { c += 1 }", "if p[i] == 7 { c += 2 }"] {
+        local mir = counted(*turn)
+        assert!(mir.contains("+ const ") && !mir.contains("fold+"))
+    }
 }
 
 @test fn aFewTurnsAreNoVectorLoop() {

@@ -49,7 +49,7 @@ One item after the other: they all change src/mir/opt. The times are ms on macOS
 - 2.9 A comparison that is the same in the whole program is called directly (src/mir/opt/fnparams.xl): sort10/std-sort 88
   to 72, Rust 13. Left: a copy of the callee per comparison when a program sorts one type in several ways, and the rest of
   the way to 59.
-- 2.10 Smaller: a conditional count is vectorized; iterator options live in registers (hashmap/iterate 154 to 113);
+- 2.10 Smaller: iterator options live in registers (hashmap/iterate 154 to 113);
   unswitching.
 - 2.11 A small loop that lies across a 4 KiB page runs up to twice as long on Apple CPUs, and any change of the code
   before it may put it there: sort10/insertion 7 to 13, sort10/std-sort 70 to 98, sort10/bubble 38 to 46, with the same
