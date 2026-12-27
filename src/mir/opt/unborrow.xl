@@ -1,10 +1,12 @@
-// unborrow: a pointer that can only hold the address of one local is replaced by that local.
+// unborrow: a pointer that can only hold the address of one local, or of one field of it, is replaced by that
+// local or field.
 //
 // Inlining `f(&x)` leaves `_p = &x` and reads and writes of `*_p`. While `&x` stands in the body, `x`
-// lives in memory. A pointer local is taken away when it is written once, with `&x` of a whole local
-// (or a copy of such a pointer), and is used only to read or write through it or to fill another
-// pointer that is taken away: `*_p` becomes `x`, the statement that filled `_p` goes, and `x` may live
-// in a register.
+// lives in memory. A pointer local is taken away when it is written once, with `&x` or `&x.f.g` (only field
+// steps), with `&(*_q).f.g` of a pointer that is taken away, or with a copy of such a pointer, and is used
+// only to read or write through it or to fill another pointer that is taken away: `*_p` becomes the place
+// it points to, the statement that filled `_p` goes, and `x` may live in a register. A `switch` on `*self`
+// leaves such pointers to the payload, also ones nothing reads.
 //
 // A body with a `try` is left alone, as by sroa. A debugger (`-g2`) shows a pointer that went as the value it
 // pointed to (variables.xl `showTarget`): keeping it would make `-g` change the code.
@@ -13,19 +15,22 @@ from "std/str/str" import endsWith
 #if test
 from "std" import String, format
 from "std/testing" import assert
-from "../../session/session" import mirAfter
+from "../../session/session" import mirAfter, bodyIn
 #endif
-from "../model" import Body, Statement, Terminator, Place, Operand, PK_DEREF, PK_INDEX, OK_CONSTANT, RK_USE,
-    RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+from "../model" import Body, Statement, Terminator, Place, Projection, Operand, PK_FIELD, PK_DEREF, PK_INDEX,
+    OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT,
+    CL_INTERFACE
 from "../../util/collections/vecs" import filled, takeAll
+from "../../codegen/common/layout" import Layouts
 from "../../codegen/common/mirinfo" import padLocals
 from "cfg" import Uses, countUses
-from "variables" import showTarget
+from "variables" import showTarget, showPart
 
 const NONE: u32 = 0xffffffff
 
-/// `unborrow`: true when a pointer was taken away. `variables`: a debugger shows the variables (`-g2`).
-export fn unborrow(b: *Body, variables: bool) -> bool {
+/// `unborrow`: true when a pointer was taken away. `variables`: a debugger shows the variables (`-g2`), whose
+/// offsets `lay` gives.
+export fn unborrow(b: *Body, variables: bool, lay: *Layouts) -> bool {
     for blk in b.blocks {
         if blk.terminator.kind == TK_TRY {
             return false
@@ -45,24 +50,50 @@ export fn unborrow(b: *Body, variables: bool) -> bool {
     if variables {
         for i in 0..b.locals.length() {
             local t = p.targetOf(i as u32)
-            if t != NONE { showTarget(b, i as u32, t) }
+            if t == NONE { continue }
+            local path = p.pathOf(i as u32)
+            if path.length() == 0 {
+                showTarget(b, i as u32, t)
+            } else {
+                showPart(b, i as u32, t, offsetOf(lay, b.locals.get(t as usize).typeName.asStr(), path),
+                    path.get(path.length() - 1).typeName)
+            }
         }
     }
     return p.rewrite()
 }
 
-/// Whether a statement of `b` gives a local the address of a whole local: the only way a pointer of
-/// `unborrow` starts, since a copy needs a source that is one already.
+/// The offset of the field path `path` in a value of type `ty`.
+fn offsetOf(lay: *Layouts, ty: str, path: *Vec<Projection>) -> u32 {
+    local at: u64 = 0
+    local outer = ty
+    for pr in path {
+        at += lay.fieldOff(outer, pr.field)
+        outer = pr.typeName.asStr()
+    }
+    return at as u32
+}
+
+/// Whether a statement of `b` gives a local the address of a local or of a field of it: the only way a pointer
+/// of `unborrow` starts, since a copy and `&(*p).f` need a source that is one already.
 fn takesAddress(b: *Body) -> bool {
     for blk in b.blocks {
         for s in blk.statements {
-            if s.value.kind == RK_ADDRESS_OF && s.value.place.projections.length() == 0 &&
+            if s.value.kind == RK_ADDRESS_OF && fieldsOnly(&s.value.place, 0) &&
                 s.place.projections.length() == 0 && s.place.localId >= b.paramCount {
                 return true
             }
         }
     }
     return false
+}
+
+/// Whether the steps of `p` from step `start` on are all fields.
+fn fieldsOnly(p: *Place, start: usize) -> bool {
+    for i in start..p.projections.length() {
+        if p.projections.get(i).kind != PK_FIELD { return false }
+    }
+    return true
 }
 
 /// Per parameter of `b`: whether it is a pointer used only to reach what it points to. A caller that passes
@@ -82,7 +113,7 @@ export fn borrowedParams(b: *Body) -> Vec<bool> {
     for i in 0..n {
         // A parameter written again no longer holds what the caller gave.
         if isPointer(b, i) && u.defCount(i as u32) == 0 && !u.isTaken(i as u32) {
-            p.mark(i as u32, i as u32)
+            p.mark(i as u32, i as u32, Vec<Projection>())
         }
     }
     p.refuse()
@@ -97,21 +128,29 @@ fn isPointer(b: *Body, id: usize) -> bool {
     return ty.len > 1 && ty.ptr[0] == b'*'
 }
 
-/// The pointer locals of one body and the local each one points to; a parameter `borrowedParams` asks about
+/// The pointer locals of one body and the local each one points into; a parameter `borrowedParams` asks about
 /// stands for its own pointee.
 class Pointers {
     b: *Body
-    target: Vec<u32>   ///< per local: the local it holds the address of, NONE when it is no such pointer
-    marked: u32        ///< how many locals have a target
+    target: Vec<u32>             ///< per local: the local it points into, NONE when it is no such pointer
+    paths: Vec<Vec<Projection>>  ///< the field paths pointers have; 0 is the empty one, the whole local
+    path: Vec<u32>               ///< per local with a target: which of `paths`
+    marked: u32                  ///< how many locals have a target
 
     fn init(self, b: *Body) {
         self.b = b
         self.target = filled<u32>(b.locals.length(), NONE)
+        self.paths.push(Vec<Projection>())
+        self.path = filled<u32>(b.locals.length(), 0)
         self.marked = 0
     }
 
-    /// Marks `id`, not marked yet, as a pointer to `t`.
-    fn mark(self, id: u32, t: u32) {
+    /// Marks `id`, not marked yet, as a pointer to the field path `path` of `t`.
+    fn mark(self, id: u32, t: u32, path: Vec<Projection>) {
+        if path.length() > 0 {
+            self.path.set(id as usize, self.paths.length() as u32)
+            self.paths.push(path)
+        }
         self.target.set(id as usize, t)
         self.marked += 1
     }
@@ -120,22 +159,54 @@ class Pointers {
         return *self.target.get(id as usize)
     }
 
-    /// The local `s` makes its destination point to, NONE for any other statement.
-    fn pointee(self, s: *Statement) -> u32 {
+    fn pathOf(self, id: u32) -> *Vec<Projection> {
+        return self.paths.get(*self.path.get(id as usize) as usize)
+    }
+
+    /// The local `s` makes its destination point into, NONE for any other statement; the fields from that local
+    /// to the address go into `path`.
+    fn pointee(self, s: *Statement, path: *Vec<Projection>) -> u32 {
         local r = &s.value
-        if r.kind == RK_ADDRESS_OF && r.place.projections.length() == 0 {
-            return r.place.localId
+        if r.kind == RK_ADDRESS_OF {
+            return self.addressed(&r.place, path)
         }
         if r.kind == RK_USE {
             local o = r.operands.get(0)
-            if o.kind != OK_CONSTANT && o.place.projections.length() == 0 {
+            if o.kind != OK_CONSTANT && o.place.projections.length() == 0 && self.targetOf(o.place.localId) != NONE {
+                self.copyPath(o.place.localId, path)
                 return self.targetOf(o.place.localId)
             }
         }
         return NONE
     }
 
-    /// Marks every local written once with the address of a local.
+    /// `pointee` for `&p`: `p` is a local or `*q` of a marked pointer `q`, followed by fields only.
+    fn addressed(self, p: *Place, path: *Vec<Projection>) -> u32 {
+        local through = p.projections.length() > 0 && p.projections.get(0).kind == PK_DEREF
+        if !fieldsOnly(p, through ? 1 : 0) {
+            return NONE
+        }
+        local t = p.localId
+        if through {
+            t = self.targetOf(p.localId)
+            if t == NONE || !self.reaches(p.projections.get(0).typeName.asStr(), p.localId) {
+                return NONE
+            }
+            self.copyPath(p.localId, path)
+        }
+        for i in (through ? 1 : 0) as usize..p.projections.length() {
+            path.push(p.projections.get(i).clone())
+        }
+        return t
+    }
+
+    fn copyPath(self, id: u32, out: *Vec<Projection>) {
+        for pr in self.pathOf(id) {
+            out.push(pr.clone())
+        }
+    }
+
+    /// Marks every local written once with the address of a local or of a field.
     fn find(self) {
         local u: Uses = countUses(self.b)
         // A landing pad reads its locals by name, so a pointer it names stays.
@@ -150,9 +221,10 @@ class Pointers {
                         *inPad.get(id as usize) || !u.singleDef(id) {
                         continue
                     }
-                    local t = self.pointee(s)
+                    local path = Vec<Projection>()
+                    local t = self.pointee(s, &path)
                     if t != NONE && t != id {
-                        self.mark(id, t)
+                        self.mark(id, t, path)
                         again = true
                     }
                 }
@@ -184,7 +256,7 @@ class Pointers {
         return true
     }
 
-    /// A place may name a marked pointer only to go through it to a value of the pointee's type.
+    /// A place may name a marked pointer only to go through it to a value of the type it points to.
     fn place(self, p: *Place) -> bool {
         local found = false
         for pr in p.projections {
@@ -195,14 +267,19 @@ class Pointers {
             return found
         }
         if p.projections.length() > 0 && p.projections.get(0).kind == PK_DEREF &&
-            self.reaches(p.projections.get(0).typeName.asStr(), p.localId, t) {
+            self.reaches(p.projections.get(0).typeName.asStr(), p.localId) {
             return found
         }
         return self.keep(p.localId) || found
     }
 
-    /// Whether a value of type `ty` read through a pointer to `t` is `t` itself.
-    fn reaches(self, ty: str, holder: u32, t: u32) -> bool {
+    /// Whether a value of type `ty` read through the marked pointer `holder` is what it points to.
+    fn reaches(self, ty: str, holder: u32) -> bool {
+        local t = self.targetOf(holder)
+        local path = self.pathOf(holder)
+        if path.length() > 0 {
+            return ty == path.get(path.length() - 1).typeName.asStr()
+        }
         local own: str = self.b.locals.get(t as usize).typeName.asStr()
         if t == holder {
             // A parameter of `borrowedParams`: `own` is the pointer type.
@@ -248,12 +325,17 @@ class Pointers {
         return found
     }
 
-    /// `*_p` becomes the local of `_p`.
+    /// `*_p` becomes the place `_p` points to.
     fn direct(self, p: *Place) {
         local t = self.targetOf(p.localId)
         if t != NONE && p.projections.length() > 0 {
+            local steps = Vec<Projection>()
+            self.copyPath(p.localId, &steps)
+            for i in 1..p.projections.length() {
+                steps.push(p.projections.get(i).clone())
+            }
             p.localId = t
-            p.projections.remove(0)
+            p.projections = steps
         }
     }
 
@@ -335,6 +417,76 @@ const INLINED: str = """
     assert!(mir.length() > 0 && !mir.contains("&"))
 }
 
+/// `isSome` and `get` are inlined, which leaves pointers into the payload of `r`, one of them read.
+const VIEWED: str = """
+    enum Opt<T> { None, Some(T) }
+    impl<T> Opt<T> {
+        fn isSome(self: *Opt<T>) -> bool {
+            switch *self {
+                case Opt.Some(v) { return true }
+                case Opt.None { return false }
+            }
+        }
+        fn get(self: *Opt<T>, other: T) -> T {
+            switch *self {
+                case Opt.Some(v) { return v }
+                case Opt.None { return other }
+            }
+        }
+    }
+    @noinline fn make(n: u64) -> Opt<u64> {
+        if n & 1 == 0 { return Opt.None }
+        return Opt.Some(n)
+    }
+    export fn f(n: u64) -> u64 {
+        local total: u64 = 0
+        for i in 0..n {
+            local r = make(i)
+            if r.isSome() { total += r.get(7) }
+        }
+        return total
+    }
+    @entry fn main() -> i32 { return 0 }
+    """
+
+@test fn pointersIntoAPayloadGo() {
+    assert!(bodyIn(mirAfter(VIEWED, "inline"), "f").contains("&"))
+    local mir = bodyIn(mirAfter(VIEWED, "layout"), "f")
+    assert!(mir.length() > 0 && !mir.contains("&"))
+}
+
+@test fn aPointerToAFieldGoes() {
+    local text = """
+        struct Pair { x: u64, y: u64 }
+        fn bump(p: *u64, by: u64) { *p += by }
+        export fn f(n: u64) -> u64 {
+            local p = Pair { x: n, y: 3 }
+            for i in 0..n { bump(&p.y, i) }
+            return p.x + p.y
+        }
+        @entry fn main() -> i32 { return 0 }
+        """
+    assert!(mirAfter(text, "inline").contains("&"))
+    local mir = mirAfter(text, "layout")
+    assert!(mir.length() > 0 && !mir.contains("&"))
+}
+
+@test fn aPointerToAnElementStays() {
+    local text = """
+        export fn f(n: u64) -> u64 {
+            local a: [u64; 8] = [0; 8]
+            local i = n & 7
+            local p = &a[i]
+            i = 0
+            *p += 1
+            return a[0] + i
+        }
+        @entry fn main() -> i32 { return 0 }
+        """
+    // The pointer keeps the element of the index it was made with.
+    assert!(bodyIn(mirAfter(text, "layout"), "f").contains("= &"))
+}
+
 @test fn aPointerPassedOnStays() {
     local text = """
         @noinline fn keep(p: *u64) { *p += 1 }
@@ -359,5 +511,6 @@ fn code(mir: String) -> String {
 
 @test fn debugInformationChangesNoCode() {
     assert!(code(mirAfter(INLINED, "layout", 2)) == code(mirAfter(INLINED, "layout")))
+    assert!(code(mirAfter(VIEWED, "layout", 2)) == code(mirAfter(VIEWED, "layout")))
 }
 #endif

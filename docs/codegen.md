@@ -297,7 +297,8 @@ relies on, each with its source. Keep it current with every codegen change.
   lists or S_DEFRANGE_* records; the passes keep which local holds what of it (mir/opt/variables.xl).
   A variable that became a constant is DW_OP_implicit_value or S_CONSTANT. A pointer that
   mir/opt/unborrow.xl took away is shown as the value it pointed to, with the type of that value: `p.x` in
-  the debugger, not `p->x`.
+  the debugger, not `p->x`. A pointer to a field is shown as the value of the field; it is not shown when
+  the local it pointed into holds no variable of the program.
   `-g` changes no instruction.
   In an arm object the address of code goes against the mapping symbol, with the offset as addend: a
   function symbol would set bit 0 of a T32 address. The objects of a unit
