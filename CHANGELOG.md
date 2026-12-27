@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.0.0-rc.25](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.24...v1.0.0-rc.25) (2026-12-27)
+
+
+### Features
+
+* **bench:** the report opens with a summary and no table has more than 7 columns ([674be9c](https://github.com/hasirciogluhq/xlc/commit/674be9ca520085018ac6ed1ace5daf34d5c4b849))
+
+
+### Performance
+
+* **arm64:** a small loop does not lie across a page on macOS ([823aa8a](https://github.com/hasirciogluhq/xlc/commit/823aa8a386c264dfc5c214161a344d0f9ba801ff))
+* **mir:** a field of a local in memory is read once and before the loop ([efb6d92](https://github.com/hasirciogluhq/xlc/commit/efb6d92ef4b191fcfb3652fcb31a2c931a863c8e))
+* **mir:** a loop that counts equal elements compares 16 bytes at a time ([4efa578](https://github.com/hasirciogluhq/xlc/commit/4efa57828cc33ba3a10d0f800fc017ea0cc7b7f7))
+* **mir:** a loop that looks for an element compares two vectors at a time ([3de1e2b](https://github.com/hasirciogluhq/xlc/commit/3de1e2bcf45b5ce2f29468ca34cdc5a215991951))
+* **mir:** a short text literal is appended with one or two stores ([359623d](https://github.com/hasirciogluhq/xlc/commit/359623d817731a1e37cacce32d1493e18a74dfd8))
+* **mir:** a three-way comparison and its test become one comparison ([d6dccc6](https://github.com/hasirciogluhq/xlc/commit/d6dccc68e7c730f375572576e2bfe928524e3a1e))
+* **mir:** a value computed into memory is known behind its store ([9d90687](https://github.com/hasirciogluhq/xlc/commit/9d90687960b45e2a8e44874f7e8c8927320698ce))
+* **mir:** an element that the next turn reads again stays in a local ([79d1f96](https://github.com/hasirciogluhq/xlc/commit/79d1f9616d0f7b6653cf23887698c46f5dfc4a09))
+* **mir:** equal products of a loop counter share one variable ([d62dff9](https://github.com/hasirciogluhq/xlc/commit/d62dff9063daf235e725eb3bb7eac1822616f3d2))
+
 ## [1.0.0-rc.24](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.23...v1.0.0-rc.24) (2026-12-27)
 
 
