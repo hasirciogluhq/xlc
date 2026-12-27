@@ -50,6 +50,7 @@ from "coff" import CoffTables, readTables, isAnonymous, isBigObject, CLASS_EXTER
 from "symbols" import coffDefined, coffAliases
 from "imports" import PeImports
 from "peoptions" import PeOptions, Taken, Choice, GUARD_CF, GUARD_LONGJMP, GUARD_EHCONT, directivesOf
+from "fold" import FoldSection, reachable, equalSections
 from "guard" import GuardTables, tableBytes, FEATURE_SAFESEH, FEATURE_GUARD_CF, FEATURE_GUARD_EHCONT, GUARD_INSTRUMENTED,
     GUARD_FUNCTION_TABLE, GUARD_LONGJMP_TABLE, GUARD_EHCONT_TABLE, IMAGE_NO_SEH, IMAGE_GUARD_CF, TABLE_HANDLERS,
     TABLE_FUNCTIONS, TABLE_LONGJMP, TABLE_EHCONT
@@ -85,6 +86,8 @@ const OUT_FPTABLE: u32 = 4
 const OUT_PDATA: u32 = 5
 /// The result of `outOf` for a section with a name of its own; those come after `.pdata`, `.reloc` after them.
 const OUT_OWN: u32 = 6
+/// The output section of an input section that the image does without.
+const OUT_NONE: u32 = 0xffffffff
 
 /// A section of the image.
 class PeOutput {
@@ -167,6 +170,7 @@ export class PeLinker {
     isAlign: Vec<u64>
     isRva: Vec<u64>
     isUninit: Vec<bool>
+    isWith: Vec<u32>            // the section of its file it goes with, a COMDAT one; 0 for none
     // Flat symbols (aux records included, so a relocation's index maps directly).
     symValue: Vec<u64>
     symSection: Vec<i32>
@@ -221,6 +225,7 @@ export class PeLinker {
     cvFile: Vec<u32>            // the CodeView sections: the object, the section, whether it holds types
     cvSec: Vec<u32>
     cvTypes: Vec<bool>
+    cvWith: Vec<i64>            // the section it goes with, or -1
     debugRva: u64
     error: String
 
@@ -458,6 +463,7 @@ export class PeLinker {
                 self.cvFile.push(f as u32)
                 self.cvSec.push(k as u32)
                 self.cvTypes.push(types)
+                self.cvWith.push(*assoc.get(k) == 0 ? -1 : *assoc.get(k) as i64)
             }
             if name.startsWith(".debug") || name.startsWith(".llvm") { continue }
             // Volatile metadata and checksums are for a linker that writes those tables, which this one does not.
@@ -479,6 +485,7 @@ export class PeLinker {
             self.isAlign.push(align)
             self.isRva.push(0)
             self.isUninit.push((chars & SCN_CNT_UNINIT) != 0 || le32(b, h + 20) == 0)
+            self.isWith.push(*assoc.get(k))
             self.secMap.set(base + k, id)
         }
         // Symbols.
@@ -696,7 +703,6 @@ export class PeLinker {
             count += 1
         }
         if count > 0 { return self.fail(format("{} undefined symbol(s):{}", count, missing.asStr())) }
-        self.importForThreads()
         for imp in self.imports.all {
             if !self.isDriver || !imp.used || !isUserMode(&imp.dll) { continue }
             return self.fail(format("a driver cannot import `{}` of {}: Windows does not load that library in the kernel", imp.name.asStr(), imp.dll.asStr()))
@@ -714,6 +720,183 @@ export class PeLinker {
         for imp in self.imports.all { if imp.used { return } }
         self.addImport("kernel32", "GetCurrentThreadId")
         self.imports.all.get(self.imports.find(&String("GetCurrentThreadId")) as usize).used = true
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Sections the image does without.
+
+    /// `/OPT:REF` and `/OPT:ICF`: drops the COMDAT sections nothing reaches, and those equal to another one. Only
+    /// COMDAT sections can go, as in link.exe: the others are what the author of an object put there.
+    fn dropSections(self, entry: str) {
+        local o = &self.options
+        // With a PDB everything stays, unless an option says otherwise.
+        local unreached = o.dropUnreached == Choice.On || (o.dropUnreached == Choice.Default && !self.debug)
+        if unreached { self.dropUnreached(entry) }
+        if o.foldEqual == Choice.On || (o.foldEqual == Choice.Default && unreached) { self.foldEqual() }
+    }
+
+    fn dropUnreached(self, entry: str) {
+        local to = self.pointers()
+        local roots = Vec<u32>()
+        local names = Vec<String>()
+        names.push(String(entry))
+        for name in ["_tls_used", "_load_config_used"] { names.push(format("{}{}", self.machine == PE_I386 ? "_" : "", *name)) }
+        for name in self.options.includes { names.push(name.clone()) }
+        for e in self.options.exports.all { names.push(e.symbol.clone()) }
+        for name in names {
+            local g = self.globalIds.get(name.clone())
+            local is = g.isNone() ? -1 : self.homeOf(self.globals.get(*g.unwrap() as usize))
+            if is >= 0 { roots.push(is as u32) }
+        }
+        for is in 0..self.isFile.length() { if !self.isComdat(is) { roots.push(is as u32) } }
+        local live = reachable(&to, &roots)
+        for at, k in self.secMap { if *at >= 0 && !*live.get(*at as usize) { self.secMap.set(k, -1) } }
+        for alive, is in live { if !*alive { self.isOut.set(is, OUT_NONE) } }
+        // An import that only dropped sections named is not imported.
+        for imp in self.imports.all {
+            imp.used = false
+            imp.thunk = false
+        }
+        for alive, is in live {
+            if !*alive { continue }
+            for flat in self.namedBy(is) {
+                local g = *self.symGlobal.get(*flat as usize)
+                if g < 0 { continue }
+                local gl = self.globals.get(g as usize)
+                if gl.imp < 0 && !(gl.def >= 0 || gl.weakAlias >= 0) && gl.alt >= 0 { gl = self.globals.get(gl.alt as usize) }
+                if gl.imp < 0 { continue }
+                local imp = self.imports.all.get(gl.imp as usize)
+                imp.used = true
+                if !gl.impSlot { imp.thunk = true }
+            }
+        }
+    }
+
+    /// Functions, their unwind data and the vtables of C++ may be shared; other data may not, a program can tell
+    /// its addresses apart.
+    fn foldEqual(self) {
+        local all = Vec<FoldSection>()
+        local vtables = self.vtables()
+        local to = self.pointers()
+        for targets, is in to {
+            local s = FoldSection { may: self.isComdat(is) && *self.isOut.get(is) != OUT_NONE, text: String(), to: Vec<u32>() }
+            local h = self.secHdr(*self.isFile.get(is) as usize, *self.isIdx.get(is) as usize)
+            local b = self.fileData.get(*self.isFile.get(is) as usize).asStr()
+            local chars = le32(b, h + 36)
+            local name = self.isName.get(is)
+            local unwind = name.startsWith(".pdata") || name.startsWith(".xdata")
+            if (chars & SCN_WRITE) != 0 || !((chars & SCN_EXECUTE) != 0 || unwind || *vtables.get(is)) { s.may = false }
+            if s.may {
+                put32(&s.text, chars)
+                s.text.append(name)
+                s.text.push(0)
+                put32(&s.text, le32(b, h + 16))
+                s.text.append(sliceAt(b, le32(b, h + 20) as usize, le32(b, h + 16) as usize))
+                self.relocationText(is, &s.text)
+                // With the relocations known this tells how many sections go with it.
+                put32(&s.text, targets.length() as u32)
+                for t in targets { s.to.push(*t) }
+            }
+            all.push(s)
+        }
+        local first = equalSections(&all)
+        for at, k in self.secMap { if *at >= 0 { self.secMap.set(k, *first.get(*at as usize) as i64) } }
+        for at, is in first {
+            if *at as usize == is { continue }
+            self.isOut.set(is, OUT_NONE)
+            if *self.isAlign.get(is) > *self.isAlign.get(*at as usize) { self.isAlign.set(*at as usize, *self.isAlign.get(is)) }
+        }
+    }
+
+    /// Appends what has to be the same about the relocations of the input section `is`: where they are, their types and
+    /// the symbol, or its place in its section when that is a section of the image.
+    fn relocationText(self, is: usize, out: *String) {
+        local f = *self.isFile.get(is) as usize
+        local b = self.fileData.get(f).asStr()
+        local relocs = self.fileTables.get(f).relocations(b, *self.isIdx.get(is) as usize)
+        for flat, r in self.namedBy(is) {
+            out.append(sliceAt(b, relocs.at + r * 10, 4))
+            out.append(sliceAt(b, relocs.at + r * 10 + 8, 2))
+            local at = self.definition(*flat as usize)
+            if self.sectionOfSymbol(at) >= 0 {
+                put64(out, *self.symValue.get(at as usize))
+                out.push(0)
+            } else {
+                local g = *self.symGlobal.get(*flat as usize)
+                put64(out, g >= 0 ? g as u64 : *flat as u64)
+                out.push(g >= 0 ? 1 : 2)
+            }
+        }
+    }
+
+    /// Marks the input sections with a vtable of C++, by the name cl.exe gives it.
+    fn vtables(self) -> Vec<bool> {
+        local out = Vec<bool>()
+        for _ in 0..self.isFile.length() { out.push(false) }
+        for gl in self.globals {
+            if gl.def < 0 || !gl.name.startsWith("??_7") { continue }
+            local is = self.sectionOfSymbol(gl.def)
+            if is >= 0 { out.set(is as usize, true) }
+        }
+        return out
+    }
+
+    /// For each input section the ones its relocations name, then the ones that go with it.
+    fn pointers(self) -> Vec<Vec<u32>> {
+        local parts = Vec<Vec<u32>>()
+        for is in 0..self.isFile.length() { parts.push(Vec<u32>()) }
+        for with, is in self.isWith {
+            local at = *with == 0 ? -1 : *self.secMap.get(*self.fileSecBase.get(*self.isFile.get(is) as usize) + *with as usize)
+            if at >= 0 && at != is as i64 { parts.get(at as usize).push(is as u32) }
+        }
+        local out = Vec<Vec<u32>>()
+        for own, is in parts {
+            local to = Vec<u32>()
+            for flat in self.namedBy(is) {
+                local at = self.homeOfSymbol(*flat as usize)
+                if at >= 0 { to.push(at as u32) }
+            }
+            for part in own { to.push(*part) }
+            out.push(to)
+        }
+        return out
+    }
+
+    /// The flat symbols that the relocations of the input section `is` name, in order.
+    fn namedBy(self, is: usize) -> Vec<u32> {
+        local out = Vec<u32>()
+        if *self.isOut.get(is) == OUT_NONE { return out }
+        local f = *self.isFile.get(is) as usize
+        local b = self.fileData.get(f).asStr()
+        local relocs = self.fileTables.get(f).relocations(b, *self.isIdx.get(is) as usize)
+        for r in 0..relocs.count { out.push(*self.fileSymBase.get(f) as u32 + le32(b, relocs.at + r * 10 + 4)) }
+        return out
+    }
+
+    /// The input section that a reference to the flat symbol `flat` needs, or -1.
+    fn homeOfSymbol(self, flat: usize) -> i64 {
+        local g = *self.symGlobal.get(flat)
+        return g < 0 ? self.sectionOfSymbol(flat as i64) : self.homeOf(self.globals.get(g as usize))
+    }
+
+    /// The input section that defines `gl`, or the X of `gl`, an `__imp_X` that the image defines; or -1.
+    fn homeOf(self, gl: *PeGlobal) -> i64 {
+        if gl.def < 0 && gl.slot >= 0 { return self.sectionOfSymbol(self.definition(*self.localSlots.get(gl.slot as usize) as usize)) }
+        if gl.def >= 0 { return self.sectionOfSymbol(gl.def) }
+        if gl.synth > 0 || gl.imp >= 0 { return -1 }
+        if gl.weakAlias >= 0 { return self.sectionOfSymbol(self.definition(gl.weakAlias as usize)) }
+        local other = gl.alt >= 0 ? self.globals.get(gl.alt as usize) : nil
+        return other != nil && other.def >= 0 ? self.sectionOfSymbol(other.def) : -1
+    }
+
+    fn isComdat(self, is: usize) -> bool {
+        local f = *self.isFile.get(is) as usize
+        return (le32(self.fileData.get(f).asStr(), self.secHdr(f, *self.isIdx.get(is) as usize) + 36) & SCN_LNK_COMDAT) != 0
+    }
+
+    /// True for the section `k` of the object `f` when the input section `is` holds its own bytes and not equal ones.
+    fn isOwn(self, is: usize, f: usize, k: usize) -> bool {
+        return *self.isFile.get(is) as usize == f && *self.isIdx.get(is) as usize == k
     }
 
     // -------------------------------------------------------------------------------------------
@@ -930,7 +1113,7 @@ export class PeLinker {
         local symBase: usize = *self.fileSymBase.get(f)
         for k in 1..t.sections + 1 {
             local is: i64 = *self.secMap.get(base + k)
-            if is < 0 { continue }
+            if is < 0 || !self.isOwn(is as usize, f, k) { continue }
             local relocs = t.relocations(b, k)
             for r in 0..relocs.count {
                 local e: usize = relocs.at + r * 10
@@ -1086,6 +1269,8 @@ export class PeLinker {
         self.defineSynthetic()
         if !self.resolveImports() { return String() }
         if !self.resolveExports() { return String() }
+        self.dropSections(entry)
+        self.importForThreads()
         if !self.collectTargets(entry) { return String() }
         if !self.layout() { return String() }
         // The TLS and load configuration directories: structures the C runtime defines.
@@ -1132,7 +1317,7 @@ export class PeLinker {
         }
         // Contents.
         for is in 0..self.isFile.length() {
-            if *self.isUninit.get(is) { continue }
+            if *self.isUninit.get(is) || *self.isOut.get(is) == OUT_NONE { continue }
             local f: usize = *self.isFile.get(is) as usize
             local b = self.fileData.get(f).asStr()
             local h = self.secHdr(f, *self.isIdx.get(is) as usize)
@@ -1245,6 +1430,9 @@ export class PeLinker {
         }
         for file, i in self.cvFile {
             local f = *file as usize
+            // The records of a function that went with its section.
+            local with = *self.cvWith.get(i)
+            if with >= 0 && *self.secMap.get(*self.fileSecBase.get(f) + with as usize) < 0 { continue }
             local bytes = self.codeView(f, *self.cvSec.get(i) as usize)
             if *self.cvTypes.get(i) {
                 w.modules.get(f).types = bytes

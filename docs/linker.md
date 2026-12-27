@@ -312,6 +312,11 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
     commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
   - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
+  - `/OPT:REF`, `NOREF`, `ICF[=N]`, `NOICF` (`dropSections`; src/link/fold.xl holds the graph). REF drops the
+    COMDAT sections that nothing reaches from the entry, the exports, the `/INCLUDE` names, the TLS and load
+    configuration directories and the sections that are no COMDAT, and the imports only they name. ICF keeps one of
+    equal COMDAT sections: functions, `.pdata`, `.xdata` and the vtables of C++ (`??_7`), so two functions may
+    have one address, as with link.exe. Both are on by default, and off with `-g`. ICF follows REF.
   - `/SAFESEH[:NO]` (i686): the table of handlers and NO_SEH in an image without any. By default they are left
     out when an object does not have the bit of `@feat.00`; with `/SAFESEH` that is an error.
   - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
@@ -383,8 +388,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   `\x7f<dll>_NULL_THUNK_DATA`), then one short import member per export (code or data, name type
   NAME, or NOPREFIX for i386) defining `__imp_<sym>`, and `<sym>` for code. The members have the
   bytes lld-link writes.
-- Not done: section garbage collection (lld-link's default `/opt:ref` drops unreferenced COMDAT
-  sections, such as the weak-definition thunks of a library object; they stay here) and resources.
+- Not done: resources.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
   debug directory in `.rdata` names without a directory. The records of a C or C++ compiler go in as
   well as those of xlc; link/cvrecords.xl knows where each has an index. A symbol not known is left

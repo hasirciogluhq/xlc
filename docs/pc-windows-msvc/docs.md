@@ -65,10 +65,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   header fields and flags link.exe writes for the matching options. Section order and padding
   MAY differ where the loader does not care; every difference is listed here.
 - Today: programs and DLLs for the three machines; imports written without import libraries;
-  exports; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
+  exports; `/OPT:REF` and `/OPT:ICF`, on by default without -g; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
   library of a DLL.
 - Missing:
-  - Section garbage collection (`/OPT:REF`) and identical COMDAT folding (`/OPT:ICF`).
   - The WINDOWS subsystem's `WinMain` entry under `--crt`; EFI_APPLICATION MAY follow.
   - Resources: `.res` input and the `.rsrc` section (version info, icon, manifest).
   - The REPRO entry of the debug directory; the CODEVIEW one is there with -g.
