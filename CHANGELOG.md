@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.0.0-rc.24](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.23...v1.0.0-rc.24) (2026-12-27)
+
+
+### Features
+
+* **codegen:** a debugger shows a pointer the optimizer took away as the value it pointed to ([1609d00](https://github.com/hasirciogluhq/xlc/commit/1609d0089ba73892f602ae1aea592ee550f26a4a))
+* **quick:** prove files, run single unit suites and show how the checks are used ([9a2bf30](https://github.com/hasirciogluhq/xlc/commit/9a2bf306245fb022fdb9b390a0e40cd8a6d47720))
+
+
+### Bug Fixes
+
+* **codegen:** floats in nested structs and arrays make a float aggregate in a C call on arm64 and arm32 ([2c4ba12](https://github.com/hasirciogluhq/xlc/commit/2c4ba124831368a38d0fc4efd5f6fd21425a2756))
+* **codegen:** reach elements past 2 GiB and refuse offsets that do not fit ([93d596c](https://github.com/hasirciogluhq/xlc/commit/93d596c25e10320ffc5145a039ccefc7aebbdc69))
+* **contracts:** a failed contract names its file by the module ([d5e6bc6](https://github.com/hasirciogluhq/xlc/commit/d5e6bc695385bbc99b24b6b47553f64d752b5346))
+* **link:** refuse targets a relocation field cannot hold ([b3b6726](https://github.com/hasirciogluhq/xlc/commit/b3b67267025d141ea9a9a3fca726d2f27267f335))
+* **lower:** a condition whose type has no value to test is an error ([e160027](https://github.com/hasirciogluhq/xlc/commit/e1600276a54d51cf18f3edff5747f017f00d12b1))
+* **lower:** a constant without a value, such as a division by zero, is an error where it stands ([6ac134c](https://github.com/hasirciogluhq/xlc/commit/6ac134c5990412c20c3f2cb73eb9f876c8b4ed09))
+* **lower:** an unknown return type of a method and a call of no function are errors ([bed3e95](https://github.com/hasirciogluhq/xlc/commit/bed3e95b17e2705d64fd7237a2bed01c8c879807))
+* **mir:** -g changes no instruction: a pointer to one local goes with it too ([f21e559](https://github.com/hasirciogluhq/xlc/commit/f21e5593bee8133874ea9f80e1802c23e80accf8))
+* **sema:** a type larger than the address space is an error ([29545b5](https://github.com/hasirciogluhq/xlc/commit/29545b5c05492713b16f42c8d902967822a14b00))
+* **sema:** compute constants as the program does at run time ([6ba8fba](https://github.com/hasirciogluhq/xlc/commit/6ba8fba073cfcca891249397bef3620a11d6da03))
+* **sema:** constants compare, shift, multiply and wrap with their sign ([2078a94](https://github.com/hasirciogluhq/xlc/commit/2078a943b156c4cc491c60d66e5fa93e9132626b))
+* **unit:** the hashes of the compile-time results do not name the compiler ([cdb7abf](https://github.com/hasirciogluhq/xlc/commit/cdb7abf4ce353fd095e542377783a4c249d373c5))
+
+
+### Performance
+
+* **mir:** a function parameter that is the same in the whole program is called directly ([31a77d7](https://github.com/hasirciogluhq/xlc/commit/31a77d7b710323c49f92b595dcd75a91e57e4cf8))
+* **mir:** a hash of one number is inlined and its loops go away ([841d1ea](https://github.com/hasirciogluhq/xlc/commit/841d1eaa31cb781e8c39671f69ef884708b079f8))
+* **mir:** a pointer to one local becomes the local, and the inliner takes callees that free one ([52b23be](https://github.com/hasirciogluhq/xlc/commit/52b23bef9c8c710a104dd69246d0747d9c2f6020))
+* **mir:** a widened fill stores a vector made once before the loop ([7c23c3d](https://github.com/hasirciogluhq/xlc/commit/7c23c3d291d43810bb9863c8466d736e934ef2fa))
+* **mir:** bit counts and byte swaps written out become one instruction ([209f3b3](https://github.com/hasirciogluhq/xlc/commit/209f3b3adebfe175ee480c9bc2feb298a65dc579))
+* **mir:** byte loads and stores of one wider value become one access ([ed64205](https://github.com/hasirciogluhq/xlc/commit/ed64205964f5670f64b574328a3bbbc145484282))
+* **mir:** shifts and table reads proven in range need no guard ([85ed98f](https://github.com/hasirciogluhq/xlc/commit/85ed98f0f7c09a50431174ea848ab8e902c3aa3c))
+
 ## [1.0.0-rc.23](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.22...v1.0.0-rc.23) (2026-12-26)
 
 
