@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.0-rc.30](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.29...v1.0.0-rc.30) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **parser:** `define` makes a constant only, a macro is written with `macro`
+
+### Features
+
+* **parser:** `define` makes a constant only, a macro is written with `macro` ([4d35990](https://github.com/hasirciogluhq/xlc/commit/4d3599018b26116813c01270e12efb1fed0d00ef))
+
+
+### Bug Fixes
+
+* **lower:** a variant or an operator result behind `&` is dropped when the block ends ([c1ccd0f](https://github.com/hasirciogluhq/xlc/commit/c1ccd0f15ec83ef46a782d71d09a534e200f7056))
+* **parser:** a variant of a payload enum may be named Data or Tag ([e6e250d](https://github.com/hasirciogluhq/xlc/commit/e6e250ddd3690ea56a6b2c34205afba465c90abd))
+
 ## [1.0.0-rc.29](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.28...v1.0.0-rc.29) (2026-12-28)
 
 
