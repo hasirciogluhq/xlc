@@ -64,7 +64,8 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
 - 1.0 A bug first: the operands of one expression run out of order when one of them puts statements in front of
   the whole (`Lowerer.emitted`). `say(1) + get(2)?` runs `get(2)` before `say(1)`, and so do a call, an array literal
   and `c ? get(3)? : 0`; the first use of `local t: T` in a branch does it too. An operand has to run its statements
-  where it stands.
+  where it stands. A second bug: `Names()` with `type Names = Vec<String>` has the type `void` and makes no object;
+  only W0772 hints at it, and the program crashes.
 - 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
   minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
   primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
@@ -119,13 +120,25 @@ What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 What an item names in `xl` or xl-lsp is done in their repositories and needs a release of xlc.
 
-- 5.1 The first check of a program with a lent `switch` sums up all its functions (src/lower/lent.xl
-  `checkLentWhole`) and is slower than a plain `--check`. src/lower/lent.xl is over 1000 lines and is split.
+- 5.1 The first check of a server sums up all functions of a program with a lent `switch`, for the checks after it
+  (src/lower/lent.xl `checkLentWhole`): on xlc itself about 13 percent more instructions than `--check`. A small
+  program shows none. Making the sums when the server is idle would hide it.
 - 5.2 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
   and `xl build` give xlc the same options (xlang repository).
 - 5.3 The release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.24 or newer.
 - 5.4 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
   that has it.
+- 5.5 `--serve`, each as a request that answers with edits or rows, in this order:
+  - a name that is not in scope: its `import` as a row of `complete` and as a fix; removal and order of imports;
+  - missing cases of a `switch`, missing fields of a literal, the empty methods of an `impl`;
+  - where values are dropped and moved: a hint at the end of the block and at the move, as the lowering knows it;
+  - the code a macro or an attribute function expands to, as text;
+  - extract a variable or a function, put a call or a local in its place, write the inferred type;
+  - `expr.if`, `expr.switch`, `expr.for`, `expr.print` as rows of `complete`;
+  - the `@test`, `@proof` and entry functions of a file with their places, to run them from the editor;
+  - why a function is slow at `-O3`: what was not inlined, bounds checks and allocations that stay;
+  - the nodes around a place, from the word to the declaration, to widen a selection;
+  - the machine code of a function.
 
 ### 6. Incremental builds at `-O2` and `-O3`
 

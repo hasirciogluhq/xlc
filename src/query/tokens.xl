@@ -1,0 +1,544 @@
+// What the names of a range of lines are, for the colors an editor cannot take from a grammar (docs/serve.md
+// "Tokens"). Every word of the lines has one slot, so no two tokens overlap; declarations and written types are
+// answered from the module, and each function of the range is lowered with a `Probe`, where the names in its
+// expressions are what `symbol` says they are.
+from "std" import String, Vec, Option, format
+from "../lang/ast/ast" import XSpan, XE_NAME, XE_FIELD, XE_STRUCT_LITERAL, XE_NEW, XE_CALL, XT_NAMED, XD_IMPORT,
+    XD_EXPORT_FROM, XD_CLASS, XD_INTERFACE, XD_IMPL, XD_STRUCT, XD_DEFINE_MACRO
+from "../lower/state" import Probe, ScopeEntry
+from "std/testing" import assert
+from "../session/session" import Session, DiagSettings
+from "../session/config" import BuildConfig
+from "./lowering" import lowererOf
+from "../util/source" import SourceFile, spanNone
+from "./hints" import functionsMeeting
+from "./locate" import Word, Site, SITE_NONE, SITE_EXPR, SITE_INIT, hasDollar
+from "./lowering" import lowerAround, placeLocal
+from "./meta" import describeMeta
+from "./place" import Place, NameToken, nameTokens, AFTER_AT, BEFORE_BANG
+from "./query" import Query, Row
+from "./symbol" import describeExpr, describeEntry, describeExport
+from "./text" import offsetOf, nameIn, sizeOfSpan, spanOfRange
+
+export const TOKEN_DECLARATION: u32 = 1
+export const TOKEN_READONLY: u32 = 2
+export const TOKEN_STDLIB: u32 = 4
+
+/// One name; `line` and `column` from 1, `column` and `length` in bytes.
+export struct Token {
+    line: u32
+    column: u32
+    length: u32
+    kind: String
+    modifiers: u32              ///< TOKEN_* bits
+}
+
+impl Token {
+    fn clone(self: *Token) -> Token {
+        return Token { line: self.line, column: self.column, length: self.length, kind: self.kind.clone(),
+            modifiers: self.modifiers }
+    }
+}
+
+/// A word of the range and what is known of it.
+struct Slot {
+    at: NameToken
+    kind: str                   ///< "" while nothing is known
+    modifiers: u32
+}
+
+/// An expression or a field of a literal that is a name, asked with the scopes of its place.
+struct Use {
+    slot: usize
+    site: Site
+    size: i64                   ///< of the smallest node that answered, -1 = none yet
+}
+
+/// The tokens of the lines `line..=endLine` of the root module of `q`, the query of `session`. None when the
+/// session is stopped.
+export fn tokensOf(session: *Session, q: *Query, line: u32, endLine: u32) -> Vec<Token> {
+    q.brief = true
+    q.every = true
+    local f = q.file(q.m.file)
+    local lo = offsetOf(f, line, 1)
+    local hi = offsetOf(f, endLine < 0xFFFFFFFF ? endLine + 1 : endLine, 1)
+    if hi <= lo && endLine >= line { hi = f.text.length() }
+    local found = Tokens(q, f, line, endLine)
+    for t in nameTokens(f, q.m.edition, lo, hi) { found.slots.push(Slot { at: *t, kind: "", modifiers: 0 }) }
+    found.declarations()
+    found.types()
+    found.meta()
+    found.uses()
+    for around in functionsMeeting(q.s, q.m.file, line, endLine) {
+        if session.stopped() { return Vec<Token>() }
+        lowerAround(q, *around, new Probe(&found as *void, onTokenNode, onTokenLocal))
+    }
+    found.outside()
+    return found.collect()
+}
+
+class Tokens {
+    q: *Query
+    f: *SourceFile
+    line: u32
+    endLine: u32
+    slots: Vec<Slot>            ///< in the order of the source
+    names: Vec<Use>             ///< in the order of their slots
+    params: Vec<usize>          ///< the offsets of the names of the parameters
+
+    fn init(self, q: *Query, f: *SourceFile, line: u32, endLine: u32) {
+        self.q = q
+        self.f = f
+        self.line = line
+        self.endLine = endLine
+    }
+
+    // ---- the slots ----
+
+    /// The first slot that starts at `offset` or behind it.
+    fn from_(self, offset: usize) -> usize {
+        local a: usize = 0
+        local b = self.slots.length()
+        while a < b {
+            local mid = (a + b) / 2
+            if self.slots.get(mid).at.start < offset { a = mid + 1 } else { b = mid }
+        }
+        return a
+    }
+
+    /// The slot of the word at the offset, -1 when there is none.
+    fn slotAt(self, offset: usize) -> i64 {
+        local i = self.from_(offset)
+        return i < self.slots.length() && self.slots.get(i).at.start == offset ? i as i64 : -1
+    }
+
+    fn word(self, i: usize) -> str {
+        local at = self.slots.get(i).at
+        return self.f.text.asStr()[at.start..at.end]
+    }
+
+    /// The slot of the word `name` in `region`: the first one, or the `last`; -1 when there is none.
+    fn wordIn(self, region: XSpan, name: str, last: bool) -> i64 {
+        if region.file != self.q.m.file || region.line == 0 { return -1 }
+        local end = offsetOf(self.f, region.endLine, region.endColumn)
+        local found: i64 = -1
+        for i in self.from_(offsetOf(self.f, region.line, region.column))..self.slots.length() {
+            if self.slots.get(i).at.start >= end { break }
+            if self.word(i) != name { continue }
+            found = i as i64
+            if !last { break }
+        }
+        return found
+    }
+
+    fn mark(self, slot: i64, kind: str, modifiers: u32) {
+        if slot < 0 { return }
+        local s = self.slots.get(slot as usize)
+        s.kind = kind
+        s.modifiers = modifiers
+    }
+
+    /// Gives the slot what the one row of the query says; nothing when it has none.
+    fn take(self, slot: i64, modifiers: u32) {
+        if slot < 0 || self.q.rows.length() == 0 { return }
+        local row = self.q.rows.get(0)
+        local kind = tokenKind(row.kind.asStr())
+        if kind.len == 0 { return }
+        local bits = modifiers
+        if kind == "constant" { bits |= TOKEN_READONLY }
+        if row.module.equals("std") || String(row.module.asStr()).startsWith("std/") { bits |= TOKEN_STDLIB }
+        if kind == "variable" { kind = self.localKind(row) }
+        self.mark(slot, kind, bits)
+    }
+
+    /// A local is a parameter when its name stands where one is declared.
+    fn localKind(self, row: *Row) -> str {
+        if row.name.equals("self") { return "parameter" }
+        switch row.at {
+            case Option.Some(spot) {
+                if !spot.path.equals(self.f.path.asStr()) { return "variable" }
+                local at = offsetOf(self.f, spot.line, spot.column)
+                for p in self.params { if *p == at { return "parameter" } }
+            }
+            case Option.None { }
+        }
+        return "variable"
+    }
+
+    /// Makes the query ready to answer for the word of the slot.
+    fn ask(self, slot: usize) {
+        local at = self.slots.get(slot).at
+        local where_ = spanOfRange(self.f, self.q.m.file, at.start, at.end)
+        local q = self.q
+        q.rows.clear()
+        q.declared.clear()
+        q.word.file = where_.file
+        q.word.line = where_.line
+        q.word.column = where_.column
+        q.word.endColumn = where_.endColumn
+        q.word.text = String(self.word(slot))
+    }
+
+    // ---- the declarations ----
+
+    fn declarations(self) {
+        local s = self.q.s
+        local methods = Vec<bool>()
+        for i in 0..s.decls.length() { methods.push(false) }
+        for d in s.decls {
+            if d.kind != XD_CLASS && d.kind != XD_INTERFACE && d.kind != XD_IMPL { continue }
+            for k in 0..d.methodsCount {
+                if ((d.methodsFirst + k) as usize) < methods.length() {
+                    *methods.get((d.methodsFirst + k) as usize) = true
+                }
+            }
+        }
+        for i in 0..s.decls.length() {
+            local d = *s.declAt(i)
+            if d.kind == XD_IMPORT || d.kind == XD_EXPORT_FROM {
+                self.imports(i)
+                continue
+            }
+            local at = d.nameSpan
+            local name = s.text(d.name)
+            if at.line == 0 || at.file != self.q.m.file || hasDollar(name) || String(name).contains("<") { continue }
+            local slot = self.slotAt(offsetOf(self.f, at.line, at.column))
+            if slot >= 0 && d.kind != XD_IMPL {
+                self.ask(slot as usize)
+                self.q.declRow(s, i as i32, *methods.get(i), "")
+                self.take(slot, TOKEN_DECLARATION)
+            }
+            for k in 0..d.genericCount {
+                local generic = s.text(*s.types.strs.get((d.genericFirst + k) as usize))
+                self.mark(self.wordIn(d.span, generic, false), "typeParameter", TOKEN_DECLARATION)
+            }
+        }
+        for p in s.params {
+            if p.span.file != self.q.m.file || p.span.line == 0 { continue }
+            local at = offsetOf(self.f, p.span.line, p.span.column)
+            self.params.push(at)
+            self.mark(self.slotAt(at), "parameter", TOKEN_DECLARATION)
+        }
+        for i in 0..s.flat.r.paramCount as i32 {
+            local at = s.flat.paramAt(i).span
+            if at.file == self.q.m.file && at.line != 0 { self.params.push(offsetOf(self.f, at.line, at.column)) }
+        }
+        for field in s.fields {
+            local at = nameIn(self.f, field.span, s.text(field.name))
+            if field.span.file != self.q.m.file || !at.valid() || at.line == 0 { continue }
+            self.mark(self.slotAt(offsetOf(self.f, at.line, at.column)), "field", TOKEN_DECLARATION)
+        }
+        for m in s.members {
+            if m.span.file != self.q.m.file || m.span.line == 0 { continue }
+            self.mark(self.slotAt(offsetOf(self.f, m.span.line, m.span.column)), "enumMember", TOKEN_DECLARATION)
+        }
+    }
+
+    /// The names an import takes, its aliases and the name it gives the module.
+    fn imports(self, decl: usize) {
+        local s = self.q.s
+        local d = *s.declAt(decl)
+        if d.span.file != self.q.m.file || d.span.line == 0 { return }
+        local alias = s.text(d.alias)
+        if alias.len > 0 {
+            local slot = self.wordIn(d.span, alias, true)
+            self.mark(slot, "module", TOKEN_DECLARATION)
+        }
+        local from_ = self.q.comp.targetOf(s.text(d.module), s.moduleKey.asStr())
+        if from_ == nil { return }
+        for k in 0..d.namesCount {
+            local n = *s.importNames.get((d.namesFirst + k) as usize)
+            local name = s.text(n.name)
+            local slot = self.wordIn(n.span, name, false)
+            if slot < 0 { slot = self.wordIn(d.span, name, false) }
+            if slot < 0 { continue }
+            self.ask(slot as usize)
+            describeExport(self.q, &from_.sema, name)
+            self.take(slot, 0)
+            local other = s.text(n.alias)
+            if other.len == 0 || self.q.rows.length() == 0 { continue }
+            local second = self.wordIn(n.span, other, true)
+            if second < 0 { second = self.wordIn(d.span, other, true) }
+            self.take(second, TOKEN_DECLARATION)
+        }
+    }
+
+    // ---- the written types ----
+
+    fn types(self) {
+        local s = self.q.s
+        local q = self.q
+        for i in 0..s.flat.r.typeCount as i32 {
+            local t = s.flat.typeAt(i)
+            if t.kind != XT_NAMED || t.span.file != q.m.file || t.pathCount == 0 { continue }
+            if t.span.line > self.endLine || t.span.endLine < self.line { continue }
+            local first = s.flat.strOf(s.flat.pathSeg(t.pathFirst))
+            local head = self.wordIn(t.span, first, false)
+            if head < 0 { continue }
+            if t.pathCount == 1 && self.isGeneric(first, self.slots.get(head as usize).at.start) {
+                self.mark(head, "typeParameter", 0)
+                continue
+            }
+            local e = q.l.lookupName(first)
+            if e == nil { continue }
+            self.ask(head as usize)
+            describeEntry(q, e, -1)
+            self.take(head, 0)
+            if t.pathCount < 2 { continue }
+            local second = s.flat.strOf(s.flat.pathSeg(t.pathFirst + 1))
+            local member = self.wordIn(t.span, second, false)
+            if member < 0 || member <= head { continue }
+            self.ask(member as usize)
+            describeEntry(q, q.l.namespaceMember(e, second, spanNone(), false), -1)
+            self.take(member, 0)
+        }
+    }
+
+    /// Whether a declaration around the offset has the type parameter `name`.
+    fn isGeneric(self, name: str, offset: usize) -> bool {
+        local s = self.q.s
+        for d in s.decls {
+            if d.genericCount == 0 || d.span.file != self.q.m.file { continue }
+            if offset < offsetOf(self.f, d.span.line, d.span.column) ||
+                    offset >= offsetOf(self.f, d.span.endLine, d.span.endColumn) { continue }
+            for k in 0..d.genericCount {
+                if s.text(*s.types.strs.get((d.genericFirst + k) as usize)) == name { return true }
+            }
+        }
+        return false
+    }
+
+    // ---- macros and attributes ----
+
+    fn meta(self) {
+        for i in 0..self.slots.length() {
+            local mark = self.slots.get(i).at.mark
+            if mark != AFTER_AT && mark != BEFORE_BANG { continue }
+            self.ask(i)
+            local place = mark == AFTER_AT ? Place.AttributeName : Place.MacroName
+            describeMeta(self.q, &place)
+            self.take(i as i64, 0)
+        }
+    }
+
+    // ---- the expressions ----
+
+    /// Collects the names that need the scopes of their place.
+    fn uses(self) {
+        local s = self.q.s
+        // The call each expression is the callee of.
+        local calls = Vec<i32>()
+        for i in 0..s.flat.r.exprCount as i32 { calls.push(-1) }
+        for i in 0..s.flat.r.exprCount as i32 {
+            local e = s.flat.exprAt(i)
+            if e.kind == XE_CALL && e.lhs >= 0 && (e.lhs as usize) < calls.length() { *calls.get(e.lhs as usize) = i }
+        }
+        for i in 0..s.flat.r.exprCount as i32 {
+            local e = s.flat.exprAt(i)
+            if e.span.file != self.q.m.file || e.span.line > self.endLine || e.span.endLine < self.line { continue }
+            if e.kind == XE_NAME || e.kind == XE_FIELD {
+                self.use_(self.wordIn(e.span, s.flat.strOf(e.text), e.kind == XE_FIELD), SITE_EXPR, i, *calls.get(i as usize))
+            } else if e.kind == XE_STRUCT_LITERAL || e.kind == XE_NEW {
+                for k in 0..e.fieldsCount {
+                    local at = (e.fieldsFirst + k) as i32
+                    local init = s.flat.initAt(at)
+                    self.use_(self.wordIn(init.span, s.flat.strOf(init.name), false), SITE_INIT, at, i)
+                }
+            }
+        }
+        self.names.sortBy(|a: *Use, b: *Use| a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0)
+    }
+
+    fn use_(self, slot: i64, kind: i32, index: i32, parent: i32) {
+        if slot < 0 || self.slots.get(slot as usize).kind.len > 0 { return }
+        self.names.push(Use { slot: slot as usize, site: Site { kind: kind, index: index, parent: parent }, size: -1 })
+    }
+
+    /// Asks for one name with the scopes as they are now.
+    fn resolve_(self, use_: *Use) {
+        self.ask(use_.slot)
+        self.q.site = use_.site
+        describeExpr(self.q)
+        self.take(use_.slot as i64, 0)
+    }
+
+    /// The names inside the node `at`.
+    fn node(self, at: XSpan) {
+        if at.file != self.q.m.file { return }
+        local end = offsetOf(self.f, at.endLine, at.endColumn)
+        local size = sizeOfSpan(at)
+        local first = self.from_(offsetOf(self.f, at.line, at.column))
+        local a: usize = 0
+        local b = self.names.length()
+        while a < b {
+            local mid = (a + b) / 2
+            if self.names.get(mid).slot < first { a = mid + 1 } else { b = mid }
+        }
+        for i in a..self.names.length() {
+            local u = self.names.get(i)
+            if self.slots.get(u.slot).at.start >= end { break }
+            if u.size >= 0 && size > u.size { continue }
+            u.size = size
+            self.resolve_(u)
+        }
+    }
+
+    fn local_(self, e: *ScopeEntry, region: XSpan) {
+        if !placeLocal(self.q, e, region) { return }
+        local at = (*e).span
+        if at.file != self.q.m.file || at.line == 0 { return }
+        local offset = offsetOf(self.f, at.line, at.column)
+        local kind = "variable"
+        for p in self.params { if *p == offset { kind = "parameter" } }
+        self.mark(self.slotAt(offset), kind, TOKEN_DECLARATION)
+    }
+
+    /// The names no function answered for: in a constant, the default of a field, a top level initializer.
+    fn outside(self) {
+        for u in self.names {
+            if u.size < 0 && self.slots.get(u.slot).kind.len == 0 { self.resolve_(u) }
+        }
+    }
+
+    /// The known slots, without those in the body of a `macro`: its names mean what the expansion says.
+    fn collect(self) -> Vec<Token> {
+        local s = self.q.s
+        for d in s.decls {
+            if d.kind != XD_DEFINE_MACRO || d.span.file != self.q.m.file { continue }
+            local end = offsetOf(self.f, d.span.endLine, d.span.endColumn)
+            local from_ = offsetOf(self.f, d.nameSpan.endLine, d.nameSpan.endColumn)
+            for i in self.from_(from_)..self.slots.length() {
+                if self.slots.get(i).at.start >= end { break }
+                self.slots.get(i).kind = ""
+            }
+        }
+        local out = Vec<Token>()
+        for slot in self.slots {
+            if slot.kind.len == 0 { continue }
+            local at = spanOfRange(self.f, self.q.m.file, slot.at.start, slot.at.end)
+            out.push(Token { line: at.line, column: at.column, length: (slot.at.end - slot.at.start) as u32,
+                kind: String(slot.kind), modifiers: slot.modifiers })
+        }
+        return out
+    }
+}
+
+#if test
+const MARKED: str = r"""
+from "shapes" import Point, add as plus
+import "shapes" as sh
+
+const LIMIT: i32 = 10
+
+enum Color { Red, Green }
+
+@inline
+fn first<T>(value: T, list: []T) -> T {
+    local got = value
+    local f = |v: i32| v + LIMIT
+    for x in list { got = x }
+    return got
+}
+
+macro two() { inner + 2 }
+
+fn main(argc: i32) -> i32 {
+    local p = Point { x: argc }
+    local c = Color.Red
+    switch c {
+        case Color.Red { return p.x + plus(1, 2) + sh.add(1, 2) + two!() }
+        default { }
+    }
+    return first<i32>(p.len(), [])
+}
+"""
+
+const IMPORTED: str = r"""
+export struct Point { x: i32 }
+impl Point { fn len(self) -> i32 { return self.x } }
+export fn add(a: i32, b: i32) -> i32 { return a + b }
+"""
+
+/// The tokens of the lines of `text` as `LINE:WORD:kind`, with `+` for a declaration, `=` for a constant; no two
+/// overlap.
+fn markedText(text: str, line: u32, endLine: u32) -> String {
+    local config = new BuildConfig()
+    local session = new Session(config, new DiagSettings())
+    defer delete session
+    session.comp.addOverlay("q/shapes.xl", String(IMPORTED))
+    session.comp.addOverlay("q/main.xl", String(text))
+    session.diag.beginQuiet()
+    if !session.loadRoot("q/main.xl") {
+        session.diag.endQuiet()
+        return String()
+    }
+    local query = Query(session.comp, lowererOf(session.comp), false, Word(),
+        Site { kind: SITE_NONE, index: -1, parent: -1 })
+    local found = tokensOf(session, &query, line, endLine)
+    session.diag.endQuiet()
+    local f = SourceFile("q/main.xl", text)
+    local out = String()
+    local row: u32 = 0
+    local past: u32 = 0
+    for t in found {
+        assert!(t.line > row || (t.line == row && t.column >= past))
+        row = t.line
+        past = t.column + t.length
+        local at = offsetOf(&f, t.line, t.column)
+        out.append(format("{}:{}:{}", t.line, text[at..at + t.length as usize], &t.kind))
+        if t.modifiers & TOKEN_DECLARATION != 0 { out.push(b'+') }
+        if t.modifiers & TOKEN_READONLY != 0 { out.push(b'=') }
+        out.push(b' ')
+    }
+    return out
+}
+
+@test fn theNamesOfADeclarationAndItsBodyHaveTheirKinds() {
+    local out = markedText(MARKED, 1, 0xFFFFFFFF)
+    for wanted in ["1:Point:struct ", "1:add:function ", "1:plus:function+ ", "2:sh:module+ ", "4:LIMIT:constant+= ",
+            "6:Color:enum+ ", "6:Red:enumMember+ ", "8:inline:attribute ", "9:first:function+ ", "9:T:typeParameter+ ",
+            "9:value:parameter+ ", "9:T:typeParameter ", "10:got:variable+ ", "10:value:parameter ",
+            "11:v:parameter+ ", "11:v:parameter ", "11:LIMIT:constant= ", "12:x:variable+ ", "12:list:parameter ",
+            "18:argc:parameter+ ", "19:p:variable+ ", "19:x:field ", "19:argc:parameter ", "20:Red:enumMember ",
+            "22:Color:enum ", "22:x:field ", "22:plus:function ", "22:sh:module ", "22:add:function ",
+            "22:two:macro ", "25:len:method "] {
+        if !out.contains(*wanted) { panic(format("no `{}` in {}", *wanted, &out).ptr) }
+    }
+    // The body of a `macro` says nothing.
+    assert!(!out.contains(":inner:"))
+}
+
+@test fn onlyTheLinesAskedForHaveTokens() {
+    local out = markedText(MARKED, 4, 4)
+    if !out.equals("4:LIMIT:constant+= ") { panic(out.ptr) }
+    assert!(markedText("", 1, 5).length() == 0 && markedText(MARKED, 900, 901).length() == 0)
+    assert!(markedText(MARKED, 4, 3).length() == 0)
+    // A function that does not parse to its end.
+    local broken = markedText("fn f() {\n    local = )\n}\nfn g() { }\n", 1, 9)
+    if !broken.contains("4:g:function+") { panic(format("broken: {}", &broken).ptr) }
+}
+#endif
+
+/// The kind of a token for the kind of a row, "" for one that has none.
+fn tokenKind(row: str) -> str {
+    for known in TOKEN_KINDS { if *known == row { return *known } }
+    return ""
+}
+
+const TOKEN_KINDS: [str; 15] = ["module", "function", "method", "struct", "class", "interface", "enum", "enumMember",
+    "field", "variable", "constant", "type", "typeParameter", "macro", "attribute"]
+
+/// `Probe.onNode`.
+fn onTokenNode(ctx: *void, at: XSpan) {
+    local t = ctx as *Tokens
+    if t.q.busy { return }
+    t.q.busy = true
+    t.node(at)
+    t.q.busy = false
+}
+
+/// `Probe.onLocal`.
+fn onTokenLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local t = ctx as *Tokens
+    if !t.q.busy { t.local_(e, region) }
+}

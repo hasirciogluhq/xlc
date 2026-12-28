@@ -65,7 +65,7 @@ interface Hint {
   repr?: string;
 }
 
-interface Message {
+export interface Message {
   hints?: Hint[];
   id?: number | string | null;
   ok?: boolean;
@@ -73,7 +73,14 @@ interface Message {
   version?: number;
   files?: FileReport[];
   rows?: Row[];
+  more?: boolean;
+  calls?: { row: Row; places: { file: string; line: number; column: number }[] }[];
   cancelled?: boolean;
+  symbols?: Outlined[];
+  signatures?: { label: string; parameters: { start: number; end: number }[] }[];
+  active?: number;
+  parameter?: number;
+  tokens?: [number, number, number, string, string[]][];
   error?: { code: string; message: string };
   event?: string;
   stage?: string;
@@ -86,12 +93,12 @@ interface Message {
 /** What a case expects and did not get. */
 class Unmet extends Error {}
 
-function expect(yes: boolean, why: string, got?: unknown): void {
+export function expect(yes: boolean, why: string, got?: unknown): void {
   if (!yes) throw new Unmet(got === undefined ? why : `${why}\n${JSON.stringify(got)}`);
 }
 
 /** The sources on disk, and the texts and versions the editor has. */
-class Program {
+export class Program {
   readonly versions = new Map<string, number>();
 
   private constructor(
@@ -148,7 +155,7 @@ class Program {
 }
 
 /** The editor's side of one server. */
-class Client {
+export class Client {
   readonly messages: Message[] = [];
   readonly #process: Bun.Subprocess<"pipe", "pipe", "pipe">;
   readonly #stderr: Promise<string>;
@@ -275,7 +282,7 @@ const codes = (m: Message, file: string): string[] | undefined => m.files?.find(
 const all = (m: Message): string[] => (m.files ?? []).flatMap((f) => f.diagnostics.map((d) => JSON.stringify(d))).sort();
 
 /** A case whose failed expectation is its result. */
-const talk = (id: string, body: (env: E2eEnv) => Promise<void>): E2eCase =>
+export const talk = (id: string, body: (env: E2eEnv) => Promise<void>): E2eCase =>
   single(`serve-${id}`, async (env): Promise<Verdict> => {
     try {
       await body(env);
@@ -745,4 +752,181 @@ async function randomEdits(env: E2eEnv, units: boolean): Promise<void> {
   expect(wrong > 0, "no answer had a diagnostic");
 }
 
-export const serveCases = (): E2eCase[] => [talk("edit", edits), talk("random", (env) => randomEdits(env, false)), talk("random-units", (env) => randomEdits(env, true)), talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];
+const SHAPES = `export interface Titled { fn title(self) -> str }
+export class Shape {
+    virtual fn area(self) -> i32 { return 0 }
+}
+export class Square : Shape {
+    override fn area(self) -> i32 { return 1 }
+}
+export struct Tok { n: i32 }
+impl Titled for Tok { fn title(self) -> str { return "tok" } }
+export class Box<T> { item: T }
+export fn depth(n: i32) -> i32 { return n == 0 ? 0 : depth(n - 1) }
+`;
+const DRAWING = `from "./shapes" import Titled, Shape, Square, Tok, Box, depth
+fn total(s: *Shape, b: *Box<Tok>) -> i32 {
+    local f = |k: i32| depth(k) + s.area()
+    return f(1)
+}
+fn lonely() { }
+@entry fn main() -> i32 {
+    local q = Square()
+    return total(&q, nil)
+}
+`;
+
+/** The requests that look through a whole program: types, implementations, names and calls, with two roots. */
+async function lookups(env: E2eEnv): Promise<void> {
+  const other = `from "./shapes" import depth\n@entry fn main() -> i32 { return depth(3) }\n`;
+  const sources = { "app/shapes.xl": SHAPES, "app/main.xl": DRAWING, "app/other.xl": other, "app/broken.xl": "fn f( {\n    x\n" };
+  const p = await Program.create(env, "serve-lookup", sources, []);
+  const c = new Client(p);
+  const roots = [p.file("app/other.xl")];
+  const ask = async (request: string, lead: string, members: object = {}, file = "app/main.xl"): Promise<Message> => {
+    const text = sources[file as keyof typeof sources];
+    const before = text.slice(0, text.indexOf(lead) + lead.length).split("\n");
+    const q = c.request(request, { path: p.file(file), line: before.length, column: before.at(-1)!.length + 1, ...members });
+    c.raw(q.line);
+    return c.answer(q.id);
+  };
+  const names = (a: Message): string => (a.rows ?? []).map((r) => r.name).join();
+  const calls = (a: Message): string =>
+    (a.calls ?? []).map((x) => `${x.row.name}:${x.places.map((at) => at.line).join("+")}`).sort().join();
+
+  let a = await ask("typeOf", "s: *Shape, ");
+  expect(names(a) === "Box,Tok", "not the types behind a pointer and a generic", a);
+  a = await ask("typeOf", "total(&");
+  expect(names(a) === "Square", "not the type of a variable", a);
+  a = await ask("implementations", "s: *", { roots });
+  expect(names(a) === "Square", "not the derived class", a);
+  a = await ask("implementations", "s.", { roots });
+  expect(names(a) === "area", "not the override", a);
+  a = await ask("implementations", "interface ", {}, "app/shapes.xl");
+  expect(names(a) === "Tok", "not the implementing type", a);
+
+  const named = async (query: string, limit?: number): Promise<Message> => {
+    const q = c.request("names", { path: p.file("app/main.xl"), query, roots, limit });
+    c.raw(q.line);
+    return c.answer(q.id);
+  };
+  a = await named("tl");
+  expect(names(a).startsWith("Titled") && a.more === false, "not the names with the letters", a);
+  a = await named("", 2);
+  expect(a.rows?.length === 2 && a.more === true, "the limit does not count", a);
+  a = await named("zzz");
+  expect(a.rows?.length === 0 && a.more === false, "a name that is not there", a);
+  a = await named("__xlTest");
+  expect(a.rows?.length === 0, "the entry a test build appends is no name of the program", a);
+
+  a = await ask("calls", "local f = |k: i32| ", { direction: "in", roots });
+  expect(calls(a) === "depth:11,main:2,total:3", "not the callers, through a closure and a second root", a);
+  a = await ask("calls", "fn tot", { direction: "out" });
+  expect(calls(a) === "area:3,depth:3", "not what is called", a);
+  a = await ask("calls", "fn lone", { direction: "in" });
+  expect(a.calls?.length === 0, "a function nobody calls has a caller", a);
+
+  for (const request of ["typeOf", "implementations", "calls"]) {
+    a = await ask(request, "    x", { direction: "out" }, "app/broken.xl");
+    expect(a.error === undefined && (a.rows ?? a.calls)?.length === 0, `${request} of a file with a syntax error`, a);
+    a = await ask(request, "", { line: 999, direction: "in" });
+    expect(a.error === undefined && (a.rows ?? a.calls)?.length === 0, `${request} outside of the text`, a);
+  }
+  a = await ask("calls", "fn tot");
+  expect(a.error?.code === "bad-request", "calls without a direction", a);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+interface Outlined {
+  name: string;
+  kind: string;
+  children: Outlined[];
+}
+
+/** What an editor shows beside the text: the outline, the signature of a call and the colors of names. */
+async function views(env: E2eEnv): Promise<void> {
+  const { p, c, main } = await editor(env, "serve-view");
+  const path = p.file("app/main.xl");
+  const ask = async (request: string, members: object, ...edits: string[]): Promise<Message> => {
+    const q = c.request(request, { path, ...members });
+    c.raw(...edits, q.line);
+    const a = await c.answer(q.id);
+    expect(a.path === path && a.error === undefined, `no answer to ${request}`, a);
+    return a;
+  };
+  const shape = (s: Outlined[]): string => s.map((e) => `${e.kind} ${e.name}${e.children.length > 0 ? `{${shape(e.children)}}` : ""}`).join();
+
+  let a = await ask("outline", {}, c.edit("app/main.xl", `from "nowhere" import X\nstruct A { a: i32 }\nfn f( {\nfn g() { }\n`));
+  expect(shape(a.symbols ?? []).startsWith("struct A{field a}") && a.version === 1, "not the outline of a broken file", a);
+  a = await ask("outline", {}, c.edit("app/main.xl", ""));
+  expect(a.symbols?.length === 0, "an empty file has symbols", a);
+
+  const text = main("return scaled(part(), )");
+  const before = text.slice(0, text.indexOf("part(), ") + "part(), ".length).split("\n");
+  const at = { line: before.length, column: before.at(-1)!.length + 1 };
+  a = await ask("signature", at, c.edit("app/main.xl", text));
+  const signature = a.signatures?.[a.active ?? 0];
+  const parameter = signature?.parameters[a.parameter ?? 0];
+  expect(signature?.label === "fn scaled(x: i32, by: i32 = 3) -> i32" && signature.label.slice(parameter!.start, parameter!.end) === "by: i32 = 3", "not the second parameter of scaled", a);
+  a = await ask("tokens", { line: at.line, endLine: at.line });
+  const words = a.tokens?.map((t) => `${text.split("\n")[t[0] - 1]!.substr(t[1] - 1, t[2])}:${t[3]}`).join();
+  expect(words === "scaled:function,part:function", "not the tokens of the line", a);
+  a = await ask("tokens", { line: 1, endLine: 999 });
+  const kinds = new Set(a.tokens?.map((t) => t[3]));
+  expect(["class", "function", "variable", "parameter"].every((k) => kinds.has(k)), "kinds are missing", a);
+  for (const request of ["signature", "tokens"]) {
+    a = await ask(request, { line: 999, column: 999, endLine: 1000 });
+    expect((a.signatures ?? a.tokens)?.length === 0, `${request} outside of the text`, a);
+  }
+  a = await ask("tokens", { line: 1, endLine: 9 }, c.edit("app/main.xl", "}}} ((( \u0000 x!("));
+  expect(a.tokens !== undefined, "no tokens of garbage", a);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+interface Fix {
+  title: string;
+  edits: { file: string; line: number; column: number; endLine: number; endColumn: number; text: string }[];
+}
+
+/** The fixes of kept diagnostics are those of a new process, and applied they leave a clean program. */
+async function fixes(env: E2eEnv): Promise<void> {
+  const broken = `@inlin
+fn narrow(a: i64) -> i32 {
+    a
+    local b: i32 = a
+    return b
+}
+
+@entry fn main() -> i32 {
+    return narrow(1)
+}
+`;
+  const p = await Program.create(env, "serve-fix", { "app/main.xl": broken }, []);
+  const c = new Client(p);
+  const check = async (...edits: string[]): Promise<string[]> => {
+    const q = c.check("app/main.xl");
+    c.raw(...edits, q.line);
+    return all(await c.answer(q.id));
+  };
+  const first = await check(c.edit("app/main.xl", broken));
+  // A function at the end: what is kept of the others is reported again.
+  const longer = `${broken}\nfn more() { }\n`;
+  const second = await check(c.edit("app/main.xl", longer));
+  await write(p.file("app/main.xl"), longer);
+  const fresh = (await p.checkedByNew("app/main.xl")).map((l) => JSON.stringify(JSON.parse(l))).sort();
+  expect(second.join() === fresh.join(), "a kept diagnostic is not that of a new process", { second, fresh });
+  const found = second.flatMap((d) => (JSON.parse(d) as { fixes?: Fix[] }).fixes?.slice(0, 1) ?? []);
+  expect(first.length > 0 && found.length === 3, "not the three fixes", second);
+  const lines = longer.split("\n");
+  const edits = found.flatMap((f) => f.edits).sort((x, y) => y.line - x.line || y.column - x.column);
+  for (const e of edits) {
+    const head = lines[e.line - 1]!.slice(0, e.column - 1);
+    const tail = lines[e.endLine - 1]!.slice(e.endColumn - 1);
+    lines.splice(e.line - 1, e.endLine - e.line + 1, ...`${head}${e.text}${tail}`.split("\n"));
+  }
+  const left = await check(c.edit("app/main.xl", lines.join("\n")));
+  expect(left.length === 0, "the fixed program is not clean", left);
+  expect((await c.end()) === 0, "the server did not end well");
+}
+
+export const serveCases = (): E2eCase[] => [talk("view", views), talk("fix", fixes), talk("lookup", lookups),talk("edit", edits), talk("random", (env) => randomEdits(env, false)), talk("random-units", (env) => randomEdits(env, true)), talk("symbol", symbols), talk("complete", completes), talk("order", orders), talk("skip", skips), talk("cancel", cancels), talk("errors", errors), talk("fill", fills), talk("two", shares)];

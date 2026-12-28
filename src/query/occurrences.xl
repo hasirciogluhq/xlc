@@ -1,0 +1,324 @@
+// What each occurrence of a name in a module is: the identifier tokens of the module are the candidates, and the
+// lowering that answers `symbol` says which declaration each one names. A function is lowered once for all the
+// occurrences in it.
+from "std" import String, Vec, Option
+from "std/str" import find
+from "std/testing" import assert
+from "../lang/ast/ast" import XSpan
+from "../lang/edition" import editionRules
+from "../lang/lexer/lexer" import lexText
+from "../lang/lexer/tokens" import K_END, K_IDENT, K_DOT, K_AT, K_COLON, K_COLON_ASSIGN, K_ASSIGN, K_PLUS_ASSIGN,
+    K_SHR_ASSIGN, K_PLUS_PLUS, K_MINUS_MINUS, K_LOCAL, K_CONST, K_PIPE, K_COMMA, K_LPAREN, K_RPAREN, K_LBRACE,
+    K_RBRACE, K_LBRACKET, K_RBRACKET
+from "../lower/state" import Lowerer, Probe, ScopeEntry
+from "../sema/sema" import Sema
+from "../session/compilation" import Compilation, Module, fullPath
+from "../util/source" import SourceFile
+from "./locate" import Word, Site, siteOf, functionAround, Around, SITE_NONE, SITE_EXPR, SITE_INIT, SITE_PARAM
+from "./lowering" import lowererFor, lowerAround, placeLocal
+from "./place" import Place, placeOf, withoutCall
+from "./query" import Query, Row
+from "./symbol" import describeStatic, describeExpr, describeEntry, describeBare
+from "./text" import offsetOf, sizeOfSpan
+
+/// Where a declaration has its name. It is the identity of the declaration: the same in every program that has
+/// the file.
+export struct Declared {
+    path: String                ///< the full path
+    line: u32
+    column: u32
+    kind: String                ///< as in a ROW
+    name: String                ///< as the declaration has it
+}
+
+impl Declared {
+    fn clone(self: *Declared) -> Declared {
+        return Declared { path: self.path.clone(), line: self.line, column: self.column, kind: self.kind.clone(),
+            name: self.name.clone() }
+    }
+
+    fn isAt(self: *Declared, path: str, line: u32, column: u32) -> bool {
+        return self.line == line && self.column == column && self.path.asStr() == path
+    }
+}
+
+/// One identifier token of a module that may name what is searched.
+export class Mention {
+    word: Word
+    prev: i32                   ///< the kind of the token before it
+    next: i32                   ///< ... and of the one behind it
+    assigns: bool               ///< an assignment follows: `=`, `+=`, `++` or `: T =`
+    site: Site
+    found: Vec<Declared>        ///< what it names
+    known: bool                 ///< the compiler says what it is, also when that has no place
+    write: bool
+    size: i64                   ///< of the node `found` is of (text.xl sizeOfSpan), -1 = none yet
+    scope: i64                  ///< ... of the node the scope was looked at
+    final: bool                 ///< it is the declaration of a local
+    sees: bool                  ///< the other name is visible where it stands (`Probing.other`)
+    oldSeen: Declared           ///< what the old name is where it stands, line 0 = nothing
+}
+
+/// What is asked about the scope at each occurrence: whether `other` is visible, and what `old` is there.
+export struct Probing {
+    other: str                  ///< "" = nothing is asked
+    old: str
+}
+
+/// The identifier tokens of module `m` that are one of `names`, in their order.
+export fn mentionsOf(comp: *Compilation, m: *Module, names: *Vec<String>) -> Vec<*Mention> {
+    local out = Vec<*Mention>()
+    local f = comp.sources.file(m.file)
+    local some = false
+    for n in names { if find(f.text.asStr(), n.asStr()) >= 0 { some = true } }
+    if !some { return out }
+    local scanner = lexText(f.text.asStr(), editionRules(m.edition))
+    defer delete scanner
+    local tokens = &scanner.tokens
+    for i in 0..tokens.length() {
+        local t = tokens.get(i)
+        if t.kind == K_END { break }
+        if t.kind != K_IDENT { continue }
+        local lo = offsetOf(f, t.line, t.column)
+        local hi = offsetOf(f, t.endLine, t.endColumn)
+        local text = f.text.asStr()[lo..hi]
+        local wanted = false
+        for n in names { if n.asStr() == text { wanted = true } }
+        if !wanted { continue }
+        local mention = new Mention()
+        mention.word.file = m.file
+        mention.word.line = t.line
+        mention.word.column = t.column
+        mention.word.endColumn = t.endColumn
+        mention.word.text = String(text)
+        mention.prev = i > 0 ? tokens.get(i - 1).kind : K_END
+        mention.next = i + 1 < tokens.length() ? tokens.get(i + 1).kind : K_END
+        mention.assigns = isAssign(mention.next)
+        if mention.next == K_COLON {
+            // `local x: T = v`: an `=` on the same line, outside of any bracket.
+            local depth = 0
+            for k in i + 2..tokens.length() {
+                local u = tokens.get(k)
+                if u.line != t.line || u.kind == K_END { break }
+                if u.kind == K_LPAREN || u.kind == K_LBRACKET || u.kind == K_LBRACE { depth++ }
+                if u.kind == K_RPAREN || u.kind == K_RBRACKET || u.kind == K_RBRACE { depth-- }
+                if depth < 0 || (depth == 0 && u.kind == K_COMMA) { break }
+                if depth == 0 && u.kind == K_ASSIGN {
+                    mention.assigns = true
+                    break
+                }
+            }
+        }
+        out.push(mention)
+    }
+    return out
+}
+
+fn isAssign(kind: i32) -> bool {
+    return kind == K_ASSIGN || kind == K_COLON_ASSIGN || (kind >= K_PLUS_ASSIGN && kind <= K_SHR_ASSIGN) ||
+        kind == K_PLUS_PLUS || kind == K_MINUS_MINUS
+}
+
+@test fn everyAssignmentTokenWrites() {
+    for k in [K_ASSIGN, K_COLON_ASSIGN, K_PLUS_ASSIGN, K_SHR_ASSIGN, K_PLUS_PLUS, K_MINUS_MINUS] {
+        assert!(isAssign(*k))
+    }
+    for k in [K_COLON, K_DOT, K_COMMA, K_LPAREN, K_END] { assert!(!isAssign(*k)) }
+}
+
+/// Finds what the mentions of one module name.
+export class Resolver {
+    comp: *Compilation
+    m: *Module
+    q: *Query
+    cwd: str
+    probing: Probing
+    group: Vec<*Mention>        ///< those in the function that is lowered
+
+    fn init(self, comp: *Compilation, m: *Module, cwd: str, probing: Probing) {
+        self.comp = comp
+        self.m = m
+        self.cwd = cwd
+        self.probing = probing
+        self.q = new Query(comp, lowererFor(comp, m), false, Word(), Site { kind: SITE_NONE, index: -1, parent: -1 })
+        self.q.m = m
+    }
+
+    /// Fills `found` of each mention, which MUST be of the module of the resolver and in their order.
+    fn resolve(self, mentions: *Vec<*Mention>) {
+        local inArguments = Vec<*Mention>()
+        local arounds = Vec<Around>()
+        local groups = Vec<Vec<*Mention>>()
+        for each in mentions {
+            local mention = *each
+            mention.size = -1
+            mention.scope = -1
+            mention.site = siteOf(&self.m.sema, &mention.word)
+            if mention.site.kind == SITE_NONE && self.isInMacroArgument(mention) {
+                inArguments.push(mention)
+                continue
+            }
+            self.aim(mention)
+            if describeStatic(self.q) {
+                self.take(mention)
+                self.look(mention)
+                continue
+            }
+            local around = functionAround(self.q.s, &mention.word)
+            if around.decl < 0 {
+                self.atModuleScope(mention)
+                continue
+            }
+            local at: i64 = -1
+            for a, i in arounds { if a.decl == around.decl { at = i as i64 } }
+            if at < 0 {
+                at = arounds.length() as i64
+                arounds.push(around)
+                groups.push(Vec<*Mention>())
+            }
+            groups.get(at as usize).push(mention)
+        }
+        for around, i in arounds {
+            if self.comp.watch != nil && self.comp.watch.over(self.comp.watch.ctx) { return }
+            self.group = groups.get(i).clone()
+            self.q.bound.clear()
+            lowerAround(self.q, *around, new Probe(self as *void, resolveNode, resolveLocal))
+            for each in self.group {
+                local mention = *each
+                if !mention.known && mention.site.kind == SITE_NONE {
+                    self.aim(mention)
+                    describeBare(self.q)
+                    self.take(mention)
+                }
+            }
+        }
+        // Parsing the module again moves the nodes, so these come last.
+        if inArguments.length() > 0 { self.resolveArguments(&inArguments) }
+    }
+
+    fn atModuleScope(self, mention: *Mention) {
+        self.aim(mention)
+        describeExpr(self.q)
+        if self.q.rows.length() == 0 && self.q.site.kind == SITE_NONE { describeBare(self.q) }
+        self.take(mention)
+        self.look(mention)
+    }
+
+    fn isInMacroArgument(self, mention: *Mention) -> bool {
+        local f = self.comp.sources.file(self.m.file)
+        switch placeOf(f, self.m.edition, offsetOf(f, mention.word.line, mention.word.column)) {
+            case Place.MacroArgument(call) { return call.closed }
+            default { return false }
+        }
+    }
+
+    /// What a function macro gets is gone from the tree: the module is parsed with the argument of the mention
+    /// in place of the call, and as it was again afterwards.
+    fn resolveArguments(self, mentions: *Vec<*Mention>) {
+        local text = String(self.comp.sources.file(self.m.file).text.asStr())
+        local was = self.m.file
+        for each in mentions {
+            local mention = *each
+            local f = self.comp.sources.file(self.m.file)
+            switch placeOf(f, self.m.edition, offsetOf(f, mention.word.line, mention.word.column)) {
+                case Place.MacroArgument(call) {
+                    self.comp.rebuild(self.m, &withoutCall(f, &call))
+                    local inner = new Resolver(self.comp, self.m, self.cwd, self.probing)
+                    mention.word.file = self.m.file
+                    local one = Vec<*Mention>()
+                    one.push(mention)
+                    inner.resolve(&one)
+                    mention.word.file = was
+                    self.comp.rebuild(self.m, &text)
+                }
+                default { }
+            }
+        }
+    }
+
+    /// Makes the query ask about `mention`.
+    fn aim(self, mention: *Mention) {
+        local q = self.q
+        q.word.file = mention.word.file
+        q.word.line = mention.word.line
+        q.word.column = mention.word.column
+        q.word.endColumn = mention.word.endColumn
+        q.word.text = mention.word.text.clone()
+        q.site = mention.site
+        q.rows.clear()
+        q.final = false
+    }
+
+    /// Takes the rows of the query as what `mention` names.
+    fn take(self, mention: *Mention) {
+        if self.q.rows.length() == 0 { return }
+        mention.known = true
+        mention.found.clear()
+        for row in self.q.rows {
+            switch row.at {
+                case Option.Some(at) {
+                    local spot = at.clone()
+                    mention.found.push(Declared { path: fullPath(self.cwd, spot.path.asStr()), line: spot.line,
+                        column: spot.column, kind: row.kind.clone(), name: row.name.clone() })
+                }
+                case Option.None { }
+            }
+        }
+    }
+
+    /// Notes what the scope of the lowering holds where `mention` stands.
+    fn look(self, mention: *Mention) {
+        if self.probing.other.len == 0 { return }
+        local l = self.q.l
+        mention.sees = l.lookupName(self.probing.other) != nil
+        mention.oldSeen.line = 0
+        local e = l.lookupName(self.probing.old)
+        if e == nil || e.span.line == 0 { return }
+        mention.oldSeen = Declared { path: fullPath(self.cwd, self.comp.sources.file(e.span.file).path.asStr()),
+            line: e.span.line, column: e.span.column, kind: String(), name: String() }
+    }
+}
+
+/// `Probe.onNode`: asks about each mention in the node, unless a smaller node has answered.
+fn resolveNode(ctx: *void, at: XSpan) {
+    local r = ctx as *Resolver
+    local q = r.q
+    if q.busy { return }
+    local size = sizeOfSpan(at)
+    for each in r.group {
+        local mention = *each
+        if mention.final || !mention.word.inside(at) { continue }
+        if mention.scope < 0 || size <= mention.scope {
+            mention.scope = size
+            r.look(mention)
+        }
+        if mention.size >= 0 && size > mention.size { continue }
+        q.busy = true
+        r.aim(mention)
+        describeExpr(q)
+        if q.rows.length() > 0 {
+            mention.size = size
+            r.take(mention)
+        }
+        q.busy = false
+    }
+}
+
+/// `Probe.onLocal`: a mention at the name of a local declares it.
+fn resolveLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local r = ctx as *Resolver
+    local q = r.q
+    if !placeLocal(q, e, region) || q.busy { return }
+    for each in r.group {
+        local mention = *each
+        if mention.final || e.span.line != mention.word.line || e.span.column != mention.word.column ||
+                e.span.file != mention.word.file { continue }
+        r.aim(mention)
+        describeEntry(q, e, -1)
+        r.take(mention)
+        r.look(mention)
+        mention.final = true
+        // A loop variable and a name of a pattern get their value without an `=` behind them.
+        mention.write = mention.site.kind != SITE_PARAM && mention.prev != K_LOCAL && mention.prev != K_PIPE
+    }
+}

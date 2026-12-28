@@ -1,0 +1,336 @@
+// `typeOf` (docs/serve.md "The type of a name"): the declarations of the types the name or the expression at a
+// place has, also those behind pointers, slices, arrays, tuples, function pointers and generic arguments. A
+// written type is found by its names; the type of an expression by the lowering, with a `Probe` in the function
+// around the place.
+from "std" import String, Vec
+from "std/testing" import assert
+from "../lang/ast/ast" import XSpan, XE_NAME, XE_FIELD, XD_FN, XD_GLOBAL, XD_STRUCT, XD_CLASS, XD_INTERFACE, XD_IMPL,
+    XD_ENUM, XD_TYPE_ALIAS, XD_DEFINE_CONST
+from "../lower/state" import Probe, ScopeEntry, SE_TYPE, SE_NAMESPACE
+from "../lower/typing" import exprType, entryOwner, resolveBase, fieldTypeOf, aggregateTypeOf
+from "../sema/sema" import Sema
+from "../sema/types" import T_POINTER, T_FN_PTR, T_ARRAY, T_ENUM, T_STRUCT, T_CLASS, T_INTERFACE, T_SLICE, T_TUPLE,
+    T_NAMED
+from "../sema/module_scope" import entityByQName
+from "../sema/subst" import TypeEnv
+from "../session/session" import Session, DiagSettings
+from "../session/config" import BuildConfig
+from "../util/source" import spanNone
+from "./locate" import Word, Site, functionAround, Around, SITE_NONE, SITE_EXPR, SITE_INIT, SITE_TYPE,
+    SITE_IMPORT_NAME, SITE_DECL, SITE_IMPL, SITE_PARAM, SITE_FIELD, SITE_MEMBER, hasDollar
+from "./lowering" import findWord, lowererOf, lowerAround, placeLocal
+from "./query" import Query, Row
+from "./text" import offsetOf, covers, sizeOfSpan, spanOfRange
+
+/// A nesting of types that is deeper ends here.
+const DEPTH: u32 = 32
+
+/// Collects the rows of the types of one place.
+class TypeRows {
+    q: *Query
+    target: i32             ///< the expression whose type is asked for, -1 = none
+    local_: bool            ///< the word names what a `local` or a pattern binds
+    seenOwners: Vec<*Sema>
+    seen: Vec<i32>          ///< parallel: the declarations that have a row
+
+    fn init(self, q: *Query) {
+        self.q = q
+        self.target = -1
+    }
+
+    /// The row of declaration `d` of `owner`, once.
+    fn declared(self, owner: *Sema, d: i32) {
+        if d < 0 { return }
+        for i in 0..self.seen.length() {
+            if *self.seen.get(i) == d && *self.seenOwners.get(i) == owner { return }
+        }
+        self.seen.push(d)
+        self.seenOwners.push(owner)
+        self.q.declRow(owner, d, false, "")
+    }
+
+    /// The rows of the declarations in the type `t` of `owner`.
+    fn walk(self, owner: *Sema, t: i32, depth: u32) {
+        if t < 0 || depth > DEPTH { return }
+        local rec = owner.types.get(t)
+        switch {
+            case rec.kind == T_POINTER || rec.kind == T_SLICE || rec.kind == T_ARRAY {
+                self.walk(owner, rec.elem, depth + 1)
+            }
+            case rec.kind == T_TUPLE { self.arguments(owner, rec.argsFirst, rec.argsCount, depth) }
+            case rec.kind == T_FN_PTR {
+                self.arguments(owner, rec.paramsFirst, rec.paramsCount, depth)
+                self.walk(owner, rec.ret, depth + 1)
+            }
+            case rec.kind == T_NAMED {
+                self.written(owner, t)
+                self.arguments(owner, rec.argsFirst, rec.argsCount, depth)
+            }
+            case rec.kind == T_STRUCT || rec.kind == T_CLASS || rec.kind == T_ENUM || rec.kind == T_INTERFACE {
+                self.resolved(owner, owner.types.pathOf(rec).asStr(), depth)
+                self.arguments(owner, rec.argsFirst, rec.argsCount, depth)
+            }
+            default { }
+        }
+    }
+
+    fn arguments(self, owner: *Sema, first: u32, count: u32, depth: u32) {
+        for i in 0..count { self.walk(owner, (first + i) as i32, depth + 1) }
+    }
+
+    /// A type as the source of the root module names it: `Name` or `module.Name`.
+    fn written(self, owner: *Sema, t: i32) {
+        local rec = owner.types.get(t)
+        if rec.pathCount == 0 { return }
+        if owner != self.q.s {
+            self.resolved(owner, owner.types.pathOf(rec).asStr(), DEPTH)
+            return
+        }
+        local first = owner.text(*owner.types.strs.get(rec.pathFirst))
+        local second = rec.pathCount > 1 ? owner.text(*owner.types.strs.get(rec.pathFirst + 1)) : ""
+        self.named(first, second)
+    }
+
+    /// The type `a`, or `b` of the namespace `a`, in the scope of the root module.
+    fn named(self, a: str, b: str) {
+        local l = self.q.l
+        local e = l.lookupName(a)
+        if e != nil && b.len > 0 && (*e).kind == SE_NAMESPACE { e = l.namespaceMember(e, b, spanNone(), false) }
+        self.entry(e)
+    }
+
+    /// The declaration of a scope entry that names a type.
+    fn entry(self, e: *ScopeEntry) -> bool {
+        if e == nil || (*e).kind != SE_TYPE || (*e).item < 0 { return false }
+        local owner = entryOwner(self.q.l, e)
+        self.declared(owner, owner.declOfItem((*e).item))
+        return true
+    }
+
+    /// The type with the qualified name `name`, as `owner` spells it; of an instance the generic declaration and
+    /// the types it is made with.
+    fn resolved(self, owner: *Sema, name: str, depth: u32) {
+        if depth > DEPTH || isTypeParameter(owner, name) { return }
+        local ref = entityByQName(owner, name)
+        if ref.sym < 0 { return }
+        local from_ = ref.owner != nil ? ref.owner : owner
+        local item = from_.itemOf(ref.sym)
+        if item < 0 { return }
+        local instance = from_.itemInstanceOf(item)
+        if instance < 0 {
+            self.declared(from_, from_.declOfItem(item))
+            return
+        }
+        local info = from_.instanceInfos.get(instance as usize)
+        self.resolved(from_, from_.text(info.generic), depth + 1)
+        for i in 0..info.argsCount {
+            self.walk(from_, *from_.instanceArgs.get((info.argsFirst as u32 + i) as usize), depth + 1)
+        }
+    }
+
+    /// Answers for the words that need no function body. False for the others.
+    fn declarations(self) -> bool {
+        local q = self.q
+        local s = q.s
+        local i = q.site.index
+        local k = q.site.kind
+        if k == SITE_DECL {
+            self.declaration(i)
+        } else if k == SITE_PARAM {
+            local p = s.params.get(i as usize)
+            if (*p).isSelf != 0 {
+                self.receiver()
+            } else if (*p).hasType != 0 {
+                self.walk(s, (*p).ty, 0)
+            } else {
+                return false
+            }
+        } else if k == SITE_FIELD {
+            self.walk(s, (*s.fields.get(i as usize)).ty, 0)
+        } else if k == SITE_MEMBER {
+            self.memberOf(i as u32)
+        } else if k == SITE_TYPE {
+            self.walk(s, s.types.astType(i), 0)
+        } else if k == SITE_IMPL {
+            local d = s.declAt(i as usize)
+            self.named(s.text(*s.types.strs.get((*d).ifacePathFirst)), "")
+        } else if k == SITE_IMPORT_NAME {
+            self.named(q.word.text.asStr(), "")
+        } else {
+            return false
+        }
+        return true
+    }
+
+    /// The name a declaration gives: a type is its own, a function has that of its result.
+    fn declaration(self, i: i32) {
+        local s = self.q.s
+        local d = *s.declAt(i as usize)
+        switch d.kind {
+            case XD_STRUCT, XD_CLASS, XD_INTERFACE, XD_ENUM, XD_TYPE_ALIAS { self.declared(s, i) }
+            case XD_FN { if d.hasRet != 0 { self.walk(s, d.ret, 0) } }
+            case XD_GLOBAL, XD_DEFINE_CONST {
+                if d.hasType != 0 {
+                    self.walk(s, d.ty, 0)
+                } else if d.init >= 0 {
+                    self.walk(s, exprType(self.q.l, d.init), 0)
+                }
+            }
+            default { }
+        }
+    }
+
+    /// The type `self` is a value of, in the method around the word.
+    fn receiver(self) {
+        local s = self.q.s
+        local around = functionAround(s, &self.q.word)
+        if around.item < 0 { return }
+        local owner = s.declOfItem(around.item)
+        local d = *s.declAt(owner as usize)
+        if d.kind == XD_CLASS || d.kind == XD_INTERFACE {
+            self.declared(s, owner)
+        } else if d.kind == XD_IMPL {
+            self.walk(s, d.implTarget, 0)
+        }
+    }
+
+    /// The enum that lists member `member`.
+    fn memberOf(self, member: u32) {
+        local s = self.q.s
+        for d, i in s.decls {
+            if member < (*d).membersFirst || member >= (*d).membersFirst + (*d).membersCount { continue }
+            // The members of a payload enum are those of its tag enum, `E$0Tag`.
+            local name = s.text((*d).name)
+            if !hasDollar(name) {
+                self.declared(s, i as i32)
+                return
+            }
+            local cut: usize = 0
+            while name[cut] != b'$' { cut++ }
+            self.named(name[0..cut], "")
+            return
+        }
+    }
+
+    /// The type of the target expression, with the scopes as they are.
+    fn expression(self) {
+        local l = self.q.l
+        local idx = self.target
+        local e = *l.s.exprAt(idx)
+        if self.q.site.kind == SITE_INIT {
+            local base = resolveBase(l, aggregateTypeOf(l, l.s.exprAt(self.q.site.parent)))
+            if base >= 0 { self.walk(l.s, fieldTypeOf(l, base, self.q.word.text.asStr()), 0) }
+            return
+        }
+        // A name of a type is no value: `Color` in `Color.Red`, `m.Point` in `m.Point.origin()`.
+        if e.kind == XE_NAME && self.entry(l.lookupName(l.s.exprTextAt(idx))) { return }
+        if e.kind == XE_FIELD {
+            local chain = l.chainEntry(e.lhs)
+            if chain != nil && (*chain).kind == SE_NAMESPACE &&
+                    self.entry(l.namespaceMember(chain, l.s.exprTextAt(idx), spanNone(), false)) {
+                return
+            }
+        }
+        self.walk(l.s, exprType(l, idx), 0)
+    }
+
+    /// The expression the question is about: the one the word names, a call for the name it calls, else the
+    /// innermost one that holds the place. False when there is none.
+    fn aim(self, line: u32, column: u32) -> bool {
+        local q = self.q
+        local s = q.s
+        if q.site.kind == SITE_EXPR {
+            self.target = q.site.parent >= 0 ? q.site.parent : q.site.index
+            return true
+        }
+        if q.site.kind == SITE_INIT {
+            self.target = q.site.parent
+            return true
+        }
+        local best: i64 = -1
+        for i in 0..s.flat.r.exprCount as i32 {
+            local at = (*s.flat.exprAt(i)).span
+            if !covers(at, q.m.file, line, column, column + 1) { continue }
+            local size = sizeOfSpan(at)
+            if best < 0 || size < best {
+                best = size
+                self.target = i
+            }
+        }
+        return self.target >= 0
+    }
+}
+
+/// An opaque type that a generic body is lowered with names no declaration.
+fn isTypeParameter(owner: *Sema, name: str) -> bool {
+    local env = owner.cx().instEnv
+    if env == nil { return false }
+    for other in (env as *TypeEnv).names { if other.equals(name) { return true } }
+    return false
+}
+
+/// `Probe.onNode`: asks for the type at the smallest node that holds the target.
+fn typeNode(ctx: *void, at: XSpan) {
+    local t = ctx as *TypeRows
+    local q = t.q
+    if q.busy || q.final || t.target < 0 { return }
+    local want = (*q.s.exprAt(t.target)).span
+    if !covers(at, want.file, want.line, want.column, want.column + 1) ||
+            !covers(at, want.file, want.endLine, want.endColumn - 1, want.endColumn) {
+        return
+    }
+    local size = sizeOfSpan(at)
+    if q.size >= 0 && size > q.size { return }
+    q.size = size
+    q.busy = true
+    q.rows.clear()
+    t.seen.clear()
+    t.seenOwners.clear()
+    t.expression()
+    q.busy = false
+}
+
+/// `Probe.onLocal`: the type of the local whose name is the word.
+fn typeLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local t = ctx as *TypeRows
+    local q = t.q
+    if !placeLocal(q, e, region) || q.busy || q.final { return }
+    local at = (*e).span
+    if at.line != q.word.line || at.column != q.word.column || at.file != q.word.file { return }
+    q.rows.clear()
+    t.seen.clear()
+    t.seenOwners.clear()
+    t.walk(q.l.s, (*e).ty, 0)
+    q.final = true
+}
+
+/// The rows of the types of the place `line`:`column` of the file `root`, none when it has none or the session is
+/// stopped.
+export fn typesAt(session: *Session, root: str, line: u32, column: u32) -> Vec<Row> {
+    session.diag.beginQuiet()
+    defer session.diag.endQuiet()
+    local comp = session.comp
+    if !session.loadRoot(root) || session.stopped() { return Vec<Row>() }
+    local word = Word()
+    local site = findWord(comp, line, column, false, &word)
+    local f = comp.sources.file(comp.root.file)
+    local offset = offsetOf(f, line, column)
+    local place = spanOfRange(f, comp.root.file, offset, offset)
+    local hasWord = word.text.length() > 0
+    if !hasWord {
+        word.file = place.file
+        word.line = place.line
+        word.column = place.column
+        word.endColumn = place.column + 1
+    }
+    local state = Query(comp, lowererOf(comp), false, word, site)
+    local q = &state
+    local found = TypeRows(q)
+    if found.declarations() { return q.rows.clone() }
+    local around = functionAround(q.s, &q.word)
+    local aimed = found.aim(place.line, place.column)
+    if around.decl >= 0 && (aimed || hasWord) { lowerAround(q, around, new Probe(&found as *void, typeNode, typeLocal)) }
+    // Outside a function, or in code the lowering did not reach: the names of the module.
+    if q.rows.length() == 0 && !q.final && aimed { found.expression() }
+    return q.rows.clone()
+}

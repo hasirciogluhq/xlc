@@ -1,0 +1,415 @@
+// `calls` (docs/serve.md "Calls"): who calls a function and what it calls. What a function calls is found by
+// lowering it with a `Probe`: at each call the callee is described as `symbol` does, so the overload and the
+// method that are called count, not the name. Who calls it: the walk of occurrences.xl names the mentions of the
+// function, and the function around each is one that calls it.
+from "std" import String, Vec, Option, format
+from "std/io/files" import currentDir
+from "std/testing" import assert
+from "../lang/ast/ast" import XSpan, XE_CALL, XE_NEW, XE_NAME, XE_FIELD, XD_FN, XD_CLASS
+from "../lang/lexer/tokens" import K_LPAREN, K_LT
+from "../lower/methods" import initHolder, methodsNamed, classLoc
+from "../lower/state" import Probe, ScopeEntry
+from "../lower/typing" import chooseDecl, argSpecs, aggregateTypeOf, resolveBase
+from "../sema/sema" import Sema
+from "../session/compilation" import Compilation, Module, fullPath
+from "../session/session" import Session, DiagSettings
+from "../session/config" import BuildConfig
+from "../util/strindex" import StrIndex
+from "./generated" import isGenerated
+from "./implementations" import holderOf
+from "./locate" import Word, Site, Around, functionAround, SITE_NONE, SITE_EXPR
+from "./lowering" import lowererFor, lowerAround, placeLocal
+from "./occurrences" import Mention, Resolver, Probing, mentionsOf
+from "./query" import Query, Row, Spot
+from "./references" import Search
+from "./symbol" import describeExpr
+from "./target" import Target, findTarget, targetOfRow, placeKey, isProgramModule
+from "./text" import offsetOf, isWord, spanOfRange
+from "../util/source" import SourceFile
+
+/// A function that calls or is called, and where the calls are.
+export struct CallRow {
+    row: Row
+    places: Vec<Spot>
+}
+
+impl CallRow {
+    fn clone(self: *CallRow) -> CallRow {
+        local places = Vec<Spot>()
+        for p in self.places { places.push(p.clone()) }
+        return CallRow { row: self.row.clone(), places: places }
+    }
+}
+
+/// The calls of an answer: one entry per function, each place once.
+export class CallSet {
+    calls: Vec<CallRow>
+    entries: StrIndex       ///< the key of a function -> its position in `calls`
+    seen: StrIndex          ///< the key of a function and a place in it
+
+    fn add(self, row: *Row, at: Spot) {
+        local key = String()
+        switch targetOfRow(row) {
+            case Option.Some(t) { key = placeKey(t.path.asStr(), t.line, t.column) }
+            case Option.None { return }
+        }
+        local found = self.entries.find(key.asStr())
+        if found < 0 {
+            found = self.calls.length() as i64
+            self.entries.put(key.asStr(), found as u32)
+            self.calls.push(CallRow { row: row.clone(), places: Vec<Spot>() })
+        }
+        local place = format("{}>{}", &key, &placeKey(at.path.asStr(), at.line, at.column))
+        if self.seen.find(place.asStr()) >= 0 { return }
+        self.seen.put(place.asStr(), 0)
+        self.calls.get(found as usize).places.push(at)
+    }
+}
+
+/// One function that is lowered for its calls.
+class Body {
+    q: *Query
+    exprs: Vec<i32>         ///< its calls and `new`s
+    rows: Vec<Row>          ///< what is called, parallel to `places`
+    places: Vec<Spot>
+
+    fn init(self, q: *Query) {
+        self.q = q
+    }
+
+    /// Collects the calls of the function `around`, then lowers it.
+    fn run(self, around: Around) {
+        local s = self.q.s
+        local span = (*s.declAt(around.decl as usize)).span
+        local f = self.q.file(span.file)
+        for i in 0..s.flat.r.exprCount as i32 {
+            local e = s.flat.exprAt(i)
+            if (e.kind != XE_CALL && e.kind != XE_NEW) || e.span.file != span.file { continue }
+            // Behind the last line stands what a macro or an attribute generated.
+            if e.span.line < span.line || e.span.endLine > span.endLine || e.span.line as usize > f.lineStarts.length() {
+                continue
+            }
+            self.exprs.push(i)
+        }
+        if self.exprs.length() == 0 { return }
+        lowerAround(self.q, around, new Probe(self as *void, callNode, callLocal))
+    }
+
+    /// What the call or `new` `idx` calls, with the scopes as they are there.
+    fn describe(self, idx: i32) {
+        local q = self.q
+        local l = q.l
+        local e = *q.s.exprAt(idx)
+        q.rows.clear()
+        q.target = -1
+        if e.kind == XE_NEW {
+            local t = resolveBase(l, aggregateTypeOf(l, q.s.exprAt(idx)))
+            if t < 0 { return }
+            local at = classLoc(q.s, t)
+            if at.decl >= 0 { self.construction(at.owner, at.decl, idx, self.callPlace(idx)) }
+            return
+        }
+        local callee = e.lhs
+        local kind = (*q.s.exprAt(callee)).kind
+        if kind != XE_NAME && kind != XE_FIELD { return }
+        q.site = Site { kind: SITE_EXPR, index: callee, parent: idx }
+        q.word.text = String(q.s.exprTextAt(callee))
+        describeExpr(q)
+        q.site.kind = SITE_NONE
+        if q.rows.length() == 0 { return }
+        local place = self.callPlace(idx)
+        if q.target >= 0 && q.rows.length() == 1 && q.rows.get(0).kind.equals("class") {
+            local owner = q.targetOwner
+            local decl = q.target
+            self.construction(owner, decl, idx, place)
+            return
+        }
+        for row in q.rows {
+            if row.kind.equals("function") || row.kind.equals("method") { self.found(row, &place) }
+        }
+    }
+
+    /// A construction of the class `decl` of `owner` calls its `init`; a class without one is called itself.
+    fn construction(self, owner: *Sema, decl: i32, call: i32, place: Spot) {
+        local q = self.q
+        local holder = initHolder(owner, decl)
+        q.rows.clear()
+        if holder.decl < 0 {
+            q.declRow(owner, decl, false, "")
+        } else {
+            local inits = methodsNamed(holder.owner, holder.decl, "init")
+            local pick: i32 = 0
+            if inits.length() > 1 { pick = chooseDecl(q.l, holder.owner, &inits, argSpecs(q.l, q.s.exprAt(call))) }
+            if pick >= 0 {
+                q.declRow(holder.owner, *inits.get(pick as usize), true, "")
+            } else {
+                for init_ in inits { q.declRow(holder.owner, *init_, true, "") }
+            }
+        }
+        for row in q.rows { self.found(row, &place) }
+    }
+
+    fn found(self, row: *Row, place: *Spot) {
+        self.rows.push(row.clone())
+        self.places.push(place.clone())
+    }
+
+    /// The place of the name that the call or `new` `idx` calls.
+    fn callPlace(self, idx: i32) -> Spot {
+        local q = self.q
+        local e = *q.s.exprAt(idx)
+        local at = e.kind == XE_NEW ? e.span : (*q.s.exprAt(e.lhs)).span
+        local f = q.file(at.file)
+        local lo = offsetOf(f, at.line, at.column)
+        local hi = offsetOf(f, at.endLine, at.endColumn)
+        // The last word of the callee, without the type arguments of `f<i32>`; the type of a `new`.
+        local text = f.text.asStr()
+        local end = hi
+        if e.kind == XE_NEW {
+            end = lo + 3
+            while end < hi && !isWord(text[end]) { end++ }
+            while end < hi && isWord(text[end]) { end++ }
+        } else {
+            local angle = lo
+            while angle < hi && text[angle] != b'<' { angle++ }
+            end = angle
+            while end > lo && !isWord(text[end - 1]) { end-- }
+        }
+        local start = end
+        while start > lo && isWord(text[start - 1]) { start-- }
+        local found = spanOfRange(f, at.file, start, end)
+        return Spot { path: f.path.clone(), line: found.line, column: found.column, endLine: found.endLine,
+            endColumn: found.endColumn }
+    }
+}
+
+/// `Probe.onNode`: a call is described before it is lowered.
+fn callNode(ctx: *void, at: XSpan) {
+    local body = ctx as *Body
+    local q = body.q
+    if q.busy { return }
+    for idx in body.exprs {
+        local e = (*q.s.exprAt(*idx)).span
+        if e.line != at.line || e.column != at.column || e.endLine != at.endLine || e.endColumn != at.endColumn { continue }
+        q.busy = true
+        body.describe(*idx)
+        q.busy = false
+    }
+}
+
+/// `Probe.onLocal`: a capture finds its variable by the places kept here.
+fn callLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local body = ctx as *Body
+    placeLocal(body.q, e, region)
+}
+
+/// What the function `around` of module `m` calls.
+fn bodyOf(comp: *Compilation, m: *Module, around: Around) -> *Body {
+    local q = new Query(comp, lowererFor(comp, m), true, Word(), Site { kind: SITE_NONE, index: -1, parent: -1 })
+    q.m = m
+    local body = new Body(q)
+    body.run(around)
+    return body
+}
+
+/// The function `decl` of `s` as `Probe`s need it; `decl` -1 when it has no body.
+fn aroundOf(s: *Sema, decl: i32) -> Around {
+    local none = Around { item: -1, decl: -1 }
+    if (*s.declAt(decl as usize)).hasBody == 0 { return none }
+    local holder = holderOf(s, decl)
+    local top = holder < 0 ? decl : holder
+    for i in 0..s.items.length() {
+        if s.declOfItem(i as i32) == top { return Around { item: i as i32, decl: decl } }
+    }
+    return none
+}
+
+/// What one program has of the calls of a question.
+class Calls {
+    comp: *Compilation
+    out: *CallSet
+    own: *Vec<String>
+
+    fn init(self, comp: *Compilation, out: *CallSet, own: *Vec<String>) {
+        self.comp = comp
+        self.out = out
+        self.own = own
+    }
+
+    /// What the function at `target` calls.
+    fn outgoing(self, target: *Target) {
+        local at = findTarget(self.comp, target)
+        if at.decl < 0 || (*at.m.sema.declAt(at.decl as usize)).kind != XD_FN { return }
+        local around = aroundOf(&at.m.sema, at.decl)
+        if around.decl < 0 { return }
+        local body = bodyOf(self.comp, at.m, around)
+        for row, i in body.rows {
+            self.out.add(row, body.places.get(i).clone())
+        }
+    }
+
+    /// Who builds the class at `target`, or calls the `init` there: a construction names the class only.
+    fn constructions(self, target: *Target, cwd: str) {
+        local at = findTarget(self.comp, target)
+        if at.decl < 0 { return }
+        local s = &at.m.sema
+        local holder = holderOf(s, at.decl)
+        local names = Vec<String>()
+        // A derived class without an `init` of its own is built by this one too.
+        self.builtBy(s, holder < 0 ? at.decl : holder, &names)
+        for loaded in self.comp.order {
+            local m = *loaded
+            if self.comp.stopped() { return }
+            if m != at.m && !isProgramModule(m, self.own) { continue }
+            local mentions = mentionsOf(self.comp, m, &names)
+            if mentions.length() == 0 { continue }
+            local resolver = new Resolver(self.comp, m, cwd, Probing { other: "", old: "" })
+            resolver.resolve(&mentions)
+            self.builders(m, &mentions, target)
+        }
+    }
+
+    /// Adds the callers of the places `search` found in this program, from the one with index `from_` on. A place
+    /// is a call when `(` or the type arguments follow the name.
+    fn uses(self, search: *Search, from_: usize, cwd: str) {
+        for i in from_..search.hits.length() {
+            local hit = search.hits.get(i).place.clone()
+            if hit.declaration { continue }
+            local m = self.moduleAt(hit.path.asStr(), cwd)
+            if m == nil || !isCalled(self.comp.sources.file(m.file), hit.line, hit.endColumn) { continue }
+            local word = Word()
+            word.file = m.file
+            word.line = hit.line
+            word.column = hit.column
+            word.endColumn = hit.endColumn
+            local around = functionAround(&m.sema, &word)
+            if around.decl < 0 { continue }
+            self.caller(m, around.decl, Spot { path: self.comp.sources.file(m.file).path.clone(), line: hit.line,
+                column: hit.column, endLine: hit.line, endColumn: hit.endColumn })
+        }
+    }
+
+    /// The module with the full path `path`, nil when the program has none.
+    fn moduleAt(self, path: str, cwd: str) -> *Module {
+        for loaded in self.comp.order {
+            local m = *loaded
+            if fullPath(cwd, self.comp.sources.file(m.file).path.asStr()).asStr() == path { return m }
+        }
+        return nil
+    }
+
+    /// Adds that the function `decl` of `m` calls at `place`.
+    fn caller(self, m: *Module, decl: i32, place: Spot) {
+        local q = Query(self.comp, lowererFor(self.comp, m), true, Word(), Site { kind: SITE_NONE, index: -1, parent: -1 })
+        q.declRow(&m.sema, decl, holderOf(&m.sema, decl) >= 0, "")
+        for row in q.rows { self.out.add(row, place.clone()) }
+    }
+
+    /// The names of `decl` and of the classes derived from it that have no `init`.
+    fn builtBy(self, s: *Sema, decl: i32, names: *Vec<String>) {
+        names.push(String(s.text((*s.declAt(decl as usize)).name)))
+        for loaded in self.comp.order {
+            local other = &(*loaded).sema
+            for i in 0..other.items.length() {
+                local c = other.declOfItem(i as i32)
+                if c < 0 || (*other.declAt(c as usize)).kind != XD_CLASS || (other == s && c == decl) { continue }
+                local holder = initHolder(other, c)
+                if holder.owner == s && holder.decl == decl { names.push(String(other.text((*other.declAt(c as usize)).name))) }
+            }
+        }
+    }
+
+    /// The functions of `m` that hold the mentions of a class where the `init` or the class at `target` is called.
+    fn builders(self, m: *Module, mentions: *Vec<*Mention>, target: *Target) {
+        local lowered = Vec<i32>()
+        local bodies = Vec<*Body>()
+        for each in mentions {
+            local mention = *each
+            if (mention.next != K_LPAREN && mention.next != K_LT) || isGenerated(m, mention.word.line) { continue }
+            // Parsing a macro argument again gives the module a new file.
+            local word = Word()
+            word.file = m.file
+            word.line = mention.word.line
+            word.column = mention.word.column
+            word.endColumn = mention.word.endColumn
+            local around = functionAround(&m.sema, &word)
+            if around.decl < 0 { continue }
+            local place = Spot { path: self.comp.sources.file(m.file).path.clone(), line: word.line, column: word.column,
+                endLine: word.line, endColumn: word.endColumn }
+            // Which `init` a construction picks only the call tells.
+            local at: i64 = -1
+            for decl, i in lowered { if *decl == around.decl { at = i as i64 } }
+            if at < 0 {
+                at = lowered.length() as i64
+                lowered.push(around.decl)
+                bodies.push(bodyOf(self.comp, m, around))
+            }
+            if calls(*bodies.get(at as usize), &place, target) { self.caller(m, around.decl, place) }
+        }
+    }
+}
+
+/// Whether `(` or `<` is the next byte behind the column `endColumn` of `line` that is no white space.
+fn isCalled(f: *SourceFile, line: u32, endColumn: u32) -> bool {
+    local at = offsetOf(f, line, endColumn)
+    while at < f.text.length() {
+        local c = f.text.at(at)
+        if c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' { return c == b'(' || c == b'<' }
+        at++
+    }
+    return false
+}
+
+/// Whether the call at `place` in `body` is one of the function at `target`.
+fn calls(body: *Body, place: *Spot, target: *Target) -> bool {
+    for row, i in body.rows {
+        local at = body.places.get(i)
+        if at.line != place.line || at.column != place.column { continue }
+        switch targetOfRow(row) {
+            case Option.Some(t) {
+                if t.line == target.line && t.column == target.column && t.path.equals(&target.path) { return true }
+            }
+            case Option.None { }
+        }
+    }
+    return false
+}
+
+/// Whether the declaration at `target` is a class or an `init`, which only constructions call.
+export fn isConstructed(comp: *Compilation, target: *Target) -> bool {
+    local at = findTarget(comp, target)
+    if at.decl < 0 { return false }
+    local s = &at.m.sema
+    local d = *s.declAt(at.decl as usize)
+    local holder = holderOf(s, at.decl)
+    return d.kind == XD_CLASS || (holder >= 0 && s.text(d.name) == "init" && (*s.declAt(holder as usize)).kind == XD_CLASS)
+}
+
+/// Adds what the functions at `targets` of the loaded program of `session` call.
+export fn callsFrom(session: *Session, targets: *Vec<Target>, own: *Vec<String>, out: *CallSet) {
+    session.diag.beginQuiet()
+    defer session.diag.endQuiet()
+    local search = Calls(session.comp, out, own)
+    for target in targets { search.outgoing(target) }
+}
+
+/// Adds who builds the classes, or calls the `init`s, at `targets` in the loaded program of `session`.
+export fn constructionsOf(session: *Session, targets: *Vec<Target>, own: *Vec<String>, out: *CallSet) {
+    session.diag.beginQuiet()
+    defer session.diag.endQuiet()
+    local search = Calls(session.comp, out, own)
+    local cwd = currentDir()
+    for target in targets { search.constructions(target, cwd.asStr()) }
+}
+
+/// Searches the loaded program of `session` with `search`, which was aimed at the function, and adds who calls it.
+/// `own` names the module roots that belong to the program.
+export fn callersOf(session: *Session, search: *Search, own: *Vec<String>, out: *CallSet) {
+    session.diag.beginQuiet()
+    defer session.diag.endQuiet()
+    local from_ = search.hits.length()
+    search.collect(session)
+    local calls_ = Calls(session.comp, out, own)
+    local cwd = currentDir()
+    calls_.uses(search, from_, cwd.asStr())
+}

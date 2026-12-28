@@ -17,14 +17,18 @@ in src/query.
 
 ## Lines
 
+A newer `names` of a file cancels the older ones; `typeOf`, `implementations` and `calls` cancel nothing.
+
 - Client and server write JSON (RFC 8259, UTF-8), one object per line, on stdin and stdout. A line ends with
   LF; CR LF is taken too. Empty lines are skipped.
 - stdout carries nothing else. What is on stderr is for a person.
 - A client MUST ignore a member and an event it does not know.
-- Requests are read in their order. A `check`, a `symbol`, a `complete` and `hints` are answered when they are done;
-  every other request when it is read, also while one of these runs.
-- A `symbol` or `complete` is done before `hints`, each of them before a `check` that waits, and a check before the units
-  of the packages. So answers MAY come in another order than their requests: the client goes by the `id`.
+- Requests are read in their order. `open`, `change`, `close`, `cancel` and `shutdown` are answered when they are
+  read, also while another request runs; every other one when it is done.
+- A `symbol` or `complete` is done before `hints` and `tokens`, each of them before a `check` that waits, and a check
+  before the units of the packages; `outline`, `signature`, `references`, `rename`, `typeOf`, `implementations`,
+  `names` and `calls` are done as early as a `symbol`. So answers MAY come in another order than their requests: the
+  client goes by the `id`.
 - A check that runs stops for them and starts again after them, at most twice. It has one answer all the same.
 
 ## Requests
@@ -38,11 +42,21 @@ in src/query.
 | `symbol` | `id`, `path`, `line`, `column` | What the name at the place is: for a hover and a definition |
 | `complete` | `id`, `path`, `line`, `column` | The names that can stand at the place |
 | `hints` | `id`, `path`, `line`, `endLine` | What the compiler can add to the lines from `line` to `endLine`, both included |
-| `cancel` | `cancels` | The answer to the `check`, `symbol`, `complete` or `hints` with this id is not needed |
+| `references` | `id`, `path`, `line`, `column`, `roots` | The places that name the declaration at the place |
+| `rename` | `id`, `path`, `line`, `column`, `roots`, `newName` | The name at the place, or the edits that rename it |
+| `typeOf` | `id`, `path`, `line`, `column` | The declarations of the type of what is at the place |
+| `implementations` | `id`, `path`, `line`, `column`, `roots` | What implements or overrides the declaration at the place |
+| `names` | `id`, `path`, `query`, `roots`, `limit` | The declarations of the program whose name fits `query` |
+| `calls` | `id`, `path`, `line`, `column`, `direction`, `roots` | Who calls the function at the place, or what it calls |
+| `outline` | `id`, `path` | The declarations of the file, from its parsed text |
+| `signature` | `id`, `path`, `line`, `column` | The signatures of the call around the place |
+| `tokens` | `id`, `path`, `line`, `endLine` | What the names of the lines are |
+| `cancel` | `cancels` | The answer to the request with this id is not needed |
 | `shutdown` | `id` | Ends the server |
 
 - `id` is a number or a string that is not empty. The answer has it as it was written. `check`, `symbol`,
-  `complete`, `hints` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
+  `complete`, `hints`, `references`, `rename`, `typeOf`, `implementations`, `names`, `calls`, `outline`, `signature`,
+  `tokens` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
   be used once.
 - `version` is an integer of the client. The server gives it back and does not compare it.
 - `open` on an open file is a `change`. The file need not exist on disk.
@@ -50,7 +64,8 @@ in src/query.
   client SHOULD name a file the way the module roots do.
 - `path` of `check` is a root file, the one a build is given. It need not be open. For a file that is only
   imported, the client checks the program it belongs to. A file checked as a root file is a program of its own.
-- `path` of `symbol`, `complete` and `hints` is the file the place is in, which counts as the root file. It need not be open.
+- `path` of `symbol`, `complete`, `hints`, `references` and `rename` is the file the place is in, which counts as a
+  root file. It need not be open.
 - `line` and `column` are integers from 1; the column counts bytes of UTF-8, not UTF-16 units as LSP does. A column
   past the end of its line is the end of the line, a line past the last one the end of the text. No place ends the
   server.
@@ -69,6 +84,8 @@ in src/query.
     no error.
   - `{"id":ID,"path":PATH,"version":N,"cancelled":true}`.
 - To `hints`: `{"id":ID,"path":PATH,"version":N,"hints":[HINT...]}`, or as a failed or cancelled `symbol`.
+  `outline`, `signature` and `tokens` answer the same way with `symbols`, `signatures` and `tokens`; `references`
+  and `rename` with `places`, `edits` or `refused` ("References and rename").
 - Each `check`, `symbol`, `complete` and `hints` has exactly one answer. Its `version` is that of the file in `path`; the
   answer is about the text of that version.
 
@@ -136,6 +153,90 @@ Limits:
   of its file: the client SHOULD go to the end of the file then.
 - A builtin function (`__builtin_*`) is not offered.
 
+## References and rename
+
+`references` answers with `places`, `[{"file","line","column","endLine","endColumn","declaration":BOOL,
+"write":BOOL}...]`, sorted by file, line and column. `file` is the full path. The places are those that name the
+declaration at the place, not those with the same text: a shadowing local, a field of another type and an overload
+that no call chooses are other declarations. A use in a closure, a `case` pattern, an import, a re-export and a
+macro argument counts, and so does a name an `as` gives. `write` is set where a variable, constant or field is
+assigned, or declared with a value.
+
+- A `virtual` method with its overrides, and an interface method with its `impl`s, are one declaration.
+- No place is in code that a function macro or an attribute generates. When a name there comes from a word in the
+  argument of the macro call, that word is the place: in `echo!(fn seven() -> i32 { return 7 })` the word `seven`
+  declares it.
+- `roots` MAY be absent. They are more root files whose programs are searched too; a place several programs have is
+  listed once. Without them a file that is only imported has only the places of its own program.
+- Modules of the stdlib and of packages are searched only when the declaration is in one.
+- Without a declaration at the place the list is empty.
+
+`rename` without `newName` answers with `name`, `file` and the place of the word at the place. With `newName` it
+answers with `edits`: the places above with `text`, the bytes to put there. A rename is refused, with `refused` and
+the reason, when:
+
+- there is no name the program declares at the place, or it belongs to the stdlib, a package or the compiler;
+- `newName` is not one identifier;
+- the name stands for several declarations, or the compiler calls it by that name (`init`, `drop`);
+- another declaration of `newName` would be visible where the old name is, or `newName` would then name the renamed
+  local, or the type of a member has a member `newName`;
+- a file that would be edited has syntax errors;
+- generated code declares or uses the name and no word of a macro argument gives it, or a string of the function that
+  generates code with a use of the name has that name as a word;
+- generated code makes another name out of the name, such as `get_name` of a field `name`, and the written text uses
+  that one (only parts separated by `_` are seen);
+- a place may name the declaration and the compiler cannot say, such as code another system compiles (`#if`) or a
+  name in the body of a `macro`.
+
+## The type of a name
+
+`typeOf` answers with `rows`, one ROW for each declared type in the type of what is at the place: through pointers,
+slices, arrays, tuples, function pointers and generic arguments. `*Vec<Tok>` has the rows of `Vec` and of `Tok`,
+`Option<Tok>` those of `Option` and of `Tok`. A type of the compiler (`i32`, `str`) has none.
+
+- On a name it is the type of the variable, field or parameter; on a callee the type the call gives; on the name of a
+  declaration of a type that type; on the name of a function the type it returns; on an enum member its enum.
+- Elsewhere it is the type of the innermost expression that holds the place.
+- A type parameter of a generic body has no row.
+
+## Implementations
+
+`implementations` answers with `rows`, each place once:
+
+- on an interface, the types that have an `impl` of it;
+- on a method of an interface, the methods of those `impl`s with its name; a method the interface gives a body to is
+  not there for a type that does not write it;
+- on a class, the classes derived from it, directly or not;
+- on a `virtual` or `override` method, the overrides in derived classes with the same parameter types;
+- on anything else, nothing.
+
+The declaration may be named at any place, such as a call on a value of the interface. `roots` MAY be absent. They are
+more root files whose programs are searched too; a root that cannot be read makes the answer `unreadable`.
+
+## Names of a program
+
+`names` answers with `rows` and `more`. The rows are the declarations of the program of `path` and of `roots` whose name
+has the letters of `query` in their order, without regard to the case of ASCII letters: functions, methods, types,
+globals, constants, macros, fields and enum members. Exact names come first, then names that start with `query`, then
+the others; each group is ordered by name, file and line.
+
+- Modules of the stdlib and of packages are not searched; those of an `--own-root` are.
+- `query` MAY be "". `limit` MAY be absent and is then 200; `more` says that there are more rows than `limit`.
+- A declaration that an attribute generated has no row.
+
+## Calls
+
+`calls` answers with `calls`, a list of `{"row":ROW,"places":[{PLACE}...]}`. The function is the one the name at the
+place names; a place that is on no name of a function is that of the function that holds it. `direction` is:
+
+- `in`: each function that calls it, with the places of the calls in that function. `roots` as in `implementations`. A
+  virtual or interface method is searched with its family, as `references` does.
+- `out`: each function it calls, with the places in the function itself.
+
+The overload that is called counts, not the name. A call inside a closure belongs to the function around it. A
+construction `T(args)` or `new T(args)` is a call of the `init` it picks, of the class when it has none. A call through a
+function value, an operator, a `for` over a value and a call at module level are not listed.
+
 ## Layouts and values
 
 `layout` is an object with numbers of bytes, for the target of the server. A type, a variable (that of its type) and a
@@ -143,8 +244,11 @@ field have one. A generic type has none, a value of `Box<i32>` has. It is absent
 
 - `size`, `align`.
 - `padding`: the bytes nothing uses. Of a field, those behind it up to the next field or the end of the type. Of a
-  type, all between and behind its fields; what is unused inside of a field is not in it. It is 0 for an enum with
-  payloads, where it depends on the variant.
+  type, all between and behind its fields; what is unused inside of a field is not in it. Of an enum with payloads,
+  what its largest variant leaves unused.
+- `variants`: only of an enum with payloads: `[{"name":TEXT,"size":N,"padding":N}...]`. `size` is the bytes of the
+  payload values of the variant, `padding` the bytes of the whole enum it leaves unused (the size of the enum less
+  the tag and `size`).
 - `offset`: only of a field.
 - `repr`: only of a type with fields. `c` for `@repr(c)`, `packed` for `@packed`, else `xl`: xlang places the fields with
   the largest alignment first.
@@ -161,10 +265,70 @@ the order of their places. KIND is one of:
 - `layout`: behind the name of a type `size 24, align 8, padding 13`, behind the type of a field
   `offset 0, size 1, padding 7`. `repr` is that of the type, so that a client can show those of `c` only.
 
+## Outline
+
+`outline` answers with `symbols`, the declarations of the file in `path` in the order of the source. It needs the
+parsed file only: nothing is imported and no name is resolved, so it answers while the program has errors.
+
+SYMBOL is `{"name","kind","detail","line","column","endLine","endColumn","nameLine","nameColumn","nameEndColumn",
+"children":[SYMBOL...]}`.
+
+- `kind` is one of those of a ROW. `detail` is the declaration on one line up to its body, or that of a field or
+  member.
+- `line` to `endColumn` cover the whole declaration with its attributes and body; the `name*` members the name.
+- `children` are the fields, methods and members, also the variants of an enum with payloads.
+- An `impl` block is one symbol of the kind `type`, named by its target type, with its methods.
+- Imports, macro calls, and what an expansion makes are not listed. A declaration that does not parse MAY be absent.
+
+## Signature
+
+`signature` answers with `signatures`, `active` and `parameter`, for the innermost call around the place: a
+function, a method, `T(args)` and `new T(args)` (the `init`s of the class), a variant of an enum with a payload,
+`NAME!(...)` and `@NAME(...)`. The call need not be closed. Outside of a call, and for a callee that names nothing,
+`signatures` is empty.
+
+- A signature is `{"label":TEXT,"doc":TEXT,"parameters":[{"start":N,"end":N}...]}`. `label` is the `signature` of a
+  ROW; `start` and `end` are byte offsets into it, `end` excluded. `self` is no parameter.
+- `active` is the overload that takes the arguments in front of the place, the cheapest one when several do.
+- `parameter` is the index of the argument the place is in, or that of the key of a `key = value` argument. A pack
+  stays on the last parameter.
+
+## Tokens
+
+`tokens` answers with `tokens`, one `[LINE,COLUMN,LENGTH,KIND,[MODIFIER...]]` for each name of the lines `line` to
+`endLine` whose meaning is known, in the order of their places, none overlapping. Keywords, literals and comments are
+the work of a grammar. LINE and COLUMN start at 1, COLUMN and LENGTH count bytes.
+
+- KIND: module, function, method, struct, class, interface, enum, enumMember, field, variable, parameter, constant,
+  type, typeParameter, macro or attribute.
+- MODIFIER: `declaration` where the name is declared, `readonly` for a constant, `stdlib` for what the stdlib
+  declares.
+- A name whose meaning is not known is left out, and so are the words in the body of a `macro`.
+
+## Fixes
+
+A DIAGNOSTIC of `check` and of `--diag-format json` MAY have `fixes`: `[{"title":TEXT,"edits":[{"file","line",
+"column","endLine","endColumn","text"}...]}...]`. The edits of one fix replace the places with `text`; `file` is
+spelled as in the labels of the DIAGNOSTIC. A fix is there only where applying it is certain to do what its title
+says. `fix` stays the text for a person.
+
+| Code | Fix |
+| --- | --- |
+| `E0601` | Convert with `as T`, of a signedness mismatch |
+| `E0708` | Convert with `as T`, between number types |
+| `E0712` | Write `override` for `virtual`, add it, or remove it |
+| `E0803` | Add `!` to the macro call |
+| `W0777` | Change to the near attribute name, or remove the attribute |
+| `W0778` | Remove the statement |
+
+`as` and the removal of a statement are not offered in a generic instance, for a literal, or in a function that has a
+macro call.
+
 ## Cancelling
 
 - `open`, `change` and `close` of a file cancel the checks of that root file and the questions about that file that
   are not answered.
+- A new `signature` or `tokens` of a file cancels the older ones.
 - A new `check` of a root file cancels the older ones, and so do a new `complete` and a new `hints` in a
   file. A new `symbol`
   cancels nothing, because an editor asks for a hover and a definition at once; the client sends `cancel`.
@@ -259,6 +423,10 @@ Events tell of it. They have no `id`:
   empty body) and the one with the fewest syntax errors is used.
 - For `hints` each function that meets the lines is lowered so (src/query/hints.xl): the `Probe` tells of each local
   when it is bound and of each call. Sizes and values come from src/query/figures.xl.
+- `outline` parses the one file (src/query/outline.xl). `tokens` gives each word of the lines a slot, fills the
+  slots of declarations and written types from the module, and lowers each function of the lines with a `Probe` that
+  asks what `symbol` would of each name (src/query/tokens.xl). `signature` finds the open call in the tokens, makes
+  the text parse as for `complete`, and asks the same of the callee at the call (src/query/signature.xl).
 - The names of attributes and macros and their arguments are found in the tokens (src/query/place.xl), so they
   answer also where nothing parses. When a macro call leaves nothing of the argument with the place, the file is parsed
   again with that argument in place of the call.
@@ -279,7 +447,17 @@ Events tell of it. They have no `id`:
 - The next check is a whole one also after a report about a generic instance, when a module imports the root, and
   when a unit or the layout history has changed. The root module, and modules that call each other in a circle with
   a changed one, are checked each time. An answer to an error before the analyses changes nothing that is kept.
-- `symbol` and `complete` do not check: they load the program and lower the one function around the place.
+- `symbol` and `complete` do not check: they load the program and lower the one function around the place. So does
+  `typeOf` (src/query/typeof.xl).
+- `references` and `rename` load the programs of their root files one after the other, from the sources and with the
+  test code (src/query/references.xl). The identifier tokens with the name are the candidates, and each function that
+  has some is lowered once, with a `Probe` that asks of each of them what `symbol` would (src/query/occurrences.xl).
+  Text only picks the candidates. src/query/family.xl adds overrides and `impl`s, src/query/generated.xl turns a name
+  in appended code into the word of the macro argument it comes from, src/query/rename.xl judges the places.
+- `implementations`, `names` and `calls` load the programs of their root files one after the other (src/query/lookup.xl),
+  from the sources and with the test code, as `references` does; a declaration is known by the place of its name.
+  `implementations` and `names` read declarations only. `calls` with `out` lowers the function, with `in` it uses the
+  walk of `references`.
 - Nothing of this is on disk: a new process checks the whole program.
 - A panic of a worker is raised again on the main thread once all workers have stopped (src/util/parallel.xl
   `guardPanics`) and becomes the answer.

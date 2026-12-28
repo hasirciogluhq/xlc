@@ -1,0 +1,530 @@
+// The signatures of the innermost call around a place, for the help an editor shows while its arguments are
+// written (docs/serve.md "Signature"). The call is found in the tokens (place.xl), since it is often not closed
+// yet; what its name means and which overload takes the arguments is what the lowering says.
+from "std" import String, Vec, Option, format
+from "std/testing" import assert
+from "../lang/ast/ast" import XSpan, XE_CALL, XE_NEW, XE_NAME, XE_FIELD, XD_CLASS
+from "../lower/call" import typeHeadName
+from "../lower/methods" import classLoc, baseLoc, methodsNamed, ClassLoc
+from "../lower/overload" import callCost
+from "../lower/state" import Probe, ScopeEntry, SE_TYPE, SE_NAMESPACE
+from "../lower/statics" import staticName
+from "../lower/typing" import specsOf, declParamsIn, entryOwner
+from "../session/compilation" import Compilation
+from "../session/config" import BuildConfig
+from "../session/session" import DiagSettings
+from "../session/session" import Session
+from "../sema/resolve" import resolve
+from "../util/source" import spanNone
+from "./hole" import withHole, HOLE
+from "./locate" import Word, Site, functionAround, SITE_NONE, SITE_EXPR
+from "./lowering" import lowererOf, lowerAround
+from "./meta" import describeMeta
+from "./place" import Place, OpenCall, Callee, openCallAt
+from "./query" import Query, Row
+from "./symbol" import describeExpr
+from "./text" import offsetOf, sizeOfSpan, spanOfRange
+
+/// A range of bytes of a label, `end` excluded.
+export struct Range {
+    start: usize
+    end: usize
+}
+
+export struct Signature {
+    label: String
+    doc: String
+    parameters: Vec<Range>
+}
+
+/// The overloads of one call; none when there is no call that has a signature.
+export struct Signatures {
+    list: Vec<Signature>
+    active: usize               ///< the one that takes the arguments so far
+    parameter: usize            ///< the argument the place is in
+}
+
+impl Signature {
+    fn clone(self: *Signature) -> Signature {
+        return Signature { label: self.label.clone(), doc: self.doc.clone(), parameters: self.parameters.clone() }
+    }
+}
+
+impl Signatures {
+    fn clone(self: *Signatures) -> Signatures {
+        return Signatures { list: self.list.clone(), active: self.active, parameter: self.parameter }
+    }
+}
+
+export fn noSignatures() -> Signatures {
+    return Signatures { list: Vec<Signature>(), active: 0, parameter: 0 }
+}
+
+/// Makes the root file `path` parse with its call around `line` and `column` in it; `session` has its options and
+/// open texts but no module and no ready unit yet. False when there is no call to ask about.
+export fn prepareSignature(session: *Session, path: str, line: u32, column: u32) -> bool {
+    local comp = session.comp
+    local name = String(path)
+    local file = comp.sources.file(comp.readSource(&name))
+    local at = offsetOf(file, line, column)
+    switch openCallAt(file, comp.editionOf(path), at) {
+        case Option.Some(call) {
+            // What an attribute takes is found in the tokens, its keys too.
+            return call.callee == Callee.Attribute || closeAt(comp, path, &call, at)
+        }
+        default { return false }
+    }
+}
+
+/// The signatures at `line` and `column` of the root file `path`, after `prepareSignature`.
+export fn signatures(session: *Session, path: str, line: u32, column: u32) -> Signatures {
+    local comp = session.comp
+    local name = String(path)
+    local file = comp.sources.file(comp.readSource(&name))
+    // The hole stands where the argument with the place was; an attribute has none.
+    local hole = String(file.text.asStr()).find(HOLE)
+    local at = hole >= 0 ? hole as usize : offsetOf(file, line, column)
+    local found = openCallAt(file, comp.editionOf(path), at)
+    if found.isNone() || !session.loadRoot(path) || session.stopped() { return noSignatures() }
+    local call = found.unwrap()
+    local asked = Asked(comp, &call)
+    return asked.answer()
+}
+
+/// Makes the text parse: the argument at the place becomes the hole of completion, and what is behind it goes,
+/// but for the `)` of the call. False when the hole is not in code.
+fn closeAt(comp: *Compilation, path: str, call: *OpenCall, at: usize) -> bool {
+    local name = String(path)
+    local file = comp.sources.file(comp.readSource(&name))
+    local text = file.text.asStr()
+    local rest = call.close
+    if rest == 0 || rest < at {
+        rest = at
+        while rest < text.len && text[rest] != b'\n' { rest++ }
+    }
+    local argument = spanOfRange(file, 0, call.argument, call.argument)
+    local cut = format("{}{}", text[0..call.argument], text[rest..])
+    comp.addOverlay(path, cut)
+    local holed = withHole(comp, path, argument.line, argument.column)
+    if holed.length() == 0 { return false }
+    comp.addOverlay(path, holed)
+    return true
+}
+
+/// One question about a call, while its function is lowered.
+class Asked {
+    comp: *Compilation
+    call: *OpenCall
+    q: Query
+    node: i32                   ///< the call expression of the hole, -1 for a macro and an attribute
+    at: XSpan                   ///< its span
+    out: Signatures
+    size: i64                   ///< of the smallest node that answered, -1 = none yet
+
+    fn init(self, comp: *Compilation, call: *OpenCall) {
+        self.comp = comp
+        self.call = call
+        local f = comp.sources.file(comp.root.file)
+        local where_ = spanOfRange(f, comp.root.file, call.nameStart, call.nameStart + call.name.length())
+        local word = Word()
+        word.file = where_.file
+        word.line = where_.line
+        word.column = where_.column
+        word.endColumn = where_.endColumn
+        word.text = call.name.clone()
+        self.q = Query(comp, lowererOf(comp), false, word, Site { kind: SITE_NONE, index: -1, parent: -1 })
+        self.q.every = true
+        self.node = -1
+        self.size = -1
+        self.out = noSignatures()
+    }
+
+    fn answer(self) -> Signatures {
+        if self.call.callee != Callee.Function {
+            self.meta()
+            return self.out.clone()
+        }
+        self.node = self.callOfHole()
+        if self.node < 0 { return noSignatures() }
+        self.at = (*self.q.s.exprAt(self.node)).span
+        local around = functionAround(self.q.s, &self.q.word)
+        if around.decl >= 0 { lowerAround(&self.q, around, new Probe(self as *void, onCallNode, onCallLocal)) }
+        // Outside of a function: the names of the module.
+        if self.size < 0 { self.describe() }
+        return self.out.clone()
+    }
+
+    /// The call or `new` that has the hole as an argument.
+    fn callOfHole(self) -> i32 {
+        local s = self.q.s
+        for i in 0..s.flat.r.exprCount as i32 {
+            local e = s.flat.exprAt(i)
+            if e.kind != XE_CALL && e.kind != XE_NEW { continue }
+            for k in 0..e.argsCount {
+                local a = s.refAt("expr", (e.argsFirst + k) as i32)
+                if (*s.exprAt(a)).kind == XE_NAME && s.exprTextAt(a) == HOLE { return i }
+            }
+        }
+        return -1
+    }
+
+    /// The signatures with the scopes as they are now.
+    fn describe(self) {
+        self.q.rows.clear()
+        self.q.declared.clear()
+        local s = self.q.s
+        local l = self.q.l
+        local e = s.exprAt(self.node)
+        if e.kind == XE_NEW {
+            local ty = resolve(s, s.types.astType(e.typeIdx))
+            if ty >= 0 { self.inits(classLoc(s, ty)) }
+        } else {
+            self.callee(e.lhs)
+        }
+        if self.q.rows.length() == 0 { return }
+        self.collect(0)
+        self.out.active = self.fitting()
+    }
+
+    /// The rows of what the callee `idx` of the call names: the `init`s of a type, else what `symbol` says.
+    fn callee(self, idx: i32) {
+        local q = &self.q
+        local s = q.s
+        local l = q.l
+        local target = idx
+        if (*s.exprAt(idx)).kind == XE_FIELD {
+            local ofType = staticName(l, idx)
+            if ofType >= 0 { target = ofType }
+        }
+        local e = s.exprAt(target)
+        local head = typeHeadName(l, target)
+        local entry: *ScopeEntry = nil
+        if head.len > 0 { entry = l.lookupName(head) }
+        if e.kind == XE_FIELD {
+            local chain = l.chainEntry(e.lhs)
+            entry = chain != nil && chain.kind == SE_NAMESPACE ?
+                l.namespaceMember(chain, s.exprTextAt(target), spanNone(), false) : nil
+        }
+        if entry != nil && entry.kind == SE_TYPE && entry.item >= 0 {
+            local owner = entryOwner(l, entry)
+            local d = owner.declOfItem(entry.item)
+            if d >= 0 && (*owner.declAt(d as usize)).kind == XD_CLASS { self.inits(ClassLoc { owner: owner, decl: d }) }
+            return
+        }
+        if e.kind == XE_FIELD && self.variant(e.lhs, s.exprTextAt(target)) { return }
+        q.site = Site { kind: SITE_EXPR, index: target, parent: self.node }
+        q.word.text = String(s.exprTextAt(target))
+        describeExpr(q)
+    }
+
+    /// The row of the variant `name` of the enum with payloads that `head` names, with the types of its payload
+    /// as they are written. False when there is no such variant.
+    fn variant(self, head: i32, name: str) -> bool {
+        local l = self.q.l
+        local type_ = typeHeadName(l, head)
+        if type_.len == 0 { return false }
+        local entry = l.lookupName(type_)
+        if entry == nil || entry.kind != SE_TYPE || entry.item < 0 { return false }
+        local owner = entryOwner(l, entry)
+        local d = owner.declOfItem(entry.item)
+        if d < 0 { return false }
+        local decl = *owner.declAt(d as usize)
+        for i in 0..decl.variantsCount {
+            local found = *owner.variants.get((decl.variantsFirst + i) as usize)
+            if owner.text(found.name) != name { continue }
+            local label = format("{}(", name)
+            for k in 0..found.payloadCount {
+                local at = owner.types.get((found.payloadFirst + k) as i32).span
+                local f = self.comp.sources.file(at.file)
+                if k > 0 { label.append(", ") }
+                label.append(f.text.asStr()[offsetOf(f, at.line, at.column)..offsetOf(f, at.endLine, at.endColumn)])
+            }
+            label.push(b')')
+            self.q.row("enumMember", name, label.asStr(), "", owner, "", spanNone())
+            return true
+        }
+        return false
+    }
+
+    /// The rows of the `init`s of the class at `at`, or of the nearest base class that has one.
+    fn inits(self, at: ClassLoc) {
+        local found = at
+        for depth in 0..32 {
+            if found.decl < 0 { return }
+            local methods = methodsNamed(found.owner, found.decl, "init")
+            if methods.length() > 0 {
+                for m in methods { self.q.declRow(found.owner, *m, true, "") }
+                return
+            }
+            found = baseLoc(found.owner, found.decl)
+        }
+    }
+
+    /// A macro or an attribute: its name alone says which declaration it is.
+    fn meta(self) {
+        local place = self.call.callee == Callee.Macro ? Place.MacroName : Place.AttributeName
+        describeMeta(&self.q, &place)
+        // The first parameter of an attribute function is the declaration it is on.
+        self.collect(self.call.callee == Callee.Attribute ? 1 as usize : 0)
+    }
+
+    /// Turns the rows into signatures without their first `skipped` parameters.
+    fn collect(self, skipped: usize) {
+        self.out.list.clear()
+        for row in self.q.rows {
+            local ranges = parametersOf(row.signature.asStr())
+            for i in 0..skipped { if ranges.length() > 0 { ranges.remove(0) } }
+            self.out.list.push(Signature { label: row.signature.clone(), doc: row.doc.clone(), parameters: ranges })
+        }
+        self.out.parameter = self.call.index
+        if self.out.list.length() > 0 { self.out.parameter = self.parameterOf(self.out.list.get(0)) }
+    }
+
+    /// The parameter of `of` the argument at the place is for: the one of its key, else by its position, and the
+    /// last one of a pack for every argument behind it.
+    fn parameterOf(self, of: *Signature) -> usize {
+        local label = of.label.asStr()
+        if self.call.key.length() > 0 {
+            for p, i in of.parameters {
+                if parameterName(label[p.start..p.end]) == self.call.key.asStr() { return i }
+            }
+        }
+        local count = of.parameters.length()
+        if count > 0 && self.call.index >= count {
+            local last = *of.parameters.get(count - 1)
+            if isPack(label[last.start..last.end]) { return count - 1 }
+        }
+        return self.call.index
+    }
+
+    /// The first overload that takes the arguments in front of the place and has a parameter for the one at it;
+    /// among those the one the arguments cost the least.
+    fn fitting(self) -> usize {
+        local l = self.q.l
+        local e = self.q.s.exprAt(self.node)
+        local written = Vec<i32>()
+        for k in 0..e.argsCount {
+            local a = self.q.s.refAt("expr", (e.argsFirst + k) as i32)
+            if (*self.q.s.exprAt(a)).kind == XE_NAME && self.q.s.exprTextAt(a) == HOLE { break }
+            written.push(a)
+        }
+        local args = specsOf(l, &written, false)
+        local best: usize = 0
+        local bestCost = -1
+        local roomy: Option<usize> = Option.None
+        for d, i in self.q.declared {
+            if i >= self.out.list.length() { break }
+            local params = declParamsIn(l, d.owner, d.decl)
+            local signature = self.out.list.get(i)
+            local room = self.call.index == 0 || self.parameterOf(signature) < signature.parameters.length()
+            if !room { continue }
+            if roomy.isNone() { roomy = Option.Some(i) }
+            if params.length() < written.length() { continue }
+            local first = Vec<i32>()
+            for k in 0..written.length() { first.push(*params.get(k)) }
+            local cost = callCost(l.s, &first, &args.kinds, &args.types, nil)
+            if cost >= 0 && (bestCost < 0 || cost < bestCost) {
+                best = i
+                bestCost = cost
+            }
+        }
+        return bestCost >= 0 ? best : roomy.unwrapOr(0)
+    }
+}
+
+/// `Probe.onNode`: answers at each node that holds the call, the smallest one last.
+fn onCallNode(ctx: *void, at: XSpan) {
+    local a = ctx as *Asked
+    if a.q.busy || !holds(at, a.at) { return }
+    local size = sizeOfSpan(at)
+    if a.size >= 0 && size > a.size { return }
+    a.q.busy = true
+    local before = a.out.clone()
+    a.out = noSignatures()
+    a.describe()
+    if a.out.list.length() == 0 { a.out = before } else { a.size = size }
+    a.q.busy = false
+}
+
+/// `Probe.onLocal`: nothing to note; the scope holds the local.
+fn onCallLocal(_: *void, _: *ScopeEntry, _: XSpan) { }
+
+fn holds(outer: XSpan, inner: XSpan) -> bool {
+    if outer.file != inner.file || inner.line < outer.line || inner.endLine > outer.endLine { return false }
+    if inner.line == outer.line && inner.column < outer.column { return false }
+    return inner.endLine < outer.endLine || inner.endColumn <= outer.endColumn
+}
+
+/// The ranges of the parameters in a label: what the commas of the first `(` part, without the `self` of a method.
+fn parametersOf(label: str) -> Vec<Range> {
+    local out = Vec<Range>()
+    local i: usize = 0
+    while i < label.len && label[i] != b'(' { i++ }
+    if i == label.len { return out }
+    i++
+    local start = i
+    local depth: i32 = 0
+    local quote: u8 = 0
+    while i < label.len {
+        local c = label[i]
+        if quote != 0 {
+            if c == b'\\' { i++ } else if c == quote { quote = 0 }
+        } else if c == b'"' || c == b'\'' {
+            quote = c
+        } else if c == b'(' || c == b'[' || c == b'{' || c == b'<' {
+            depth++
+        } else if (c == b')' || c == b']' || c == b'}' || c == b'>') && depth > 0 {
+            // The `>` of `->` closes nothing.
+            if c != b'>' || label[i - 1] != b'-' { depth-- }
+        } else if c == b')' {
+            break
+        } else if c == b',' && depth == 0 {
+            addRange(&out, label, start, i)
+            start = i + 1
+        }
+        i++
+    }
+    addRange(&out, label, start, i < label.len ? i : label.len)
+    if out.length() > 0 {
+        local first = *out.get(0)
+        if parameterName(label[first.start..first.end]) == "self" { out.remove(0) }
+    }
+    return out
+}
+
+fn addRange(out: *Vec<Range>, label: str, start: usize, end: usize) {
+    local lo = start
+    local hi = end
+    while lo < hi && label[lo] == b' ' { lo++ }
+    while hi > lo && label[hi - 1] == b' ' { hi-- }
+    if lo < hi { out.push(Range { start: lo, end: hi }) }
+}
+
+/// The name of a parameter as written: `self` of `&self`, `b` of `b: i32 = 4`.
+fn parameterName(part: str) -> str {
+    local lo: usize = 0
+    while lo < part.len && (part[lo] == b'&' || part[lo] == b'.') { lo++ }
+    local hi = lo
+    while hi < part.len && part[hi] != b':' && part[hi] != b' ' && part[hi] != b'=' { hi++ }
+    return part[lo..hi]
+}
+
+/// `items: expr...` or `..args`.
+fn isPack(part: str) -> bool {
+    for i in 0..part.len {
+        if i + 1 < part.len && part[i] == b'.' && part[i + 1] == b'.' { return true }
+    }
+    return false
+}
+
+#if test
+const CALLED: str = r"""
+from "shapes" import add
+
+struct Point { x: i32 }
+
+impl Point {
+    fn moved(self, dx: i32, dy: i32) -> i32 { return dx }
+}
+
+class Dog {
+    age: i32
+    fn init(self, age: i32, name: str) { self.age = age }
+}
+
+enum Shape { Dot, Round(u64) }
+
+macro larger(a: expr, b: expr) { a > b ? a : b }
+
+macro all(items: expr...) { true }
+
+fn main() -> i32 {
+    local p = Point { x: 1 }
+"""
+
+const ADDS: str = r"""
+export fn add(a: i32, b: i32) -> i32 { return a }
+export fn add(a: str, b: i32) -> str { return a }
+"""
+
+/// The signatures at the `^` in a `main` that goes on with `code`, as `ACTIVE PARAMETER label|label`.
+fn called(code: str) -> String {
+    // A raw string has no line end at its end.
+    local text = format("{}\n    {}\n    return 0\n}}\n", CALLED, code)
+    local at = text.find("^") as usize
+    local line: u32 = 1
+    local column: u32 = 1
+    for c in text.asStr()[0..at] {
+        column++
+        if c != b'\n' { continue }
+        line++
+        column = 1
+    }
+    local config = new BuildConfig()
+    local session = new Session(config, new DiagSettings())
+    defer delete session
+    session.comp.addOverlay("q/shapes.xl", String(ADDS))
+    session.comp.addOverlay("q/main.xl", format("{}{}", text.asStr()[0..at], text.asStr()[at + 1..]))
+    session.diag.beginQuiet()
+    local found = prepareSignature(session, "q/main.xl", line, column) ?
+        signatures(session, "q/main.xl", line, column) : noSignatures()
+    session.diag.endQuiet()
+    if found.list.length() == 0 { return String() }
+    local out = format("{} {} ", found.active, found.parameter)
+    for s, i in found.list {
+        if i > 0 { out.push(b'|') }
+        out.append(s.label.clone())
+    }
+    return out
+}
+
+/// Panics with the answer when it is not `wanted`.
+fn gives(code: str, wanted: str) {
+    local got = called(code)
+    if !got.equals(wanted) { panic(format("`{}` gives `{}`, not `{}`", code, &got, wanted).ptr) }
+}
+
+@test fn theOverloadThatTakesTheArgumentsIsActive() {
+    local labels = "export fn add(a: i32, b: i32) -> i32|export fn add(a: str, b: i32) -> str"
+    local first = format("0 0 {}", labels)
+    local second = format("0 1 {}", labels)
+    gives("add(^", first.asStr())
+    gives("add(1, ^", second.asStr())
+    gives("add(\"a\", ^", format("1 1 {}", labels).asStr())
+    gives("local k = add(add(1, 2), ^)", second.asStr())
+    gives("local k = add(add(^), 2)", first.asStr())
+}
+
+@test fn methodsConstructorsVariantsAndMacrosHaveASignature() {
+    gives("p.moved(1, ^)", "0 1 fn moved(self, dx: i32, dy: i32) -> i32")
+    gives("local d = Dog(2, ^", "0 1 fn init(self, age: i32, name: str)")
+    gives("local d = new Dog(^", "0 0 fn init(self, age: i32, name: str)")
+    gives("local s = Shape.Round(^", "0 0 Round(u64)")
+    gives("local k = larger!(1, ^", "0 1 macro larger(a: expr, b: expr)")
+    gives("local k = all!(1, 2, 3, ^", "0 0 macro all(items: expr...)")
+}
+
+@test fn outsideOfACallThereIsNoSignature() {
+    assert!(called("local k = ^1").length() == 0 && called("local k = (1 + ^").length() == 0)
+    assert!(called("if p.x > 0 { ^ }").length() == 0 && called("// add(^").length() == 0)
+    assert!(called("local k = nothing(^").length() == 0)
+}
+#endif
+
+/// The parts of the parameters of `label`, `|` between two.
+fn parts(label: str) -> String {
+    local out = String()
+    for p, i in parametersOf(label) {
+        if i > 0 { out.push(b'|') }
+        out.append(label[p.start..p.end])
+    }
+    return out
+}
+
+@test fn theParametersOfALabelArePartedAtItsCommas() {
+    assert!(parts("fn f(a: i32, b: fn(i32, i32) -> i32 = g, c: str = \",)\")").equals(
+        "a: i32|b: fn(i32, i32) -> i32 = g|c: str = \",)\""))
+    assert!(parts("fn sum(self, m: Map<K, V>) -> (i32, i32)").equals("m: Map<K, V>") && parts("Dot").length() == 0)
+    assert!(parts("fn f()").length() == 0 && parts("Round(u64)").equals("u64"))
+    assert!(isPack("items: expr...") && isPack("..args") && !isPack("a: i32 = 1.5"))
+}
