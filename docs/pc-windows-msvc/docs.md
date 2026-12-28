@@ -125,12 +125,18 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration
   (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls code that is
   no target; Windows refuses the call, Wine does not check.
+- `--gs=on|off`, on by default as `/GS` is, for programs and DLLs: a function that takes the address of a local array
+  checks the stack cookie of the image before it returns (docs/codegen.md, "Stack cookie"). test/e2e/win_cookie.xl
+  has a write past the end of an array; a fast fail ends it, in Wine too.
+- Differences from `/GS`:
+  - The arrays are not moved above the other locals, so an overrun may change those before it meets the cookie.
+  - A parameter that the caller holds in its frame is not copied into the frame of the function.
+  - No handler checks the cookie of a frame that an exception leaves (`__GSHandlerCheck`).
 - Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has
   every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
   The functions of an object are one section, so they do not start at a multiple of 16 bytes as those of cl.exe
   do. Windows takes calls to them.
 - Missing, each an option with the default of MSVC (section 12):
-  - `/GS`, on by default: the cookie and its check in the functions of xlang.
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
     would be wrong.
 
@@ -145,8 +151,13 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   cdb shows the lines and the variables from the PDB it writes.
 - `/NATVIS` and `/SOURCELINK` put their files into the PDB. The streams are compared with those of lld-link; no
   debugger of Microsoft has read them yet.
-- Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
-  frame data of i686 objects; the comparison with link.exe (section 11).
+- Each object names the SHA-256 of its source files, the directory, the compiler and the source (S_BUILDINFO), and with
+  `--emit=obj` its own path (S_OBJNAME). Checked with the readers of LLVM; no debugger of Microsoft has read them yet.
+- Differences from cl.exe:
+  - The command line in S_BUILDINFO is empty.
+  - An object that xlc makes only to link it has no S_OBJNAME.
+  - An object of `--incremental` names the hash of its own module only, because it stays when another file changes.
+- Missing: the frame data of i686 objects; the comparison with link.exe (section 11).
 
 ## 8. C runtime
 
@@ -159,9 +170,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
 - Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
-  been run.
-- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in an i686 DLL, whose `DllMain`
-  is stdcall.
+  been run. `ucrt` for programs.
+- Limits of `ucrt`: it has what ucrtbase.dll exports and no more. The parts of vcruntime are missing: the exceptions and
+  run-time types of C++, and the cookie check of cl.exe, so C is compiled with `/GS-`.
+- Missing: `ucrt` in a DLL, and the CRT in an i686 DLL, whose `DllMain` is stdcall.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 
@@ -188,7 +200,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the DLLs themselves on the Windows CI runners (section 12).
 - Today: the search order above with both layouts; the e2e harness reads XLC_WIN_CRT (an xwin
   splat).
-- Missing: own tables beyond the `@library` imports.
+- Today: the tables of the DLLs above, of Windows Server 2025 (x86-64, i686) and Windows 11 (arm64). They hold names, not
+  ordinals. A name that only a newer Windows has needs the import library.
+- Missing: tables of the api-ms-win-crt-* sets; `ucrt` imports from ucrtbase.dll itself.
 
 ## 10. Kernel-mode drivers
 
@@ -215,7 +229,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   objects and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
   Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
   On Windows 11 x64 the drivers of test/e2e/driver load, run and unload (the harness command `vm`).
-- `/GS`: xlang code has no cookies, so the entry sets none. The cookie of linked C objects is library code
+- `/GS`: xlang code in the kernel has no cookies, so the entry sets none. The cookie of linked C objects is library code
   (docs/windows-driver.md, "C objects").
 - Missing: i686; a load on Windows on Arm; control flow guard for a driver.
 
@@ -236,7 +250,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - There is no `-windows-gnu` target; a `mingw` triple keeps meaning this target.
 - xlc's own import tables are generated, not copied: a harness command run on the Windows CI runners
   reads the export tables of the system DLLs, ntoskrnl.exe, hal.dll and fltmgr.sys and writes them as
-  xlang source under src/link/. The tables are committed, a unit test checks their shape, and the command
+  xlang source under src/link/dlls. The tables are committed, a unit test checks their shape, and the command
   runs again when a Windows release adds exports. mingw-w64 `.def` files are not used.
 - The SEH seam is a role `register(personality)`, added to the language docs and the closed role list in
   the xlang repository first. Its function has the signature of an EXCEPTION_ROUTINE; the compiler names

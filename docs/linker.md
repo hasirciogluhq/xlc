@@ -12,9 +12,9 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
   text stub, an import library). `-Wl,--image-base=ADDR` and `-Wl,-Tdata=ADDR` place the image of
   a target without an OS (docs/bare-metal.md). Any other option is an error naming it (`parseLinkArgs`); on
   Windows `/word` or `/word:...` is an option, a path such as `/tmp/x.o` a file.
-- `--crt MODE` (`none`, the default, `static` or `dynamic`) links the C library (and its startup) of the
-  target: see "Dynamic programs" (Linux), the Mach-O libraries and the PE C runtime below. `static` is
-  for Windows only. Below, "with `--crt`" means a mode other than `none`.
+- `--crt MODE` (`none`, the default, `static`, `dynamic` or `ucrt`) links the C library (and its startup) of the
+  target: see "Dynamic programs" (Linux), the Mach-O libraries and the PE C runtime below. `static` and
+  `ucrt` are for Windows only. Below, "with `--crt`" means a mode other than `none`.
 - `--sysroot DIR` (Windows only) names the tree of Microsoft's libraries (driver/win_sysroot.xl).
 
 ## Files
@@ -267,11 +267,17 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--sysroot DIR`: an xwin splat, or a copy of Visual Studio's `VC` and of `Windows Kits`
   (docs/pc-windows-msvc/layouts.md, section 7). Directory names match without case and the newest
   version is taken. A tree without libraries for the target's CPU is an error.
+- Own import tables (src/link/dlls): a library that is not found is replaced by the table of its DLL when there is
+  one: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase, ntoskrnl, hal and fltmgr. A name is taken from
+  them only when nothing else defines it; an i386 `_Sleep@4` finds `Sleep`. The harness command `exports` makes the
+  tables from the DLLs of Windows.
 - `--crt` (a program): `static` links libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib
   (cl.exe /MT), `dynamic` msvcrt.lib, vcruntime.lib, ucrt.lib and kernel32.lib (/MD); then every
   library a `/DEFAULTLIB` directive of a read object names and no `/NODEFAULTLIB` excludes,
   until no member read names another; searched as `-l` libraries. The entry is the CRT's
-  `mainCRTStartup` (`_mainCRTStartup` on i686). Without `--crt` the directives name nothing to
+  `mainCRTStartup` (`_mainCRTStartup` on i686). `ucrt` links no library: the own tables of ucrtbase, kernel32 and
+  ntdll give the names, and `mainCRTStartup` is an object of the linker (src/link/ucrtstart.xl). A `/DEFAULTLIB` that
+  names a part of Microsoft's runtime is passed over then, as is one that is not found. Without `--crt` the directives name nothing to
   load, as with `/nodefaultlib`.
 
 - Input: COFF objects (ours and prebuilt ones) and `ar` archives (static libraries and import
@@ -324,7 +330,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
     (src/link/guard.xl), not for a driver. `--guard=cf` gives this option too.
 - The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver. When none
-  has it and the image needs one, for `/GUARD:cf` or for guarded code, the linker makes it (src/link/loadconfig.xl).
+  has it and the image needs one, for `/GUARD:cf`, for guarded code or for the stack cookie, the linker makes it (src/link/loadconfig.xl).
+  Windows gives the word `__security_cookie` it names a value of its own in each process.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
