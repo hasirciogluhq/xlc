@@ -283,8 +283,8 @@ crash and a hang are failures. `--reduce` cuts the program down while it fails t
 
 - A failure is a fault of the compiler or of the interpreter. Check the reduced program against
   docs/ before reporting it.
-- `KNOWN` in gen.ts and `KNOWN_REFUSALS` in judge.ts list the forms left out because of a known
-  compiler bug. The change that fixes the bug SHOULD remove its entry.
+- `KNOWN_REFUSALS` in judge.ts lists the messages of valid programs the compiler refuses: such a program is skipped. The
+  change that fixes the bug SHOULD remove its entry. A bug the generator has to avoid gets such a list in gen.ts.
 - Drops that follow each other are compared as a set, unless `--strict` is given.
 - A change of gen.ts changes the program of every seed.
 - CI runs seeds 1 to 150 at -O0 with stage 3 of the linux-amd64 and windows-amd64 hosts. Other

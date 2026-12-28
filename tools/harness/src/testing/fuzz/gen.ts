@@ -38,22 +38,6 @@ interface At {
   typed: boolean;
 }
 
-/** Bugs of the compiler that are reported and not fixed yet: no program has one. Remove a line with its fix. */
-const KNOWN = {
-  /** `[x]` drops `x` twice. */
-  arrayMoves: true,
-  /** `local x: T` whose first value comes through a pointer, a closure or a field is never dropped. */
-  noValue: true,
-  /** `x = x` leaves `x` moved for the checker (E0780). */
-  selfAssign: true,
-  /** `a ? (b ? Option.None : x) : y`: the inner branch has no expected type (E0756). */
-  nestedCond: true,
-  /** `try { return } catch { use(x) }`: `x` counts as moved in the `catch` (E0780). */
-  tryReturn: true,
-  /** `try { switch e { case E.V(x) { defer look(&x) } } }`: `x` counts as moved in the `defer` (E0780). */
-  tryDefer: true,
-};
-
 const NO: At = { depth: 0, typed: false };
 
 export function generate(seed: number): Program {
@@ -175,7 +159,7 @@ class Gen {
     this.labels = [];
     this.tries = [];
     this.loops = this.level = this.cost = 0;
-    this.inTry = this.leaving = this.inCond = this.noVecs = false;
+    this.leaving = this.noVecs = false;
     this.ret = ret;
     this.fails = ret && successOf(ret) ? ret : undefined;
   }
@@ -374,20 +358,15 @@ class Gen {
     const { fails } = this;
     this.fails = undefined;
     const before = this.save();
-    const typed = at.typed && !this.inCond;
-    const { inCond } = this;
-    this.inCond = KNOWN.nestedCond;
+    const { typed } = at;
     const a = this.value(ty, { depth: at.depth - 1, typed });
     const one = this.save();
     this.restore(before);
     const b = this.value(ty, { depth: at.depth - 1, typed });
-    this.inCond = inCond;
     this.join([one, this.save()]);
     this.fails = fails;
     return { op: "cond", c, a, b, ty };
   }
-
-  inCond = false;
 
   /** Builds a value out of its parts. */
   make(ty: Ty, at: At): Expr {
@@ -413,8 +392,8 @@ class Gen {
       }
       case "tuple": return { op: "tuple", args: ty.tys.map((t) => this.value(t, { depth: down.depth, typed: at.typed })), ty };
       case "array": {
-        const args = Array.from({ length: ty.n }, () => this.value(ty.elem, { depth: down.depth, typed: at.typed && !KNOWN.arrayMoves }));
-        return { op: "array", args: KNOWN.arrayMoves && owned(ty) ? args.map((a) => this.behindCall(a)) : args, ty };
+        const args = Array.from({ length: ty.n }, () => this.value(ty.elem, { depth: down.depth, typed: at.typed }));
+        return { op: "array", args, ty };
       }
       case "enum": {
         if (ty.std && !at.typed) return this.viaHelper(ty, at);
@@ -423,11 +402,6 @@ class Gen {
       }
       case "vec": return { op: "vec", ty };
     }
-  }
-
-  /** A bare variable, or a choice of one, inside a call. */
-  behindCall(e: Expr): Expr {
-    return e.op === "var" || e.op === "cond" ? { op: "same", a: e, ty: e.ty } : e;
   }
 
   smallest(ty: Enum): number {
@@ -498,8 +472,7 @@ class Gen {
   }
 
   closureBody(param: string, ty: Ty | undefined): Stmt[] {
-    const { ret, fails, labels, fuel, leaving, inTry } = this;
-    this.inTry = false;
+    const { ret, fails, labels, fuel, leaving } = this;
     this.ret = ty;
     this.fails = ty && successOf(ty) ? ty : undefined;
     this.labels = [];
@@ -510,7 +483,7 @@ class Gen {
     for (const v of this.vars) v.pinned = v.pinned || v.state === State.Here;
     const body = this.body([this.variable(param, I32, "own")], 3);
     this.level--;
-    Object.assign(this, { ret, fails, labels, fuel: fuel - 2, leaving, inTry });
+    Object.assign(this, { ret, fails, labels, fuel: fuel - 2, leaving });
     return body;
   }
 
@@ -639,7 +612,6 @@ class Gen {
   leave(): Stmt[] {
     const { r } = this;
     if (!r.chance(18)) return [];
-    if (this.inTry && this.labels.length === 0) return [];
     if (this.ret === undefined && this.labels.length === 0) return r.chance(50) ? [{ op: "return" }] : [];
     if (this.labels.length > 0 && r.chance(60)) {
       const at = r.below(this.labels.length);
@@ -659,11 +631,11 @@ class Gen {
       this.jumps.push(this.save());
       return [...last, { op: "break", label }];
     }
-    if (this.inTry) return [];
     this.leaving = true;
     this.leftLoops = 0;
     const e = this.ret && this.value(this.ret, { depth: 2, typed: true });
     this.leaving = false;
+    this.jumps.push(this.save());
     return [{ op: "return", e }];
   }
 
@@ -717,7 +689,7 @@ class Gen {
     const { r } = this;
     const name = this.name();
     const ty = this.part(30);
-    if (!KNOWN.noValue && r.chance(6) && owned(ty) && zeroable(ty)) {
+    if (r.chance(6) && owned(ty) && zeroable(ty)) {
       this.declare(name, ty);
       return [{ op: "zero", name, type: ty }];
     }
@@ -746,8 +718,9 @@ class Gen {
 
   assign(): Stmt[] | undefined {
     const { r } = this;
-    const gone = this.vars.filter((v) => v.state !== State.Here && this.assignable(v));
-    const wholes = this.vars.filter((v) => this.assignable(v));
+    // The drop of the old value may panic: a `defer` that runs on the way to the `catch` has none to read (E0780).
+    const wholes = this.vars.filter((v) => this.assignable(v) && !(v.pinned && owned(v.ty) && this.tries.length > 0));
+    const gone = wholes.filter((v) => v.state !== State.Here);
     if (wholes.length === 0) return undefined;
     if (r.chance(30)) {
       // A part: its owner stays where it is while the value is made.
@@ -766,8 +739,7 @@ class Gen {
     const v = r.pick(gone.length > 0 && r.chance(60) ? gone : wholes);
     const { pinned } = v;
     if (v.kind === "ref") v.pinned = true;
-    const made = this.value(v.ty, { depth: 2, typed: true });
-    const e = KNOWN.selfAssign && made.op === "var" ? this.behindCall(made) : made;
+    const e = this.value(v.ty, { depth: 2, typed: true });
     v.pinned = pinned;
     v.state = State.Here;
     if (owned(v.ty)) this.tries.forEach((t, i) => i >= v.tries && t.add(v));
@@ -902,23 +874,20 @@ class Gen {
     return [{ op: "switch", e, arms, default: all ? undefined : bodies.at(-1) }];
   }
 
-  /** Inside a `try`, where no `return` may stand (KNOWN.tryReturn). */
-  inTry = false;
-  /** The states at each `break` and `continue` made so far. */
+  /** The states at each `break`, `continue` and `return` made so far. */
   jumps: Map<Var, State>[] = [];
   /** For each `try` body around, the outer variables it assigned. */
   tries: Set<Var>[] = [];
 
   try(): Stmt[] {
     const before = this.save();
-    const { fails, inTry, tryLoops } = this;
+    const { tryLoops } = this;
     this.tryLoops = this.loops;
     const jumped = this.jumps.length;
     const touched = new Set<Var>();
     this.tries.push(touched);
-    if (KNOWN.tryReturn) Object.assign(this, { fails: undefined, inTry: true });
     const body = this.block();
-    Object.assign(this, { fails, inTry, tryLoops });
+    this.tryLoops = tryLoops;
     this.tries.pop();
     const done = this.save();
     // The body may have stopped anywhere, on a path that leaves it with a jump too.
@@ -941,7 +910,7 @@ class Gen {
     // It reads its variables when the block ends, so they stay; it makes no temporaries.
     const toks = this.places((t) => t.k === "tok").filter((p) => !p.op.startsWith("index"));
     let e: Expr = { op: "tick", a: this.int(this.r.below(50)), ty: I32 };
-    if (toks.length > 0 && !(KNOWN.tryDefer && this.tries.length > 0) && this.r.chance(60)) {
+    if (toks.length > 0 && this.r.chance(60)) {
       const p = this.r.pick(toks);
       this.vars.find((v) => v.name === rootOf(p))!.pinned = true;
       e = { op: "look", a: p, ty: I32 };
