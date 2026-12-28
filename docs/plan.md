@@ -83,9 +83,15 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
 
 ### 2. The Windows MSVC targets
 
-- Every "Missing" of docs/pc-windows-msvc/docs.md. The order: own import tables with `--crt=ucrt`, security
-  features (`/GS`, guard checks before the calls of xlang), stack probes on arm64 and i686, the comparison
-  with link.exe and the PDB comparison on a Windows runner, i686.
+What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
+
+- 2.1 The comparison with link.exe (images by `dumpbin`, the PDB) on the Windows runners (section 11).
+- 2.2 `--gs` puts the arrays above the other locals of a frame.
+- 2.3 `--crt=ucrt` for a DLL, the api-ms-win-crt-* tables, and the parts of vcruntime that C++ code needs.
+- 2.4 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, the conventions.
+  It waits for 8.1.
+- 2.5 Drivers: i686, control flow guard, a load on Windows on Arm.
+- 2.6 The small rest: `/MANIFESTINPUT`, `/CETCOMPAT`, a test that three hosts build the same bytes.
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
