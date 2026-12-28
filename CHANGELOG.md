@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc.32](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.31...v1.0.0-rc.32) (2026-12-28)
+
+
+### Features
+
+* **serve:** layouts, values and hints for the editor ([6e8a2ea](https://github.com/hasirciogluhq/xlc/commit/6e8a2eac171c797260cdb834acb53b3d11ed0c8a))
+
 ## [1.0.0-rc.31](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.30...v1.0.0-rc.31) (2026-12-28)
 
 
