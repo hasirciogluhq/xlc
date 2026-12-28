@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.0.0-rc.27](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.26...v1.0.0-rc.27) (2026-12-28)
+
+
+### Features
+
+* **harness:** run keeps built programs and can pass the streams through ([d9afd0a](https://github.com/hasirciogluhq/xlc/commit/d9afd0a8a93bdb80ca15958897bc07a79869386e))
+* **hooks:** project hooks in xlang refuse rule breaks and report syntax errors ([960302e](https://github.com/hasirciogluhq/xlc/commit/960302e89778ad803eae5b4a696f15c498d9e980))
+* **interp:** the description of a class names its base class ([1196519](https://github.com/hasirciogluhq/xlc/commit/1196519928ef7658a59214101094942f86efdfb0))
+* **link:** drop unreached and equal COMDAT sections of a PE image ([2361c24](https://github.com/hasirciogluhq/xlc/commit/2361c24ad622d7627a90487d8bd1b8e4fa3b2be8))
+* **link:** more of link.exe for the MSVC targets ([#63](https://github.com/hasirciogluhq/xlc/issues/63)) ([bf2f229](https://github.com/hasirciogluhq/xlc/commit/bf2f2291449555da98585fd523b83082f417b585))
+* **link:** put Natvis and Source Link files into the PDB ([d1fa051](https://github.com/hasirciogluhq/xlc/commit/d1fa0510ea2536f169df0f45e2457bff5f7cf267))
+* **link:** read and write bigobj objects ([16f76dc](https://github.com/hasirciogluhq/xlc/commit/16f76dc6f8168008ba8fe0173e3103ad0de13774))
+* **link:** start the C runtime in a DLL ([7425a71](https://github.com/hasirciogluhq/xlc/commit/7425a71cebbb0171d814e23e28af2d1260005d88))
+* **link:** take resources and embed a manifest in a PE image ([c1a4195](https://github.com/hasirciogluhq/xlc/commit/c1a419558bb11eae9630b05501c752df695e3a22))
+* **link:** take the export forms and image options of link.exe ([b6a9104](https://github.com/hasirciogluhq/xlc/commit/b6a910427b1674470b4d922af60b73029038d24a))
+* **link:** write the tables of /safeseh and /guard:cf ([43d5a4f](https://github.com/hasirciogluhq/xlc/commit/43d5a4f07f98d7bc1bd0ccef911c6f9be2c58cac))
+
+
+### Bug Fixes
+
+* **codegen:** a scalar local without a value is zero on x86-64, i686 and arm32 ([ed54584](https://github.com/hasirciogluhq/xlc/commit/ed54584c85b0993717bd1b5aa510e430b5989a20))
+* **codegen:** an output without -g names its sources the same on every host ([97c9e22](https://github.com/hasirciogluhq/xlc/commit/97c9e22aad35193f8a43a06d8be62ca1331b3326))
+* **lower:** each generic overload reads the type names of its body in its own list ([d987ff6](https://github.com/hasirciogluhq/xlc/commit/d987ff609aa8a1adef28deee6eb069dae7fd3be8))
+* **sema:** a macro without its mark is an error, an overloaded generic method no longer crashes ([ae28991](https://github.com/hasirciogluhq/xlc/commit/ae2899139689daed261a1f2f5d1263c23676483a))
+
+
+### Performance
+
+* **mir:** a function that gets a known comparison is copied for it ([57c2d74](https://github.com/hasirciogluhq/xlc/commit/57c2d745a2fa3aa51af52262c531b8296f9b4bf5))
+* **mir:** unborrow looks only at bodies that take the address of a local ([a064322](https://github.com/hasirciogluhq/xlc/commit/a06432251ee6220b1ddac30dbb8b9b029db50e57))
+* **opt:** options and tuples of a loop live in registers ([6bc3cff](https://github.com/hasirciogluhq/xlc/commit/6bc3cff4365af1687195172840d5ba5692f4e1ed))
+
 ## [1.0.0-rc.26](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.25...v1.0.0-rc.26) (2026-12-27)
 
 
