@@ -61,9 +61,10 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
 `bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
-- 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), dp/knapsack 9.4
-  (4.1), primes/sieve 55.2 (26.9), numeric/matmul-f64 4.0 (2.4), hash/splitmix64 22 (15.2), numeric/mandelbrot
-  46.4 (34.6), memory/sum-rows 22.4 (17.7), strings/naive 22.2 (17.7), hash/adler32 89 (72).
+- 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
+  minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
+  primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
+  strings/naive 20.5 (17.7); memory/sum-rows 26 (23.5).
 - 1.2 `Vec` and `String`: vec/struct-vec 18.6 (C 8.6), vec/pop-all 17 (9.6), vec/push-grow 23.8 (13.8),
   vec/string-build 46.4 (31.6), vec/insert-front 67.7 (51.4), vec/index-sum 20.7 (17.1), vec/reverse 21.6 (19.2).
 - 1.3 Sorting: sort10/std-sort 29.9 (Rust 13.4), merge 68.4 (47.5), comb 79.4 (63.8), heap 56.1 (46.9), shell 89
@@ -95,10 +96,9 @@ What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
-- 3.1 xl-std: `std/meta` reads the `base` line of a class. Until then `equality` and `hashKey` of
-  `std/derive` skip the fields of a base without an error, so two different values are equal and one key
-  of a `HashMap`; `display` leaves them out; `clone` and `defaultValue` refuse every class. It needs the
-  first release of xlc that writes the line.
+- 3.1 Compiler bugs with base classes, before every other item of this plan: a base that is an alias of a generic class
+  (`type IntCell = Cell<i32>`) or is written `module.Name` gives a wrong layout without an error, the own fields
+  lie over those of the base; an operator in the body of a base hides the one in an `impl` of the derived class (E0708).
 - 3.2 `define name(...) { ... }` is an error and `define` means a constant only.
 - 3.3 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
