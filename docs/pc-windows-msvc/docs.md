@@ -75,6 +75,13 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Differences:
   - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
   - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB.
+  - The linker version is 14.0, not the one of a Visual Studio.
+  - The debug directory has the REPRO entry (type 16), as link.exe writes with `/Brepro`, and not VC_FEATURE and
+    POGO (types 12 and 13), which only describe the build.
+  - The guard function table has more functions: every one whose address an object without `.gfids` takes. The guard
+    flags leave out delay-loaded imports and export suppression, which xlc does not write.
+  - No volatile metadata (`VolatileMetadataPointer` is 0). Only the x64 emulation of Windows on Arm reads it.
+  - On i686 one function of the static C runtime less: the two linkers do not fold the same equal functions.
 
 ## 5. Unwind data and exceptions
 
@@ -157,7 +164,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - The command line in S_BUILDINFO is empty.
   - An object that xlc makes only to link it has no S_OBJNAME.
   - An object of `--incremental` names the hash of its own module only, because it stays when another file changes.
-- Missing: the frame data of i686 objects; the comparison with link.exe (section 11).
+- Differences to the PDB of link.exe: no modules for import libraries and for the `.exp` file, no public names for the
+  import tables, no `/TMCache` and `/UDTSRCLINEUNDONE` stream, no environment block (S_ENVBLOCK, which holds the
+  directory and the command line), another count of COFF groups in the module of the linker.
+- Missing: the frame data of i686 objects.
 
 ## 8. C runtime
 
@@ -238,8 +248,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Unit tests (any host): objects and images read back field by field; known-good bytes for small
   inputs; the PDB read back with a reader in the tests.
 - Comparison runs (CI, Windows legs with Visual Studio): the same objects linked by link.exe and
-  by xlc, `dumpbin /headers /unwindinfo /loadconfig /imports /exports` of both compared, every
-  difference either fixed or listed in section 4. MSVC objects and libraries (the CRT, a C++
+  by xlc for the three machines (tools/harness/src/testing/e2e/cases/link-exe.ts). The harness reads headers, sections,
+  directories, imports, exports, load configuration, TLS, base relocations, unwind info and the PDB of both, without
+  addresses. Every difference is fixed or listed in sections 4 and 7; one that is not listed fails the test. MSVC objects and libraries (the CRT, a C++
   library with exceptions) linked by xlc and run. xlc objects linked by link.exe and run.
 - Run tests: the e2e suite on windows-amd64 and windows-11-arm; i686 on Windows x64.
 - Drivers: a test driver loaded in a Windows VM with test signing (QEMU or Hyper-V), run outside

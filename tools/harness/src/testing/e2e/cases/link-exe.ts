@@ -1,7 +1,7 @@
 // The comparison with link.exe (docs/pc-windows-msvc/docs.md, section 11): the same objects and libraries linked by
 // link.exe and by xlc. The images and the PDBs are read into lines without addresses (lib/pe), and every line that only
-// one of them has must match ACCEPTED, which section 4 or 7 of that document explains. It runs on Windows x64, whose Visual Studio has the
-// libraries of the three machines.
+// one of them has must match ACCEPTED, which sections 4 and 7 of that document explain. It runs on Windows x64, whose
+// Visual Studio has the libraries of the three machines.
 import { readFile } from "node:fs/promises";
 import { join } from "pathe";
 import { exists } from "../../../lib/fs";
@@ -13,7 +13,20 @@ import { type E2eEnv, exec, runProgram } from "../env";
 import { crtLib, findMsvc } from "./windows";
 
 /** The differences that stay: `-` a line of link.exe, `+` one of xlc. */
-const ACCEPTED: readonly RegExp[] = [];
+const ACCEPTED: readonly RegExp[] = [
+  /^header: [-+] (linker|stack) /,
+  /^debug directory: (- type 1[23]|\+ type 16)$/,
+  /^load configuration: [-+] guard function count 0x\w+$/,
+  /^load configuration: (- guard flags 0x10017500|\+ guard flags 0x10500|- volatile metadata in \.rdata|\+ volatile metadata 0)$/,
+  // i686: which equal functions of the C runtime are folded.
+  /^base relocations: [-+] \d+ of kind 3$/,
+  /^PDB: - stream \/(UDTSRCLINEUNDONE|TMCache)$/,
+  /^PDB modules: - ((Import:)?KERNEL32\.dll|program\.exp) from /,
+  /^PDB symbols: - ((Import:)?KERNEL32\.dll|program\.exp) /,
+  /^PDB symbols: - program\.obj 1 of 0x1101$/,
+  /^PDB symbols: (- \* Linker \* 1 of 0x113d|[-+] \* Linker \* \d+ of 0x1137)$/,
+  /^PDB publics: - (__imp_\w+|__NULL_IMPORT_DESCRIPTOR|__IMPORT_DESCRIPTOR_KERNEL32|.?KERNEL32_NULL_THUNK_DATA) flags 0$/,
+];
 
 interface Target {
   triple: string;

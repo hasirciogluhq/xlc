@@ -91,17 +91,37 @@ function exported(m: Image): string[] {
 /** Where the address `v` leads: its section, without the place in it. */
 const place = (m: Image, v: bigint): string => (v === 0n ? "0" : `in ${m.sectionOf(Number(v - m.base)).name}`);
 
-function config(m: Image): string[] {
+/** The base relocations: the address and the kind of each. */
+function* baseRelocations(m: Image): Generator<{ rva: number; kind: number }> {
+  const { rva, size } = m.directory(5);
+  if (rva === 0) return;
+  for (let at = m.offset(rva), end = at + size; at < end; at += m.u32(at + 4)) {
+    for (let k = 8; k < m.u32(at + 4); k += 2) {
+      const entry = m.u16(at + k);
+      if (entry >> 12 !== 0) yield { rva: m.u32(at) + (entry & 0xfff), kind: entry >> 12 };
+    }
+  }
+}
+
+/** The load configuration: its address and its size. */
+function configRange(m: Image): { rva: number; size: number } {
   const { rva } = m.directory(10);
+  return { rva, size: rva === 0 ? 0 : m.u32(m.offset(rva)) };
+}
+
+function config(m: Image): string[] {
+  const { rva, size } = configRange(m);
   if (rva === 0) return [];
   const at = m.offset(rva);
-  const size = m.u32(at);
+  const moved = new Set([...baseRelocations(m)].map((r) => m.offset(r.rva)));
   const out: string[] = [`size ${hex(size)}`];
   for (const [name, wide, narrow, bytes, address] of CONFIG) {
     const off = at + (m.wide ? wide : narrow);
     if (off >= at + size) continue;
     const v = bytes === 2 ? BigInt(m.u16(off)) : bytes === 4 ? BigInt(m.u32(off)) : m.word(off);
-    out.push(`${name} ${address ? place(m, v) : hex(v)}`);
+    // The loader makes an address of a word with a base relocation, of a 0 too.
+    const wrong = moved.has(off) !== (address === true && v !== 0n) ? ", and its base relocation is wrong" : "";
+    out.push(`${name} ${address ? place(m, v) : hex(v)}${wrong}`);
   }
   return out;
 }
@@ -123,17 +143,12 @@ function debug(m: Image): string[] {
   return Array.from({ length: size / 28 }, (_, i) => `type ${m.u32(m.offset(rva) + i * 28 + 12)}`);
 }
 
-/** The kinds of the base relocations; how many there are of each. */
+/** How many base relocations there are of each kind, but for those of the load configuration. */
 function relocations(m: Image): string[] {
-  const { rva, size } = m.directory(5);
+  const own = configRange(m);
   const kinds = new Map<number, number>();
-  if (rva !== 0) {
-    for (let at = m.offset(rva), end = at + size; at < end; at += m.u32(at + 4)) {
-      for (let k = 8; k < m.u32(at + 4); k += 2) {
-        const kind = m.u16(at + k) >> 12;
-        if (kind !== 0) kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
-      }
-    }
+  for (const { rva, kind } of baseRelocations(m)) {
+    if (rva < own.rva || rva >= own.rva + own.size) kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
   }
   return [...kinds].map(([kind, n]) => `${n} of kind ${kind}`);
 }
