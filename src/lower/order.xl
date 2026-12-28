@@ -1,0 +1,173 @@
+// The operands of one expression run in the order they are written.
+//
+// A HIR expression holds no statements, so an operand that needs some (`e?`, a `c ? a : b` with such a
+// branch) puts them in front of the whole statement (`Lowerer.emitted`). The operands before it would run
+// after them: `say(1) + get(2)?` ran `get(2)` first. So once an operand has put statements there, the
+// operands before it are stored in hidden locals in front of those statements:
+//     local $op = say(1);  local $try = get(2);  ...;  $op + $ok
+//
+// An operand that needs drop is stored before a later one that may leave the function (`?`) is lowered:
+// the early return drops what is registered when it is made.
+from "std" import String, Vec
+#if test
+from "std/testing" import assert
+#endif
+from "../hir/abi" import E_LOCAL_REF, E_GLOBAL_REF, E_DEREF, E_INDEX, E_FIELD, E_MOVE, E_CAST, E_ADDR_OF, E_INT_CONST,
+    E_FLOAT_CONST, E_BOOL_CONST, E_STR_CONST, E_NIL, E_FUNC_REF, view
+from "../lang/ast/ast" import XE_TRY, XE_CLOSURE
+from "../sema/types" import T_ARRAY
+from "./state" import Lowerer
+from "./function" import hiddenLocal
+from "./own" import needsDrop, registerDrop, moveOut
+from "./typing" import isPlace, exprType
+
+/// The hidden locals that hold operands.
+const HELD = "op"
+
+/// True when `idx` has the same value wherever it runs, and does nothing: a constant, the address of a
+/// variable, the move of a local (a later use of it is E0780), or an operand stored before.
+fn isSteady(l: *Lowerer, idx: i32) -> bool {
+    local e = l.b.exprAt(idx)
+    switch {
+        case e.kind == E_INT_CONST || e.kind == E_FLOAT_CONST || e.kind == E_BOOL_CONST || e.kind == E_STR_CONST {
+            return true
+        }
+        case e.kind == E_NIL || e.kind == E_FUNC_REF { return true }
+        case e.kind == E_CAST { return isSteady(l, e.lhs) }
+        case e.kind == E_MOVE { return l.b.exprAt(e.lhs).kind == E_LOCAL_REF }
+        case e.kind == E_ADDR_OF { return isVariable(l, e.lhs) }
+        case e.kind == E_LOCAL_REF { return isHeld((*l.fnLocals.get(e.localId as usize)).name.asStr()) }
+        default { return false }
+    }
+}
+
+/// True for the name of a local that `hiddenLocal` made for an operand: `$op12`.
+fn isHeld(name: str) -> bool {
+    return name.len > HELD.len + 1 && name[0] == b'$' && name[1..HELD.len + 1] == HELD
+        && name[HELD.len + 1] >= b'0' && name[HELD.len + 1] <= b'9'
+}
+
+#if test
+@test fn onlyAStoredOperandIsHeld() {
+    assert!(isHeld("$op0") && isHeld("$op12"))
+    assert!(!isHeld("$op") && !isHeld("$ok1") && !isHeld("$opt1") && !isHeld("op12") && !isHeld(""))
+}
+#endif
+
+/// True when the HIR place `idx` is a variable or a field of one: finding it runs nothing.
+fn isVariable(l: *Lowerer, idx: i32) -> bool {
+    local e = l.b.exprAt(idx)
+    if e.kind == E_FIELD { return e.throughPointer == 0 && isVariable(l, e.lhs) }
+    return e.kind == E_LOCAL_REF || e.kind == E_GLOBAL_REF
+}
+
+/// True when the expression `idx` has a `?` that leaves this function; one in a closure leaves the closure.
+export fn mayLeave(l: *Lowerer, idx: i32) -> bool {
+    if idx < 0 { return false }
+    local e = l.s.exprAt(idx)
+    if e.kind == XE_TRY { return true }
+    if e.kind == XE_CLOSURE { return false }
+    if mayLeave(l, e.lhs) || mayLeave(l, e.rhs) { return true }
+    for i in 0..e.argsCount {
+        if mayLeave(l, l.s.refAt("expr", (e.argsFirst + i) as i32)) { return true }
+    }
+    for i in 0..e.fieldsCount {
+        if mayLeave(l, l.s.flat.initAt((e.fieldsFirst + i) as i32).value) { return true }
+    }
+    return false
+}
+
+/// Puts the statements `added` into `l.emitted` in front of its statement `at`.
+fn emitAt(l: *Lowerer, at: usize, added: *Vec<i32>) {
+    if added.length() == 0 { return }
+    local all = Vec<i32>()
+    for s, i in l.emitted {
+        if i == at { for a in *added { all.push(*a) } }
+        all.push(*s)
+    }
+    if at == l.emitted.length() { for a in *added { all.push(*a) } }
+    l.emitted = all
+}
+
+/// The value `value` of type `t` (-1: needs no drop) stored in a hidden local, whose statements go to
+/// `out`; the value that reads or moves that local is returned. A steady value stays as it is.
+fn stored(l: *Lowerer, value: i32, t: i32, out: *Vec<i32>) -> i32 {
+    if value < 0 || isSteady(l, value) { return value }
+    local tyName = view(l.b.exprAt(value).typeName)
+    if tyName == "void" || tyName == "never" { return value }
+    local held = hiddenLocal(l, HELD, tyName)
+    out.push(l.b.localStmt(held, "", tyName, value))
+    local read = l.b.localRef(held, tyName)
+    if t < 0 || !needsDrop(l, t) { return read }
+    registerDrop(l, held, t, true, out)
+    return moveOut(l, read, t, false)
+}
+
+/// The operand `value`, which needs no drop, where the operand after it has been lowered: stored in front
+/// of the statements that one put into `l.emitted` from `mark` on, if there are any.
+export fn heldBefore(l: *Lowerer, value: i32, mark: usize) -> i32 {
+    if value < 0 || l.emitted.length() == mark { return value }
+    local added = Vec<i32>()
+    local read = stored(l, value, -1, &added)
+    emitAt(l, mark, &added)
+    return read
+}
+
+/// `heldBefore` for the base `value` of `base[i]` and `base[lo..hi]`, lowered from the expression `idx`.
+/// An array is a place, so its address is stored, not a copy.
+export fn heldBase(l: *Lowerer, value: i32, idx: i32, mark: usize) -> i32 {
+    if value < 0 || l.emitted.length() == mark { return value }
+    local t = exprType(l, idx)
+    if t < 0 || l.s.types.get(t).kind != T_ARRAY || !isPlace(l, idx) { return heldBefore(l, value, mark) }
+    if isVariable(l, value) { return value }
+    local tyName = view(l.b.exprAt(value).typeName)
+    local pointer = l.keep(l.s.types.text(l.s.types.makePointer(t)).asStr())
+    return l.b.deref(heldBefore(l, l.b.addrOf(value, pointer), mark), tyName)
+}
+
+/// The operands of one call or literal while they are lowered. For each one: `before`, lower it, `add`.
+export class Operands {
+    l: *Lowerer
+    values: Vec<i32>
+    types: Vec<i32>  ///< of each value; -1 = needs no drop
+    mark: usize      ///< the length of `l.emitted` before the operand being lowered
+
+    fn init(self, l: *Lowerer) {
+        self.l = l
+        self.mark = l.emitted.length()
+    }
+
+    /// Called before the operand `idx` (-1: no expression) is lowered.
+    fn before(self, idx: i32) {
+        self.mark = self.l.emitted.length()
+        if self.ownsValue() && mayLeave(self.l, idx) { self.hold() }
+        self.mark = self.l.emitted.length()
+    }
+
+    /// Adds the operand just lowered.
+    fn add(self, value: i32, t: i32) {
+        if self.l.emitted.length() > self.mark { self.hold() }
+        self.values.push(value)
+        self.types.push(t)
+    }
+
+    /// True when a value so far needs drop and no local owns it.
+    fn ownsValue(self) -> bool {
+        for value, i in self.values {
+            local t = *self.types.get(i)
+            if *value >= 0 && t >= 0 && needsDrop(self.l, t) && !isSteady(self.l, *value) { return true }
+        }
+        return false
+    }
+
+    /// Stores every operand so far, in order, in front of the statements from `mark` on.
+    fn hold(self) {
+        // Outside a function there is no place for a statement.
+        if self.l.defers.length() == 0 { return }
+        local added = Vec<i32>()
+        for i in 0..self.values.length() {
+            self.values.set(i, stored(self.l, *self.values.get(i), *self.types.get(i), &added))
+        }
+        emitAt(self.l, self.mark, &added)
+    }
+}
