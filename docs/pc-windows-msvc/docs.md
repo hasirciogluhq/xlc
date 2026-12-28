@@ -22,8 +22,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   sources, options and sysroot give the same bytes on every host and with every `-j N`.
 - Today: true for objects, programs and DLLs. The linker writes the time stamp as a hash of the
   image (`/Brepro`).
-- Missing: a test that builds the same program on the macOS, Linux and Windows CI legs and compares
-  the bytes.
+- Test: every CI host builds the compiler for the three targets as an object and as a program, and a DLL with its
+  import library, and the job `consensus` compares the digests (docs/harness.md, "digests"). PDB files are left out:
+  they hold the paths of the host.
 
 ## 2. ABI
 
@@ -65,14 +66,14 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   MAY differ where the loader does not care; every difference is listed here.
 - Today: programs and DLLs for the three machines; imports written without import libraries;
   exports; `/OPT:REF` and `/OPT:ICF`, on by default without -g; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
-  library of a DLL; resources from `.res` files and `/MANIFEST:EMBED`; the CODEVIEW (with -g) and REPRO entries
+  library of a DLL; resources from `.res` files; manifests, embedded with `/MANIFESTINPUT` merged in, or next to the image; the CODEVIEW (with -g) and REPRO entries
   of the debug directory.
 - The entry of a program with the C runtime is `mainCRTStartup` under every subsystem, because `@entry`
   defines the C `main`. `--link-arg /entry:WinMainCRTStartup` starts a `WinMain` of a C object.
-- Missing:
-  - `/MANIFESTINPUT`, which merges XML files, and the `.manifest` file link.exe writes next to an image
-    without `/MANIFEST:EMBED`. EFI_APPLICATION MAY follow.
+- Missing: the subsystem EFI_APPLICATION.
 - Differences:
+  - A merged manifest says what mt.exe would write, but names each namespace with `xmlns` and no prefix. An attribute
+    with a prefix and a CDATA section are errors.
   - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
   - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB.
   - The linker version is 14.0, not the one of a Visual Studio.
@@ -147,7 +148,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   do. Windows takes calls to them.
 - Missing, each an option with the default of MSVC (section 12):
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
-    would be wrong.
+    would be wrong. The snapshot would have to keep the shadow stack pointer (`rdsspq`), and the landing of `try` to
+    move it back (`incsspq`). No machine of the tests can check that: on the windows-2025 runner a program linked with
+    `/CETCOMPAT` reads 0 as its shadow stack pointer, also with the mitigation switched on.
 
 ## 7. Debug information
 
@@ -182,10 +185,16 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
 - Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
-  been run. `ucrt` for programs.
-- Limits of `ucrt`: it has what ucrtbase.dll exports and no more. The parts of vcruntime are missing: the exceptions and
-  run-time types of C++, and the cookie check of cl.exe, so C is compiled with `/GS-`.
-- Missing: `ucrt` in a DLL, and the CRT in an i686 DLL, whose `DllMain` is stdcall.
+  been run with `static` and `dynamic`. `ucrt` for programs and, on x86-64 and arm64, for DLLs.
+- C++ with `ucrt`, on x86-64 and arm64: ucrtbase.dll exports the exceptions and the run-time types. What Microsoft ships
+  as static code only, xlc has written anew (src/link/crt), and a part gets into the image when an object needs it:
+  `operator new` and `delete` with `std::bad_alloc`, `type_info`, static locals (`_Init_thread_*`), the constructors and
+  destructors of arrays, `atexit` of a DLL, and the cookie of `/GS` with its handlers. So cl.exe and clang-cl objects
+  link with their default options.
+- Missing in `ucrt`: `thread_local` variables of C++ with a constructor or destructor (`__dyn_tls_on_demand_init`,
+  `__tlregdtor`), the nothrow forms of `new` with an alignment, the copy constructor of an array, and all C++ on i686,
+  where C is compiled with `/GS-`. The C++ standard library (msvcp140.dll, libcpmt) comes from a sysroot.
+- Missing: the CRT in an i686 DLL, whose `DllMain` is stdcall.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 
@@ -214,7 +223,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   splat).
 - Today: the tables of the DLLs above, of Windows Server 2025 (x86-64, i686) and Windows 11 (arm64). They hold names, not
   ordinals. A name that only a newer Windows has needs the import library.
-- Missing: tables of the api-ms-win-crt-* sets; `ucrt` imports from ucrtbase.dll itself.
+- With `--crt=ucrt` a name comes from the api-ms-win-crt-* set that has it, as with the ucrt.lib of the SDK, and from
+  ucrtbase.dll when none has.
 
 ## 10. Kernel-mode drivers
 

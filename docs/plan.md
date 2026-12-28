@@ -88,11 +88,11 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
 
 What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
-- 2.1 `--crt=ucrt` for a DLL, the api-ms-win-crt-* tables, and the parts of vcruntime that C++ code needs.
-- 2.2 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, the conventions.
-  It waits for 8.1.
-- 2.3 Drivers: i686, control flow guard, a load on Windows on Arm.
-- 2.4 The small rest: `/MANIFESTINPUT`, `/CETCOMPAT`, a test that three hosts build the same bytes.
+- 2.1 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, C++ on the
+  Universal CRT, the conventions. It waits for 8.1.
+- 2.2 Drivers: i686, control flow guard, a load on Windows on Arm.
+- 2.3 `/CETCOMPAT`: `try` has to move the shadow stack back. It needs an x64 Windows with shadow stacks to test on.
+- 2.4 `thread_local` variables of C++ with a constructor or destructor on the Universal CRT.
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 

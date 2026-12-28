@@ -1,0 +1,338 @@
+// The parts of the C runtime that no system DLL exports, as listings: machine code with its instructions beside it.
+// `CrtParts` makes the COFF object of one part from its lines. Import libraries of Microsoft hold the same functions as
+// static code; these are written for xlc.
+//
+// A line is one of:
+//   member TITLE            a new part; an object names one of its symbols to get it
+//   text, data, section S   where the next lines go
+//   align                   zero bytes up to the next multiple of 8
+//   NAME:                   a symbol of the object, private when it starts with `$`; code or data may follow
+//   frame NAME SIZE ...     the unwind data of the function NAME, which ends here. x86-64: SIZE bytes below the
+//                           registers pushed, whose names follow. arm64: SIZE bytes with x29, x30 and as many pairs
+//                           from x19 as the number that follows. `try` or `clean` behind them: data.xl, CATCHES, CLEANS
+//   @exceptions, @typeInfo  the data of data.xl
+//   anything else           bytes in hex, texts in quotes, and KIND:SYMBOL for an address, up to a `;`
+from "std" import String, Vec, format
+from "std/str" import lines, split, fromParts
+from "std/testing" import assert
+from "../bytes" import put16, put32, patch32, sliceAt
+from "../coff" import AMD64, ARM64, coffHeader, coffSection, coffSym
+from "data" import EXCEPTIONS, TYPE_INFO, CATCHES, CLEANS
+from "x64" import X64
+from "arm64" import ARM64_CODE
+from "unwind" import x64Header, x64Push, x64Alloc, arm64Header, arm64SavePair, arm64SaveFrame, ARM64_SET_FRAME, ARM64_END
+#if test
+from "std/collections" import HashSet
+from "../bytes" import le32
+from "../coff" import CoffTables, readTables
+#endif
+
+const CODE: u32 = 0x60500020        // code, execute, read, 16 bytes aligned
+const DATA: u32 = 0xc0500040        // initialized, read, write, 16 bytes aligned
+const READ_ONLY: u32 = 0x40400040   // initialized, read, 8 bytes aligned
+const UNWIND: u32 = 0x40300040      // the same, 4 bytes aligned: the records of `.pdata` have 12 bytes and lie side by side
+
+struct Address { at: u32, symbol: u32, kind: u32 }
+
+/// `section`: its number from 1, 0 for a symbol of another object.
+struct Symbol { name: String, section: u32, at: u32 }
+
+class Section {
+    name: String
+    flags: u32
+    bytes: String
+    addresses: Vec<Address>
+
+    fn init(self, name: str, flags: u32) {
+        self.name = String(name)
+        self.flags = flags
+    }
+}
+
+/// How an address is written: its size in the bytes, 0 for one in an instruction that follows, and its relocation.
+/// PE Format, "COFF Relocations".
+struct Kind { name: str, size: u32, x64: u32, arm64: u32 }
+const KINDS: [Kind; 9] = [
+    Kind { name: "rel", size: 4, x64: 4, arm64: 3 },        // REL32, BRANCH26
+    Kind { name: "sec", size: 4, x64: 11, arm64: 0 },       // SECREL
+    Kind { name: "abs", size: 8, x64: 1, arm64: 14 },       // ADDR64
+    Kind { name: "rva", size: 4, x64: 3, arm64: 2 },        // ADDR32NB
+    Kind { name: "page", size: 0, x64: 0, arm64: 4 },       // PAGEBASE_REL21
+    Kind { name: "add", size: 0, x64: 0, arm64: 6 },        // PAGEOFFSET_12A
+    Kind { name: "load", size: 0, x64: 0, arm64: 7 },       // PAGEOFFSET_12L
+    Kind { name: "seclow", size: 0, x64: 0, arm64: 9 },     // SECREL_LOW12A
+    Kind { name: "sechigh", size: 0, x64: 0, arm64: 10 },   // SECREL_HIGH12A
+]
+
+/// The object that the lines of one part describe.
+class PartObject {
+    machine: u32
+    sections: Vec<Section>
+    symbols: Vec<Symbol>
+    current: usize          ///< the section that the next bytes go to
+
+    fn init(self, machine: u32) { self.machine = machine }
+
+    fn section(self) -> *Section { return self.sections.get(self.current) }
+
+    fn at(self) -> u32 { return self.section().bytes.length() as u32 }
+
+    fn enter(self, name: str, flags: u32) {
+        for s, i in self.sections {
+            if s.name.equals(name) {
+                self.current = i
+                return
+            }
+        }
+        self.current = self.sections.length()
+        self.sections.push(Section(name, flags))
+    }
+
+    fn symbol(self, name: str) -> u32 {
+        for s, i in self.symbols { if s.name.equals(name) { return i as u32 } }
+        self.symbols.push(Symbol { name: String(name), section: 0, at: 0 })
+        return self.symbols.length() as u32 - 1
+    }
+
+    fn define(self, name: str) {
+        local s = self.symbols.get(self.symbol(name) as usize)
+        s.section = self.current as u32 + 1
+        s.at = self.at()
+    }
+
+    fn address(self, kind: str, name: str) {
+        for k in KINDS {
+            if k.name != kind { continue }
+            local symbol = self.symbol(name)
+            local s = self.section()
+            s.addresses.push(Address { at: s.bytes.length() as u32, symbol: symbol, kind: self.machine == AMD64 ? k.x64 : k.arm64 })
+            // On arm64 the instruction that holds the address follows.
+            if self.machine == ARM64 && k.name == "rel" { return }
+            for _ in 0..k.size { s.bytes.push(0) }
+            return
+        }
+    }
+
+    fn all(self, text: str) { for l in lines(text) { self.line(l.asStr()) } }
+
+    fn line(self, text: str) {
+        local line = String(text).trim()
+        local semi = line.find(";")
+        if semi >= 0 { line = line.slice(0, semi as usize).trim() }
+        if line.length() == 0 || line.startsWith("member ") { return }
+        if line.equals("text") { self.enter(".text", CODE) }
+        else if line.equals("data") { self.enter(".data", DATA) }
+        else if line.equals("section .tls$") { self.enter(".tls$", DATA) }
+        else if line.startsWith("section ") { self.enter(line.slice(8, line.length() - 8).asStr(), READ_ONLY) }
+        else if line.equals("align") { while self.at() % 8 != 0 { self.section().bytes.push(0) } }
+        else if line.equals("@exceptions") { self.all(EXCEPTIONS) }
+        else if line.equals("@typeInfo") { self.all(TYPE_INFO) }
+        else if line.startsWith("frame ") { self.frame(&split(line.asStr(), " ")) }
+        else { self.bytesOf(line.asStr()) }
+    }
+
+    /// A symbol, bytes, texts and addresses, with blanks between them.
+    fn bytesOf(self, line: str) {
+        local at: usize = 0
+        while at < line.len {
+            if line.ptr[at] == b' ' {
+                at += 1
+                continue
+            }
+            if line.ptr[at] == b'"' {
+                at += 1
+                while at < line.len && line.ptr[at] != b'"' {
+                    self.section().bytes.push(line.ptr[at])
+                    at += 1
+                }
+                at += 1
+                continue
+            }
+            local end = at
+            while end < line.len && line.ptr[end] != b' ' { end += 1 }
+            self.item(sliceAt(line, at, end - at))
+            at = end
+        }
+    }
+
+    fn item(self, item: str) {
+        if item.ptr[item.len - 1] == b':' { return self.define(sliceAt(item, 0, item.len - 1)) }
+        if item == "help" { return put32(&self.section().bytes, self.machine == AMD64 ? 32 : 0xfffffff8) }
+        if item.len == 2 { return self.section().bytes.push((digit(item.ptr[0]) << 4 | digit(item.ptr[1])) as u8) }
+        local colon: usize = 0
+        while colon + 1 < item.len && item.ptr[colon] != b':' { colon += 1 }
+        self.address(sliceAt(item, 0, colon), sliceAt(item, colon + 1, item.len - colon - 1))
+    }
+
+    /// The unwind data of a function that ends here; `words`: the parts of its `frame` line.
+    fn frame(self, words: *Vec<String>) {
+        local name = words.get(1).asStr()
+        local start = self.symbols.get(self.symbol(name) as usize).at
+        local length = self.at() - start
+        local size = number(words.get(2).asStr())
+        local last = words.get(words.length() - 1).asStr()
+        local tries = last == "try"
+        local handled = tries || last == "clean"
+        local count = words.length() - 3 - (handled ? 1 : 0)
+        local code = self.current
+        local data = format("$frame{}", start)
+        self.enter(".xdata", UNWIND)
+        self.define(data.asStr())
+        local codes = &self.section().bytes
+        if self.machine == AMD64 {
+            put32(codes, x64Header(count as u32, handled))
+            put16(codes, x64Alloc(count as u32, size))
+            for k in 0..count { put16(codes, x64Push((count - 1 - k) as u32, words.get(3 + count - 1 - k).asStr())) }
+            if count % 2 == 0 { put16(codes, 0) }
+        } else {
+            local pairs = number(words.get(3).asStr())
+            local at = codes.length()
+            put32(codes, arm64Header(length, pairs, handled))
+            codes.push(ARM64_SET_FRAME)
+            for k in 0..pairs {
+                local save = arm64SavePair(pairs - 1 - k)
+                codes.push((save >> 8) as u8)
+                codes.push((save & 0xff) as u8)
+            }
+            codes.push(arm64SaveFrame(size))
+            codes.push(ARM64_END)
+            while (codes.length() - at) % 4 != 0 { codes.push(ARM64_END) }
+        }
+        if handled {
+            self.bytesOf("rva:__CxxFrameHandler3 rva:$info")
+            self.all(tries ? CATCHES : CLEANS)
+            self.bytesOf(format("$places: rva:{} ff ff ff ff rva:$try 00 00 00 00", name).asStr())
+        }
+        self.enter(".pdata", UNWIND)
+        self.address("rva", name)
+        if self.machine == AMD64 {
+            // The end is the start and the length, which stands in the place of the address.
+            self.address("rva", name)
+            local b = &self.section().bytes
+            patch32(b, b.length() - 4, length)
+        }
+        self.address("rva", data.asStr())
+        self.current = code
+    }
+
+    fn object(self) -> String {
+        local sections = self.sections.length() as u32
+        local at: u32 = 20 + sections * 40
+        local size: u32 = at
+        for s in self.sections { size += s.bytes.length() as u32 + s.addresses.length() as u32 * 10 }
+        local out = String()
+        coffHeader(&out, self.machine, sections, size, self.symbols.length() as u32)
+        for s in self.sections {
+            local length = s.bytes.length() as u32
+            local count = s.addresses.length() as u32
+            coffSection(&out, s.name.asStr(), length, at, count == 0 ? 0 : at + length, count, s.flags)
+            at += length + count * 10
+        }
+        for s in self.sections {
+            out.append(&s.bytes)
+            for a in s.addresses {
+                put32(&out, a.at)
+                put32(&out, a.symbol)
+                put16(&out, a.kind)
+            }
+        }
+        local texts = String()
+        for s in self.symbols {
+            local entry = out.length()
+            coffSym(&out, "", 4 + texts.length() as u32, s.section, s.name.startsWith("$") ? 3 : 2)
+            patch32(&out, entry + 8, s.at)
+            texts.append(&s.name)
+            texts.push(0)
+        }
+        put32(&out, 4 + texts.length() as u32)
+        out.append(&texts)
+        return out
+    }
+}
+
+fn digit(c: u8) -> u32 { return c >= b'a' ? (c - b'a') as u32 + 10 : (c - b'0') as u32 }
+
+fn number(text: str) -> u32 {
+    local n: u32 = 0
+    for c in text { n = n * 10 + (c - b'0') as u32 }
+    return n
+}
+
+/// One part: what it is, and its object.
+export struct CrtPart { title: String, object: String }
+
+/// The parts for `machine`, none for i386. `dll`: with the start of a DLL, and an `atexit` that belongs to it.
+export fn crtParts(machine: u32, dll: bool) -> Vec<CrtPart> {
+    local parts = Vec<CrtPart>()
+    if machine != AMD64 && machine != ARM64 { return parts }
+    local title = String()
+    local o = PartObject(machine)
+    for l in lines(machine == AMD64 ? X64 : ARM64_CODE) {
+        local line = l.trim()
+        if line.startsWith("member ") {
+            addPart(&parts, &title, &o, dll)
+            title = line.slice(7, line.length() - 7)
+            o = PartObject(machine)
+        } else {
+            o.line(line.asStr())
+        }
+    }
+    addPart(&parts, &title, &o, dll)
+    return parts
+}
+
+fn addPart(parts: *Vec<CrtPart>, title: *String, o: *PartObject, dll: bool) {
+    if title.length() == 0 || (title.equals("dll start") && !dll) { return }
+    parts.push(CrtPart { title: title.clone(), object: o.object() })
+}
+
+#if test
+@test fn everyPartIsAnObject() {
+    for machine in [AMD64, ARM64] {
+        local parts = crtParts(*machine, true)
+        assert!(parts.length() == crtParts(*machine, false).length() + 1 && parts.length() > 25)
+        for p in parts {
+            local t = CoffTables { }
+            assert!(readTables(p.object.asStr(), &t) && t.machine == *machine && t.symbols > 0)
+        }
+    }
+    assert!(crtParts(0x14c, true).length() == 0)
+}
+
+/// Every kind of address in the listings is known, every private symbol is there and every item is a byte or an address.
+@test fn theListingsHaveNothingUnknown() {
+    for text in [X64, ARM64_CODE, EXCEPTIONS, TYPE_INFO, CATCHES, CLEANS] {
+        for l in lines(*text) {
+            local line = l.trim()
+            local semi = line.find(";")
+            if semi >= 0 { line = line.slice(0, semi as usize) }
+            for word in ["member ", "frame ", "section ", "text", "data", "align", "@"] { if line.startsWith(*word) { line = String() } }
+            while line.find("\"") >= 0 { line = line.slice(0, line.find("\"") as usize) }
+            for item in split(line.trim().asStr(), " ") {
+                if item.length() == 0 || item.endsWith(":") || item.equals("help") { continue }
+                local known = item.length() == 2
+                for k in KINDS { known = known || item.startsWith(format("{}:", k.name).asStr()) }
+                assert!(known)
+            }
+        }
+    }
+    for machine in [AMD64, ARM64] {
+        local o = PartObject(*machine)
+        local title = String()
+        for l in lines(*machine == AMD64 ? X64 : ARM64_CODE) {
+            local line = l.trim()
+            if line.startsWith("member ") { o = PartObject(*machine) }
+            o.line(line.asStr())
+            if line.length() == 0 { for s in o.symbols { assert!(s.section != 0 || !s.name.startsWith("$")) } }
+        }
+    }
+}
+
+@test fn aFrameCoversItsFunction() {
+    local o = PartObject(AMD64)
+    o.all("text\n90\nf:\n53 48 83 ec 20 90\nframe f 32 rbx")
+    local pdata = o.sections.get(2)
+    assert!(pdata.name.equals(".pdata") && pdata.addresses.length() == 3 && le32(pdata.bytes.asStr(), 4) == 6)
+    assert!(o.sections.get(1).bytes.asStr() == "\x01\x05\x02\x00\x05\x32\x01\x30")
+}
+#endif

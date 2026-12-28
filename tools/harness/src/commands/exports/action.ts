@@ -9,11 +9,11 @@ import { Image } from "../../lib/pe/image";
 import { entries, fileOf, LIBRARIES, line, source } from "./tables";
 
 /** Where the DLLs of this Windows lie: its own ones, and on x64 those of i686. */
-const placesOf = (dll: string, kernel: boolean): string[] => {
+const placesOf = (dll: string, kernel: boolean, dir: string): string[] => {
   const root = process.env.SystemRoot ?? "C:\\Windows";
-  if (kernel) return [join(root, "System32", dll.endsWith(".sys") ? "drivers" : "", dll)];
+  if (kernel) return [join(root, "System32", dir, dll)];
   // On arm64 the i686 DLLs are left out: those of the x64 system have the same names.
-  return process.arch === "arm64" ? [join(root, "System32", dll)] : [join(root, "System32", dll), join(root, "SysWOW64", dll)];
+  return process.arch === "arm64" ? [join(root, "System32", dir, dll)] : [join(root, "System32", dir, dll), join(root, "SysWOW64", dir, dll)];
 };
 
 export async function exportsAction(action: string, files: readonly string[]): Promise<number> {
@@ -25,8 +25,8 @@ export async function exportsAction(action: string, files: readonly string[]): P
 async function read(out: string): Promise<number> {
   if (host.os() !== "windows") throw new HarnessError("the system DLLs are on Windows only");
   let text = "";
-  for (const { dll, kernel } of LIBRARIES) {
-    for (const path of placesOf(dll, kernel ?? false)) {
+  for (const { dll, kernel, dir } of LIBRARIES) {
+    for (const path of placesOf(dll, kernel ?? false, dir ?? "")) {
       const image = new Image(await readFile(path));
       const names = readExports(image);
       for (const e of names) text += line(dll, image.arch, e.name, e.data);
