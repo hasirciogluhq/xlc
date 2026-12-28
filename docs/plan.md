@@ -61,6 +61,10 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
 `bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
+- 1.0 A bug first: the operands of one expression run out of order when one of them puts statements in front of
+  the whole (`Lowerer.emitted`). `say(1) + get(2)?` runs `get(2)` before `say(1)`, and so do a call, an array literal
+  and `c ? get(3)? : 0`; the first use of `local t: T` in a branch does it too. An operand has to run its statements
+  where it stands.
 - 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
   minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
   primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
