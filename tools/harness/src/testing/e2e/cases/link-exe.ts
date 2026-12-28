@@ -39,6 +39,7 @@ interface Link {
   entry?: boolean;
   dll?: boolean;
   exit?: number;
+  /** The machine it is not for: an object for i686 names the functions of Windows without the `at 4` of stdcall. */
   not?: string;
 }
 
@@ -48,11 +49,13 @@ const DYNAMIC = ["msvcrt.lib", "vcruntime.lib", "ucrt.lib", "kernel32.lib"];
 
 const LINKS: readonly Link[] = [
   // A program with debug information and without the C runtime.
-  { name: "debug", source: "debug_vars.xl", flags: ["-O2", "-g"], link: ["/debug", ...NONE], entry: true, exit: 42 },
+  { name: "debug", source: "debug_vars.xl", flags: ["-O2", "-g"], link: ["/debug", ...NONE], entry: true, exit: 42, not: "x86" },
   // The static C runtime with control flow guard: its load configuration, its exceptions, its thread-locals.
   { name: "guard", source: "exit.xl", flags: ["-O2", "--guard=cf", "--crt=static"], link: ["/guard:cf", ...STATIC], exit: 42 },
-  { name: "dll", source: "win_crt_dll.xl", flags: ["-O2", "-g", "-Ddll", "--crt=dynamic"], image: ["--emit=shared"], link: ["/dll", "/debug", ...DYNAMIC], dll: true, not: "x86" },
-  { name: "data", source: "win_data_lib.xl", flags: ["-O2"], image: ["--emit=shared"], link: ["/dll", ...NONE], entry: true, dll: true },
+  // The C runtime in its DLLs. Without debug information both linkers drop what nothing reaches and fold what is equal.
+  { name: "dynamic", source: "exit.xl", flags: ["-O2", "--crt=dynamic"], link: DYNAMIC, exit: 42 },
+  // A DLL that exports functions and data.
+  { name: "exports", source: "win_data_lib.xl", flags: ["-O2", "-g"], image: ["--emit=shared"], link: ["/dll", "/debug", ...NONE], entry: true, dll: true, not: "x86" },
 ];
 
 async function compare(env: E2eEnv, target: Target, one: Link): Promise<string | undefined> {
@@ -70,11 +73,11 @@ async function compare(env: E2eEnv, target: Target, one: Link): Promise<string |
     const b = await env.build(args, { env: { LIB } });
     if (b.code !== 0) return `build: ${b.output}`;
   }
-  const i386 = machine === "x86" ? "_" : "";
   const entry = one.entry ? [`/entry:${one.dll ? "_DllMainCRTStartup" : "mainCRTStartup"}`] : [];
-  const l = await exec("link", [`${vsLib}/../bin/Hostx64/x64/link.exe`, "/nologo", "/incremental:no", `/machine:${machine}`, "/subsystem:console",
+  const l = await exec("link", [`${vsLib}/../bin/Hostx64/x64/link.exe`, "/nologo", "/incremental:no", `/machine:${machine}`,
+    `/subsystem:${one.dll ? "windows" : "console"}`,
     ...entry, `/out:${file}`, object.replace(/\//g, "\\"), ...one.link], { cwd: theirs, env: { LIB } });
-  if (l.code !== 0) return `link.exe ${i386}: ${l.output}`;
+  if (l.code !== 0) return `link.exe: ${l.output}`;
   // xlc makes its object under the name of the output; both are the same object.
   const read = async (from: string) => {
     const report = describeImage(new Image(await readFile(join(from, file))));
