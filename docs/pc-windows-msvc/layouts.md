@@ -133,8 +133,20 @@ lld/COFF/Writer.cpp (`createSEHTable`, `createGuardCFTables`).
   EH_CONTINUATION_TABLE_PRESENT 0x400000. Without /guard:cf it is 0x100 when an object has the bit 0x800 of
   `@feat.00`, else 0.
 - `/guard:cf`: of an object without that bit, each function (symbol type 0x20) that a relocation names is in the
-  table, on i386 not for a REL32. The entry and the exported functions are in it too. Every function in the table
-  is aligned to 16 bytes.
+  table, on i386 not for a REL32. The entry and the exported functions are in it too. Each section with a
+  function of the table is aligned to 16 bytes.
+- The directory up to GuardEHContinuationCount is 0x118 bytes, on i386 0xac. Offsets of the fields that hold an
+  address or a table (64-bit, i386; llvm/Object/COFF.h, `coff_load_configuration64`): SecurityCookie 0x58, 0x3c;
+  SEHandlerTable 0x60, 0x40; GuardCFCheckFunctionPointer 0x70, 0x48; GuardCFDispatchFunctionPointer 0x78, 0x4c;
+  GuardCFFunctionTable 0x80, 0x50; GuardFlags 0x90, 0x58; GuardAddressTakenIatEntryTable 0xa0, 0x68;
+  GuardLongJumpTargetTable 0xb0, 0x70; GuardEHContinuationTable 0x108, 0xa4. A count follows each table.
+- The two function pointers lead to words of the image, `__guard_check_icall_fptr` and
+  `__guard_dispatch_icall_fptr` in `.00cfg`. Windows writes its functions there; until then the words lead to a
+  `ret` and to a jump to the target.
+- The contract of these functions (LLVM 23.1.7, llvm/lib/Transforms/CFGuard/CFGuard.cpp and the calling conventions
+  of the targets): the check takes the target in x15 (arm64) or ecx (i386), keeps it and the argument registers, and
+  returns; the dispatch function of x86-64 takes the target in rax, keeps the argument registers and jumps there. A
+  target of no table ends the program with STATUS_STACK_BUFFER_OVERRUN (0xc0000409).
 - `/SAFESEH` needs the bit 1 of `@feat.00` in every object. With no handler at all the image has NO_SEH.
 
 ## 9. Resources and the debug directory

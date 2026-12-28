@@ -35,9 +35,11 @@ link_pe.xl per format; link_common.xl reads the options) hands it the objects, t
   (`ElfLinker`: `addFile` per object or archive, `addShared` per shared object, `addLast` for
   crtend.o and crtn.o, then `link`).
 - src/link/macho.xl: the Mach-O linker (`MachoLinker`: `addFile` per input, then `link`).
-- src/link/pe.xl: the PE/COFF linker (`PeLinker`: `setOutput`, `addImport` per imported
+- src/link/pe/: the PE/COFF linker (`PeLinker` of index.xl: `setOutput`, `addImport` per imported
   function, `addFile` per object or import library, `pullMembers` while the driver loads the
-  default libraries, then `link`; `importLibrary` after a DLL). peoptions.xl reads the options of link.exe,
+  default libraries, then `link`; `importLibrary` after a DLL). image.xl holds what the steps share;
+  each step is a module of its own: input.xl, resolve.xl, drop.xl, guards.xl, layout.xl,
+  relocate.xl, tables.xl, debug.xl, header.xl, implib.xl. peoptions.xl reads the options of link.exe,
   exports.xl holds the exports and writes their directory.
 
 ## Static archives
@@ -310,7 +312,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
     `.rsrc` and `.reloc` are refused. `.tls`, `.fptable` and `.pdata` stay on their own, also for `/MERGE`.
   - `/SECTION:name,[!]{DEKPRSW}[,ALIGN=N]`: the flags of the section; the alignment is read and not used.
   - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
-    commit commits 4 KiB on x86-64 and all of it elsewhere, where frames have no probes.
+    commit commits 4 KiB.
   - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
   - `/OPT:REF`, `NOREF`, `ICF[=N]`, `NOICF` (`dropSections`; src/link/fold.xl holds the graph). REF drops the
     COMDAT sections that nothing reaches from the entry, the exports, the `/INCLUDE` names, the TLS and load
@@ -320,9 +322,9 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/SAFESEH[:NO]` (i686): the table of handlers and NO_SEH in an image without any. By default they are left
     out when an object does not have the bit of `@feat.00`; with `/SAFESEH` that is an error.
   - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
-    (src/link/guard.xl). It needs `--crt`, whose load configuration names the tables. The indirect calls of
-    xlang code are not checked.
-- The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver.
+    (src/link/guard.xl), not for a driver. `--guard=cf` gives this option too.
+- The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver. When none
+  has it and the image needs one, for `/GUARD:cf` or for guarded code, the linker makes it (src/link/loadconfig.xl).
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
@@ -377,8 +379,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
 - `--subsystem console|windows|native` sets the subsystem of a program; the entry stays
   `mainCRTStartup`. `--integrity-check` sets FORCE_INTEGRITY.
 - Header fields: subsystem console, DYNAMIC_BASE, NX_COMPAT and TERMINAL_SERVER_AWARE
-  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved, of which x86-64 commits 4 KiB and arm64 and
-  i686 all (their code has no stack probes), OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
+  (HIGH_ENTROPY_VA too for PE32+), 8 MiB of stack reserved and 4 KiB
+  committed, OS version 6.0 (6.2 for arm64). A DLL adds IMAGE_FILE_DLL, has subsystem GUI and no
   TERMINAL_SERVER_AWARE (what lld-link writes without `/subsystem`); its entry is
   `_DllMainCRTStartup`. The time stamp is a hash of the image, as `lld-link /Brepro` writes it.
 - Import library of a DLL (`importLibrary`, written by the driver as `out.lib`): a COFF archive

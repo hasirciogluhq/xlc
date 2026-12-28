@@ -1,0 +1,157 @@
+// Collects and writes the tables of /SAFESEH and /guard:cf.
+from "std" import String, Vec, format
+from "../bytes" import le16, le32
+from "../peoptions" import Choice, GUARD_LONGJMP, GUARD_EHCONT
+from "../guard" import tableBytes, FEATURE_SAFESEH, FEATURE_GUARD_CF, FEATURE_GUARD_EHCONT, GUARD_INSTRUMENTED,
+    GUARD_FUNCTION_TABLE, GUARD_LONGJMP_TABLE, GUARD_EHCONT_TABLE, IMAGE_NO_SEH, IMAGE_GUARD_CF, TABLE_HANDLERS,
+    TABLE_FUNCTIONS, TABLE_LONGJMP, TABLE_EHCONT
+from "../loadconfig" import loadConfigObject, CHECK_WORD, DISPATCH_WORD
+from "input" import addObject
+from "image" import PeImage, PE_I386, I386_REL32, SCN_EXECUTE, SYNTH_RVA
+
+/// Adds an object with the load configuration when no library gave one and the image needs it: for the tables of
+/// /guard:cf, or for the words with the addresses of the check functions, which guarded code reads. A driver gets
+/// none: the kernel has other functions for this.
+export fn addLoadConfig(l: *PeImage) -> bool {
+    if l.isDriver { return true }
+    local needed = l.options.guard != 0
+    for name in [CHECK_WORD, DISPATCH_WORD] {
+        local word = l.cGlobal(*name)
+        if word != nil && !word.resolved() { needed = true }
+    }
+    local config = l.cGlobal("_load_config_used")
+    if !needed || (config != nil && config.resolved()) { return true }
+    if !addObject(l, "(load configuration)", loadConfigObject(l.machine)) { return false }
+    l.guards.features.set(l.guards.features.length() - 1, FEATURE_SAFESEH | FEATURE_GUARD_CF)
+    return true
+}
+
+/// What the tables of /SAFESEH and /guard:cf hold: the symbols the objects list and, of an object without
+/// the data of /guard:cf, every function that a relocation names, as lld-link does.
+export fn collectTargets(l: *PeImage, entry: str) -> bool {
+    local o = &l.options
+    if l.machine == PE_I386 && o.safeSeh != Choice.Off {
+        for bits, f in l.guards.features {
+            if o.safeSeh != Choice.On || (*bits & FEATURE_SAFESEH) != 0 { continue }
+            return l.fail(format("{}: /safeseh: the object does not say which handlers it has", l.fileName.get(f)))
+        }
+        // Without the table every handler is allowed, so one object that lists none leaves it out.
+        if l.guards.allHave(FEATURE_SAFESEH) {
+            listed(l, TABLE_HANDLERS, FEATURE_SAFESEH)
+            if l.guards.all.get(TABLE_HANDLERS).targets.length() == 0 { l.imageFlags |= IMAGE_NO_SEH }
+        }
+    }
+    local flags = l.cGlobal("__guard_flags")
+    if o.guard == 0 {
+        local instrumented = false
+        for bits in l.guards.features { if (*bits & FEATURE_GUARD_CF) != 0 { instrumented = true } }
+        if instrumented && flags != nil { flags.synthValue = GUARD_INSTRUMENTED as u64 }
+        return true
+    }
+    local config = l.cGlobal("_load_config_used")
+    if config == nil || !config.resolved() {
+        return l.fail(String("/guard:cf is for programs and DLLs, not for a driver"))
+    }
+    for t in TABLE_FUNCTIONS..TABLE_LONGJMP { listed(l, t, FEATURE_GUARD_CF) }
+    if (o.guard & GUARD_LONGJMP) != 0 { listed(l, TABLE_LONGJMP, FEATURE_GUARD_CF) }
+    if (o.guard & GUARD_EHCONT) != 0 { listed(l, TABLE_EHCONT, FEATURE_GUARD_EHCONT) }
+    for bits, f in l.guards.features { if (*bits & FEATURE_GUARD_CF) == 0 { addressTaken(l, f) } }
+    addNamed(l, &String(entry))
+    for e in o.exports.all { if e.symbol.length() > 0 { addNamed(l, &e.symbol) } }
+    local functions = l.guards.all.get(TABLE_FUNCTIONS)
+    functions.settle()
+    // The check reads the table by 16 bytes, so each of its functions starts at such an address.
+    for target in functions.targets {
+        local is = l.sectionOfSymbol(l.definition(*target as usize))
+        if is >= 0 && *l.isAlign.get(is as usize) < 16 { l.isAlign.set(is as usize, 16) }
+    }
+    l.imageFlags |= IMAGE_GUARD_CF
+    if flags != nil {
+        flags.synthValue = (GUARD_INSTRUMENTED | GUARD_FUNCTION_TABLE | ((o.guard & GUARD_LONGJMP) != 0 ? GUARD_LONGJMP_TABLE : 0) |
+            ((o.guard & GUARD_EHCONT) != 0 ? GUARD_EHCONT_TABLE : 0)) as u64
+    }
+    return true
+}
+
+/// Adds the symbols that the objects with the bits `feature` list for `table`.
+fn listed(l: *PeImage, table: usize, feature: u32) {
+    local t = l.guards.all.get(table)
+    for list in l.guards.lists {
+        local f = list.file as usize
+        if list.table != table || (*l.guards.features.get(f) & feature) == 0 { continue }
+        local b = l.fileData.get(f).asStr()
+        local h = l.secHdr(f, list.section as usize)
+        for k in 0..le32(b, h + 16) as usize / 4 {
+            local index = le32(b, le32(b, h + 20) as usize + k * 4) as usize
+            if index >= l.fileTables.get(f).symbols { continue }
+            local flat = *l.fileSymBase.get(f) + index
+            local at = l.definition(flat)
+            // A function of a dropped section has no address.
+            if at >= 0 && l.sectionOfSymbol(at) < 0 { continue }
+            t.targets.push(at >= 0 ? at as u64 : flat as u64)
+        }
+    }
+    t.settle()
+}
+
+/// Adds every function that a relocation of the object `f` names to the table of functions.
+fn addressTaken(l: *PeImage, f: usize) {
+    local b = l.fileData.get(f).asStr()
+    local tables = l.fileTables.get(f)
+    for k in 1..tables.sections + 1 {
+        if *l.secMap.get(*l.fileSecBase.get(f) + k) < 0 { continue }
+        local relocs = tables.relocations(b, k)
+        for r in 0..relocs.count {
+            local at = relocs.at + r * 10
+            // An i386 call is relative; on the other machines an address may be computed that way too.
+            if l.machine == PE_I386 && le16(b, at + 8) == I386_REL32 { continue }
+            addFunction(l, (*l.fileSymBase.get(f) + le32(b, at + 4) as usize) as i64)
+        }
+    }
+}
+
+/// `addFunction` for the global `name`.
+fn addNamed(l: *PeImage, name: *String) {
+    local g = l.definedGlobal(name)
+    if g < 0 { return }
+    local gl = l.globals.get(g as usize)
+    addFunction(l, gl.def >= 0 ? gl.def : gl.weakAlias)
+}
+
+/// Adds the flat symbol `flat` to the table of functions when it is code: a function or the thunk of an import.
+fn addFunction(l: *PeImage, flat: i64) {
+    if flat < 0 { return }
+    local at = l.definition(flat as usize)
+    if at < 0 {
+        local g = *l.symGlobal.get(flat as usize)
+        if g < 0 { return }
+        local gl = l.globals.get(g as usize)
+        if gl.imp >= 0 && !gl.impSlot { l.guards.all.get(TABLE_FUNCTIONS).targets.push(flat as u64) }
+        return
+    }
+    local is = l.sectionOfSymbol(at)
+    if is < 0 { return }
+    local f = *l.symFile.get(at as usize) as usize
+    local b = l.fileData.get(f).asStr()
+    if !l.fileTables.get(f).symbol(b, at as usize - *l.fileSymBase.get(f)).function { return }
+    if (le32(b, l.secHdr(f, *l.isIdx.get(is as usize) as usize) + 36) & SCN_EXECUTE) == 0 { return }
+    l.guards.all.get(TABLE_FUNCTIONS).targets.push(at as u64)
+}
+
+/// Writes the tables, whose addresses are known by now, and gives the load configuration their places.
+export fn writeGuardTables(l: *PeImage, p: *u8) {
+    for table in l.guards.all {
+        if table.targets.length() == 0 { continue }
+        local rvas = Vec<u64>()
+        for target in table.targets { rvas.push(l.symRva(*target as usize)) }
+        local bytes = tableBytes(&rvas)
+        l.putBytes(p, table.rva, &bytes)
+        local list = l.cGlobal(table.name.asStr())
+        if list != nil {
+            list.synth = SYNTH_RVA
+            list.synthValue = table.rva
+        }
+        local count = l.cGlobal(table.count.asStr())
+        if count != nil { count.synthValue = bytes.length() as u64 / 4 }
+    }
+}

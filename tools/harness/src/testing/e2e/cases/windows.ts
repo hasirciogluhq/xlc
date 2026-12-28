@@ -355,6 +355,53 @@ function crt(mode: "static" | "dynamic", target: string, dir: string, msdir: str
   });
 }
 
+/** win_stack.xl: large frames on a stack that Windows commits page by page, at -O0 and -O3. */
+function winStack(target: string): E2eCase {
+  return single(`${target}/win_stack`, async (env) => {
+    const dir = await env.dir(`win-stack-${target}`);
+    for (const level of ["-O0", "-O3"]) {
+      const bin = join(dir, `win_stack${level}.exe`);
+      const b = await env.build([env.src("win_stack.xl"), level, "--target", target, "-o", bin]);
+      if (b.code !== 0) return bad(`build ${level}`, b.output);
+      if (env.has("llvm-readobj") && !/SizeOfStackCommit: 4096$/m.test(await readobj(["--file-headers"], bin))) {
+        return bad("the image does not commit 4096 bytes of its stack");
+      }
+      if (!runsHere(env, target)) continue;
+      const r = await runProgram([bin]);
+      if (r.code !== 42) return bad(`${level}: exit ${r.code}, want 42`, r.output);
+    }
+    return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
+/**
+ * win_guard.xl: calls whose targets control flow guard checks, without the C runtime. Windows refuses the one wrong
+ * call of the program (exit 42); in a program without `--guard=cf` it goes through (exit 43).
+ */
+function winGuard(target: string): E2eCase {
+  return single(`${target}/win_guard`, async (env) => {
+    const dir = await env.dir(`win-guard-${target}`);
+    for (const level of ["-O0", "-O3"]) {
+      for (const guard of ["cf", "off"]) {
+        const bin = join(dir, `win_guard${level}-${guard}.exe`);
+        const b = await env.build([env.src("win_guard.xl"), level, "--target", target, `--guard=${guard}`, "-o", bin]);
+        if (b.code !== 0) return bad(`build ${level}`, b.output);
+        if (guard === "cf" && env.has("llvm-readobj")) {
+          const image = await readobj(["--file-headers", "--coff-load-config"], bin);
+          for (const want of [/CHARACTERISTICS_GUARD_CF/, /GuardFlags \[ \(0x10500\)/, /GuardCFFunctionCount: [1-9]/, /GuardCFCheckFunction: 0x[1-9]/]) {
+            if (!want.test(image)) return bad(`${level}: the image has no ${want}`, image);
+          }
+        }
+        if (!runsHere(env, target)) continue;
+        const r = await runProgram([bin]);
+        const want = guard === "cf" ? 42 : 43;
+        if (r.code !== want) return bad(`${level} --guard=${guard}: exit ${r.code}, want ${want}`, r.output);
+      }
+    }
+    return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
 /** win_crt_dll.xl: a DLL with the C runtime, whose `@init` hook runs after the runtime started, and its program. */
 function crtDll(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
   return single(`${target}/crt-dll-${mode}`, async (env) => {
@@ -572,7 +619,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   if (env.os === "windows") cases.push(heldOutput);
   if (env.os === "windows") cases.push(msvcLink(env.winArm ? ARM64 : X64));
   const all = [X64, X86, ARM64];
-  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData));
+  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));

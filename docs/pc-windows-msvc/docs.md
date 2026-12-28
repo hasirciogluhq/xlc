@@ -74,8 +74,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     without `/MANIFEST:EMBED`. EFI_APPLICATION MAY follow.
 - Differences:
   - `/MERGE` leaves `.tls`, `.fptable` and `.pdata` alone.
-  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB. 4 KiB of it are committed on
-    x86-64, as link.exe does, and all of it on arm64 and i686, whose frames are not probed (section 5).
+  - The stack without `/STACK`: 8 MiB reserved, as on the other systems, not 1 MiB.
 
 ## 5. Unwind data and exceptions
 
@@ -106,9 +105,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the same record is caught by C++ by type. The personality of an xlang frame is its own, so xlang needs no
     `__CxxFrameHandler4` tables. A panic SHOULD be raised this way: a C++ frame of /EHs or /EHsc runs its
     destructors only for a C++ exception. test/e2e/win_cxx_exception.xl has all of it.
-  - x86-64 probes with its own `xl$chkstk`; arm64 and i686 have no probe and commit the whole stack.
+  - Every target probes a large frame with code of its own: x86-64 in `xl$chkstk`, arm64 and i686 behind the
+    function (docs/codegen.md, "Stack probes").
 - Missing:
-  - The stack probes of arm64 and i686.
   - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
     in the language docs (xlang-docs repository).
   - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
@@ -120,12 +119,18 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
 - Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA; `/SAFESEH` on i686, on by default, with NO_SEH for an
-  image without handlers; `/guard:cf` in the linker (`--link-arg /guard:cf` with `--crt`): the tables, so that
-  the checked calls of C objects and of Windows accept the functions of xlang. The tables are compared with
-  those of lld-link; no run on a Windows that enforces them yet.
+  image without handlers. `--guard=cf` (default `off`, as in cl.exe) checks the target of each call of xlang code
+  through a pointer, a vtable or an interface (docs/codegen.md, "Calls through a function value") and links with
+  `/guard:cf`: the tables, so that the checked calls of C objects and of Windows accept the functions of xlang.
+  `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration
+  (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls code that is
+  no target; Windows refuses the call, Wine does not check.
+- Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has
+  every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
+  The functions of an object are one section, so they do not start at a multiple of 16 bytes as those of cl.exe
+  do. Windows takes calls to them.
 - Missing, each an option with the default of MSVC (section 12):
   - `/GS`, on by default: the cookie and its check in the functions of xlang.
-  - The check of `/guard:cf` before the indirect calls of xlang code, and its tables without `--crt`.
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
     would be wrong.
 
