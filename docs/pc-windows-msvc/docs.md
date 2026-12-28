@@ -123,10 +123,12 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   through a pointer, a vtable or an interface (docs/codegen.md, "Calls through a function value") and links with
   `/guard:cf`: the tables, so that the checked calls of C objects and of Windows accept the functions of xlang.
   `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration
-  (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls a wrong
-  target, which only Windows refuses, not Wine.
+  (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls code that is
+  no target; Windows refuses the call, Wine does not check.
 - Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has
   every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
+  The functions of an object are one section, so they do not start at a multiple of 16 bytes as those of cl.exe
+  do. Windows takes calls to them.
 - Missing, each an option with the default of MSVC (section 12):
   - `/GS`, on by default: the cookie and its check in the functions of xlang.
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
