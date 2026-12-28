@@ -72,8 +72,10 @@ class Interp {
   /** Owned operands that wait for the rest of their expression. */
   pending: Cell[] = [];
   frame!: Frame;
-  /** Values of `?` operands that ran before the rest of their statement. */
-  ready = new Map<Expr, Cell>();
+  /** Where the waiting operands of the running function begin in `pending`. */
+  base = 0;
+  /** The variable a waiting operand moved out of. */
+  origin = new Map<Cell, Cell>();
 
   constructor(readonly p: Program, readonly opts: InterpOptions) {
     this.fns = new Map(p.fns.map((f) => [f.name, f]));
@@ -228,7 +230,8 @@ class Interp {
 
   /** Runs a body with its variables in a frame of its own; what it returns. */
   invoke(vars: Map<string, Cell>, body: Stmt[], params: Cell[] = [], outer?: Frame): Val | undefined {
-    const caller = this.frame;
+    const caller = this.frame, { base } = this;
+    this.base = this.pending.length;
     this.frame = outer
       ? { vars: new OverlayMap(outer.vars, vars), closures: outer.closures, scopes: [] }
       : { vars, closures: new Map(), scopes: [] };
@@ -243,6 +246,7 @@ class Interp {
       throw e;
     } finally {
       this.frame = caller;
+      this.base = base;
     }
   }
 
@@ -257,8 +261,10 @@ class Interp {
   operands(es: Expr[]): Cell[] {
     const mark = this.pending.length;
     const cells = es.map((e) => {
+      const from = e.op === "var" && owned(e.ty) ? this.place(e) : undefined;
       const c = e.op === "un" && e.sign === "&" ? this.place(e.a) : this.cell(e.ty, this.eval(e));
       if (!(e.op === "un" && e.sign === "&") && owned(e.ty)) this.pending.push(c);
+      if (from) this.origin.set(c, from);
       return c;
     });
     // A later operand may have moved what an earlier one points to.
@@ -273,30 +279,18 @@ class Interp {
     else if (e.op === "var") this.place(e);
   }
 
-  /** The value of a statement's expression: its `?` operands run first. */
-  whole(e: Expr): Val {
-    this.hoist(e);
-    return this.eval(e);
-  }
-
-  /** Runs the `?` operands of `e` that run on every path, in the order written. */
-  hoist(e: Expr): void {
-    const walk = (x: Expr): void => {
-      if (x.op === "cond") return walk(x.c);
-      if (x.op === "bin" && (x.sign === "&&" || x.sign === "||")) return walk(x.a);
-      if (x.op === "lambda") return walk(x.arg);
-      for (const v of Object.values(x)) {
-        if (Array.isArray(v)) v.forEach((y) => typeof y === "object" && "op" in y && walk(y as Expr));
-        else if (v && typeof v === "object" && "op" in v) walk(v as Expr);
-      }
-      if (x.op === "try") this.ready.set(x, this.propagate(x.a));
-    };
-    walk(e);
-  }
-
+  /** `e?`: the cell of the success value. A failure leaves the function, which drops the operands that wait. */
   propagate(e: Expr): Cell {
     const o = this.eval(e) as Obj;
-    if (o.tag !== 0) throw new Fail(o.tag, o.parts[0]?.v);
+    if (o.tag !== 0) {
+      for (const c of this.pending.splice(this.base)) {
+        // The call a variable moves into never ran, so the variable still has its value.
+        const from = this.origin.get(c);
+        if (from) from.v = c.v;
+        else this.scope.push(c);
+      }
+      throw new Fail(o.tag, o.parts[0]?.v);
+    }
     const c = o.parts[0]!;
     this.scope.push(c);
     return c;
@@ -325,12 +319,7 @@ class Interp {
         if (i < 0n || i >= BigInt(o.parts.length)) throw new Panic("index");
         return this.part(c, Number(i));
       }
-      case "try": {
-        const c = this.ready.get(e);
-        if (!c) throw new Invalid("a `?` that did not run");
-        this.ready.delete(e);
-        return c;
-      }
+      case "try": return this.propagate(e.a);
       default: {
         const c = this.cell(e.ty, this.eval(e));
         this.scope.push(c);
@@ -375,7 +364,7 @@ class Interp {
       }
       case "cond": {
         const branch = this.eval(e.c) ? e.a : e.b;
-        return this.whole(branch);
+        return this.eval(branch);
       }
       case "tok": {
         const n = this.num(e.n);
@@ -457,8 +446,8 @@ class Interp {
   }
 
   binary(e: Expr & { op: "bin" }): Val {
-    if (e.sign === "&&") return this.eval(e.a) ? this.whole(e.b) : false;
-    if (e.sign === "||") return this.eval(e.a) ? true : this.whole(e.b);
+    if (e.sign === "&&") return this.eval(e.a) ? this.eval(e.b) : false;
+    if (e.sign === "||") return this.eval(e.a) ? true : this.eval(e.b);
     const a = this.eval(e.a), b = this.eval(e.b);
     switch (e.sign) {
       case "==": return a === b;
@@ -493,16 +482,16 @@ class Interp {
   stmt(s: Stmt): Flow {
     if (++this.steps > MAX_STEPS) throw new Invalid("too many steps");
     switch (s.op) {
-      case "local": this.declare(s.name, this.cell(s.e.ty, this.whole(s.e))); return;
+      case "local": this.declare(s.name, this.cell(s.e.ty, this.eval(s.e))); return;
       case "zero": this.declare(s.name, this.cell(s.type, this.zero(s.type))); return;
       case "destructure": {
-        const o = this.whole(s.e) as Obj;
+        const o = this.eval(s.e) as Obj;
         s.names.forEach((n, i) => this.declare(n, o.parts[i]!));
         return;
       }
-      case "ref": this.hoist(s.e); this.frame.vars.set(s.name, this.place(s.e)); return;
+      case "ref": this.frame.vars.set(s.name, this.place(s.e)); return;
       case "assign": {
-        const v = this.whole(s.e);
+        const v = this.eval(s.e);
         const waiting = this.cell(s.e.ty, v);
         if (owned(s.e.ty)) this.pending.push(waiting);
         const to = s.to.op === "var" ? this.frame.vars.get(s.to.name) : this.place(s.to);
@@ -513,23 +502,23 @@ class Interp {
         return;
       }
       case "update": {
-        const v = this.whole(s.e);
+        const v = this.eval(s.e);
         const to = this.place(s.to);
         to.v = arith(to.ty as Int, s.sign, this.read(to) as bigint, v as bigint);
         return;
       }
       case "expr": {
         if (s.e.op === "closure" || s.e.op === "call" || s.e.op === "tok" || s.e.op === "lambda" || owned(s.e.ty)) {
-          this.dropCell(this.cell(s.e.ty, this.whole(s.e)));
-        } else this.whole(s.e);
+          this.dropCell(this.cell(s.e.ty, this.eval(s.e)));
+        } else this.eval(s.e);
         return;
       }
       case "say": {
-        const v = this.whole(s.e);
+        const v = this.eval(s.e);
         this.say(`v${typeof v === "boolean" ? (v ? 1 : 0) : v}`);
         return;
       }
-      case "if": return this.whole(s.c) ? this.block(s.then) : s.else ? this.block(s.else) : undefined;
+      case "if": return this.eval(s.c) ? this.block(s.then) : s.else ? this.block(s.else) : undefined;
       case "count": {
         for (let i = 0; i < s.n; i++) {
           const flow = this.within(() => {
@@ -544,11 +533,10 @@ class Interp {
       case "each": {
         // The list itself ends with the loop, the temporaries that made it with the block.
         const isPlace = ["var", "field", "item", "index", "try"].includes(s.over.op);
-        this.hoist(s.over);
-        const list = isPlace ? undefined : this.cell(s.over.ty, this.eval(s.over));
+        const list = isPlace ? this.place(s.over) : this.cell(s.over.ty, this.eval(s.over));
         return this.within(() => {
-          if (list) this.scope.push(list);
-          const o = this.objOf(list ?? this.place(s.over));
+          if (!isPlace) this.scope.push(list);
+          const o = this.objOf(list);
           for (let i = 0; i < o.parts.length; i++) {
             this.frame.vars.set(s.name, o.parts[i]!);
             if (s.index) this.frame.vars.set(s.index, this.cell({ k: "int", name: "i32", bits: 32, signed: true }, BigInt(i)));
@@ -560,11 +548,11 @@ class Interp {
       }
       case "switch": return this.switch(s);
       case "match": {
-        const v = this.whole(s.e);
+        const v = this.eval(s.e);
         return this.block(s.arms.find((a) => BigInt(a.v) === v)?.body ?? s.default);
       }
       case "block": return this.block(s.body);
-      case "return": return { op: "return", v: s.e && this.whole(s.e) };
+      case "return": return { op: "return", v: s.e && this.eval(s.e) };
       case "break":
       case "continue": return { op: s.op, label: s.label };
       case "try": {
@@ -593,7 +581,7 @@ class Interp {
       }
       case "closure": this.frame.closures.set(s.name, { param: s.param, body: s.body, frame: this.frame }); return;
       case "heap": {
-        const c = this.cell(s.e.ty, this.whole(s.e));
+        const c = this.cell(s.e.ty, this.eval(s.e));
         return this.within(() => {
           this.frame.vars.set(s.name, c);
           this.scope.push(c);
@@ -601,7 +589,7 @@ class Interp {
         });
       }
       case "vecop": {
-        const value = s.e && this.cell(s.e.ty, this.whole(s.e));
+        const value = s.e && this.cell(s.e.ty, this.eval(s.e));
         const o = this.objOf(this.place(s.vec));
         if (s.kind === "swap") o.parts.reverse();
         else if (s.kind === "clear" || s.kind === "truncate") {
@@ -621,13 +609,11 @@ class Interp {
   }
 
   switch(s: Stmt & { op: "switch" }): Flow {
-    this.hoist(s.e);
     const lent = s.e.op === "field" || s.e.op === "item" || s.e.op === "index" || (s.e.op === "var" && s.e.ref);
     const isPlace = lent || s.e.op === "var";
-    const value = isPlace ? undefined : this.cell(s.e.ty, this.eval(s.e));
+    const subject = isPlace ? this.place(s.e) : this.cell(s.e.ty, this.eval(s.e));
     return this.within(() => {
-      if (value) this.scope.push(value);
-      const subject = value ?? this.place(s.e);
+      if (!isPlace) this.scope.push(subject);
       const o = this.objOf(subject);
       const arm = s.arms.find((a) => a.i === o.tag);
       if (!arm) {

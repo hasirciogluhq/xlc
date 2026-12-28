@@ -292,7 +292,7 @@ class Gen {
   /** The variables the statement read so far, and how many `?` operands are being made. */
   seen = new Set<string>();
   hoisted = 0;
-  /** The operand of a `?`. It runs before the operands in front of it, so it moves nothing they read. */
+  /** The operand of a `?`. It moves nothing the operands in front of it read: one may be a reference. */
   attempt(ty: Ty, options: Ty[], depth: number): Expr {
     this.hoisted++;
     const a = this.value(this.r.pick(options), { depth, typed: false });
