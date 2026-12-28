@@ -1,0 +1,242 @@
+// Keeps small loops inside a 64-byte line. An Apple CPU runs a loop of a few instructions that
+// starts too late in a line up to a tenth slower than one that lies in one line.
+//
+// `keepLoopsInLines` runs over one function at its end, when its words are final: before a small
+// innermost loop that would cross a line it puts `nop`s, behind a jump that always leaves when
+// there is one, so that they never run. The places are counted from the start of the function; the
+// residues of a line at which the function may start are recorded, and `keepLoopsInPages`
+// (pages.xl) puts it at one of them.
+from "std" import Vec
+from "std/testing" import assert
+from "../encode" import nop
+from "gen" import Gen, LineFit
+from "peephole" import FnStart, pcDistance
+
+/// The words of a line.
+const LINE: u32 = 16
+
+/// Every residue of a line: a function without a loop to keep may start anywhere.
+export const ANY_RESIDUE: u32 = 0xffff
+
+/// A function of more words is left alone: `nop`s could take a `tbz` out of its range.
+const LARGEST: usize = 6000
+
+/// A loop from word `head` of the function to the branch back at word `tail`.
+struct Loop {
+    head: u32
+    tail: u32
+}
+
+/// Whether `len` words from word `head` on lie in one line.
+fn fits(head: u32, len: u32) -> bool {
+    return (head & (LINE - 1)) + len <= LINE
+}
+
+/// The fewest words before `head` that put a loop of `len` words into one line.
+fn padToLine(head: u32, len: u32) -> u32 {
+    return fits(head, len) ? 0 : LINE - (head & (LINE - 1))
+}
+
+/// Bit `s` is set when the loop stays in one line after a shift by `s` words.
+fn residuesOf(head: u32, len: u32) -> u32 {
+    local out: u32 = 0
+    for s in 0..LINE {
+        if fits(head + s, len) { out = out | (1 as u32) << s }
+    }
+    return out
+}
+
+@proof fn aPaddedLoopLiesInALineAndNoFewerWordsDo() {
+    local head = __builtin_any<u32>()
+    local len = __builtin_any<u32>()
+    assume(len >= 1 && len <= LINE && head < 0x100000)
+    local k = padToLine(head, len)
+    assert!(k < LINE && fits(head + k, len))
+    local less = __builtin_any<u32>()
+    assume(less < k)
+    assert!(!fits(head + less, len))
+}
+
+@proof fn aResidueSaysWhetherTheShiftedLoopFits() {
+    local head = __builtin_any<u32>()
+    local len = __builtin_any<u32>()
+    local s = __builtin_any<u32>()
+    assume(len >= 1 && len <= LINE && head < 0x100000 && s < LINE)
+    local bit = residuesOf(head, len) >> s & 1
+    assert!((bit == 1) == fits(head + s, len))
+    // A loop that fits where it is allows the shift by none.
+    if fits(head, len) { assert!(residuesOf(head, len) & 1 == 1) }
+}
+
+/// Whether nothing runs on into the word after `w`: b, br, ret, brk.
+fn leaves(w: u32) -> bool {
+    return (w & 0xfc000000) == 0x14000000 || (w & 0xfffffc1f) == 0xd61f0000 ||
+        (w & 0xfffffc1f) == 0xd65f0000 || (w & 0xffe0001f) == 0xd4200000
+}
+
+/// Whether `w` calls: bl, blr.
+fn isCall(w: u32) -> bool {
+    return (w & 0xfc000000) == 0x94000000 || (w & 0xfffffc1f) == 0xd63f0000
+}
+
+/// Whether `w` is a branch that may also go on: b.cond, cbz, cbnz, tbz, tbnz.
+fn isConditional(w: u32) -> bool {
+    return (w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000
+}
+
+/// Whether a test inside the loop skips a part of it. A loop without one ran as fast wherever it
+/// stood; the one that lost time was that of comb sort, which skips its swap.
+fn skips(g: *Gen, from0: *FnStart, start: u32, l: Loop) -> bool {
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        if f.at < start + l.head || f.at >= start + l.tail { continue }
+        local to = *g.labelPos.get(f.label as usize)
+        if to > f.at && to <= start + l.tail && isConditional(*g.code.get(f.at as usize)) { return true }
+    }
+    return false
+}
+
+/// The innermost loops of at most a line without a call, in the order of their branches back.
+fn smallLoops(g: *Gen, from0: *FnStart, start: u32) -> Vec<Loop> {
+    local keys = Vec<u64>()
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        local head = *g.labelPos.get(f.label as usize)
+        if head < start || head > f.at || f.at - head >= LINE { continue }
+        local w = *g.code.get(f.at as usize)
+        if isCall(w) || (w & 0x9f000000) == 0x10000000 { continue }
+        keys.push(((f.at - start) as u64) << 32 | (head - start) as u64)
+    }
+    keys.sort()
+    local out = Vec<Loop>()
+    local inner: i64 = -1       // the latest head of a loop seen so far
+    for k in keys {
+        local l = Loop { head: *k as u32, tail: (*k >> 32) as u32 }
+        // In the order of the branches back, a loop around another one comes after it.
+        if inner >= l.head as i64 { continue }
+        inner = l.head as i64
+        local calls = false
+        for at in l.head..l.tail {
+            if isCall(*g.code.get((start + at) as usize)) { calls = true }
+        }
+        if !calls && skips(g, from0, start, l) { out.push(l) }
+    }
+    return out
+}
+
+/// The words before which no `nop` may come: inside a distance that no fixup makes again, inside
+/// the words of an `asm` block or of a jump table.
+fn barredWords(g: *Gen, from0: *FnStart, start: u32, n: usize) -> Vec<bool> {
+    local out = Vec<bool>()
+    for i in 0..=n { out.push(false) }
+    local bound = Vec<bool>()
+    for i in 0..n { bound.push(false) }
+    for i in from0.fixups..g.fixups.length() { bound.set((g.fixups.get(i).at - start) as usize, true) }
+    for i in 0..n {
+        if *bound.get(i) { continue }
+        local far = pcDistance(*g.code.get(start as usize + i))
+        if far == 0 { continue }
+        local to = i as i64 + far as i64
+        if to < 0 || to > n as i64 { continue }
+        local lo = far < 0 ? to as usize : i
+        local hi = far < 0 ? i : to as usize
+        for k in lo + 1..=hi { out.set(k, true) }
+    }
+    for i in from0.asms..g.asmWords.length() {
+        local r = g.asmWords.get(i)
+        for k in (r.lo - start) as usize + 1..(r.hi - start) as usize { out.set(k, true) }
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        local at = (g.tabFixups.get(i).at - start) as usize
+        out.set(at + 1, true)
+    }
+    return out
+}
+
+/// The word before which the `nop`s for a loop at `head` go: the last one from `low` on that only
+/// a jump reaches, else the head itself. Below 0 when there is no place.
+fn padPlace(g: *Gen, barred: *Vec<bool>, start: u32, low: u32, head: u32) -> i64 {
+    local q = head
+    while q > low && q > 0 {
+        if !*barred.get(q as usize) && leaves(*g.code.get((start + q - 1) as usize)) { return q as i64 }
+        q--
+    }
+    return *barred.get(head as usize) ? -1 : head as i64
+}
+
+/// Puts `pads[i]` `nop`s before word `i` of the function and moves what names its words.
+fn insert(g: *Gen, from0: *FnStart, start: u32, pads: *Vec<u32>) {
+    local tail = Vec<u32>()
+    for i in start as usize..g.code.length() { tail.push(*g.code.get(i)) }
+    g.code.truncate(start as usize)
+    local to = Vec<u32>()
+    for w, i in tail {
+        for k in 0..*pads.get(i) { nop(&g.code) }
+        to.push(g.code.length() as u32 - start)
+        g.code.push(*w)
+    }
+    to.push(g.code.length() as u32 - start)
+    for i in from0.binds..g.binds.length() {
+        local l = *g.binds.get(i) as usize
+        g.labelPos.set(l, start + *to.get((*g.labelPos.get(l) - start) as usize))
+    }
+    for i in from0.fixups..g.fixups.length() {
+        local f = g.fixups.get(i)
+        f.at = start + *to.get((f.at - start) as usize)
+    }
+    for i in from0.tabs..g.tabFixups.length() {
+        local f = g.tabFixups.get(i)
+        f.at = start + *to.get((f.at - start) as usize)
+    }
+    for i in from0.rels..g.rels.length() {
+        local r = g.rels.get(i)
+        r.addr = (start + *to.get((r.addr / 4 - start) as usize)) * 4
+    }
+    for i in from0.asms..g.asmWords.length() {
+        local r = g.asmWords.get(i)
+        r.lo = start + *to.get((r.lo - start) as usize)
+        r.hi = start + *to.get((r.hi - 1 - start) as usize) + 1
+    }
+    g.pos.moved(&to, 4)
+}
+
+/// Keeps the small loops of the function just made each in one line, and records where in a line it
+/// has to start for that.
+export fn keepLoopsInLines(g: *Gen, from0: *FnStart) {
+    local start = *g.labelPos.get(g.fi as usize)
+    local n = g.code.length() - start as usize
+    if g.failed || n > LARGEST { return }
+    local loops = smallLoops(g, from0, start)
+    if loops.length() == 0 { return }
+    local barred = barredWords(g, from0, start, n)
+    local pads = Vec<u32>()
+    for i in 0..n { pads.push(0) }
+    local by: u32 = 0
+    local low: u32 = 0
+    local residues = ANY_RESIDUE
+    local padded = false
+    for l in loops {
+        local len = l.tail - l.head + 1
+        local k = padToLine(l.head + by, len)
+        if k > 0 {
+            local q = padPlace(g, &barred, start, low, l.head)
+            if q >= 0 {
+                pads.set(q as usize, *pads.get(q as usize) + k)
+                by += k
+                padded = true
+            }
+        }
+        // A loop that found no place stays as it is and asks nothing of the start.
+        if fits(l.head + by, len) { residues = residues & residuesOf(l.head + by, len) }
+        low = l.tail + 1
+    }
+    if padded { insert(g, from0, start, &pads) }
+    if residues != ANY_RESIDUE { g.lineFits.push(LineFit { fnIndex: g.fi, residues: residues }) }
+}
+
+@test fn theWordsAfterWhichNothingRunsOn() {
+    // b, br x9, ret, brk; then b.ne, bl, blr x9, nop.
+    assert!(leaves(0x14000001) && leaves(0xd61f0120) && leaves(0xd65f03c0) && leaves(0xd4200000))
+    assert!(!leaves(0x54000001) && !leaves(0x94000000) && !leaves(0xd63f0120) && !leaves(0xd503201f))
+    assert!(isCall(0x94000000) && isCall(0xd63f0120) && !isCall(0x14000000))
+}
