@@ -96,11 +96,8 @@ What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
-- 3.1 Compiler bugs with base classes, before every other item of this plan: a base that is an alias of a generic class
-  (`type IntCell = Cell<i32>`) or is written `module.Name` gives a wrong layout without an error, the own fields
-  lie over those of the base; an operator in the body of a base hides the one in an `impl` of the derived class (E0708).
-- 3.2 `define name(...) { ... }` is an error and `define` means a constant only.
-- 3.3 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+- 3.1 `define name(...) { ... }` is an error and `define` means a constant only.
+- 3.2 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
 
 ### 4. Verification (docs/verification.md)
