@@ -151,8 +151,13 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   cdb shows the lines and the variables from the PDB it writes.
 - `/NATVIS` and `/SOURCELINK` put their files into the PDB. The streams are compared with those of lld-link; no
   debugger of Microsoft has read them yet.
-- Missing: the hash of each source file, S_OBJNAME and S_BUILDINFO in the objects of xlc; the
-  frame data of i686 objects; the comparison with link.exe (section 11).
+- Each object names the SHA-256 of its source files, the directory, the compiler and the source (S_BUILDINFO), and with
+  `--emit=obj` its own path (S_OBJNAME). Checked with the readers of LLVM; no debugger of Microsoft has read them yet.
+- Differences from cl.exe:
+  - The command line in S_BUILDINFO is empty.
+  - An object that xlc makes only to link it has no S_OBJNAME.
+  - An object of `--incremental` names the hash of its own module only, because it stays when another file changes.
+- Missing: the frame data of i686 objects; the comparison with link.exe (section 11).
 
 ## 8. C runtime
 

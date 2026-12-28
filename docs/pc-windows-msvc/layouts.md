@@ -170,7 +170,19 @@ llvm/lib/Object/WindowsResource.cpp, lld/COFF/DriverUtils.cpp (`createDefaultXml
 - Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO. The REPRO entry has the size and both
   addresses 0 and comes after CODEVIEW.
 
-## 10. Files of the user in the PDB
+## 10. Source files and the build record
+
+Sources: https://github.com/microsoft/microsoft-pdb/blob/master/include/cvinfo.h; LLVM,
+llvm/lib/CodeGen/AsmPrinter/CodeViewDebug.cpp and llvm/include/llvm/DebugInfo/CodeView/CodeView.h.
+
+- An entry of the file table (DEBUG_S_FILECHKSMS): u32 offset of the path, u8 size of the hash, u8 kind (0 none, 1 MD5,
+  2 SHA-1, 3 SHA-256), the hash, padding to 4.
+- S_OBJNAME: u32 signature (0), the path. It comes first in the first symbols of the object.
+- S_BUILDINFO: the id of an LF_BUILDINFO: u16 count (5), then the ids of LF_STRING_ID records: directory, compiler,
+  source, PDB of the types, command line. It has a subsection of its own.
+- LF_STRING_ID: u32 id of a list of parts (0), the text.
+
+## 11. Files of the user in the PDB
 
 Sources: LLVM 23.1.7, llvm/lib/DebugInfo/PDB/Native (PDBFileBuilder.cpp, NamedStreamMap.cpp) and
 llvm/include/llvm/DebugInfo/PDB/Native (HashTable.h, RawTypes.h); for Source Link,
