@@ -65,10 +65,11 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
   minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
   primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
   strings/naive 20.5 (17.7); memory/sum-rows 26 (23.5).
-- 1.2 `Vec` and `String`: vec/struct-vec 18.6 (C 8.6), vec/pop-all 17 (9.6), vec/push-grow 23.8 (13.8),
-  vec/string-build 46.4 (31.6), vec/insert-front 67.7 (51.4), vec/index-sum 20.7 (17.1), vec/reverse 21.6 (19.2).
-- 1.3 Sorting: sort10/std-sort 29.9 (Rust 13.4), merge 68.4 (47.5), comb 79.4 (63.8), heap 56.1 (46.9), shell 89
-  (79), radix 4.3 (3.8).
+- 1.2 `Vec` and `String`: vec/struct-vec 10.7 (C 8.7) and vec/push-grow 16.6 (14.1), more page faults than C
+  (`LARGE_SIZE` of the xl-std allocator at 1 MB may give 1 ms of struct-vec, nothing of push-grow); vec/string-build 34.1 with the next std (30), no cause
+  proved; vec/insert-front 54.3 (51.4); vec/reverse 20.9 (18.6).
+- 1.3 Sorting: sort10/std-sort 29.9 (Rust 13.4), merge 66.3 (47.5), comb 82.1 (63.8), of which 8 to 11 for a hot loop
+  that does not start on a cache line, heap 57.3 (46.9), shell 86.5 (79), radix 4.3 (3.8).
 - 1.4 `HashMap`: lookup-hit 94.8 (Rust 58.9, C 30), string-keys 79.7 (48), lookup-miss 30.2 (21.6), remove 19.5
   (14.4), insert 34.3 (27.6). A hit takes about 262 instructions, Rust 77: about 200 of them in the caller,
   where the hash is inlined and its constants are made in the loop; `find` saves 10 registers and loads the
@@ -79,7 +80,8 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
   search/open-addressing 43.7 (41.3), fileio/lines 53.7 (50.7), fileio/small-writes 272 (257).
 - Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a
   comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants before the
-  loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
+  loop (numeric/mandelbrot stays at 43 on arm64), 64-byte padding of every innermost loop before the blocks have
+  their last place (code 9 to 15 percent larger, comb still off the line), the removal of loops with no effect (xlc and bench/cmp have
   none).
 
 ### 2. The Windows MSVC targets
