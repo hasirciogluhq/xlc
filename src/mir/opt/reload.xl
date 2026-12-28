@@ -1,0 +1,482 @@
+// reload: a load that was just made is not made again.
+//
+// gvn forwards a load only when the locals of its place are stable, written once. The index of a
+// loop that walks is written many times, so the loop of a shell sort or a heap sort loaded an
+// element for its test and again to move it. This pass knows a load over a chain of blocks with one
+// way in each: it gives every value of a local a number, a write gives a new one, and two places
+// are one when their locals have the same numbers.
+//
+// The first load that answers a later one goes into a new local, written once, which the later one
+// copies. A store into memory, a write of a local whose address is taken and every terminator but a
+// goto and a branch forget all loads. A load without a check never answers one with a check, and a
+// load is not moved before the check of an operand in front of it.
+from "std" import Vec
+#if test
+from "std" import format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/sym" import Sym
+from "../model" import Body, Place, Operand, Statement, Local, useRvalue, placeOperand, placeOf,
+    PK_FIELD, PK_DEREF, PK_INDEX, OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST,
+    TK_GOTO, TK_BRANCH
+from "../../codegen/common/layout" import K_INT, K_FLOAT
+from "context" import OptContext
+from "../../util/collections/vecs" import filled
+from "cfg" import countUses
+from "facts" import Graph, buildGraph
+from "copyprop" import copyProp
+
+/// The most loads and the most sums known at one point; the oldest goes first.
+const MOST_LOADS: usize = 16
+const MOST_SUMS: usize = 32
+
+/// A load that was made: operand `slot` of statement `stmt` of block `block`.
+struct Load {
+    source: u32     ///< its index in `sources`
+    root: u32       ///< the number of the local of the place
+    index: u32      ///< the number of the index local, 0 without one
+}
+
+struct Source {
+    block: u32
+    stmt: u32
+    slot: u32
+    temp: i64       ///< the local its value goes into, -1 while nothing asked for it
+}
+
+/// A binary operation on locals and integer constants, and the number of its value.
+struct Sum {
+    block: u32      ///< where it stands, for its operator and types
+    stmt: u32
+    left: u64       ///< the number of the local, or the bits of the constant
+    right: u64
+    result: u32
+}
+
+/// The number a local had before a write.
+struct Old {
+    id: u32
+    number: u32
+}
+
+class Reload {
+    b: *Body
+    cx: *OptContext
+    taken: *Vec<bool>
+    number: Vec<u32>      ///< per local: the number of the value it holds
+    next: u32
+    loads: Vec<Load>
+    sums: Vec<Sum>
+    sources: Vec<Source>
+    undo: Vec<Old>
+    changed: bool
+
+    fn init(self, b: *Body, cx: *OptContext, taken: *Vec<bool>) {
+        self.b = b
+        self.cx = cx
+        self.taken = taken
+        // 0 stands for no index.
+        for i in 0..b.locals.length() {
+            self.number.push(i as u32 + 1)
+        }
+        self.next = b.locals.length() as u32 + 1
+        self.changed = false
+    }
+
+    fn isTaken(self, id: u32) -> bool {
+        // The locals this pass added have no address.
+        return id as usize < self.taken.length() && *self.taken.get(id as usize)
+    }
+
+    fn numberOf(self, id: u32) -> u32 {
+        return *self.number.get(id as usize)
+    }
+
+    fn renumber(self, id: u32, to: u32) {
+        self.undo.push(Old { id: id, number: self.numberOf(id) })
+        self.number.set(id as usize, to)
+    }
+
+    fn fresh(self) -> u32 {
+        local n = self.next
+        self.next++
+        return n
+    }
+
+    /// Whether `p` is a load this pass knows: through a pointer or an index, at most one index, and
+    /// locals whose address nobody took. `index` gets the number of the index local.
+    fn keyOf(self, p: *Place, index: *u32) -> bool {
+        *index = 0
+        if self.isTaken(p.localId) {
+            return false
+        }
+        local steps = false
+        for pr in p.projections {
+            if pr.kind == PK_DEREF {
+                steps = true
+            } else if pr.kind == PK_INDEX {
+                if *index != 0 || self.isTaken(pr.index) {
+                    return false
+                }
+                *index = self.numberOf(pr.index)
+                steps = true
+            }
+        }
+        return steps
+    }
+
+    fn placeAt(self, s: *Source) -> *Place {
+        local blk = self.b.blocks.get(s.block as usize)
+        return &blk.statements.get(s.stmt as usize).value.operands.get(s.slot as usize).place
+    }
+
+    /// Operand `slot` of statement `si` of block `bi`: a load that was made already copies it, and
+    /// with `learn` another one is known from here on.
+    fn operand(self, o: *Operand, bi: u32, si: u32, slot: u32, learn: bool) {
+        local index: u32 = 0
+        if o.kind == OK_CONSTANT || !self.keyOf(&o.place, &index) {
+            return
+        }
+        local p = &o.place
+        local ty = &p.projections.get(p.projections.length() - 1).typeName
+        local k = self.cx.lay.kind(ty.asStr())
+        if k != K_INT && k != K_FLOAT {
+            return
+        }
+        local root = self.numberOf(p.localId)
+        for load in self.loads {
+            if load.root != root || load.index != index {
+                continue
+            }
+            local source = self.sources.get(load.source as usize)
+            if !answers(self.placeAt(source), p) {
+                continue
+            }
+            if source.temp < 0 {
+                local temp = Local()
+                temp.typeName = ty.clone()
+                source.temp = self.b.locals.length() as i64
+                self.b.locals.push(temp)
+                self.number.push(self.fresh())
+            }
+            *o = placeOperand(OK_COPY, placeOf(source.temp as u32))
+            self.changed = true
+            return
+        }
+        if learn {
+            if self.loads.length() >= MOST_LOADS {
+                for i in 1..self.loads.length() {
+                    self.loads.set(i - 1, *self.loads.get(i))
+                }
+                self.loads.pop()
+            }
+            self.loads.push(Load { source: self.sources.length() as u32, root: root, index: index })
+            self.sources.push(Source { block: bi, stmt: si, slot: slot, temp: -1 })
+        }
+    }
+
+    /// The value of `o` as a part of a sum: the number of a local, or the bits of an integer.
+    fn part(self, o: *Operand, out: *u64) -> bool {
+        if o.kind == OK_CONSTANT {
+            *out = o.constant.intBits
+            return o.constant.kind == CK_INT
+        }
+        if o.place.projections.length() != 0 || self.isTaken(o.place.localId) {
+            return false
+        }
+        *out = self.numberOf(o.place.localId) as u64
+        return true
+    }
+
+    /// The number of the value statement `s` gives a local: that of the local it copies, that of
+    /// an equal sum before it, or a new one.
+    fn valueOf(self, s: *Statement, bi: u32, si: u32) -> u32 {
+        local r = &s.value
+        local ty = &self.b.locals.get(s.place.localId as usize).typeName
+        if r.kind == RK_USE {
+            local o = r.operands.get(0)
+            if o.kind != OK_CONSTANT && o.place.projections.length() == 0 && !self.isTaken(o.place.localId) &&
+                self.b.locals.get(o.place.localId as usize).typeName.equals(ty) {
+                return self.numberOf(o.place.localId)
+            }
+            return self.fresh()
+        }
+        local left: u64 = 0
+        local right: u64 = 0
+        if r.kind != RK_BINARY || r.checked || r.inWidth || !self.part(r.operands.get(0), &left) ||
+            !self.part(r.operands.get(1), &right) {
+            return self.fresh()
+        }
+        for sum in self.sums {
+            if sum.left != left || sum.right != right {
+                continue
+            }
+            local at = self.b.blocks.get(sum.block as usize).statements.get(sum.stmt as usize)
+            if at.value.op.equals(&r.op) && self.b.locals.get(at.place.localId as usize).typeName.equals(ty) &&
+                sameShape(at.value.operands.get(0), r.operands.get(0)) &&
+                sameShape(at.value.operands.get(1), r.operands.get(1)) {
+                return sum.result
+            }
+        }
+        local n = self.fresh()
+        if self.sums.length() >= MOST_SUMS {
+            for i in 1..self.sums.length() {
+                self.sums.set(i - 1, *self.sums.get(i))
+            }
+            self.sums.pop()
+        }
+        self.sums.push(Sum { block: bi, stmt: si, left: left, right: right, result: n })
+        return n
+    }
+
+    fn statement(self, bi: u32, si: u32) {
+        local s = self.b.blocks.get(bi as usize).statements.get(si as usize)
+        local r = &s.value
+        if r.kind == RK_USE || r.kind == RK_UNARY || r.kind == RK_BINARY || r.kind == RK_CAST {
+            local learn = true
+            for o, i in r.operands {
+                local checks = o.kind != OK_CONSTANT && isChecked(&o.place)
+                self.operand(o, bi, si, i as u32, learn)
+                learn = learn && !checks
+            }
+        }
+        local id = s.place.localId
+        if s.place.projections.length() != 0 {
+            self.loads.clear()
+            self.renumber(id, self.fresh())
+            return
+        }
+        if self.isTaken(id) {
+            self.loads.clear()
+            return
+        }
+        self.renumber(id, self.valueOf(s, bi, si))
+    }
+
+    fn block(self, bi: u32) {
+        for si in 0..self.b.blocks.get(bi as usize).statements.length() {
+            self.statement(bi, si as u32)
+        }
+    }
+
+    /// Walks the blocks that are reached from `root` by ways that are the only one into each block.
+    fn walk(self, root: u32, first: *Vec<i32>, sibling: *Vec<i32>) {
+        // Nothing is known here: the copies of an earlier walk hold on its ways only.
+        while self.undo.length() > 0 {
+            local old = self.undo.pop()
+            self.number.set(old.id as usize, old.number)
+        }
+        self.loads.clear()
+        self.sums.clear()
+        self.block(root)
+        local at = Vec<i32>()           // per block on the stack: its next child
+        local mark = Vec<usize>()       // and the length of `undo`, of `sums` and its loads at its end
+        local sumsAt = Vec<usize>()
+        local ends = Vec<Vec<Load>>()
+        at.push(*first.get(root as usize))
+        mark.push(self.undo.length())
+        sumsAt.push(self.sums.length())
+        ends.push(self.loads.clone())
+        while at.length() > 0 {
+            local top = at.length() - 1
+            while self.undo.length() > *mark.get(top) {
+                local old = self.undo.pop()
+                self.number.set(old.id as usize, old.number)
+            }
+            self.sums.truncate(*sumsAt.get(top))
+            local w = *at.get(top)
+            if w < 0 {
+                at.pop()
+                mark.pop()
+                sumsAt.pop()
+                ends.pop()
+                continue
+            }
+            at.set(top, *sibling.get(w as usize))
+            self.loads = ends.get(top).clone()
+            self.block(w as u32)
+            at.push(*first.get(w as usize))
+            mark.push(self.undo.length())
+            sumsAt.push(self.sums.length())
+            ends.push(self.loads.clone())
+        }
+    }
+
+    /// Puts the statement that loads each asked-for value before the one that loaded it. The last
+    /// ones go first, so the numbers of those before them stay right.
+    fn settle(self) {
+        local order = Vec<Source>()
+        for i in 0..self.sources.length() {
+            local s: Source = *self.sources.get(i)
+            if s.temp < 0 {
+                continue
+            }
+            order.push(s)
+            local k = order.length() - 1
+            while k > 0 && after(order.get(k - 1), order.get(k)) {
+                local t: Source = *order.get(k - 1)
+                order.set(k - 1, *order.get(k))
+                order.set(k, t)
+                k--
+            }
+        }
+        // Every load is taken out of its statement before the first insertion: two may be of one.
+        local made = Vec<Statement>()
+        for e in order {
+            local from_ = self.b.blocks.get(e.block as usize).statements.get(e.stmt as usize)
+            local o = from_.value.operands.get(e.slot as usize)
+            local s = Statement()
+            s.place = placeOf(e.temp as u32)
+            s.value = useRvalue(o.clone())
+            s.span = from_.span
+            s.scope = from_.scope
+            *o = placeOperand(OK_COPY, placeOf(e.temp as u32))
+            made.push(s)
+        }
+        local i = order.length()
+        while i > 0 {
+            i--
+            local e = order.get(i)
+            self.b.blocks.get(e.block as usize).statements.insert(e.stmt as usize, made.get(i).clone())
+        }
+    }
+}
+
+/// Whether `a` stands after `b`.
+fn after(a: *Source, b: *Source) -> bool {
+    if a.block != b.block { return a.block > b.block }
+    if a.stmt != b.stmt { return a.stmt > b.stmt }
+    return a.slot > b.slot
+}
+
+/// Whether reading `p` checks an index.
+fn isChecked(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).checked { return true }
+    }
+    return false
+}
+
+/// Whether the value read at `made` is that at `asked`, given equal locals: the same steps, and a
+/// check at `asked` was made at `made` too.
+fn answers(made: *Place, asked: *Place) -> bool {
+    local n = made.projections.length()
+    if n != asked.projections.length() {
+        return false
+    }
+    for i in 0..n {
+        local x = made.projections.get(i)
+        local y = asked.projections.get(i)
+        if x.kind != y.kind || !x.typeName.equals(&y.typeName) || (y.checked && !x.checked) {
+            return false
+        }
+        if x.kind == PK_FIELD && x.field != y.field {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether two operands of equal parts are both constants of one type, or both locals.
+fn sameShape(a: *Operand, b: *Operand) -> bool {
+    if (a.kind == OK_CONSTANT) != (b.kind == OK_CONSTANT) {
+        return false
+    }
+    return a.kind != OK_CONSTANT || a.constant.typeName.equals(&b.constant.typeName)
+}
+
+/// Whether two operands of `b` read through an index: the loads gvn misses are those by a local
+/// that walks.
+fn loadsTwice(b: *Body) -> bool {
+    local seen: usize = 0
+    for blk in b.blocks {
+        for s in blk.statements {
+            for o in s.value.operands {
+                if o.kind == OK_CONSTANT { continue }
+                for pr in o.place.projections {
+                    if pr.kind == PK_INDEX {
+                        seen++
+                        break
+                    }
+                }
+            }
+        }
+        if seen > 1 { return true }
+    }
+    return false
+}
+
+/// `reload`.
+export fn reload(b: *Body, cx: *OptContext) -> bool {
+    local n = b.blocks.length()
+    // Most bodies read no two elements: they pay for this scan and no graph.
+    if n == 0 || !loadsTwice(b) {
+        return false
+    }
+    local g = buildGraph(b)
+    local u = countUses(b)
+    // Per block: its first child and the next child of the same parent, -1 for none. A child has its
+    // parent as its only way in, and the parent ends in a goto or a branch.
+    local first = filled<i32>(n, -1)
+    local sibling = filled<i32>(n, -1)
+    local hasParent = filled<bool>(n, false)
+    for w in 0..n {
+        if !*g.reachable.get(w) || *g.idom.get(w) < 0 || g.predCount(w as u32) != 1 {
+            continue
+        }
+        local p = *g.preds.get(*g.predStart.get(w) as usize) as usize
+        local kind = b.blocks.get(p).terminator.kind
+        if p == w || !*g.reachable.get(p) || (kind != TK_GOTO && kind != TK_BRANCH) {
+            continue
+        }
+        hasParent.set(w, true)
+        sibling.set(w, *first.get(p))
+        first.set(p, w as i32)
+    }
+    local r = Reload(b, cx, &u.taken)
+    for w in 0..n {
+        if *g.reachable.get(w) && !*hasParent.get(w) {
+            r.walk(w as u32, &first, &sibling)
+        }
+    }
+    r.settle()
+    // `t = load; x = copy t` is one copy too many.
+    if r.changed { copyProp(b, cx) }
+    return r.changed
+}
+
+#if test
+/// How often `f` still reads through `a`, its local 0, after `reload`, with `body` as its body.
+fn readsOf(body: str) -> usize {
+    local mir = mirAfter(format("""
+export fn f(a: *u64, i: usize, h: usize, b: *u64) -> u64 {{
+    local j = i
+    local x: u64 = 0
+    {}
+    return x
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", body).asStr(), "reload")
+    assert!(mir.length() > 0)
+    return mir.split("copy _0[").length() - 1
+}
+
+@test fn theLoadOfATestAnswersTheMove() {
+    // One load for the test, and the move takes it from there.
+    assert!(readsOf("while j >= h && a[j - h] > 7 {\n a[j] = a[j - h]\n j -= h\n }") == 1)
+    assert!(readsOf("if a[j] > 7 { x = a[j] }") == 1)
+}
+
+@test fn aWriteBetweenTwoLoadsKeepsBoth() {
+    assert!(readsOf("if a[j] > 7 {\n a[h] = 0\n x = a[j]\n }") == 2)
+    // Another pointer may be the same.
+    assert!(readsOf("if a[j] > 7 {\n b[0] = 0\n x = a[j]\n }") == 2)
+    assert!(readsOf("if a[j] > 7 {\n j += 1\n x = a[j]\n }") == 2)
+    assert!(readsOf("if a[j - h] > 7 {\n h += 1\n x = a[j - h]\n }") == 2)
+    // Two ways into the second load.
+    assert!(readsOf("if i > h {\n x = a[j]\n }\n x += a[j]") == 2)
+    // `k` is `j` on the way in only.
+    assert!(readsOf("local k = j\n if i > h { k = h }\n if a[j] > 7 {\n x = a[k]\n }") == 2)
+}
+#endif

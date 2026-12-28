@@ -249,7 +249,7 @@ relies on, each with its source. Keep it current with every codegen change.
   branches are resolved: copies and zeros move into the words that read them, address sums and the low
   bits of a global's address into the load or store, shifts into the operation, neighbour loads and
   stores become `ldp` and `stp`, a compare with 0 or an `and` of one bit and its branch become `tbz` or
-  `tbnz`, an `and` and its compare with 0 become `tst`. Two loads stay apart when the function stores one of the two alone: a pair that waits for
+  `tbnz`, an `and` and its compare with 0 become `tst`, and the compare with 0 of a `cset` goes, as its flags are still there. Two loads stay apart when the function stores one of the two alone: a pair that waits for
   such a store was 13% slower in the loop of a map iterator.
   - Words only go or change in place, so branches only get shorter: `tbz`, which reaches 32 KiB, is
     chosen by the distance before the pass, and past it the compare and the branch stay.
@@ -261,6 +261,15 @@ relies on, each with its source. Keep it current with every codegen change.
   that lies across a 4 KiB page up to twice as long. The text section of a whole program is aligned to such a page, and a
   function with a loop of up to 64 instructions across one starts up to 63 `nop`s later. The object of one
   module (`--incremental`, units) is left as it is.
+- Small loops in one line (arm64/isel/lines.xl, where pages.xl runs): the loop of comb sort ran up to a tenth slower
+  when it started too late in a 64-byte line. An innermost loop of at most 16 instructions without a call, with a test
+  that skips a part of it, gets `nop`s before it when it would cross a line, behind a jump when one is before it, and
+  its function starts only where in a line its loops stay whole. A loop without such a test ran the same everywhere and
+  is left alone. The text of the compiler grew by 0.2%; test/unit/small_loops.test.xl.
+- A load just made (mir/opt/reload.xl, from `-O2`): gvn forwards a load only when the locals of its place are written
+  once, and the index of a loop that walks is not. A later load of the same place takes the value, over a chain of
+  blocks with one way in each, with no store into memory and no call between, and with no check the first load did not
+  make. Comb sort is unchanged; shell and heap sort gained 4%; test/unit/reload.test.xl.
 - The places of the slots (common/slots.xl) are functions over numbers with proofs: for three locals of any size and
   alignment no two slots share a byte, each is aligned, and with a stack cookie the arrays lie between the other locals
   and the cookie.
