@@ -68,7 +68,7 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
 - 1.2 `Vec` and `String`: vec/struct-vec 10.7 (C 8.7) and vec/push-grow 16.6 (14.1), more page faults than C
   (`LARGE_SIZE` of the xl-std allocator at 1 MB may give 1 ms of struct-vec, nothing of push-grow); vec/string-build 34.1 with the next std (30), no cause
   proved; vec/insert-front 54.3 (51.4); vec/reverse 20.9 (18.6).
-- 1.3 Sorting: sort10/std-sort 23.4 with the next std (Rust 13.4), about 12 instructions an element in the partition
+- 1.3 Sorting: sort10/std-sort 23.4 (Rust 13.4), about 12 instructions an element in the partition
   against 7; merge 66 to 68 (47.5), its branch on the comparison: the form with selects takes 54 by hand, which needs a
   branch with loads, a store and two counters made into selects; comb 79 to 80 (63.8), heap 54.3 (46.9) and shell 84
   (79), no cause proved; radix 4.2 (3.8).
