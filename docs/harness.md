@@ -124,6 +124,8 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
 - `test [XLC]`: `unit`, then `e2e`.
 - `exports read OUT`: what each system DLL of this Windows exports, one line per name. `exports write IN...` puts such
   files of an x64 and an arm64 system together into src/link/dlls, the own import tables of xlc.
+- `listing`: the bytes of the instructions in src/link/crt, made again with llvm-mc after an instruction was changed.
+  `bun test tools` fails when a byte is not that of its instruction; without llvm-mc it does not look.
 - `fuzz [XLC] [-s SEED] [-n COUNT] [-j N] [--ways LIST] [--reduce] [--print]`: random programs
   whose output is known (below). XLC defaults to $XLC, else build/xlc.
 - `native [-j N] [--xlc XLC]`: the encoders against the system assembler (macOS). Each case

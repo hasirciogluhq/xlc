@@ -268,15 +268,18 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   (docs/pc-windows-msvc/layouts.md, section 7). Directory names match without case and the newest
   version is taken. A tree without libraries for the target's CPU is an error.
 - Own import tables (src/link/dlls): a library that is not found is replaced by the table of its DLL when there is
-  one: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase, ntoskrnl, hal and fltmgr. A name is taken from
+  one: kernel32, ntdll, user32, gdi32, advapi32, ws2_32, bcrypt, ucrtbase, the 15 sets api-ms-win-crt-*, ntoskrnl, hal
+  and fltmgr. A name is taken from
   them only when nothing else defines it; an i386 `_Sleep@4` finds `Sleep`. The harness command `exports` makes the
   tables from the DLLs of Windows.
 - `--crt` (a program): `static` links libcmt.lib, libvcruntime.lib, libucrt.lib and kernel32.lib
   (cl.exe /MT), `dynamic` msvcrt.lib, vcruntime.lib, ucrt.lib and kernel32.lib (/MD); then every
   library a `/DEFAULTLIB` directive of a read object names and no `/NODEFAULTLIB` excludes,
   until no member read names another; searched as `-l` libraries. The entry is the CRT's
-  `mainCRTStartup` (`_mainCRTStartup` on i686). `ucrt` links no library: the own tables of ucrtbase, kernel32 and
-  ntdll give the names, and `mainCRTStartup` is an object of the linker (src/link/ucrtstart.xl). A `/DEFAULTLIB` that
+  `mainCRTStartup` (`_mainCRTStartup` on i686). `ucrt` links no library: the own tables of the
+  api-ms-win-crt-* sets, ucrtbase, kernel32 and ntdll give the names. `mainCRTStartup` is an object of the linker
+  (src/link/ucrtstart.xl). The entry of a DLL and the parts of the runtime that no DLL exports are listings of machine
+  code (src/link/crt), of which each becomes an object that is read like the member of a library. A `/DEFAULTLIB` that
   names a part of Microsoft's runtime is passed over then, as is one that is not found. Without `--crt` the directives name nothing to
   load, as with `/nodefaultlib`.
 
@@ -401,7 +404,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   become one COFF object with `.rsrc$01` and `.rsrc$02`, as cvtres.exe makes, so `.rsrc` needs no other care.
   Two resources with the same type, name and language are an error, and so are two objects of cvtres.exe.
 - `--link-arg /MANIFEST:EMBED[,ID=N]` adds a manifest as a resource, ID 1 in a program and 2 in a DLL, with what
-  `/MANIFESTUAC` and `/MANIFESTDEPENDENCY` say. Without it no manifest is written.
+  `/MANIFESTUAC` and `/MANIFESTDEPENDENCY` say. `/MANIFESTINPUT:FILE` merges a manifest into it (src/link/manifest.xl):
+  an element that a manifest has once takes the children of both, another one stays once for each content, and two
+  values of one attribute are an error. `/MANIFEST`, or `/MANIFESTDEPENDENCY` without `/MANIFEST:EMBED`, writes the
+  manifest to OUTPUT.manifest or to the file of `/MANIFESTFILE:FILE`.
 - The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash.
 - `--link-arg /NATVIS:FILE` and `/SOURCELINK:FILE` put a file into the PDB as a named stream; without `-g` they do
   nothing. Both may be given more than once.

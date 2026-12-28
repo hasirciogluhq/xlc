@@ -199,3 +199,43 @@ https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Symbols/NativeSym
   and, in its low 16 bits, the hash are the offset of that path in `/names`. The value is 40 bytes: u32 40, u32
   version, u32 CRC-32 with start 0 and no inversion, u32 size of the file, u32 path as given (an offset in
   `/names`), u32 object name (1), u32 the key again, u8 compression, u8 virtual, 10 zero bytes.
+
+## 12. Manifests of the user
+
+Source: link.exe and mt.exe of Visual Studio 2022 on the windows-2025 runner, each case linked and its manifest read
+back; https://learn.microsoft.com/en-us/cpp/build/reference/manifestinput-specify-manifest-input.
+
+- `/MANIFESTINPUT` without `/MANIFEST:EMBED` is LNK1220.
+- link.exe writes `IMAGE.manifest` for `/MANIFEST` and for `/MANIFESTDEPENDENCY`, and none without an option.
+- Two manifests: `<trustInfo>`, `<application>`, `<windowsSettings>` and `<compatibility>` are merged; the same
+  `<supportedOS>` or `<dependency>` twice is there once; two values of `<dpiAware>` are both kept; two values of `level`
+  are the error c1010001, also with `/MANIFESTUAC` left at its default; the namespaces asm.v2 and asm.v3 match.
+- A file that is no XML is c1010070, one with another root than `<assembly>` c1010005.
+
+## 13. Data of C++ on x86-64 and arm64
+
+Sources: LLVM, clang/lib/CodeGen/MicrosoftCXXABI.cpp, llvm/lib/CodeGen/AsmPrinter/WinException.cpp; cl.exe objects
+of the windows-2025 runner read with dumpbin. An RVA is a u32; the fields are u32 where nothing else is said.
+
+- Type descriptor: address of `??_7type_info@@6B@`, a word 0, the decorated name (`.?AVbad_alloc@std@@`) and a 0.
+- Complete object locator, whose address lies in the word before the function table: 1, offset, offset of the constructor
+  displacement, RVAs of the type descriptor, the class hierarchy and itself.
+- Class hierarchy: 0, attributes, number of bases (the class included), RVA of the array of their RVAs. A base: RVA of
+  its type descriptor, number of bases below it, three displacements (0, -1, 0), attributes (0x40), RVA of its hierarchy.
+- Throw record: attributes, RVA of the destructor, of the forward handler, and of the list of types: a count and RVAs. A
+  type: properties, RVA of its descriptor, three displacements, size, RVA of the copy constructor (0: the bytes).
+- FuncInfo of `__CxxFrameHandler3`, the handler data: 0x19930522, number of states, RVA of the states, number of `try`
+  blocks, RVA of them, number of places, RVA of them, offset of a word in the frame that starts as -2, RVA of the
+  exception specification, flags (1: only C++ exceptions). A state: the state after it, RVA of its cleanup. A `try`:
+  first and last state, last state of its handlers, number and RVA of the handlers. A handler: adjectives (0x40 for
+  `catch (...)`), RVA of the type, offset of the object, RVA of the code, offset of the frame. A place: RVA, state.
+- Offsets in a frame count from rsp behind the prologue on x86-64, and from sp at the call on arm64.
+- A cleanup gets the frame in rdx on x86-64; on both machines the callee-saved registers have the values of the
+  function. A handler returns the address to go on at.
+- `/GS`: the data of `__GSHandlerCheck` is an i32, the offset of the cookie in the frame with flags in the low bits (3 on
+  x86-64: bit 0 for the search, 1 for the unwinding, 2 for an aligned frame, whose offset and alignment follow; 2 on
+  arm64). For `_EH` it lies behind the RVA of FuncInfo, for `_SEH` behind the scope table. x86-64 keeps the cookie
+  xor rsp (or the frame register). On arm64 `__security_push_cookie` takes 16 bytes of the stack and keeps sp minus the
+  cookie at sp + 8; it and `__security_pop_cookie` change x16 and x17 only.
+- Static locals: the guard is 0 before, -1 during, and the epoch after the construction. `_Init_global_epoch` and the
+  thread's `_Init_thread_epoch` start as 0x80000000.
