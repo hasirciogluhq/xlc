@@ -46,8 +46,7 @@ macro forward(f: ident, args: expr...) { f(args...) }
 - A parameter is `name: kind`, the kind one of `expr`, `type`, `ident`, `block` and `items`. An
   `expr` argument of several tokens stays one operand.
 - `macro` is no keyword: it starts a definition only when a name follows on the same line.
-  `define name(...) { ... }` is still accepted for the stdlib, which has one; new code MUST NOT
-  use it.
+  `define` makes a constant only: `define name(...) { ... }` is an error.
 - `export macro` makes it importable. An importer gets every exported macro of a module it
   imports.
 - The last parameter MAY be variadic, `items: kind...`: it takes the arguments left over, also
@@ -59,7 +58,7 @@ macro forward(f: ident, args: expr...) { f(args...) }
     loop of the program, so it stands anywhere in the body: between statements, items or fields,
     or inside an expression. A `local` in it is fresh in every round.
 - A call that names neither a macro nor an `@macro fn` in scope is E0004.
-- The name of a macro (`macro`, `define name(...)` or `@macro fn`) in any other place than `name!(...)` is
+- The name of a macro (`macro` or `@macro fn`) in any other place than `name!(...)` is
   E0803: a call without `!`, a value, a type, the target of a function alias. So an `@macro fn` is never
   called as a function, also not by another one. A local or a parameter of the name hides the macro.
 

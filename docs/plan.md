@@ -98,8 +98,7 @@ What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
-- 3.1 `define name(...) { ... }` is an error and `define` means a constant only.
-- 3.2 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+- 3.1 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
 
 ### 4. Verification (docs/verification.md)
