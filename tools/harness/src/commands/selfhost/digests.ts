@@ -66,7 +66,7 @@ export function digestsCheck(stage3: Xlc, std: readonly string[], file: string):
         await orderedMap(all, ctx.jobs, async (b) => {
           const id = b.digests[0]!.name;
           await runCase(`selfhost/digests/${id}`, ctx, async () => {
-            const dir = join(work, id);
+            const dir = join(work, id.replace("/", "-"));
             await mkdirs(dir);
             // The libraries of a Visual Studio on the host would stand in for the tables of xlc.
             const r = await capture([stage3.path, ...b.args, "--target", b.target, "-o", b.out], { cwd: dir, label: `digest ${id}`, env: { LIB: "" } });
