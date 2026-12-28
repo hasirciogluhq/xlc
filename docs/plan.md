@@ -120,7 +120,14 @@ What an item names in `xl` or xl-lsp is done in their repositories and needs a r
   program shows none. Making the sums when the server is idle would hide it.
 - 5.2 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
   and `xl build` give xlc the same options (xlang repository).
-- 5.3 The release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.24 or newer.
+- 5.3 This item goes first, before step 1: the release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.33. The server
+  has hover, definition, completion, inlay hints, diagnostics, formatting and progress. It lacks, each a request that
+  docs/serve.md describes:
+  - references, highlights, rename, type definition, implementations, names of the program, calls;
+  - outline, signature help, semantic tokens, ranges of a selection;
+  - code actions: the fixes of a diagnostic, the actions of a selection, the order of imports;
+  - rows of `complete` with `edits` and with snippets; hints of drops and moves;
+  - `runs` as a code lens, `expand` and `remarks` as commands. xl-vscode has to implement the command that runs a test.
 - 5.4 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
   that has it.
 - 5.5 `--serve`, what is left:
