@@ -1,0 +1,462 @@
+// promote: the scalar fields that a loop reads and writes in the slot of a local live in locals of
+// their own for the time of the loop, so no turn loads what the turn before has stored.
+//
+// The preheader loads each field, the loop uses the local, and every edge that leaves the loop stores
+// the fields it may have written back. A call, a drop or a checked statement inside the loop gets the
+// same stores before it: it may unwind, and then the cleanup of the frame reads the local.
+//
+// This is right only when nothing but the places rewritten here can reach the local while the loop
+// runs: no address of it is taken, and it is not dropped, in the loop or on any way to it. An address
+// taken behind the loop sees the fields stored back.
+from "std" import String, Vec, format
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Local, PK_FIELD, OK_COPY,
+    OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_SLICE, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
+    CL_INDIRECT, CL_INTERFACE, LK_PARAM, LK_TEMP, placeOf, placeOperand
+from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STRUCT, K_TUPLE, K_STR, K_SLICE
+from "../../util/collections/vecs" import filled
+from "context" import OptContext
+from "cfg" import Cfg, buildCfg, mayLoop, blocksOfLoop, noUses, countStatement, countTerminator
+from "loops" import headers, preheader, mayPanic, samePlace
+
+/// Whether the `an` bytes at `a` and the `bn` bytes at `b`, both at least one, have no byte in common.
+/// The offsets are those of fields of one local, so neither sum wraps.
+fn disjoint(a: u32, an: u32, b: u32, bn: u32) -> bool {
+    return a as u64 + an as u64 <= b as u64 || b as u64 + bn as u64 <= a as u64
+}
+
+@proof fn disjointFieldsShareNoByte() {
+    local a = __builtin_any<u32>()
+    local an = __builtin_any<u32>()
+    local b = __builtin_any<u32>()
+    local bn = __builtin_any<u32>()
+    local x = __builtin_any<u64>()
+    assume(an > 0 && bn > 0)
+    local inA = x >= a as u64 && x < a as u64 + an as u64
+    local inB = x >= b as u64 && x < b as u64 + bn as u64
+    if disjoint(a, an, b, bn) {
+        assert!(!(inA && inB))
+    } else {
+        // The later of the two starts lies in both.
+        local first = a > b ? a as u64 : b as u64
+        assert!(first >= a as u64 && first < a as u64 + an as u64)
+        assert!(first >= b as u64 && first < b as u64 + bn as u64)
+    }
+}
+
+/// One field of a local that the loop holds in `holder`.
+class Field {
+    place: Place      ///< the local and the field steps to the scalar
+    offset: u32
+    size: u32
+    holder: u32       ///< the local that stands for it inside the loop
+    written: bool
+}
+
+/// The fields one loop holds in locals.
+class Promotion {
+    fields: Vec<Field>
+    refused: Vec<bool>   ///< per local: some use of it in the loop is not one of a scalar field, or it is reachable
+
+    /// The number of the steps of `p` that lead to a scalar field, 0 when `p` uses its local otherwise.
+    fn scalarSteps(self, cx: *OptContext, b: *Body, p: *Place) -> usize {
+        local ty: str = b.locals.get(p.localId as usize).typeName.asStr()
+        for i in 0..p.projections.length() {
+            local pr = p.projections.get(i)
+            local k = cx.lay.kind(ty)
+            if pr.kind != PK_FIELD || (k != K_STRUCT && k != K_TUPLE && k != K_STR && k != K_SLICE) {
+                return 0
+            }
+            ty = pr.typeName.asStr()
+            local to = cx.lay.kind(ty)
+            if to == K_INT || to == K_FLOAT {
+                return i + 1
+            }
+        }
+        return 0
+    }
+
+    /// Takes in the use `p` of a local; `write` when it is the target of a store. `p` may be any place:
+    /// only fields of a local of this function, one that is no parameter, matter.
+    fn see(self, cx: *OptContext, b: *Body, p: *Place, write: bool) {
+        local id = p.localId as usize
+        local l = b.locals.get(id)
+        if *self.refused.get(id) || l.kind == LK_PARAM {
+            return
+        }
+        local k = cx.lay.kind(l.typeName.asStr())
+        if k != K_STRUCT && k != K_STR && k != K_SLICE && k != K_TUPLE {
+            return
+        }
+        local n = self.scalarSteps(cx, b, p)
+        if n == 0 {
+            self.refused.set(id, true)
+            return
+        }
+        local head = p.clone()
+        head.projections.truncate(n)
+        local i = self.indexOf(&head)
+        if i >= 0 {
+            // A store to what a field points at writes no field.
+            if write && n == p.projections.length() { self.fields.get(i as usize).written = true }
+            return
+        }
+        local f = Field()
+        f.offset = 0
+        local ty: str = l.typeName.asStr()
+        for s in 0..n {
+            local pr = head.projections.get(s)
+            f.offset += cx.lay.fieldOff(ty, pr.field) as u32
+            ty = pr.typeName.asStr()
+        }
+        local size: u64 = 0
+        local align: u64 = 1
+        cx.lay.sizeAlign(ty, &size, &align)
+        f.size = size as u32
+        f.written = write && n == p.projections.length()
+        f.holder = 0
+        f.place = head
+        // Fields that overlap without being one, as those of a union do, keep the local in memory.
+        for other in self.fields {
+            if other.place.localId == p.localId && !disjoint(f.offset, f.size, other.offset, other.size) {
+                self.refused.set(id, true)
+                return
+            }
+        }
+        self.fields.push(f)
+    }
+
+    /// The field at exactly the steps of `head`, or -1.
+    fn indexOf(self, head: *Place) -> i64 {
+        for f, i in self.fields {
+            if samePlace(&f.place, head) { return i as i64 }
+        }
+        return -1
+    }
+
+    /// Every place of statement `s`.
+    fn seeStatement(self, cx: *OptContext, b: *Body, s: *Statement) {
+        self.see(cx, b, &s.place, true)
+        if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE {
+            // The address of what a field points at is fine; that of the local itself is found apart.
+            self.see(cx, b, &s.value.place, false)
+        }
+        for o in s.value.operands {
+            if o.kind != OK_CONSTANT { self.see(cx, b, &o.place, false) }
+        }
+    }
+
+    /// Every place the terminator of block `bi` uses. A drop needs none: it gets the fields stored
+    /// back before it, and `refuseReachable` finds one of the local itself.
+    fn seeTerminator(self, cx: *OptContext, b: *Body, bi: usize) {
+        local t = &b.blocks.get(bi).terminator
+        if t.kind == TK_BRANCH {
+            if t.operand.kind != OK_CONSTANT { self.see(cx, b, &t.operand.place, false) }
+            return
+        }
+        if t.kind != TK_CALL { return }
+        // The operands a terminator does not use name local 0, which a body need not have.
+        local indirect = t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE
+        if indirect && t.callee.value.kind != OK_CONSTANT { self.see(cx, b, &t.callee.value.place, false) }
+        for a in t.args {
+            if a.kind != OK_CONSTANT { self.see(cx, b, &a.place, false) }
+        }
+        if t.hasDestination { self.see(cx, b, &t.destination, true) }
+    }
+
+    /// Refuses the locals whose address is taken, or that are dropped, in the loop or on a way to it.
+    fn refuseReachable(self, b: *Body, g: *Cfg, h: u32) {
+        local seen = filled(b.blocks.length(), false)
+        local work = Vec<u32>()
+        seen.set(h as usize, true)
+        work.push(h)
+        local u = noUses(b.locals.length())
+        while work.length() > 0 {
+            local bi = work.pop() as usize
+            local blk = b.blocks.get(bi)
+            for si in 0..blk.statements.length() { countStatement(b, &u, blk.statements.get(si)) }
+            countTerminator(b, &u, &blk.terminator)
+            local ps = g.preds.get(bi)
+            for k in 0..ps.length() {
+                local p = *ps.get(k)
+                if !*seen.get(p as usize) {
+                    seen.set(p as usize, true)
+                    work.push(p)
+                }
+            }
+        }
+        for f in self.fields {
+            if u.isTaken(f.place.localId) { self.refused.set(f.place.localId as usize, true) }
+        }
+    }
+
+    /// Drops the fields of the refused locals.
+    fn prune(self) {
+        local i: usize = 0
+        while i < self.fields.length() {
+            if *self.refused.get(self.fields.get(i).place.localId as usize) {
+                self.fields.swapRemove(i)
+            } else {
+                i++
+            }
+        }
+    }
+
+    /// Makes the local of each field and loads it at the end of block `ph`.
+    fn load(self, b: *Body, ph: u32) {
+        local end = &b.blocks.get(ph as usize).terminator
+        local span = end.span
+        local scope = end.scope
+        for f in self.fields {
+            f.holder = b.locals.length() as u32
+            local l = Local()
+            l.kind = LK_TEMP
+            l.typeName = f.place.projections.get(f.place.projections.length() - 1).typeName.clone()
+            local s = Statement()
+            s.place = placeOf(f.holder)
+            s.value.kind = RK_USE
+            s.value.typeName = l.typeName.clone()
+            s.value.operands.push(placeOperand(OK_COPY, f.place.clone()))
+            s.span = span
+            s.scope = scope
+            b.locals.push(l)
+            b.blocks.get(ph as usize).statements.push(s)
+        }
+    }
+
+    /// Puts the holder in place of the field steps of `p`.
+    fn rename(self, p: *Place) {
+        for f in self.fields {
+            local n = f.place.projections.length()
+            if p.localId != f.place.localId || p.projections.length() < n { continue }
+            local head = p.clone()
+            head.projections.truncate(n)
+            if !samePlace(&head, &f.place) { continue }
+            local rest = placeOf(f.holder)
+            for i in n..p.projections.length() {
+                rest.projections.push(p.projections.get(i).clone())
+            }
+            *p = rest
+            return
+        }
+    }
+
+    fn renameOperand(self, o: *Operand) {
+        if o.kind == OK_CONSTANT { return }
+        local was = o.place.localId
+        self.rename(&o.place)
+        // The holder keeps its value for the turns to come.
+        if was != o.place.localId { o.kind = OK_COPY }
+    }
+
+    /// The stores of the written fields, put before statement `at` of `to`; how many there are.
+    fn storeBack(self, to: *BasicBlock, at: usize, scope: u32) -> usize {
+        local n: usize = 0
+        local end = &to.terminator
+        for f in self.fields {
+            if !f.written { continue }
+            local s = Statement()
+            s.place = f.place.clone()
+            s.value.kind = RK_USE
+            s.value.typeName = f.place.projections.get(f.place.projections.length() - 1).typeName.clone()
+            s.value.operands.push(placeOperand(OK_COPY, placeOf(f.holder)))
+            s.span = end.span
+            s.scope = scope
+            to.statements.insert(at + n, s)
+            n++
+        }
+        return n
+    }
+
+    /// Renames the places of block `bi` of the loop and stores the fields before what may unwind.
+    fn rewrite(self, b: *Body, bi: usize) {
+        local blk = b.blocks.get(bi)
+        local i: usize = 0
+        while i < blk.statements.length() {
+            local panics = mayPanic(blk.statements.get(i))
+            if panics { i += self.storeBack(blk, i, blk.statements.get(i).scope) }
+            local s = blk.statements.get(i)
+            self.rename(&s.place)
+            self.rename(&s.value.place)
+            for o in s.value.operands { self.renameOperand(o) }
+            i++
+        }
+        local t = &blk.terminator
+        self.renameOperand(&t.operand)
+        self.renameOperand(&t.callee.value)
+        for a in t.args { self.renameOperand(a) }
+        if t.kind == TK_CALL && t.hasDestination { self.rename(&t.destination) }
+        if t.kind == TK_CALL || t.kind == TK_DROP { self.storeBack(blk, blk.statements.length(), t.scope) }
+    }
+
+    /// Sends every edge that leaves the loop through a block that stores the fields.
+    fn storeOnExits(self, b: *Body, inLoop: *Vec<bool>) {
+        local stores = false
+        for f in self.fields { if f.written { stores = true } }
+        if !stores { return }
+        local outside = Vec<u32>()   // the targets outside the loop, and the blocks made for them
+        local via = Vec<u32>()
+        for bi in 0..inLoop.length() {
+            if !*inLoop.get(bi) { continue }
+            for k in 0..b.blocks.get(bi).terminator.targets.length() {
+                local to = *b.blocks.get(bi).terminator.targets.get(k)
+                if to as usize < inLoop.length() && *inLoop.get(to as usize) { continue }
+                local made: i64 = -1
+                for m in 0..outside.length() {
+                    if *outside.get(m) == to { made = *via.get(m) as i64 }
+                }
+                if made < 0 {
+                    made = b.blocks.length() as i64
+                    local blk = BasicBlock()
+                    blk.terminator.kind = TK_GOTO
+                    blk.terminator.targets.push(to)
+                    blk.terminator.span = b.blocks.get(bi).terminator.span
+                    blk.terminator.scope = b.blocks.get(bi).terminator.scope
+                    b.blocks.push(blk)
+                    self.storeBack(b.blocks.get(made as usize), 0, b.blocks.get(bi).terminator.scope)
+                    outside.push(to)
+                    via.push(made as u32)
+                }
+                b.blocks.get(bi).terminator.targets.set(k, made as u32)
+            }
+        }
+    }
+}
+
+/// Whether the loop of the blocks `inLoop` has an edge an unwind or a `catch` takes. A new block
+/// cannot stand on such an edge.
+fn unwindsInside(b: *Body, inLoop: *Vec<bool>) -> bool {
+    for bi in 0..inLoop.length() {
+        if !*inLoop.get(bi) { continue }
+        local t = &b.blocks.get(bi).terminator
+        if t.hasUnwind || t.kind == TK_TRY { return true }
+    }
+    return false
+}
+
+fn promoteLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
+    local inLoop = blocksOfLoop(b, g, h)
+    if unwindsInside(b, &inLoop) {
+        return false
+    }
+    local p = Promotion()
+    p.refused = filled(b.locals.length(), false)
+    for bi in 0..inLoop.length() {
+        if !*inLoop.get(bi) { continue }
+        local blk = b.blocks.get(bi)
+        for si in 0..blk.statements.length() { p.seeStatement(cx, b, blk.statements.get(si)) }
+        p.seeTerminator(cx, b, bi)
+    }
+    p.prune()
+    // A field the loop only reads is licm's.
+    local written = false
+    for f in p.fields { if f.written { written = true } }
+    if !written {
+        return false
+    }
+    p.refuseReachable(b, g, h)
+    p.prune()
+    written = false
+    for f in p.fields { if f.written { written = true } }
+    if !written {
+        return false
+    }
+    local ph = preheader(b, g, h, &inLoop)
+    if ph < 0 {
+        return false
+    }
+    p.load(b, ph as u32)
+    for bi in 0..inLoop.length() {
+        if *inLoop.get(bi) { p.rewrite(b, bi) }
+    }
+    p.storeOnExits(b, &inLoop)
+    return true
+}
+
+/// `promote`, the innermost loops first: what a loop stores back is a use in the loop around it.
+/// With `-g2` a debugger reads the slot, so it stays as the program writes it.
+export fn promote(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.variables || !mayLoop(b) {
+        return false
+    }
+    local g = buildCfg(b)
+    local hs = headers(&g)
+    local changed = false
+    for i in 0..hs.length() {
+        if b.blocks.length() != g.n {
+            g = buildCfg(b)
+        }
+        if promoteLoop(cx, b, &g, *hs.get(i)) {
+            changed = true
+        }
+    }
+    return changed
+}
+
+#if test
+/// `fill` after `promote`, with `more` in every turn of its loop and `after` behind it.
+fn fillLoop(before: str, more: str, after: str) -> String {
+    local mir = mirAfter(format("""
+struct List {{ at: *u64, len: u64 }}
+@noinline fn lend(s: *List) {{ s.len += 0 }}
+@noinline fn outside() {{ }}
+export fn fill(p: *u64, n: u64) -> u64 {{
+    local s = List {{ at: p, len: 0 }}
+    {}
+    local i: u64 = 0
+    while i < n {{
+        s.at[s.len as usize] = i
+        s.len = s.len + 1
+        i += 1
+        {}
+    }}
+    {}
+    return s.len
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", before, more, after).asStr(), "promote")
+    local parts = mir.split("fn fill")
+    assert!(parts.length() == 2)
+    return parts.get(1).clone()
+}
+
+/// The stores to the length field, `_2.1 = ...`, in `mir`.
+fn lengthStores(mir: *String) -> usize {
+    return mir.split("_2.1 = ").length() - 1
+}
+
+@test fn aFieldAddressedOnlyBehindTheLoopIsStoredOnceBehindIt() {
+    local mir = fillLoop("", "", "lend(&s)")
+    // Read before the loop and by the return; the only store is the one behind the loop.
+    assert!(mir.split("copy _2.1").length() == 3)
+    assert!(lengthStores(&mir) == 1)
+}
+
+@test fn aLocalWhoseAddressIsOutStaysInMemory() {
+    // Each turn adds to the field itself, also after the loop is unrolled.
+    local step = "_2.1 = copy _2.1 + const 1"
+    local before = fillLoop("lend(&s)", "", "")
+    assert!(before.contains(step))
+    local inside = fillLoop("", "lend(&s)", "")
+    assert!(inside.contains(step))
+    local free = fillLoop("", "", "lend(&s)")
+    assert!(!free.contains(step))
+}
+
+@test fn aLoopInABodyWithoutLocalsIsLeftAlone() {
+    local mir = mirAfter("""
+export fn halt() { while true { } }
+@entry fn main() -> i32 { return 0 }
+""", "promote")
+    assert!(mir.contains("fn halt"))
+}
+
+@test fn aCallInTheLoopSeesTheStoredField() {
+    local mir = fillLoop("", "outside()", "lend(&s)")
+    // Stored before the call and behind the loop.
+    assert!(lengthStores(&mir) == 2)
+}
+#endif

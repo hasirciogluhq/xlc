@@ -13,12 +13,26 @@
 //   3. the other targets, last first
 //
 // The blocks only the landing pad reaches come after those of the entry.
-from "std" import Vec
-from "../model" import Body, Terminator, TK_UNREACHABLE, TK_RESUME, TK_CALL, TK_TRY
+//
+// A detour is moved behind its loop: the blocks on the one side of a branch in a loop that lead back to
+// the other side and make a call, as the growth of a container before a push does. The path without the
+// call then runs on with no taken branch, and the two jumps the detour costs are small beside its call.
+from "std" import Vec, String, format
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+#if test
+from "../model" import BasicBlock, TK_GOTO, TK_RETURN
+#endif
+from "../model" import Body, Terminator, TK_UNREACHABLE, TK_RESUME, TK_CALL, TK_TRY, TK_BRANCH
 from "context" import OptContext
 from "../../util/collections/vecs" import filled, withCapacity
-from "cfg" import Cfg, buildCfg, mayLoop
+from "cfg" import Cfg, buildCfg, mayLoop, blocksOfLoop
 from "rewrite" import reorderBlocks
+
+/// The most blocks a detour has.
+const DETOUR_LIMIT: usize = 32
 
 /// Whether block `i` seldom runs: it ends without a way on.
 fn isCold(b: *Body, i: u32) -> bool {
@@ -83,6 +97,89 @@ fn visit(b: *Body, g: *Cfg, root: u32, seen: *Vec<bool>, out: *Vec<u32>) {
     }
 }
 
+/// The blocks of the detour that starts at `w`, one successor of branch `v`, and comes back to the
+/// other, `x`: all entered only from `v` or each other and in the loop of `v`, a block that never returns
+/// aside, and one of them calls. Empty when there is none.
+fn detour(b: *Body, g: *Cfg, v: u32, w: u32, x: u32) -> Vec<u32> {
+    local none = Vec<u32>()
+    local out = Vec<u32>()
+    local cold = Vec<u32>()
+    local work = Vec<u32>()
+    work.push(w)
+    local calls = false
+    local back = false
+    while work.length() > 0 {
+        local i = work.pop()
+        if i == x {
+            back = true
+            continue
+        }
+        if out.contains(&i) { continue }
+        if i == v || out.length() == DETOUR_LIMIT { return none }
+        // A block that never returns has no depth of its own.
+        if isCold(b, i) {
+            if !cold.contains(&i) { cold.push(i) }
+            continue
+        }
+        if *g.depth.get(i as usize) != *g.depth.get(v as usize) { return none }
+        out.push(i)
+        local t = &b.blocks.get(i as usize).terminator
+        if t.kind == TK_CALL { calls = true }
+        local succ = t.successors()
+        for k in 0..succ.length() { work.push(*succ.get(k)) }
+    }
+    if !back || !calls { return none }
+    // Nothing else leads into it.
+    for i in 0..out.length() {
+        local ps = g.preds.get(*out.get(i) as usize)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if p != v && !out.contains(&p) { return none }
+        }
+    }
+    // A panic that only the detour reaches goes with it; a shared one stays.
+    for c in cold {
+        local ps = g.preds.get(*c as usize)
+        local own = true
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if p != v && !out.contains(&p) { own = false }
+        }
+        if own { out.push(*c) }
+    }
+    return out
+}
+
+/// Moves every detour of `order` behind the last block of its loop.
+fn moveDetours(b: *Body, g: *Cfg, order: *Vec<u32>) {
+    for v in 0..b.blocks.length() {
+        local t = &b.blocks.get(v).terminator
+        if t.kind != TK_BRANCH || *g.depth.get(v) == 0 || *g.header.get(v) < 0 { continue }
+        local first = *t.targets.get(0)
+        local second = *t.targets.get(1)
+        if first == second { continue }
+        local d = detour(b, g, v as u32, first, second)
+        if d.length() == 0 { d = detour(b, g, v as u32, second, first) }
+        if d.length() == 0 { continue }
+        local inLoop = blocksOfLoop(b, g, *g.header.get(v) as u32)
+        local moved = withCapacity<u32>(order.length())
+        local kept = withCapacity<u32>(d.length())
+        local last: i64 = -1
+        for i in 0..order.length() {
+            local x = *order.get(i)
+            if d.contains(&x) {
+                kept.push(x)
+                continue
+            }
+            if *inLoop.get(x as usize) { last = moved.length() as i64 }
+            moved.push(x)
+        }
+        if last < 0 { continue }
+        for i in 0..kept.length() { moved.insert(last as usize + 1 + i, *kept.get(i)) }
+        *order = moved
+    }
+}
+
 /// `layout`. It runs after `simplify-cfg`, so a root reaches every block.
 export fn layout(b: *Body, cx: *OptContext) -> bool {
     local n = b.blocks.length()
@@ -104,6 +201,7 @@ export fn layout(b: *Body, cx: *OptContext) -> bool {
     if order.length() != n {
         return false
     }
+    if loops && cx.opts.level >= 3 { moveDetours(b, &g, &order) }
     for i in 0..n {
         if *order.get(i) != i as u32 {
             reorderBlocks(b, &order)
@@ -112,3 +210,92 @@ export fn layout(b: *Body, cx: *OptContext) -> bool {
     }
     return false
 }
+
+#if test
+@test fn theGrowthOfALoopStandsBehindIt() {
+    local mir = mirAfter("""
+@noinline fn grow() { }
+export fn fill(p: *u64, n: u64, cap: u64) {
+    local i: u64 = 0
+    while i < n {
+        if i == cap { grow() }
+        p[i] = i
+        i += 1
+    }
+}
+@entry fn main() -> i32 { return 0 }
+""", "layout")
+    local body = mir.split("fn fill").get(1).clone()
+    // The store of the loop comes before the call.
+    local parts = body.split("call grow")
+    assert!(parts.length() == 2 && parts.get(0).contains("_0[_3] = "))
+}
+
+/// Adds a block that ends in `kind` and goes to `first` and `second`; -1 is no target.
+fn add(b: *Body, kind: u8, first: i32, second: i32) {
+    local blk = BasicBlock()
+    blk.terminator.kind = kind
+    if first >= 0 { blk.terminator.targets.push(first as u32) }
+    if second >= 0 { blk.terminator.targets.push(second as u32) }
+    b.blocks.push(blk)
+}
+
+/// A loop whose block 1 branches to the call in block 2 or to the join, block 4, behind it. `side` is
+/// the second target of block 1 and `after` where block 3, behind the call, goes.
+fn looped(side: i32, after: i32) -> Body {
+    local b = Body()
+    add(&b, TK_GOTO, 1, -1)
+    add(&b, TK_BRANCH, 2, side)
+    add(&b, TK_CALL, 3, -1)
+    add(&b, TK_GOTO, after, -1)
+    add(&b, TK_BRANCH, 1, 5)
+    add(&b, TK_RETURN, -1, -1)
+    return b
+}
+
+fn blocksOfDetour(b: *Body) -> usize {
+    local g = buildCfg(b)
+    local found = detour(b, &g, 1, 2, 4)
+    return found.length()
+}
+
+@test fn aDetourIsEnteredOnlyByItsBranch() {
+    local plain = looped(4, 4)
+    assert!(blocksOfDetour(&plain) == 2)
+    // Block 6 leads to block 3 too.
+    local shared = looped(6, 4)
+    add(&shared, TK_BRANCH, 3, 4)
+    assert!(blocksOfDetour(&shared) == 0)
+}
+
+@test fn aDetourHasALimit() {
+    for length in [DETOUR_LIMIT, DETOUR_LIMIT + 1] {
+        // Block 3 and the ones from 6 on make a chain that ends at the join.
+        local b = looped(4, 6)
+        for i in 0..*length - 2 {
+            add(&b, TK_GOTO, i + 3 == *length ? 4 : i as i32 + 7, -1)
+        }
+        assert!(blocksOfDetour(&b) == (*length == DETOUR_LIMIT ? DETOUR_LIMIT : 0))
+    }
+}
+
+@test fn aDetourHasNoLoopOfItsOwn() {
+    local b = looped(4, 3)
+    b.blocks.get(3).terminator.kind = TK_BRANCH
+    b.blocks.get(3).terminator.targets.push(4)
+    assert!(blocksOfDetour(&b) == 0)
+}
+
+@test fn movingADetourKeepsEveryBlockAndTheEntry() {
+    local b = looped(4, 4)
+    local g = buildCfg(&b)
+    local seen = filled(b.blocks.length(), false)
+    local order = Vec<u32>()
+    visit(&b, &g, 0, &seen, &order)
+    moveDetours(&b, &g, &order)
+    assert!(order.length() == 6 && *order.get(0) == 0)
+    for i in 0..6 as u32 { assert!(order.contains(&i)) }
+    // The call and the block behind it stand behind the loop's last block.
+    assert!(*order.get(3) == 2 && *order.get(4) == 3)
+}
+#endif

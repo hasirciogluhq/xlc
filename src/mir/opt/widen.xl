@@ -46,6 +46,51 @@ const LOAD_LIMIT: usize = 4
 const FILL_VECTOR: str = "<2 x u64>"
 const WIDE_VECTORS: str = "(<2 x u64>, <2 x u64>)"
 
+/// The bits of an address above its last multiple of `WIDE_BYTES`.
+fn headMask() -> u64 {
+    return WIDE_BYTES - 1
+}
+
+/// What turns those bytes into elements of `size`, a power of two.
+fn headShift(size: u64) -> u64 {
+    return log2Floor(size) as u64
+}
+
+/// The elements a copy that goes down moves one by one before its wide turns, `end` being the address
+/// behind the first element it writes. The pass writes this as two statements of MIR.
+fn headElements(end: u64, size: u64) -> u64 {
+    return (end & headMask()) >> headShift(size)
+}
+
+/// For every end address and element size up to half a wide turn, and every count of a wide turn or
+/// more: the head, the wide turns and the rest are the count, and the head leaves the address at the
+/// same distance from a multiple of `WIDE_BYTES` as `size` allows. That distance is `end % size`: an
+/// end that is no multiple of the size stays unaligned, which costs speed and nothing else, since the
+/// head is within the count either way.
+@proof fn aCopyDownAlignsBehindItsHead() {
+    local end = __builtin_any<u64>()
+    local n = __builtin_any<u64>()
+    for k in 0..5 {
+        local size = (1 as u64) << (k as u32)
+        local per = WIDE_BYTES / size
+        local perWide = log2Floor(per)
+        if n >= per {
+            local head = headElements(end, size)
+            assert!(head < per && head <= n)
+            local turns = (n - head) >> perWide
+            local moved = turns << perWide
+            assert!(moved <= n - head)
+            local rest = n - head - moved
+            assert!(rest < per && head + moved + rest == n)
+            assert!(head * size <= (end & headMask()))
+            if head * size <= end {
+                assert!((end - head * size) % WIDE_BYTES == end % size)
+                if end % size == 0 { assert!((end - head * size) % WIDE_BYTES == 0) }
+            }
+        }
+    }
+}
+
 /// What a local of the block holds, from one turn to the next.
 export const V_UNSEEN: u8 = 0  ///< defined in the block, further down
 export const V_STEP: u8 = 1    ///< a value that grows by `step`
@@ -684,6 +729,7 @@ fn rewrite(sh: *Shape, end: *Ending) {
     local y: u32 = 0
     local ends = statements.get(sh.compare as usize)
     local cty = sym(sh.operandType(ends.value.operands.get(0)))
+    local elementType = sym("")   // what the store writes
     local fixed = Vec<u32>()    // the addresses of what every turn reads again
     for k in 0..sh.loads.length() { fixed.push(0) }
     for s, si in statements {
@@ -706,6 +752,7 @@ fn rewrite(sh: *Shape, end: *Ending) {
             local p = s.place.clone()
             mapPlace(&p, &map)
             local ty = endType(b, &p)
+            elementType = ty.clone()
             dst = w.address(p, ty.asStr())
             if src < 0 { fill = w.hold(ty.asStr(), v.operands.get(0).clone()) as i64 }
         } else if si == sh.compare as usize {
@@ -723,7 +770,18 @@ fn rewrite(sh: *Shape, end: *Ending) {
     if cs.bits == 32 { more = w.cast(more, "u32") }
     more = w.cast(more, "usize")
     local perWide = log2Floor(WIDE_BYTES / size) as u64
-    local turns = w.word(more, ">>", perWide)
+    // A copy that goes down first moves the elements above the last multiple of `WIDE_BYTES` one by one,
+    // so that every wide turn stores at an aligned address; unaligned stores of overlapping moves are slow.
+    local head: i64 = -1
+    local remaining = more
+    if src >= 0 && !up {
+        // `head` is below the elements of a wide turn, so the subtraction stays above zero.
+        w.check(more, ">=", w.constant("usize", WIDE_BYTES / size), loop_)
+        local end_ = w.binary("usize", dst, "+", w.constant("usize", size))
+        head = w.word(w.word(end_, "&", headMask()), ">>", headShift(size)) as i64
+        remaining = w.binary("usize", more, "-", copyOf(head as u32))
+    }
+    local turns = w.word(remaining, ">>", perWide)
     w.check(turns, "!=", w.constant("usize", 0), loop_)
     if src >= 0 {
         local gap = up ? w.binary("usize", dst, "-", copyOf(src as u32)) : w.binary("usize", src as u32, "-", copyOf(dst))
@@ -755,6 +813,18 @@ fn rewrite(sh: *Shape, end: *Ending) {
         w.set(wide as u32, r)
     }
     local done = w.word(turns, "<<", perWide)
+    if head >= 0 {
+        w.binaryInto(done, "usize", done, "+", copyOf(head as u32))
+        local left = w.hold("usize", copyOf(head as u32))
+        local any = w.compare(left, "!=", w.constant("usize", 0))
+        local before = w.at
+        local first = w.block()
+        unitLoop(&w, up, size, size, elementType.asStr(), left, dst, src, -1)
+        local last = w.at
+        local after = w.block()
+        w.goto_(last, after)
+        w.branch(before, any, first, after)
+    }
     unitLoop(&w, up, size, WIDE_BYTES, fill >= 0 ? WIDE_VECTORS : WIDE, turns, dst, src, wide)
     if size < 8 {
         local perWord = log2Floor(8 / size) as u64
@@ -813,6 +883,21 @@ export fn copy(q: *u8, p: *u8, n: usize) {
 @entry fn main() -> i32 { return 0 }
 """, "widen")
     assert!(mir.contains(WIDE) && !mir.contains(WIDE_VECTORS))
+}
+
+@test fn aCopyThatGoesDownAlignsItsStores() {
+    local mir = mirAfter("""
+export fn copy(q: *u64, p: *u64, n: usize) {
+    local i = n
+    while i > 0 {
+        i -= 1
+        q[i] = p[i]
+    }
+}
+@entry fn main() -> i32 { return 0 }
+""", "widen")
+    // The elements above the boundary are counted from the address.
+    assert!(mir.contains("& const 31"))
 }
 #endif
 

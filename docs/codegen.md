@@ -68,6 +68,15 @@ relies on, each with its source. Keep it current with every codegen change.
   check runs 4 turns per jump, the rest in the loop as it was. The turns keep the order of the statements, so a local
   may be written twice (widen.xl `reassigns`); it has no step then. Every turn has its own temporaries, which the
   selector still folds. test/unit/unroll_reassign.test.xl.
+- **Fields in locals** (src/mir/opt/promote.xl, `-O3`, not with `-g2`): a loop that writes scalar fields of a local
+  whose address is not taken in it, or on any way to it, holds them in locals. They are stored back on every exit,
+  and before a call, a drop or a checked statement. A loop with an unwind edge or a `catch` stays.
+- **Down loops** (src/mir/opt/upward.xl, called by vectorize): a loop of one block that counts down to zero and only
+  folds into integers with `+ ^ | & *` counts up, so it gets vectors. test/unit/opt_promote.test.xl.
+- **Copies that go down** (src/mir/opt/widen.xl): elements are copied one by one until the store address is a
+  multiple of 32. Unaligned stores made an overlapping move about a quarter slower on Apple arm64.
+- **Detours** (src/mir/opt/layout.xl, `-O3`): a short path of a loop that calls, such as the growth of a vector, is
+  placed behind the loop, so the usual turn takes no jump over it.
 - **Remainders** (src/mir/opt/reduce.xl, `-O3`, 64-bit targets): an unsigned `x % c` with `x` below `2 * c` is
   `x - c` picked by a select, not a multiply and a shift (divide.xl). The bound of `x` comes from all writes of the
   locals it is made of; a parameter, a call result or a local a pointer reaches has the bound of its type.

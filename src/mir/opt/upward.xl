@@ -1,0 +1,362 @@
+// upward: a loop of one block that counts down and only folds values into locals is made to count up,
+// so that vectorize, which reads elements upwards, takes it. `while !v.isEmpty() { sum += v.pop() }`
+// is such a loop once the field of the length is in a local (promote.xl).
+//
+//     n = n - 1; sum = sum + p[n]; again while n != 0
+//
+// becomes, behind `count = n; n = 0`,
+//
+//     sum = sum + p[n]; n = n + 1; again while n != count
+//
+// with `n = 0` behind the loop, where it stood before. Both walk the same values of `n` (all of them
+// when `count` is 0, as the counter wraps), in the other order. That is right only when the order cannot
+// be seen: the loop stores nothing, calls nothing and cannot panic, every local it writes besides `n`
+// is one of the turn alone or an integer that collects with `+ ^ | & *`, which wrap and do not care.
+from "std" import String, Vec, format
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../model" import Body, BasicBlock, Statement, Operand, Rvalue, Local, placeOf, placeOperand, constantOperand,
+    Constant, OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_GOTO, TK_BRANCH, LK_TEMP
+from "../../codegen/common/layout" import K_INT
+from "../../util/sym" import Sym, sym
+from "context" import OptContext
+from "cfg" import Uses, noUses, countUses, countStatement, countTerminator
+from "loops" import mayPanic
+
+/// What the loop counts with and how its test reads.
+class Down {
+    counter: u32
+    step: usize     ///< the statement `n = n - 1`
+    test: usize     ///< the first statement of the test, to the end of the block
+}
+
+/// Whether local `id` is read by statement `s`.
+fn reads(b: *Body, s: *Statement, id: u32) -> bool {
+    local u = noUses(b.locals.length())
+    countStatement(b, &u, s)
+    return u.readCount(id) != 0
+}
+
+fn isZero(o: *Operand) -> bool {
+    return o.kind == OK_CONSTANT && o.constant.kind == CK_INT && o.constant.intBits == 0
+}
+
+fn isLocal(o: *Operand, id: u32) -> bool {
+    return o.kind != OK_CONSTANT && o.place.isLocal() && o.place.localId == id
+}
+
+/// Whether the last statements of `blk` say `n != 0`, as `c = n != 0` or as `t = n == 0; c = !t`, and
+/// the branch goes on to block `i` when it holds. Sets `d.counter` and `d.test`.
+fn readTest(b: *Body, i: u32, u: *Uses, d: *Down) -> bool {
+    local blk = b.blocks.get(i as usize)
+    local t = &blk.terminator
+    local n = blk.statements.length()
+    if n < 2 || *t.targets.get(0) != i || !t.operand.place.isLocal() { return false }
+    local c = t.operand.place.localId
+    local last = blk.statements.get(n - 1)
+    if !last.place.isLocal() || last.place.localId != c || u.readCount(c) != 1 || u.isTaken(c) { return false }
+    local at = n - 1
+    local eq: *Statement = last
+    local want: str = "!="
+    if last.value.kind == RK_UNARY && last.value.op.asStr() == "!" {
+        local o = last.value.operands.get(0)
+        eq = blk.statements.get(n - 2)
+        if !isLocal(o, eq.place.localId) || !eq.place.isLocal() || u.readCount(eq.place.localId) != 1 { return false }
+        at = n - 2
+        want = "=="
+    }
+    local v = &eq.value
+    if v.kind != RK_BINARY || v.checked || v.op.asStr() != want || !isZero(v.operands.get(1)) { return false }
+    local x = v.operands.get(0)
+    if x.kind == OK_CONSTANT || !x.place.isLocal() { return false }
+    d.counter = x.place.localId
+    d.test = at
+    return true
+}
+
+/// Whether statement `s` is `n = n - 1` for the counter `n`.
+fn isStep(s: *Statement, n: u32) -> bool {
+    local v = &s.value
+    if !s.place.isLocal() || s.place.localId != n || v.kind != RK_BINARY || v.checked || v.op.asStr() != "-" { return false }
+    local one = v.operands.get(1)
+    return isLocal(v.operands.get(0), n) && one.kind == OK_CONSTANT && one.constant.kind == CK_INT && one.constant.intBits == 1
+}
+
+/// Whether integers collected with `op` give the same value in any order of the turns.
+fn orderFree(op: str) -> bool {
+    return op == "+" || op == "^" || op == "|" || op == "&" || op == "*"
+}
+
+/// The counter of the loop down and of the loop up, of 2 bits so that the solver can follow every turn:
+/// a count of 0 wraps and takes all 4. Both loops visit the same values, in opposite order, and the loop
+/// down leaves the counter at 0.
+@proof fn theCounterUpVisitsWhatTheCounterDownVisits() {
+    local count = __builtin_any<u8>() as u32
+    assume(count < 4)
+    local downSeen: [u32; 4] = [0; 4]
+    local upSeen: [u32; 4] = [0; 4]
+    local downTurns: usize = 0
+    local n = count
+    while true {
+        n = (n + 3) & 3
+        downSeen[downTurns] = n
+        downTurns += 1
+        if n == 0 { break }
+    }
+    local upTurns: usize = 0
+    local i: u32 = 0
+    while true {
+        upSeen[upTurns] = i
+        upTurns += 1
+        i = (i + 1) & 3
+        if i == count { break }
+    }
+    assert!(downTurns == upTurns && n == 0)
+    for t in 0..downTurns {
+        assert!(downSeen[t] == upSeen[upTurns - 1 - t])
+    }
+}
+
+/// So the elements come in opposite order, and every operator `orderFree` lets through collects the same
+/// value: up to 4 turns, elements and a start of 8 bits. `*` is apart, since the solver gives up on it
+/// at that width; `-` and `<<` are here so that letting one of them through fails.
+@proof fn aFoldUpEqualsTheFoldDown() {
+    local xs: [u32; 4] = [__builtin_any<u8>() as u32, __builtin_any<u8>() as u32, __builtin_any<u8>() as u32,
+        __builtin_any<u8>() as u32]
+    local start = __builtin_any<u8>() as u32
+    local ops: [str; 7] = ["+", "^", "|", "&", "*", "-", "<<"]
+    for k in 0..7 as usize {
+        local op = ops[k]
+        if !orderFree(op) || op == "*" { continue }
+        // Each count by itself: the solver then sees which elements each turn takes.
+        for turns in 1..5 as usize {
+            local down = start
+            local up = start
+            for t in 0..turns {
+                local a = xs[turns - 1 - t]
+                local b = xs[t]
+                if op == "+" {
+                    down = (down + a) & 255
+                    up = (up + b) & 255
+                }
+                if op == "^" {
+                    down = down ^ a
+                    up = up ^ b
+                }
+                if op == "|" {
+                    down = down | a
+                    up = up | b
+                }
+                if op == "&" {
+                    down = down & a
+                    up = up & b
+                }
+                // The pass takes the collector on either side, so these two read it on the right.
+                if op == "-" {
+                    down = (a + 256 - down) & 255
+                    up = (b + 256 - up) & 255
+                }
+                if op == "<<" {
+                    down = (a << (down & 7)) & 255
+                    up = (b << (up & 7)) & 255
+                }
+            }
+            assert!(down == up)
+        }
+    }
+}
+
+/// `*` over elements and a start of 4 bits, wrapping at 4 bits, with every count of up to 4 turns in
+/// the order of the two loops above.
+@proof fn aProductUpEqualsTheProductDown() {
+    local xs: [u32; 4] = [__builtin_any<u8>() as u32 & 15, __builtin_any<u8>() as u32 & 15,
+        __builtin_any<u8>() as u32 & 15, __builtin_any<u8>() as u32 & 15]
+    local turns = __builtin_any<u8>() as usize
+    local start = __builtin_any<u8>() as u32 & 15
+    assume(turns >= 1 && turns <= 4)
+    assert!(orderFree("*"))
+    local down = start
+    local up = start
+    for t in 0..turns {
+        down = (down * xs[turns - 1 - t]) & 15
+        up = (up * xs[t]) & 15
+    }
+    assert!(down == up)
+}
+
+/// Whether `s` is `x = x op y` for an operator whose order of turns cannot be seen, `y` not reading `x`.
+fn collects(cx: *OptContext, b: *Body, s: *Statement) -> bool {
+    local v = &s.value
+    local x = s.place.localId
+    if v.kind != RK_BINARY || v.checked || cx.lay.kind(b.locals.get(x as usize).typeName.asStr()) != K_INT { return false }
+    if !orderFree(v.op.asStr()) { return false }
+    local first = v.operands.get(0)
+    local second = v.operands.get(1)
+    if isLocal(first, x) { return second.kind == OK_CONSTANT || second.place.localId != x }
+    return isLocal(second, x) && (first.kind == OK_CONSTANT || first.place.localId != x)
+}
+
+/// Whether block `i` is a loop as the header describes it; fills `d`.
+fn matches(cx: *OptContext, b: *Body, i: u32, d: *Down) -> bool {
+    local u = countUses(b)
+    local blk = b.blocks.get(i as usize)
+    if !readTest(b, i, &u, d) { return false }
+    local n = d.counter
+    local ty: str = b.locals.get(n as usize).typeName.asStr()
+    if u.isTaken(n) || cx.lay.kind(ty) != K_INT || cx.lay.scalar(ty).signed { return false }
+    // What the block reads of each local, its test included.
+    local here = noUses(b.locals.length())
+    for si in 0..blk.statements.length() { countStatement(b, &here, blk.statements.get(si)) }
+    countTerminator(b, &here, &blk.terminator)
+    local step: i64 = -1
+    local collected = false
+    for si in 0..d.test {
+        local s = blk.statements.get(si)
+        if !s.place.isLocal() || mayPanic(s) { return false }
+        local k = s.value.kind
+        if k != RK_USE && k != RK_UNARY && k != RK_CAST && k != RK_BINARY { return false }
+        local op = s.value.op.asStr()
+        if k == RK_BINARY && (op == "/" || op == "%") { return false }
+        local x = s.place.localId
+        if x == n {
+            if step >= 0 || !isStep(s, n) { return false }
+            step = si as i64
+            continue
+        }
+        if u.isTaken(x) || u.defCount(x) == 0 { return false }
+        // The turns before the counter moved read its old value.
+        if step < 0 && reads(b, s, n) { return false }
+        if collects(cx, b, s) {
+            // The collector reads itself only here; other turns and the exit see the fold.
+            if here.readCount(x) != 1 || here.defCount(x) != 1 { return false }
+            collected = true
+            continue
+        }
+        // A value of the turn alone: written once, read behind its write, nowhere else.
+        if here.defCount(x) != 1 || here.readCount(x) != u.readCount(x) { return false }
+        for before in 0..si + 1 {
+            if reads(b, blk.statements.get(before), x) { return false }
+        }
+    }
+    if step < 0 || !collected { return false }
+    d.step = step as usize
+    return true
+}
+
+fn intConstant(ty: *Sym, v: u64) -> Operand {
+    local c = Constant()
+    c.kind = CK_INT
+    c.typeName = ty.clone()
+    c.intBits = v
+    return constantOperand(c)
+}
+
+/// The statement `id = o`, of type `ty`, at the source position of `like`.
+fn assign(id: u32, ty: *Sym, o: Operand, like: *Statement) -> Statement {
+    local s = Statement()
+    s.place = placeOf(id)
+    s.value.kind = RK_USE
+    s.value.typeName = ty.clone()
+    s.value.operands.push(o)
+    s.span = like.span
+    s.scope = like.scope
+    return s
+}
+
+/// Turns loop `i`, which `d` describes, upward.
+fn rewrite(b: *Body, i: u32, d: *Down) {
+    local n = d.counter
+    local blk = b.blocks.get(i as usize)
+    local like = blk.statements.get(d.step).clone()
+    local ty = b.locals.get(n as usize).typeName.clone()
+    local l = Local()
+    l.kind = LK_TEMP
+    l.typeName = ty.clone()
+    b.locals.push(l)
+    local count = b.locals.length() as u32 - 1
+    local cond = blk.statements.get(blk.statements.length() - 1).place.localId
+    local boolType = b.locals.get(cond as usize).typeName.clone()
+
+    local up = like.clone()
+    up.value.op = sym("+")
+    local test = like.clone()
+    test.place = placeOf(cond)
+    test.value.op = sym("!=")
+    test.value.typeName = boolType
+    test.value.operands.set(1, placeOperand(OK_COPY, placeOf(count)))
+    blk.statements.truncate(d.test)
+    blk.statements.remove(d.step)
+    blk.statements.push(up)
+    blk.statements.push(test)
+
+    // The count and the zero before the loop, the zero behind it.
+    local blocks = b.blocks.length()
+    local entry = BasicBlock()
+    entry.statements.push(assign(count, &ty, placeOperand(OK_COPY, placeOf(n)), &like))
+    entry.statements.push(assign(n, &ty, intConstant(&ty, 0), &like))
+    entry.terminator.kind = TK_GOTO
+    entry.terminator.targets.push(i)
+    entry.terminator.span = like.span
+    entry.terminator.scope = like.scope
+    local exit = entry.clone()
+    exit.statements.truncate(0)
+    exit.statements.push(assign(n, &ty, intConstant(&ty, 0), &like))
+    exit.terminator.targets.set(0, *b.blocks.get(i as usize).terminator.targets.get(1))
+    b.blocks.push(entry)
+    b.blocks.push(exit)
+    for bi in 0..blocks {
+        if bi as u32 == i { continue }
+        local t = &b.blocks.get(bi).terminator
+        for k in 0..t.targets.length() {
+            if *t.targets.get(k) == i { t.targets.set(k, blocks as u32) }
+        }
+    }
+    b.blocks.get(i as usize).terminator.targets.set(1, blocks as u32 + 1)
+}
+
+/// Makes block `i`, a branch back to itself, count upward when it is a loop as above.
+export fn turnUp(cx: *OptContext, b: *Body, i: u32) -> bool {
+    local d = Down()
+    if !matches(cx, b, i, &d) {
+        return false
+    }
+    rewrite(b, i, &d)
+    return true
+}
+
+#if test
+/// The body of `total` after vectorize, where `turn` is what the loop does with the element.
+fn downward(turn: str) -> String {
+    local mir = mirAfter(format("""
+export fn total(p: *u64, n: u64, q: *u64) -> u64 {{
+    local i = n
+    local sum: u64 = 0
+    local mix: u64 = 0
+    while i != 0 {{
+        i -= 1
+        {}
+    }}
+    return sum + mix
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", turn).asStr(), "vectorize")
+    return mir.split("fn total").get(1).clone()
+}
+
+/// The counter `i`, local `_3`, goes up after the pass only when the loop was turned.
+const UP: str = "_3 = copy _3 + const 1"
+
+@test fn aSumThatCountsDownGetsVectors() {
+    local mir = downward("sum += p[i as usize]")
+    assert!(mir.contains(UP) && mir.contains("<2 x u64>"))
+}
+
+@test fn whatKeepsItsOrderStaysAsItIs() {
+    // A store, a difference of the collected value and a second read of it.
+    assert!(!downward("sum += p[i as usize]\n        q[i as usize] = sum").contains(UP))
+    assert!(!downward("sum = p[i as usize] - sum").contains(UP))
+    assert!(!downward("sum += p[i as usize]\n        mix ^= sum").contains(UP))
+}
+#endif
