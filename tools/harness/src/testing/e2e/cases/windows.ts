@@ -474,6 +474,39 @@ function winUcrtCpp(target: string): E2eCase {
   });
 }
 
+/**
+ * `/MANIFESTINPUT` and `/MANIFEST`: the embedded manifest has what two files say, and Windows, which refuses a program
+ * whose manifest is wrong, starts it. Two values of one attribute are an error, and nothing is written.
+ */
+function winManifest(target: string): E2eCase {
+  return single(`${target}/manifest`, async (env) => {
+    const dir = await env.dir(`win-manifest-${target}`);
+    const at = (name: string) => join(dir, name);
+    const xml = (content: string) => `<?xml version="1.0"?>\n<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">${content}</assembly>\n`;
+    const settings = (one: string) => xml(`<a:application xmlns:a="urn:schemas-microsoft-com:asm.v3"><a:windowsSettings>${one}</a:windowsSettings></a:application>`);
+    await Bun.write(at("path.xml"), settings('<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'));
+    await Bun.write(at("dpi.xml"), settings('<d:dpiAware xmlns:d="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</d:dpiAware>'));
+    await Bun.write(at("admin.xml"), xml("<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges><requestedExecutionLevel level='requireAdministrator'/></requestedPrivileges></security></trustInfo>"));
+    const link = (name: string, ...options: string[]) =>
+      env.build([env.src("exit.xl"), "--target", target, ...options.flatMap((o) => ["--link-arg", o]), "-o", at(name)]);
+    const merged = await link("merged.exe", "/MANIFEST:EMBED", `/MANIFESTINPUT:${at("path.xml")}`, `/MANIFESTINPUT:${at("dpi.xml")}`);
+    if (merged.code !== 0) return bad("build", merged.output);
+    const image = Buffer.from(await Bun.file(at("merged.exe")).bytes()).toString("latin1");
+    const both = /<windowsSettings><longPathAware [^>]*>true<\/longPathAware><dpiAware [^>]*>true<\/dpiAware><\/windowsSettings>/;
+    if (!both.test(image) || !image.includes('level="asInvoker"')) return bad("the image has no merged manifest");
+    const beside = await link("beside.exe", "/MANIFEST");
+    if (beside.code !== 0 || !(await readText(at("beside.exe.manifest"))).includes("level='asInvoker'")) return bad("no file for /MANIFEST", beside.output);
+    const wrong = await link("wrong.exe", "/MANIFEST:EMBED", `/MANIFESTINPUT:${at("admin.xml")}`);
+    if (wrong.code === 0 || !wrong.output.includes("admin.xml: `level` of <requestedExecutionLevel>") || (await exists(at("wrong.exe")))) return bad("two levels are no error", wrong.output);
+    if (!runsHere(env, target)) return ok(" (linked; run skipped: needs Windows)");
+    for (const name of ["merged.exe", "beside.exe"]) {
+      const r = await runProgram([at(name)], { cwd: dir });
+      if (r.code !== 42) return bad(`${name}: exit ${r.code}, want 42`, r.output);
+    }
+    return ok();
+  });
+}
+
 /** win_cookie.xl: a write past the end of a local array ends the program (exit 42), but not with `--gs=off`. */
 function winCookie(target: string): E2eCase {
   return single(`${target}/win_cookie`, async (env) => {
@@ -712,6 +745,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard), ...all.map(winCookie));
   cases.push(...all.map((t) => (env.has("clang-cl") ? winUcrt(t) : skipCase(`${t}/win_ucrt`, "no clang-cl"))));
+  cases.push(...all.map(winManifest));
   cases.push(winUcrtCpp(X64), winUcrtCpp(ARM64), crtDll("ucrt", X64, "", ""), crtDll("ucrt", ARM64, "", ""));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {

@@ -368,7 +368,8 @@ The parts (`--only`, separated by commas):
   with the least weight so far, so the split is the same on every host and the slow inputs are
   spread evenly.
 - digests: stage 3 compiles src/main.xl with the stdlib for each of the 8 targets the tree
-  builds for, and `--digests FILE` gets one `<target> <sha256>` line per target. CI compares the
+  builds for, and `--digests FILE` gets one `<target> <sha256>` line per target. For Windows it also links the
+  compiler as a program, and a DLL on the Universal CRT with its import library: `<target>/<file> <sha256>`. CI compares the
   files of every runner: the same tree must compile to the same bytes for a target whatever
   host, CPU and code generator lineage made the compiler (diverse double-compiling). It needs
   stage 3 only, no stage 1.
