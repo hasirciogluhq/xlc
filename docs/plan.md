@@ -76,6 +76,9 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
   (14.4), insert 34.3 (27.6). A hit takes about 262 instructions, Rust 77: about 200 of them in the caller,
   where the hash is inlined and its constants are made in the loop; `find` saves 10 registers and loads the
   fields of the map again.
+  Joining `ror` with the `eor`, `orr` or `and` behind it on arm64 makes lookup-hit 13 percent and sha1 30 percent faster,
+  but sha256 33, a chain of hashes 23 and siphash of a long text 29 percent slower: the joined word takes a cycle
+  more. It needs a rule that leaves chains alone.
 - 1.5 The rest over 1 percent: dp/lcs 46.9 (39.8), graph/dijkstra 24.1 (20.1), graph/union-find 24.1 (20.6),
   graph/bfs-grid 16.6 (14.2), search/binary-search 117 (105), memory/pointer-chase 333 (299), strings/kmp 26.8
   (23.7), memory/memcpy 37.6 (34.2), memory/alloc-small 39.3 (35.4), primes/miller-rabin 49.5 (46.2),
