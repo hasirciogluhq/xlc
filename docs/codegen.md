@@ -243,6 +243,9 @@ relies on, each with its source. Keep it current with every codegen change.
   that lies across a 4 KiB page up to twice as long. The text section of a whole program is aligned to such a page, and a
   function with a loop of up to 64 instructions across one starts up to 63 `nop`s later. The object of one
   module (`--incremental`, units) is left as it is.
+- The places of the slots (common/slots.xl) are functions over numbers with proofs: for three locals of any size and
+  alignment no two slots share a byte, each is aligned, and with a stack cookie the arrays lie between the other locals
+  and the cookie.
 - A frame of 0 bytes has no `sub sp`, and a local no statement names has no slot (from `-O1`).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack
