@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.0-rc.29](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.28...v1.0.0-rc.29) (2026-12-28)
+
+
+### Features
+
+* **link:** C++ and DLLs on the Universal CRT, merged manifests ([#68](https://github.com/hasirciogluhq/xlc/issues/68)) ([b6bc961](https://github.com/hasirciogluhq/xlc/commit/b6bc9616059257fec075dadb1b8b6fe8dc194229))
+
+
+### Performance
+
+* **codegen:** small loops stay in one cache line on macOS arm64, a cset needs no second compare ([7f3018b](https://github.com/hasirciogluhq/xlc/commit/7f3018b6b480571a33ec28882a70c44aa6a82772))
+* **opt:** a load just made is not made again when its index changes in the loop ([57ceff2](https://github.com/hasirciogluhq/xlc/commit/57ceff2e2f30ee0e42ee30d37a683d4d08bab730))
+* **opt:** fields of a local stay in registers over a loop, loops that count down get vectors ([6772350](https://github.com/hasirciogluhq/xlc/commit/6772350f948c8910abf3913918293cc9e8d3aa2d))
+
 ## [1.0.0-rc.28](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.27...v1.0.0-rc.28) (2026-12-28)
 
 
