@@ -65,7 +65,7 @@ A program gets the stdlib with `-M std=DIR --import std -DfeatureDefaultAllocato
 (`flags` prints them). Environment overrides: HARNESS_XLC (a released xlc already on disk),
 HARNESS_STD (a stdlib import root), HARNESS_STD_REPOSITORY (another clone source of xl-std).
 
-The xlc pin follows the releases on its own. After the release job of ci.yml publishes a tag,
+The xlc pin follows the releases on its own. After the release job of ci.yml publishes a release,
 its `pin` job runs `harness pin-xlc VERSION` on main and pushes the change as "chore(toolchain): xlc
 vVERSION" (a push with the run's token starts no run of its own). `pin-xlc` changes the pin only
 to a newer version: releases are ordered as semver orders them, so v1.1.0-rc.3 is newer than
@@ -74,8 +74,8 @@ tested with, and the newest release builds the tree from the commit after its re
 
 The version may also be `latest`: the newest published release, release candidates included,
 found when the harness runs. The harness reads the `v*` tags of the xlc repository with
-`git ls-remote` and passes over a tag whose release has no checksums.txt yet (the release run
-of the tag has not published it). The answer is kept for 10 minutes in latest.json; when the
+`git ls-remote` and passes over a tag whose release has no checksums.txt (v1.0.0-rc.23; a
+later release makes its tag last). The answer is kept for 10 minutes in latest.json; when the
 tags cannot be read, the last answer is used. `pin-xlc` leaves a pin of `latest` as it is.
 `xlc-version` prints the version without a download.
 

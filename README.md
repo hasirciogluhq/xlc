@@ -366,8 +366,8 @@ bun tools/harness/main.ts selfhost build/xlc   # xlc builds itself to the same b
 ## Releases
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) and built by
-GitHub Actions from the version tag. The tag must equal `XLC_VERSION` in
-`src/session/session.xl`.
+GitHub Actions. The tag equals `XLC_VERSION` in `src/session/session.xl`. It is made last, after
+every check passed and every asset is uploaded: a `v*` tag always has its files.
 
 | Tag | Release |
 | --- | --- |
@@ -382,9 +382,10 @@ sets the next version in `XLC_VERSION`, `.release-please-manifest.json` and `CHA
 `fix`, `feat` or `perf` commit moves it, `docs`, `ci`, `test`, `refactor` and `chore` do not.
 While `release-please-config.json` sets `"prerelease": true`, the next version is the next
 `-rc.N`; a commit with the footer `Release-As: X.Y.Z` picks a version by hand (the first stable
-release also sets `"prerelease": false`). Merging the release pull request tags the merge
-commit, creates the release and starts the CI run that builds and uploads its assets.
-release-please runs only while the repository variable `RELEASE_PLEASE` is `on`
+release also sets `"prerelease": false`). Merging the release pull request creates a
+draft release without a tag and starts the CI run that builds, tests, uploads and publishes it. When
+that run fails, re-run its failed jobs, or push the fix and start
+`gh workflow run ci.yml --ref main -f tag=vX.Y.Z-rc.N`. release-please runs only while the repository variable `RELEASE_PLEASE` is `on`
 (`.github/workflows/release-please.yml`).
 
 ## Building xlang in GitHub Actions

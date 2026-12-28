@@ -66,8 +66,8 @@ Outputs `libmylib.a` (`mylib.lib` on Windows). `emit: shared` gives `libmylib.so
 - The action is versioned on its own, with Semantic Versioning, starting at 0.1.0. Its tags are
   `action-vX.Y.Z`; `action-vX` follows the newest `X.y.z`.
 - The `action-` prefix keeps the action's tags apart from the compiler's (`vX.Y.Z`,
-  `vX.Y.Z-rc.N`): `v*` starts the compiler's release build (ci.yml), and tools that look for the
-  newest xlc read the `v*` tags. The action makes no GitHub release for the same reason.
+  `vX.Y.Z-rc.N`): tools that look for the newest xlc read the `v*` tags. The action makes no GitHub
+  release for the same reason.
 - `@action-v0` takes fixes and features of 0.x; `@action-v0.1.0` or a commit SHA pins one.
   Before 1.0 a minor version may change inputs; a patch version does not.
 - A release is cut by hand with `.github/workflows/action-release.yml` (`-f version=X.Y.Z`): it
