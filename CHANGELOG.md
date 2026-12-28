@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.0.0-rc.28](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.27...v1.0.0-rc.28) (2026-12-28)
+
+
+### Features
+
+* **codegen:** --gs keeps the arrays of a frame above its other locals ([f87bc29](https://github.com/hasirciogluhq/xlc/commit/f87bc2964afa4224fc52fd0060e0874da431acff))
+* **codegen:** --gs, --crt=ucrt with own import tables, more CodeView records ([#65](https://github.com/hasirciogluhq/xlc/issues/65)) ([7319846](https://github.com/hasirciogluhq/xlc/commit/7319846ad7f5167dccbacbd974c7d55b73394d36))
+* **link:** the comparison with link.exe, --gs keeps arrays above other locals ([#67](https://github.com/hasirciogluhq/xlc/issues/67)) ([11393c9](https://github.com/hasirciogluhq/xlc/commit/11393c98f28e9fa8e0de7ab96a87eaec2df854cb))
+
+
+### Bug Fixes
+
+* **link:** no base relocation for another name of a number, type names and the linker module as link.exe writes them ([4dd7bd2](https://github.com/hasirciogluhq/xlc/commit/4dd7bd2d33e7cdf269dc17016484f6ee7b2f9027))
+* **link:** the PDB keeps another name of a type that is only declared ([a89474b](https://github.com/hasirciogluhq/xlc/commit/a89474ba06bf72fcb19fe462cc2a41e631a48ead))
+* **sema:** a base class is resolved in one place, so an alias and module.Name keep its fields ([91e857d](https://github.com/hasirciogluhq/xlc/commit/91e857de81c5d69874d034898dc3e6800f5bb872))
+
+
+### Performance
+
+* **codegen:** a cast between 64-bit integers does not stop a select ([249d670](https://github.com/hasirciogluhq/xlc/commit/249d670354371b29dd181a75ec07fb759bc9b148))
+* **opt:** a remainder of a value below twice its divisor is one subtraction ([3b6b692](https://github.com/hasirciogluhq/xlc/commit/3b6b692ce6f009b057ce13d3a836762128ad5656))
+* **opt:** unroll loops that write a local more than once ([a02fd4e](https://github.com/hasirciogluhq/xlc/commit/a02fd4ed3d3756795498c9a3903f8bc3ec9017c6))
+
 ## [1.0.0-rc.27](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.26...v1.0.0-rc.27) (2026-12-28)
 
 
