@@ -18,7 +18,7 @@ const ACCEPTED: readonly RegExp[] = [
   /^debug directory: (- type 1[23]|\+ type 16)$/,
   /^load configuration: [-+] guard function count 0x\w+$/,
   /^load configuration: (- guard flags 0x10017500|\+ guard flags 0x10500|- volatile metadata in \.rdata|\+ volatile metadata 0)$/,
-  // i686: which equal functions of the C runtime are folded.
+  // i686, which has no unwind records: a function that two libraries define, taken from another one.
   /^base relocations: [-+] \d+ of kind 3$/,
   /^PDB: - stream \/(UDTSRCLINEUNDONE|TMCache)$/,
   /^PDB modules: - ((Import:)?KERNEL32\.dll|program\.exp) from /,
@@ -52,6 +52,8 @@ interface Link {
   entry?: boolean;
   dll?: boolean;
   exit?: number;
+  /** How many unwind records may differ: a function that two libraries define, taken from another one. */
+  otherUnwind?: number;
   /** The machine it is not for: an object for i686 names the functions of Windows without the `at 4` of stdcall. */
   not?: string;
 }
@@ -64,7 +66,7 @@ const LINKS: readonly Link[] = [
   // A program with debug information and without the C runtime.
   { name: "debug", source: "debug_vars.xl", flags: ["-O2", "-g"], link: ["/debug", ...NONE], entry: true, exit: 42, not: "x86" },
   // The static C runtime with control flow guard: its load configuration, its exceptions, its thread-locals.
-  { name: "guard", source: "exit.xl", flags: ["-O2", "--guard=cf", "--crt=static"], link: ["/guard:cf", ...STATIC], exit: 42 },
+  { name: "guard", source: "exit.xl", flags: ["-O2", "--guard=cf", "--crt=static"], link: ["/guard:cf", ...STATIC], exit: 42, otherUnwind: 8 },
   // The C runtime in its DLLs. Without debug information both linkers drop what nothing reaches and fold what is equal.
   { name: "dynamic", source: "exit.xl", flags: ["-O2", "--crt=dynamic"], link: DYNAMIC, exit: 42 },
   // A DLL that exports functions and data.
@@ -100,6 +102,8 @@ async function compare(env: E2eEnv, target: Target, one: Link): Promise<string |
     return report;
   };
   const left = differences(await read(theirs), await read(ours)).filter((line) => !ACCEPTED.some((known) => known.test(line)));
+  const unwind = left.filter((line) => line.startsWith("unwind: "));
+  if (unwind.length <= (one.otherUnwind ?? 0)) left.splice(0, left.length, ...left.filter((line) => !unwind.includes(line)));
   if (left.length > 0) return `${one.name}:\n${left.join("\n")}`;
   if (one.exit !== undefined && machine !== "arm64") {
     for (const from of [theirs, ours]) {

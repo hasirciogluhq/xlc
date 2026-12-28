@@ -81,7 +81,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - The guard function table has more functions: every one whose address an object without `.gfids` takes. The guard
     flags leave out delay-loaded imports and export suppression, which xlc does not write.
   - No volatile metadata (`VolatileMetadataPointer` is 0). Only the x64 emulation of Windows on Arm reads it.
-  - On i686 one function of the static C runtime less: the two linkers do not fold the same equal functions.
+  - A name that two libraries define comes from the first of them on the command line. link.exe looks first in the
+    library whose member asked for it (https://learn.microsoft.com/en-us/cpp/build/reference/link-input-files), so a few
+    functions of the static C runtime are another copy of the same function.
 
 ## 5. Unwind data and exceptions
 
