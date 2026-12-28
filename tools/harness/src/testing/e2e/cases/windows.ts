@@ -402,6 +402,25 @@ function winGuard(target: string): E2eCase {
   });
 }
 
+/** win_cookie.xl: a write past the end of a local array ends the program (exit 42), but not with `--gs=off`. */
+function winCookie(target: string): E2eCase {
+  return single(`${target}/win_cookie`, async (env) => {
+    const dir = await env.dir(`win-cookie-${target}`);
+    for (const level of ["-O0", "-O3"]) {
+      for (const gs of ["on", "off"]) {
+        const bin = join(dir, `win_cookie${level}-${gs}.exe`);
+        const b = await env.build([env.src("win_cookie.xl"), level, "--target", target, `--gs=${gs}`, "-o", bin]);
+        if (b.code !== 0) return bad(`build ${level}`, b.output);
+        if (!runsHere(env, target)) continue;
+        const r = await runProgram([bin]);
+        // 1 to 8: a function that stays in its array computes the wrong value, or the child did not start.
+        if ((r.code === 42) !== (gs === "on") || r.code < 42) return bad(`${level} --gs=${gs}: exit ${r.code}`, r.output);
+      }
+    }
+    return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
 /** win_crt_dll.xl: a DLL with the C runtime, whose `@init` hook runs after the runtime started, and its program. */
 function crtDll(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
   return single(`${target}/crt-dll-${mode}`, async (env) => {
@@ -619,7 +638,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   if (env.os === "windows") cases.push(heldOutput);
   if (env.os === "windows") cases.push(msvcLink(env.winArm ? ARM64 : X64));
   const all = [X64, X86, ARM64];
-  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard));
+  cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard), ...all.map(winCookie));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));

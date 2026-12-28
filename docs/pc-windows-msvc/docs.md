@@ -125,12 +125,18 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration
   (layouts.md, section 8). The tables are compared with those of lld-link. test/e2e/win_guard.xl calls code that is
   no target; Windows refuses the call, Wine does not check.
+- `--gs=on|off`, on by default as `/GS` is, for programs and DLLs: a function that takes the address of a local array
+  checks the stack cookie of the image before it returns (docs/codegen.md, "Stack cookie"). test/e2e/win_cookie.xl
+  has a write past the end of an array; a fast fail ends it, in Wine too.
+- Differences from `/GS`:
+  - The arrays are not moved above the other locals, so an overrun may change those before it meets the cookie.
+  - A parameter that the caller holds in its frame is not copied into the frame of the function.
+  - No handler checks the cookie of a frame that an exception leaves (`__GSHandlerCheck`).
 - Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has
   every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
   The functions of an object are one section, so they do not start at a multiple of 16 bytes as those of cl.exe
   do. Windows takes calls to them.
 - Missing, each an option with the default of MSVC (section 12):
-  - `/GS`, on by default: the cookie and its check in the functions of xlang.
   - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
     would be wrong.
 
@@ -215,7 +221,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   objects and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
   Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
   On Windows 11 x64 the drivers of test/e2e/driver load, run and unload (the harness command `vm`).
-- `/GS`: xlang code has no cookies, so the entry sets none. The cookie of linked C objects is library code
+- `/GS`: xlang code in the kernel has no cookies, so the entry sets none. The cookie of linked C objects is library code
   (docs/windows-driver.md, "C objects").
 - Missing: i686; a load on Windows on Arm; control flow guard for a driver.
 

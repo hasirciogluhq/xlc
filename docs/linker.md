@@ -324,7 +324,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
     (src/link/guard.xl), not for a driver. `--guard=cf` gives this option too.
 - The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver. When none
-  has it and the image needs one, for `/GUARD:cf` or for guarded code, the linker makes it (src/link/loadconfig.xl).
+  has it and the image needs one, for `/GUARD:cf`, for guarded code or for the stack cookie, the linker makes it (src/link/loadconfig.xl).
+  Windows gives the word `__security_cookie` it names a value of its own in each process.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
   external (storage class 105) takes its alias when nothing defines the name. A common symbol
