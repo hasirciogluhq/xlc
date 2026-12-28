@@ -225,17 +225,17 @@ const expansions = single("incremental/expansions", async (env) => {
 
 /**
  * One cache for the same sources in two directories, `one` and `two`: the program built second is the
- * one a cache of its own gives, so it holds no path of the first. What puts a path into an object is
- * tried alone. The sources are named in full, but for `-g` from the current directory: the paths are
- * then the same text and only that directory tells the objects apart. An object that holds no path is
- * shared.
+ * one a cache of its own gives, so it holds no path of the first. What puts a name of a source into an
+ * object is tried alone. The sources are named in full, but for `-g` from the current directory: the paths
+ * are then the same text and only that directory tells the objects apart. Without debug data an object
+ * names its sources from the directory of the root file, so the two directories share it.
  */
 const paths: E2eCase = {
   key: "incremental/paths",
   async run(env) {
     const kinds: { id: string; flags: string[]; relative?: boolean; shared?: boolean }[] = [
-      { id: "backtrace", flags: ["--contracts", "off"] },
-      { id: "contracts", flags: ["--backtrace", "off"] },
+      { id: "backtrace", flags: ["--contracts", "off"], shared: true },
+      { id: "contracts", flags: ["--backtrace", "off"], shared: true },
       { id: "debug", flags: ["-g", "--backtrace", "off", "--contracts", "off"], relative: true },
       { id: "none", flags: ["--backtrace", "off", "--contracts", "off"], shared: true },
     ];

@@ -24,6 +24,7 @@ import { incrementalCases } from "./cases/incremental";
 import { dockerCAbiCases, dockerNeeded, dockerProbeCases, dockerProgramCases, dockerSharedCases } from "./cases/linux-docker";
 import { macCases, macDylibCases } from "./cases/macos";
 import { objectCases, outputCases } from "./cases/objects";
+import { pathCases } from "./cases/paths";
 import { programCases } from "./cases/programs";
 import { readyCases } from "./cases/ready";
 import { serveCases } from "./cases/serve";
@@ -42,6 +43,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...programCases(env.os === "windows"),
     ...unitCases(),
     ...incrementalCases(),
+    ...pathCases(),
     ...readyCases(),
     ...serveCases(),
     ...stdArgsCases(),

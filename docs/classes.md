@@ -52,6 +52,7 @@ local p = Point.origin()
 - A generic `impl` with a static function MUST name the type parameters in the order of the type:
   `impl<A, B> Pair<A, B>`.
 - One name MUST NOT be both a static function and a method of a type (E0405).
+- A generic method MUST be the only method of its name in the class and its `impl` blocks (E0405).
 - A method of an inherent `impl` that is not static MUST take `self`.
 
 ## Inherited impl methods

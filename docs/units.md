@@ -108,16 +108,17 @@ reached. The root module's object holds the generic instances and drop glue of t
 its hash takes in the deep hash of every module.
 
 The object hash also takes in what the object says of the place of its source, `ModuleRow.place`:
-- the path of the source file, as the command line and the imports spell it, when the object may hold
-  it: with the backtrace table (`--backtrace on`), with contracts (`--contracts check`, whose messages
-  name the file) and with `-g`. An object holds no path but that of its own module; the root's holds
-  the instances of all modules, so its hash takes in every path;
-- in a unit, also the full path when the object has positions (a program reads them in another
-  directory). So `--previous` copies nothing from a unit built of sources elsewhere;
+- the name of the source file (docs/codegen.md, "Names of source files"), when the object may hold it:
+  with the backtrace table (`--backtrace on`) and with contracts (`--contracts check`, whose messages
+  name the file). An object names no file but that of its own module; the root's holds the instances
+  of all modules, so its hash takes in every name;
+- with `-g`, also the path of the source file, as the command line and the imports spell it; in a unit
+  also the full path (a program reads them in another directory), so `--previous` then copies nothing
+  from a unit built of sources elsewhere;
 - in the object cache with `-g`, the current directory, as a part of the configuration.
 
-With `--backtrace off --contracts off` and no `-g` an object holds no path, and the same sources in
-two directories share it. Deep and signature hashes never hold a path.
+Without `-g` an object holds no path, and the same sources in two directories, named the same way or
+both in full, share it. Deep and signature hashes never hold a path.
 
 So a change to a plain body regenerates the object of its own module (and the root's, or the
 unit's instance object), not the objects of the modules that import it; a change to a
