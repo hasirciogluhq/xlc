@@ -1,6 +1,6 @@
 // The C++ side of win_ucrt_cpp.xl, built with the defaults of cl.exe: /GS, exceptions, run-time types. No header of the
 // runtime is needed: what it calls is declared here.
-typedef __SIZE_TYPE__ size_t;
+typedef unsigned __int64 size_t;
 extern "C" __declspec(dllimport) int puts(const char *);
 
 namespace std {
