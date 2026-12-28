@@ -64,6 +64,14 @@ relies on, each with its source. Keep it current with every codegen change.
   - A search may end before its bound, and the memory behind the hit may not exist. It reads aligned blocks of
     two vectors, each in one page, and the first element of each is surely read. test/unit/search_page.test.xl.
   - A sum of floats keeps its order and is not vectorized.
+- **Unrolled loops** (src/mir/opt/vectorize.xl `unroll`, `-O3`): a loop of one block with up to 12 statements and no
+  check runs 4 turns per jump, the rest in the loop as it was. The turns keep the order of the statements, so a local
+  may be written twice (widen.xl `reassigns`); it has no step then. Every turn has its own temporaries, which the
+  selector still folds. test/unit/unroll_reassign.test.xl.
+- **Remainders** (src/mir/opt/reduce.xl, `-O3`, 64-bit targets): an unsigned `x % c` with `x` below `2 * c` is
+  `x - c` picked by a select, not a multiply and a shift (divide.xl). The bound of `x` comes from all writes of the
+  locals it is made of; a parameter, a call result or a local a pointer reaches has the bound of its type.
+  test/unit/remainder.test.xl.
 - **Threads.** With 64 functions or more to define and more than one thread (util/parallel.xl),
   each selector's `select` cuts the functions, in index order, into contiguous parts of about
   equal MIR weight, at least 16 functions each. Each part runs on a worker with a generator of
@@ -219,7 +227,8 @@ relies on, each with its source. Keep it current with every codegen change.
   and an operand shifted left by 1 to 4 is part of the operation; any other shift stays an instruction
   of its own, as a fused one delays both operands (crc32 was 13% slower). `x == 0` and `x != 0` (and nil)
   branch with `cbz`/`cbnz`. A select (common/select.xl: a branch whose arms only give one or two
-  integer-class locals a constant, a local or up to two plain operations on them) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
+  integer-class locals a constant, a local or up to two plain operations on them; a cast between two
+  64-bit integers, such as `k as u64` of a `usize`, counts as a copy) becomes the flags, `csel` (or `cset` for 1 and 0) and a jump to the join;
   its arm blocks are not laid out. The `b` of a `return` to an epilog that follows is left out.
   When a form does not apply, the general sequence is emitted. test/e2e/isel_forms.xl,
   test/native/encode.xl (the register-offset, `cmn`, shifted `cmp`, `ccmp` and `ccmn` encodings).
