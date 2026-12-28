@@ -4,7 +4,8 @@ import { HarnessError } from "../../lib/errors";
 import { host } from "../../lib/host";
 import { log } from "../../lib/output";
 import { hostPath, repo } from "../../lib/paths";
-import { readExports } from "./pe";
+import { readExports } from "../../lib/pe/exports";
+import { Image } from "../../lib/pe/image";
 import { entries, fileOf, LIBRARIES, line, source } from "./tables";
 
 /** Where the DLLs of this Windows lie: its own ones, and on x64 those of i686. */
@@ -26,9 +27,10 @@ async function read(out: string): Promise<number> {
   let text = "";
   for (const { dll, kernel } of LIBRARIES) {
     for (const path of placesOf(dll, kernel ?? false)) {
-      const { arch, names } = readExports(await readFile(path));
-      for (const e of names) text += line(dll, arch, e.name, e.data);
-      await log.print(`${path}: ${arch}, ${names.length} names\n`);
+      const image = new Image(await readFile(path));
+      const names = readExports(image);
+      for (const e of names) text += line(dll, image.arch, e.name, e.data);
+      await log.print(`${path}: ${image.arch}, ${names.length} names\n`);
     }
   }
   await writeFile(out, text);

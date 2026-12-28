@@ -30,6 +30,7 @@ import { readyCases } from "./cases/ready";
 import { serveCases } from "./cases/serve";
 import { hostSharedCases } from "./cases/shared";
 import { unitCases } from "./cases/units";
+import { linkExeCases } from "./cases/link-exe";
 import { windowsCases, windowsSharedCases, winSyscallCases } from "./cases/windows";
 import type { E2eCase } from "./check";
 import { E2eEnv } from "./env";
@@ -56,6 +57,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...headerCases(env),
     ...objectCases(env),
     ...windowsCases(env),
+    ...linkExeCases(env),
     ...winSyscallCases(),
     ...driverCases(env),
     ...bareCases(),

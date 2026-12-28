@@ -304,7 +304,7 @@ export async function findMsvc(env: E2eEnv): Promise<MsvcLibs> {
 }
 
 /** LIB for --crt of one target: XLC_WIN_CRT, else Visual Studio and the SDK, else (x64 only) LIB. */
-async function crtLib(env: E2eEnv, dir: string, msdir: string): Promise<string> {
+export async function crtLib(env: E2eEnv, dir: string, msdir: string): Promise<string> {
   const splat = Bun.env.XLC_WIN_CRT;
   if (splat) return [`${splat}/crt/lib/${dir}`, `${splat}/sdk/lib/ucrt/${dir}`, `${splat}/sdk/lib/um/${dir}`].join(";");
   const { vsLib, sdkLib } = await env.once("msvc", () => findMsvc(env));
