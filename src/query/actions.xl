@@ -1,0 +1,221 @@
+// The request `actions` (docs/serve.md "Actions"): what the compiler can change at the cursor. Each action is a file
+// of its own with one entry here (`offerAll`). What needs the types at a place is a `Wait`: the function around the
+// cursor is lowered once with a `Probe`, and the wait is called when the lowering reaches its node.
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XSpan
+from "../lower/state" import Lowerer, Probe, ScopeEntry
+from "../sema/sema" import Sema
+from "../session/session" import Session
+from "./annotate" import annotateLocal, annotateClosure
+from "./chain" import chainToSwitch
+from "./fill_impl" import fillImpl
+from "./fill_struct" import fillStruct
+from "./fill_switch" import fillSwitch
+from "./extract_function" import extractFunction
+from "./extract_local" import extractLocal
+from "./inline_local" import inlineLocal
+from "./generated" import isGenerated
+from "./locate" import Word, Site, functionAround, SITE_NONE
+from "./lowering" import lowererOf, lowerAround
+from "./query" import Query
+from "./ternary" import ternaryToIf, ifToTernary
+from "./text" import offsetOf, sizeOfSpan
+from "./written" import Written, Edit
+
+export { Edit } from "./written"
+
+export struct Action {
+    title: String
+    kind: String          ///< fill, rewrite or extract
+    edits: Vec<Edit>
+}
+
+impl Action {
+    fn clone(self: *Action) -> Action {
+        return Action { title: self.title.clone(), kind: self.kind.clone(), edits: self.edits.clone() }
+    }
+}
+
+/// An action that waits for the lowering to reach `at`.
+export class Wait {
+    at: XSpan
+    index: i32                                          ///< the statement or expression it is about
+    node: fn(*Asking, *Wait)                            ///< called at `at`, once
+    bound: fn(*Asking, *Wait, *ScopeEntry, XSpan)       ///< called for every local that is bound
+    done: fn(*Asking, *Wait)                            ///< called when the function is lowered
+    reached: bool
+    types: Vec<String>                                  ///< what `bound` keeps for `done`
+
+    fn init(self, at: XSpan, index: i32) {
+        self.at = at
+        self.index = index
+        self.node = noNode
+        self.bound = noLocal
+        self.done = noNode
+    }
+}
+
+fn isSpace(c: u8) -> bool {
+    return c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+fn noNode(a: *Asking, w: *Wait) { }
+
+fn noLocal(a: *Asking, w: *Wait, e: *ScopeEntry, region: XSpan) { }
+
+export class Asking {
+    q: *Query
+    s: *Sema
+    text: Written
+    cursor: usize                ///< the offset of the place that is asked about
+    selLo: usize                 ///< the offsets of the selection without the white space at its ends
+    selHi: usize                 ///< `selLo` when nothing is selected
+    found: Vec<Action>
+    waits: Vec<*Wait>
+
+    fn init(self, q: *Query, cursor: usize) {
+        self.q = q
+        self.s = q.s
+        self.text = Written(q.file(q.m.file), q.m.edition)
+        self.cursor = cursor
+        self.selLo = cursor
+        self.selHi = cursor
+    }
+
+    /// Selects the text from the cursor to `end`, the white space at both ends left out.
+    fn select(self, end: usize) {
+        local text = self.q.file(self.q.m.file).text.asStr()
+        local lo = self.cursor
+        local hi = end
+        while lo < hi && isSpace(text[lo]) { lo++ }
+        while hi > lo && isSpace(text[hi - 1]) { hi-- }
+        if lo < hi {
+            self.selLo = lo
+            self.selHi = hi
+        }
+    }
+
+    /// Whether `at` is a span of the written text of the root file.
+    fn writes(self, at: XSpan) -> bool {
+        return at.file == self.q.m.file && at.line > 0 && !isGenerated(self.q.m, at.endLine)
+    }
+
+    /// Whether the cursor is in `at`, a span of the written text of the root file.
+    fn holds(self, at: XSpan) -> bool {
+        if !self.writes(at) { return false }
+        return self.text.lo(at) <= self.cursor && self.cursor <= self.text.hi(at)
+    }
+
+    /// The innermost statement around the cursor that `fits`, -1 for none.
+    fn statement(self, fits: fn(*Asking, i32) -> bool) -> i32 {
+        local out = -1
+        local best: i64 = 0
+        for i in 0..self.s.flat.r.stmtCount as i32 {
+            local at = (*self.s.stmtAt(i)).span
+            if !self.holds(at) || !fits(self, i) { continue }
+            local size = sizeOfSpan(at)
+            if out >= 0 && size >= best { continue }
+            out = i
+            best = size
+        }
+        return out
+    }
+
+    /// The innermost expression around the cursor that `fits`, -1 for none.
+    fn expression(self, fits: fn(*Asking, i32) -> bool) -> i32 {
+        local out = -1
+        local best: i64 = 0
+        for i in 0..self.s.flat.r.exprCount as i32 {
+            local at = (*self.s.exprAt(i)).span
+            if !self.holds(at) || !fits(self, i) { continue }
+            local size = sizeOfSpan(at)
+            if out >= 0 && size >= best { continue }
+            out = i
+            best = size
+        }
+        return out
+    }
+
+    fn offer(self, kind: str, title: str, edits: Vec<Edit>) {
+        for e in edits { if isGenerated(self.q.m, e.at.endLine) { return } }
+        self.found.push(Action { title: String(title), kind: String(kind), edits: edits })
+    }
+
+    fn wait(self, w: *Wait) {
+        self.waits.push(w)
+    }
+}
+
+/// The table of the actions. One that needs no types offers at once.
+fn offerAll(a: *Asking) {
+    fillSwitch(a)
+    fillStruct(a)
+    annotateLocal(a)
+    annotateClosure(a)
+    ternaryToIf(a)
+    ifToTernary(a)
+    chainToSwitch(a)
+}
+
+/// The actions of the table that move code. Each lowers the function on its own (scan.xl), so they come behind the
+/// lowering the waits share.
+fn offerMoves(a: *Asking) {
+    extractLocal(a)
+    extractFunction(a)
+    inlineLocal(a)
+}
+
+fn atNode(ctx: *void, at: XSpan) {
+    local a = ctx as *Asking
+    if a.q.busy { return }
+    for w in a.waits {
+        local wait = *w
+        local s = wait.at
+        if wait.reached || s.line != at.line || s.column != at.column || s.endLine != at.endLine ||
+                s.endColumn != at.endColumn {
+            continue
+        }
+        wait.reached = true
+        a.q.busy = true
+        wait.node(a, wait)
+        a.q.busy = false
+    }
+}
+
+fn atLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local a = ctx as *Asking
+    if a.q.busy { return }
+    for w in a.waits { (*(*w)).bound(a, *w, e, region) }
+}
+
+/// The actions at `line` and `column` of the root module, after `prepare`; `endLine` 0: nothing is selected. None
+/// when the session is stopped or the file has syntax errors, where no edit is certain.
+export fn actionsOf(session: *Session, root: str, line: u32, column: u32, endLine: u32, endColumn: u32) -> Vec<Action> {
+    local comp = session.comp
+    if !session.loadRoot(root) || session.stopped() { return Vec<Action>() }
+    local m = comp.root
+    if m.parsed.errCount > 0 || m.isLibrary { return Vec<Action>() }
+    local query = Query(comp, lowererOf(comp), false, Word(), Site { kind: SITE_NONE, index: -1, parent: -1 })
+    local q = &query
+    local cursor = offsetOf(q.file(m.file), line, column)
+    local a = Asking(q, cursor)
+    if endLine > 0 { a.select(offsetOf(q.file(m.file), endLine, endColumn)) }
+    offerAll(&a)
+    if a.waits.length() > 0 {
+        local word = Word()
+        word.file = m.file
+        word.line = line
+        word.column = column
+        word.endColumn = column
+        local around = functionAround(q.s, &word)
+        if around.item >= 0 && around.decl >= 0 {
+            lowerAround(q, around, new Probe(&a as *void, atNode, atLocal))
+            for w in a.waits { (*(*w)).done(&a, *w) }
+        }
+    }
+    for w in a.waits { delete *w }
+    offerMoves(&a)
+    // Last: it loads the modules that may export a name it needs, which changes what the lowering sees.
+    fillImpl(&a)
+    return session.stopped() ? Vec<Action>() : a.found.clone()
+}

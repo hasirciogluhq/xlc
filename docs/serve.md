@@ -49,14 +49,20 @@ A newer `names` of a file cancels the older ones; `typeOf`, `implementations` an
 | `names` | `id`, `path`, `query`, `roots`, `limit` | The declarations of the program whose name fits `query` |
 | `calls` | `id`, `path`, `line`, `column`, `direction`, `roots` | Who calls the function at the place, or what it calls |
 | `outline` | `id`, `path` | The declarations of the file, from its parsed text |
+| `imports` | `id`, `path` | The edits that organize the imports of the file ("Imports") |
+| `runs` | `id`, `path` | The tests, proofs and entry of the file ("Runs") |
 | `signature` | `id`, `path`, `line`, `column` | The signatures of the call around the place |
 | `tokens` | `id`, `path`, `line`, `endLine` | What the names of the lines are |
+| `expand` | `id`, `path`, `line`, `column`, `deep` | What the macro call or attribute at the place becomes |
+| `ranges` | `id`, `path`, `places` | The parts of the file around each place |
+| `remarks` | `id`, `path`, `line`, `endLine` | What still costs time after `-O3` in the functions of the lines |
+| `actions` | `id`, `path`, `line`, `column`, `endLine`, `endColumn` | What can be changed at the place ("Actions"); the end MAY be absent |
 | `cancel` | `cancels` | The answer to the request with this id is not needed |
 | `shutdown` | `id` | Ends the server |
 
 - `id` is a number or a string that is not empty. The answer has it as it was written. `check`, `symbol`,
   `complete`, `hints`, `references`, `rename`, `typeOf`, `implementations`, `names`, `calls`, `outline`, `signature`,
-  `tokens` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
+  `tokens`, `expand`, `ranges`, `remarks`, `actions` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
   be used once.
 - `version` is an integer of the client. The server gives it back and does not compare it.
 - `open` on an open file is a `change`. The file need not exist on disk.
@@ -109,7 +115,7 @@ FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
 ROW is an object:
 
 - `kind`: module, function, method, struct, class, interface, enum, enumMember, field, variable, constant, type,
-  typeParameter, macro, attribute, parameter or keyword.
+  typeParameter, macro, attribute, parameter, keyword or snippet.
 - `name`: the name; in `complete`, the name it has at the place.
 - `signature`: the declaration on one line, without its attributes and its body. Default values are in it:
   `fn scaled(x: i32, by: i32 = 3) -> i32`.
@@ -144,6 +150,16 @@ ROW is an object:
   shows these rows and MUST NOT insert them.
 - A `macro` is offered by its name alone; the client adds `!`.
 - Code that does not parse gets the best answer there is. In a comment there is none.
+- After `EXPR.`, where `EXPR.` is all of its line, there are rows of the kind `snippet` beside the members. Their
+  `edits` replace `EXPR.` and what is typed of the name. Each is offered only for a type it compiles with: `if`,
+  `else` (`if !EXPR`) and `while` for a `bool`; `switch` with a `default` for an integer, a `str` or an enum; `for`
+  for what `for ... in` walks and for an integer (`0..EXPR`); `return` for the result type of the function, when the
+  value needs no drop; `print` (`println`, where it is imported) for a number, a `bool` or a `str`; `delete` for a
+  name that is a pointer to a struct or a class.
+- When at least 2 letters of the name are typed, the exported names that are not in scope are rows too, after the
+  others: those of the modules of the program, of the packages and of the stdlib. `module` says from where, and
+  `edits` import the name: into the `from` of that module, else a new line. One name of several modules is several
+  rows; the stdlib is named by the shortest path that exports it.
 
 Limits:
 
@@ -264,6 +280,48 @@ the order of their places. KIND is one of:
   of an array, a tuple or a struct.
 - `layout`: behind the name of a type `size 24, align 8, padding 13`, behind the type of a field
   `offset 0, size 1, padding 7`. `repr` is that of the type, so that a client can show those of `c` only.
+- `drop`: the locals and parameters dropped at this place, in the order of their drops: `drop: b, a`. It stands before
+  the `}` that ends their block, or before the `return`, `break` or `continue` that leaves it. A local that was moved
+  on some of the ways there is followed by ` if not moved`; one that was moved on all of them is not named. A `?`
+  that returns has no hint.
+- `move`: before a local whose value is moved away here: `move`.
+
+`drop` and `move` come from the drops the lowering makes and from the MIR of the function, so they are what the
+program does. A generic function has none, and neither has test code.
+
+## Expand
+
+`expand` answers with `name` (`twice!`, `@route`), the place of the use (`file`, `line`, `column`, `endLine`,
+`endColumn`) and `text`, what stands for it: the innermost `NAME!(...)` or `@NAME` that holds the place. A call of a
+`macro` or `@macro fn` becomes what it was expanded to, and with `"deep":true` no macro call is left in it, else it
+is one step. An attribute function becomes the code it added. `text` is indented by its brackets. Where there is no
+use, or it expands to nothing, the answer has none of these members. Test code is expanded as well.
+
+## Ranges
+
+`ranges` takes `places`, a list of `{"line","column"}`, and answers with `ranges`, one list for each place:
+`[{"line","column","endLine","endColumn"}...]`, the parts of the file around it (the word, expressions, statements,
+blocks, declarations, the whole file), from the smallest, each larger than the one before. It needs the parsed file
+only and answers for what was parsed of a file with errors.
+
+## Remarks
+
+`remarks` takes `line` and MAY take `endLine`, and answers with `remarks`,
+`[{"kind","file","line","column","endLine","endColumn","text"}...]`: what still costs time in the functions of those
+lines after `-O3`, for the target of the server, in the order of their places. `text` is one sentence, with what a
+person can do where that is known. A program with errors has none. KIND is one of:
+
+- `call`: a direct call that was not inlined, with the reason of the inliner.
+- `indirect`: a call of a function value, a virtual call or a call through an interface.
+- `bounds`: an index or slice check that is left.
+- `allocation`: a call that reaches the allocation.
+- `copy`: more than 64 bytes are copied.
+- `drop`: a value dropped in each turn of a loop.
+
+What only leads to a panic or runs while one passes is not told. Code that was inlined is told at the call in the
+function itself, its text starting with ``in `NAME`, inlined here:``; several of one kind there say how many. The
+request optimizes the whole program as a build of an executable does (a program without `@entry` is not pruned), so
+its time is that of a build without code generation: about 2.7 s for xlc itself.
 
 ## Outline
 
@@ -279,6 +337,20 @@ SYMBOL is `{"name","kind","detail","line","column","endLine","endColumn","nameLi
 - `children` are the fields, methods and members, also the variants of an enum with payloads.
 - An `impl` block is one symbol of the kind `type`, named by its target type, with its methods.
 - Imports, macro calls, and what an expansion makes are not listed. A declaration that does not parse MAY be absent.
+
+## Imports
+
+`imports` answers with `edits`, each a PLACE and `text`. The names that nothing else in the file says go, the test
+code and strings included; a clause that loses all of them goes. The `from` lines that follow each other are ordered:
+the stdlib, packages, then the program, each by path; comments stay with their line. An `import "x"`, a re-export, a
+line under `#if` and a module that registers a function or has an `impl` and is loaded no other way stay. A file with
+syntax errors has no edits.
+
+## Runs
+
+`runs` answers with `runs`: `[{"kind","name","line","column","endLine","endColumn"}...]`, the functions of the file
+with `@test`, `@proof` or `@entry`, those under `#if test` included. The place is that of the name. It needs the
+parsed file only.
 
 ## Signature
 
@@ -305,6 +377,50 @@ the work of a grammar. LINE and COLUMN start at 1, COLUMN and LENGTH count bytes
   declares.
 - A name whose meaning is not known is left out, and so are the words in the body of a `macro`.
 
+## Actions
+
+`actions` answers with `actions`, `[{"title":TEXT,"kind":KIND,"edits":[{"file","line","column","endLine","endColumn",
+"text"}...]}...]`: what can be changed at the place. KIND is `fill`, `rewrite` or `extract`. The request MAY have
+`endLine` and `endColumn`, both or none: the two extract actions work on the selection, white space at its ends left
+out, the others on its start. The edits of one action do not overlap. They are made to add no diagnostic.
+
+| Title | Where the place is | What the edits do |
+| --- | --- | --- |
+| Add the missing cases | in a `switch` without `default` | A `case` with an empty body for each variant, member, `true` or `false` that no case takes; a variant is narrowed as the coverage check names it, its payload bound to names |
+| Add the missing fields | in a struct literal | Each field that is not named, with a value: a number 0, `false`, `""`, `nil`, `T { }`, the first member or variant of an enum, an empty owner such as `Vec<i32>()` |
+| Add the missing methods | in an `impl I for T` | The methods of `I` that are not there, with the types of its arguments, each with a body that compiles |
+| Write the type of the local | in a `local` without a type | `: T` behind the name |
+| Write the types of the closure parameters | in a closure | `: T` behind each parameter without one |
+| Turn `? :` into `if` | in a `return` or `=` whose whole value is `c ? a : b` | The `if` |
+| Turn `if` into `? :` | in an `if` whose branches only return, or assign one target | The `? :` |
+| Turn the `if` chain into a `switch` | in `if x == A ... else if x == B` | The `switch` on `x` |
+| Extract to a local | an expression is selected | `local value = EXPR` in front of its statement, the name free in the file |
+| Extract to a function | whole statements of one block are selected | A function behind the current one and its call. A local they change is passed by pointer; the one they declare and that is used later is returned |
+| Inline the local | in a `local` with a value | Each use gets the value, in parentheses where needed, and the declaration goes. A number that chooses an overload is written `(5 as i32)` |
+
+Nothing is offered when the result is not certain:
+
+- The file has syntax errors, or belongs to the stdlib.
+- A name the edit needs means nothing, or something else, at the place: a type that is not imported, the type of a
+  closure, which has no name. "Add the missing methods" imports the types of its headers that a module exports.
+- A field without a value, such as one of an interface type, stays out. Methods are added all or none.
+- A droppable payload of a switched local is `_`, because a name would take it from the local.
+- A method with type parameters, `unsafe`, a lent result, a default value or a pack is not made, and no method of a
+  generic `impl`.
+- A closure that is an argument of a generic function or of `new` keeps its parameters: written types change what
+  such a function infers.
+- A condition with `{`, a value on several lines or with `?`, a value that needs drop and a comment that would be
+  lost rule out the two `? :` actions; a comment between two branches rules out the `switch`.
+- "Extract to a local" keeps order and count: not out of the right side of `&&`, `||` or `? :`, a loop, a closure, a
+  target or an `&`, not where what runs before it could be changed by it, not for a value that needs drop or whose
+  type comes from what gets it (a literal, a constant), not for a call of a generic function.
+- "Extract to a function": no `return`, `break`, `continue`, `?`, `defer`, `delete`, `new`, `unsafe`, `self`,
+  `const` or macro call; not in a generic function or one with contracts or attributes beside `test` and `entry`;
+  at most one local is returned; a value that needs drop stays outside and is only lent; no arrays.
+- "Inline the local": only a number, `bool`, `str`, pointer, enum or function pointer that is only read, from
+  literals, constants, functions that choose nothing and locals that are never written; not across a macro call,
+  and not a constant where the compiler would fold it into something it reports.
+
 ## Fixes
 
 A DIAGNOSTIC of `check` and of `--diag-format json` MAY have `fixes`: `[{"title":TEXT,"edits":[{"file","line",
@@ -315,6 +431,7 @@ says. `fix` stays the text for a person.
 | Code | Fix |
 | --- | --- |
 | `E0601` | Convert with `as T`, of a signedness mismatch |
+| `E0706` | Import an unknown name or type, one fix for each module of the program or of a package or the stdlib that exports it, at most 5 |
 | `E0708` | Convert with `as T`, between number types |
 | `E0712` | Write `override` for `virtual`, add it, or remove it |
 | `E0803` | Add `!` to the macro call |
@@ -328,7 +445,7 @@ macro call.
 
 - `open`, `change` and `close` of a file cancel the checks of that root file and the questions about that file that
   are not answered.
-- A new `signature` or `tokens` of a file cancels the older ones.
+- A new `signature`, `tokens` or `actions` of a file cancels the older ones.
 - A new `check` of a root file cancels the older ones, and so do a new `complete` and a new `hints` in a
   file. A new `symbol`
   cancels nothing, because an editor asks for a hover and a definition at once; the client sends `cancel`.
@@ -422,7 +539,15 @@ Events tell of it. They have no `id`:
 - For `complete` a placeholder name replaces the word at the place. A few endings are tried (closing brackets, an
   empty body) and the one with the fewest syntax errors is used.
 - For `hints` each function that meets the lines is lowered so (src/query/hints.xl): the `Probe` tells of each local
-  when it is bound and of each call. Sizes and values come from src/query/figures.xl.
+  when it is bound and of each call. Sizes and values come from src/query/figures.xl. The same lowering notes each
+  move and each way out of a block; the MIR of the functions then says which values are dropped there
+  (src/query/drops.xl).
+- `actions` finds the syntax around the place in the tree of the file, and lowers the function around it once with
+  a `Probe` that gives the types (src/query/actions.xl, which has the table of the actions; each one has its file).
+- `expand` lexes the file again and expands the tokens of the call with the macros and the results of function macros
+  the parser had (src/query/expand.xl). `ranges` parses the one file (src/query/ranges.xl).
+- `remarks` lowers and optimizes the program at `-O3` and reads the MIR of the functions asked about
+  (src/query/remarks.xl). The inliner notes why it left a call only for this request (src/mir/opt/notes.xl).
 - `outline` parses the one file (src/query/outline.xl). `tokens` gives each word of the lines a slot, fills the
   slots of declarations and written types from the module, and lowers each function of the lines with a `Probe` that
   asks what `symbol` would of each name (src/query/tokens.xl). `signature` finds the open call in the tokens, makes

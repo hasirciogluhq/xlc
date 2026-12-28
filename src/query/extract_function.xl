@@ -1,0 +1,360 @@
+// "Extract to a function": the selected statements of one block become a function behind the current one. What they
+// read is passed by value, what they change by pointer, and the one local of theirs that is used later is returned.
+from "std" import String, Vec, format
+from "../lang/ast/ast" import XSpan, XE_TRY, XE_NEW, XE_SLICE, XE_FIELD, XE_INDEX, XE_CALL, XE_UNARY, XE_CLOSURE,
+    XU_ADDROF, XS_RETURN, XS_BREAK, XS_CONTINUE, XS_DEFER, XS_DELETE, XS_UNSAFE, XS_CONST, XS_ASSIGN
+from "../lang/lexer/tokens" import K_IDENT, K_DOT
+from "../sema/types" import T_ARRAY, T_CLASS, T_POINTER, T_INTERFACE, T_INT, T_FLOAT, T_BOOL, T_ENUM
+from "./actions" import Asking
+from "./occurrences" import Mention
+from "./scan" import Scan, Use, hasWord, freshName
+from "./spell" import spell
+from "./written" import Edit, reindented
+
+/// What the selected statements do with one local of the function.
+struct Local {
+    fact: i32
+    inside: bool             ///< declared by them
+    used: bool               ///< named by them
+    after: bool              ///< named behind them
+    changed: bool            ///< they change the variable, take its address or call a method on it
+    addressed: bool          ///< they take its address or slice it
+    aliased: bool            ///< somewhere its address is taken, or a closure holds it
+    constant: bool
+    first: usize             ///< where they name it first
+}
+
+export fn extractFunction(a: *Asking) {
+    if a.selHi <= a.selLo || !wholeStatements(a) { return }
+    local scan = new Scan(a, a.selLo)
+    defer delete scan
+    if !scan.ok || !scan.plain || !canLeave(scan) { return }
+    offerFunction(scan)
+}
+
+/// Whether the selection is statements that start and end their lines, of one block.
+fn wholeStatements(a: *Asking) -> bool {
+    local text = a.q.file(a.q.m.file).text.asStr()
+    if !a.text.startsLine(a.selLo) { return false }
+    local at = a.selHi
+    while at < text.len && (text[at] == b' ' || text[at] == b'\t' || text[at] == b'\r') { at++ }
+    if at < text.len && text[at] != b'\n' { return false }
+    for b in 0..a.s.flat.r.blockCount as i32 {
+        local block = *a.s.flat.blockAt(b)
+        local first = false
+        for k in 0..block.stmtsCount {
+            local span = (*a.s.stmtAt(a.s.stmtIndexOf(block.stmtsFirst + k))).span
+            if !a.writes(span) { continue }
+            if a.text.lo(span) == a.selLo { first = true }
+            if first && a.text.hi(span) == a.selHi { return true }
+        }
+    }
+    return false
+}
+
+/// Whether nothing in the selection leaves it, and nothing around it is lost outside of it.
+fn canLeave(scan: *Scan) -> bool {
+    local a = scan.a
+    local text = a.text.slice(a.selLo, a.selHi)
+    if hasWord(text, "self") || hasWord(text, "super") || hasWord(text, "unsafe") || String(text).contains("#") {
+        return false
+    }
+    if a.text.hasLongString(a.selLo, a.selHi) { return false }
+    for i in 0..a.s.flat.r.stmtCount as i32 {
+        local st = *a.s.stmtAt(i)
+        if !a.writes(st.span) { continue }
+        local lo = a.text.lo(st.span)
+        local hi = a.text.hi(st.span)
+        if lo >= a.selLo && hi <= a.selHi && (st.kind == XS_RETURN || st.kind == XS_BREAK ||
+                st.kind == XS_CONTINUE || st.kind == XS_DEFER || st.kind == XS_DELETE || st.kind == XS_UNSAFE ||
+                st.kind == XS_CONST) {
+            return false
+        }
+        if lo <= a.selLo && hi >= a.selHi && (st.kind == XS_UNSAFE || st.kind == XS_DEFER) { return false }
+    }
+    for each in scan.exprs {
+        local i = *each
+        local e = scan.expr(i)
+        local inside = scan.start(i) >= a.selLo && scan.end(i) <= a.selHi
+        if inside && (e.kind == XE_TRY || e.kind == XE_NEW || e.isUnsafe != 0) { return false }
+        // The address of a value that is made there may be kept, and would not outlive the function.
+        if inside && e.kind == XE_UNARY && e.unaryOp == XU_ADDROF && !scan.isPlace(e.lhs) { return false }
+        if e.kind == XE_CLOSURE && scan.start(i) <= a.selLo && scan.end(i) >= a.selHi { return false }
+    }
+    return true
+}
+
+/// The names the selection has, fields and methods left out.
+fn namesIn(a: *Asking) -> Vec<String> {
+    local out = Vec<String>()
+    local previous = 0
+    for i in a.text.pieceFrom(a.selLo)..a.text.pieces.length() {
+        local p = *a.text.pieces.get(i)
+        if p.lo >= a.selHi { break }
+        if p.kind == K_IDENT && previous != K_DOT {
+            local word = a.text.slice(p.lo, p.hi)
+            local known = false
+            for n in out { if n.asStr() == word { known = true } }
+            if !known { out.push(String(word)) }
+        }
+        previous = p.kind
+    }
+    return out
+}
+
+/// Whether the function takes an address anywhere, also as an interface value does of what it holds. The compiler
+/// follows where such an address goes, and cannot follow it through a new function.
+fn takesAddresses(scan: *Scan) -> bool {
+    for f in scan.facts { if scan.kindOf((*f).ty) == T_INTERFACE { return true } }
+    for each in scan.exprs {
+        local e = scan.expr(*each)
+        if e.kind == XE_SLICE || e.kind == XE_UNARY && e.unaryOp == XU_ADDROF { return true }
+    }
+    return false
+}
+
+/// Whether a value of the type can hold no address.
+fn holdsNone(scan: *Scan, t: i32) -> bool {
+    local k = scan.kindOf(t)
+    return k == T_INT || k == T_FLOAT || k == T_BOOL || k == T_ENUM
+}
+
+/// What the selection does with each local; false when a name cannot be told.
+fn localsOf(scan: *Scan, mentions: *Vec<*Mention>, path: str, out: *Vec<Local>) -> bool {
+    local a = scan.a
+    for each in *mentions {
+        local m = *each
+        local f = scan.localOf(m, path)
+        if f == -2 { return false }
+        if f < 0 { continue }
+        local fact = scan.facts.get(f as usize)
+        local at = -1
+        for l, i in *out { if l.fact == f { at = i as i32 } }
+        if at < 0 {
+            at = out.length() as i32
+            out.push(Local { fact: f, inside: false, used: false, after: false, changed: false, addressed: false,
+                aliased: false, constant: false, first: a.selHi })
+        }
+        local l = out.get(at as usize)
+        local lo = scan.offset(m)
+        local inSelection = lo >= a.selLo && lo < a.selHi
+        if (*m).found.length() == 1 && (*(*m).found.get(0)).kind.equals("constant") { (*l).constant = true }
+        if inSelection {
+            (*l).used = true
+            if lo < (*l).first { (*l).first = lo }
+        }
+        if lo >= a.selHi { (*l).after = true }
+        if (*m).word.line == (*fact).line && (*m).word.column == (*fact).column {
+            (*l).inside = inSelection
+            continue
+        }
+        local node = scan.nameAt(lo, (*m).word.text.asStr())
+        if node < 0 {
+            // A word in the selection that is no expression cannot be rewritten.
+            if inSelection { return false }
+            continue
+        }
+        local use_ = scan.useOf(node, (*fact).ty)
+        if inSelection {
+            if use_ != Use.Read { (*l).changed = true }
+            if use_ == Use.Address { (*l).addressed = true }
+        }
+        if use_ == Use.Address || inClosure(scan, node) { (*l).aliased = true }
+    }
+    return true
+}
+
+fn inClosure(scan: *Scan, node: i32) -> bool {
+    local p = scan.parent(node)
+    while p >= 0 {
+        if scan.expr(p).kind == XE_CLOSURE { return true }
+        p = scan.parent(p)
+    }
+    return false
+}
+
+/// Whether a parameter for `l` has to be a pointer: 1 or 0, -1 when the local cannot be passed at all.
+fn byPointer(scan: *Scan, l: *Local, path: str, mentions: *Vec<*Mention>) -> i32 {
+    local fact = scan.facts.get((*l).fact as usize)
+    local ty = (*fact).ty
+    local kind = scan.kindOf(ty)
+    if ty < 0 || kind == T_ARRAY || (*fact).bare { return -1 }
+    local drops = scan.drops(ty)
+    if drops {
+        // What needs drop stays where it is: only its methods and its address may be used.
+        if kind != T_CLASS { return -1 }
+        for each in *mentions {
+            local m = *each
+            local lo = scan.offset(m)
+            if lo < scan.a.selLo || lo >= scan.a.selHi || scan.localOf(m, path) != (*l).fact { continue }
+            local node = scan.nameAt(lo, (*m).word.text.asStr())
+            if node < 0 || !isLent(scan, node) { return -1 }
+        }
+    }
+    return kind == T_CLASS || drops || (*l).changed || (*l).aliased ? 1 : 0
+}
+
+/// Whether the name is the receiver of a method, or has its address taken.
+fn isLent(scan: *Scan, node: i32) -> bool {
+    local p = scan.parent(node)
+    if p < 0 { return false }
+    local e = scan.expr(p)
+    if e.lhs != node { return false }
+    if e.kind == XE_UNARY { return e.unaryOp == XU_ADDROF }
+    if e.kind != XE_FIELD { return false }
+    local call = scan.parent(p)
+    return call >= 0 && scan.expr(call).kind == XE_CALL && scan.expr(call).lhs == p
+}
+
+fn offerFunction(scan: *Scan) {
+    local a = scan.a
+    local names = namesIn(a)
+    local mentions = scan.mentions(&names)
+    local path = scan.path()
+    local locals = Vec<Local>()
+    if !localsOf(scan, &mentions, path.asStr(), &locals) { return }
+    // The parameters in the order the selection names them.
+    locals.sortBy(|x: *Local, y: *Local| { return x.first < y.first ? -1 : x.first > y.first ? 1 : 0 })
+
+    // Types are spelled as at the first statement.
+    local at = XSpan { file: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }
+    for i in 0..a.s.flat.r.stmtCount as i32 {
+        local span = (*a.s.stmtAt(i)).span
+        if a.writes(span) && a.text.lo(span) == a.selLo { at = span }
+    }
+    local result = -1
+    local params = String()
+    local args = String()
+    local pointers = Vec<i32>()
+    local taken = Vec<String>()
+    for i in 0..locals.length() {
+        local l = locals.get(i)
+        local fact = scan.facts.get((*l).fact as usize)
+        local kind = scan.kindOf((*fact).ty)
+        if (*l).inside {
+            if (*l).after {
+                if result >= 0 || (*l).addressed || kind == T_ARRAY || (*fact).bare || (*l).constant { return }
+                result = (*l).fact
+            } else if (*l).addressed || kind == T_ARRAY || scan.drops((*fact).ty) {
+                // It would be dropped, or gone, before the block ends.
+                return
+            }
+            continue
+        }
+        if !(*l).used { continue }
+        if (*l).constant { return }
+        local pointer = byPointer(scan, l, path.asStr(), &mentions)
+        if pointer < 0 { return }
+        local type_ = spell(scan.q, (*fact).ty, at)
+        if type_.length() == 0 { return }
+        for t in taken { if t.equals(&(*fact).name) { return } }
+        taken.push((*fact).name.clone())
+        if params.length() > 0 {
+            params.append(", ")
+            args.append(", ")
+        }
+        params.append(format("{}: {}{}", &(*fact).name, pointer == 1 ? "*" : "", &type_).asStr())
+        args.append(format("{}{}", pointer == 1 ? "&" : "", &(*fact).name).asStr())
+        if pointer == 1 { pointers.push((*l).fact) }
+    }
+    if takesAddresses(scan) {
+        for l in locals {
+            local passed = (*l).inside ? (*l).fact == result : (*l).used
+            if passed && !holdsNone(scan, (*scan.facts.get((*l).fact as usize)).ty) { return }
+        }
+    }
+    // A local of the selection with the name of a parameter would be declared twice.
+    for i in 0..locals.length() {
+        local l = locals.get(i)
+        if !(*l).inside { continue }
+        for t in taken { if t.equals(&(*scan.facts.get((*l).fact as usize)).name) { return } }
+    }
+
+    local body = rewritten(scan, &mentions, path.asStr(), &pointers)
+    if body.length() == 0 { return }
+    local text = reindented(body.asStr(), "    ")
+    local name = freshName(a.q.file(a.q.m.file).text.asStr(), "extracted")
+    local head = format("fn {}({})", &name, &params)
+    local call = format("{}({})", &name, &args)
+    if result >= 0 {
+        local fact = scan.facts.get(result as usize)
+        local type_ = spell(scan.q, (*fact).ty, at)
+        if type_.length() == 0 { return }
+        head.append(format(" -> {}", &type_).asStr())
+        text.append(format("\n    return {}", &(*fact).name).asStr())
+        call = format("local {} = {}", &(*fact).name, &call)
+    }
+    local edits = Vec<Edit>()
+    edits.push(a.text.replacing(a.selLo, a.selHi, call))
+    edits.push(a.text.inserting(scan.around, format("\n\n{} {{\n{}\n}}", &head, &text)))
+    a.offer("extract", "Extract to a function", edits)
+}
+
+/// The selection, from the start of its first line, with each use of a local that is passed by pointer written
+/// through it; "" when that cannot be done.
+fn rewritten(scan: *Scan, mentions: *Vec<*Mention>, path: str, pointers: *Vec<i32>) -> String {
+    local a = scan.a
+    local out = String()
+    local done = a.text.lineStart(a.selLo)
+    for each in *mentions {
+        local m = *each
+        local lo = scan.offset(m)
+        if lo < a.selLo || lo >= a.selHi || lo < done { continue }
+        local f = scan.localOf(m, path)
+        local passed = false
+        for p in *pointers { if *p == f { passed = true } }
+        if !passed { continue }
+        local name = (*m).word.text.asStr()
+        local node = scan.nameAt(lo, name)
+        if node < 0 { return String() }
+        local start = lo
+        local end = lo + name.len as usize
+        local put = String(name)
+        local p = scan.parent(node)
+        local around = p >= 0 && scan.expr(p).lhs == node ? scan.expr(p).kind : -1
+        local pointer = scan.kindOf((*scan.facts.get(f as usize)).ty) == T_POINTER
+        local step = stepOf(scan, node)
+        if around == XE_UNARY && scan.expr(p).unaryOp == XU_ADDROF &&
+                a.text.slice(scan.start(p), end) == format("&{}", name).asStr() {
+            // `&x` is the parameter itself.
+            start = scan.start(p)
+        } else if around == XE_FIELD && !pointer {
+            continue
+        } else if step.kind >= 0 {
+            // `x++` through a pointer.
+            start = step.lo
+            end = step.hi
+            put = format("*{} {}= 1", name, step.kind == 0 ? "+" : "-")
+        } else if around == XE_FIELD || around == XE_INDEX || around == XE_SLICE {
+            put = format("(*{})", name)
+        } else {
+            put = format("*{}", name)
+        }
+        out.append(a.text.slice(done, start))
+        out.append(put.asStr())
+        done = end
+    }
+    out.append(a.text.slice(done, a.selHi))
+    return out
+}
+
+/// An `x++` or `x--` statement: `kind` 0 or 1 and its offsets; `kind` -1 for none.
+struct Step {
+    kind: i32
+    lo: usize
+    hi: usize
+}
+
+fn stepOf(scan: *Scan, node: i32) -> Step {
+    local a = scan.a
+    for i in 0..a.s.flat.r.stmtCount as i32 {
+        local st = *a.s.stmtAt(i)
+        if st.kind != XS_ASSIGN || st.isIncDec == 0 || st.target != node { continue }
+        local lo = a.text.lo(st.span)
+        local hi = a.text.hi(st.span)
+        local text = String(a.text.slice(lo, hi))
+        if text.endsWith("++") { return Step { kind: 0, lo: lo, hi: hi } }
+        if text.endsWith("--") { return Step { kind: 1, lo: lo, hi: hi } }
+    }
+    return Step { kind: -1, lo: 0, hi: 0 }
+}

@@ -28,7 +28,11 @@ import { pathCases } from "./cases/paths";
 import { programCases } from "./cases/programs";
 import { readyCases } from "./cases/ready";
 import { serveCases } from "./cases/serve";
+import { serveActionCases } from "./cases/serve-actions";
+import { serveExtractCases } from "./cases/serve-extract";
 import { serveReferenceCases } from "./cases/serve-references";
+import { serveInsightCases } from "./cases/serve-insight";
+import { serveImportCases } from "./cases/serve-imports";
 import { hostSharedCases } from "./cases/shared";
 import { unitCases } from "./cases/units";
 import { linkExeCases } from "./cases/link-exe";
@@ -48,7 +52,11 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...pathCases(),
     ...readyCases(),
     ...serveCases(),
+    ...serveActionCases(),
+    ...serveExtractCases(),
     ...serveReferenceCases(),
+    ...serveInsightCases(),
+    ...serveImportCases(),
     ...stdArgsCases(),
     ...macCases(env),
     ...linuxCrtCases(env),

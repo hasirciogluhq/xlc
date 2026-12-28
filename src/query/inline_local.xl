@@ -1,0 +1,306 @@
+// "Inline the local": each use of a `local` gets its value and the declaration goes. It is offered only when the
+// value can be computed again at each use and is the same there.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../lang/ast/ast" import XStmt, XSpan, XE_NAME, XE_FIELD, XE_CALL, XE_UNARY, XE_BINARY, XE_CAST, XE_INDEX,
+    XE_SLICE, XE_TERNARY, XE_STRUCT_LITERAL, XB_DIV, XB_MOD, XB_AND, XB_OR, XB_SHL, XB_SHR, XU_ADDROF, XS_LOCAL,
+    XS_IF, XS_WHILE, XS_SWITCH, XS_ASSIGN, XS_RETURN, XT_INT, XT_FLOAT, XT_BOOL, XT_STR, XT_POINTER, XT_NAMED
+from "../lang/lexer/tokens" import K_DOT
+from "../lower/state" import SE_LOCAL, SE_GLOBAL, SE_FUNCTION
+from "../sema/sema" import Sema
+from "../sema/types" import T_BOOL, T_INT, T_FLOAT
+from "../session/config" import BuildConfig
+from "../session/session" import Session, DiagSettings
+from "./actions" import Asking, actionsOf
+from "./occurrences" import Mention
+from "./scan" import Scan, Use, isLiteralKind
+from "./text" import nameIn
+from "./written" import Edit
+
+export fn inlineLocal(a: *Asking) {
+    local at = a.statement(isValued)
+    if at < 0 { return }
+    local st = *a.s.stmtAt(at)
+    local from_ = a.text.lo(st.span)
+    local hi = a.text.hi(st.span)
+    // The declaration goes with its lines: nothing else may be on them.
+    if st.span.line != st.span.endLine || !a.text.startsLine(from_) || restOfLine(a, hi).length() > 0 { return }
+    local scan = new Scan(a, from_)
+    defer delete scan
+    if !scan.ok { return }
+    offerInline(scan, &st)
+}
+
+fn isValued(a: *Asking, i: i32) -> bool {
+    local st = a.s.stmtAt(i)
+    return (*st).kind == XS_LOCAL && (*st).namesCount == 0 && (*st).expr >= 0 && (*st).attrsCount == 0
+}
+
+/// What is behind `at` on its line, white space left out.
+fn restOfLine(a: *Asking, at: usize) -> String {
+    local text = a.q.file(a.q.m.file).text.asStr()
+    local end = at
+    while end < text.len && text[end] != b'\n' { end++ }
+    local out = String()
+    for c in text[at..end] { if c != b' ' && c != b'\t' && c != b'\r' { out.push(c) } }
+    return out
+}
+
+fn offerInline(scan: *Scan, st: *XStmt) {
+    local a = scan.a
+    local value = (*st).expr
+    local name = scan.q.s.flat.strOf((*st).name)
+    local place = nameIn(a.q.file(a.q.m.file), (*st).span, name)
+    if !place.valid() { return }
+    local target = scan.fact(place.line, place.column)
+    if target < 0 { return }
+    local ty = (*scan.facts.get(target as usize)).ty
+    local own = scan.type_(value)
+    local kind = scan.kindOf(ty)
+    // A number that takes its type from the local is written with it at the uses.
+    local taken = (kind == T_INT || kind == T_FLOAT) && scan.fromContext(value)
+    if !scan.scalar(ty) || own < 0 || !taken && !scan.q.s.types.text(own).equals(&scan.q.s.types.text(ty)) { return }
+
+    local names = Vec<String>()
+    names.push(String(name))
+    local locals = false
+    for each in scan.exprs {
+        local i = *each
+        if scan.start(i) < scan.start(value) || scan.end(i) > scan.end(value) { continue }
+        local e = scan.expr(i)
+        // `&` of a value that is made there would make it again at each use.
+        if !scan.quiet(i) || e.kind == XE_STRUCT_LITERAL || e.kind == XE_UNARY && e.unaryOp == XU_ADDROF { return }
+        if e.kind != XE_NAME { continue }
+        local word = scan.q.s.flat.strOf(e.text)
+        local entry = scan.entry(i)
+        if word == "nil" || entry == nil { return }
+        if (*entry).kind == SE_GLOBAL && !(*entry).readonly { return }
+        // An overloaded or generic function as a value is chosen by the type of what gets it.
+        if (*entry).kind == SE_FUNCTION && !scan.oneFunction(i) { return }
+        if (*entry).kind == SE_LOCAL {
+            if (*entry).viaPointer { return }
+            locals = true
+        }
+        names.push(String(word))
+    }
+
+    local mentions = scan.mentions(&names)
+    local path = scan.path()
+    local uses = Vec<i32>()
+    if !usesOf(scan, &mentions, path.asStr(), target, &names, &uses) || uses.length() == 0 { return }
+
+    local text = String(a.text.slice(scan.start(value), scan.end(value)))
+    local written = scan.q.s.types.text(ty)
+    local plain = written.equals(kind == T_INT ? "i32" : "f64")
+    local edits = Vec<Edit>()
+    edits.push(a.text.replacing(a.text.lineStart(a.text.lo((*st).span)), afterLine(a, a.text.hi((*st).span)), String()))
+    for each in uses {
+        local use_ = *each
+        if !locals && !mayBeConstant(scan, use_, kind == T_BOOL) { return }
+        if !scan.isPlace(value) && !takesValue(scan, use_) { return }
+        local cast = taken && (!plain || chooses(scan, use_))
+        local put = fitted(scan, value, use_, cast ? format("{} as {}", &text, &written) : text.clone(), cast)
+        local lo = wordStart(scan, use_, name)
+        if a.text.startsLine(lo) && (put.startsWith("(") || put.startsWith("-") || put.startsWith("&") ||
+                put.startsWith("*")) {
+            return
+        }
+        edits.push(a.text.replacing(lo, lo + name.len as usize, put))
+    }
+    a.offer("rewrite", "Inline the local", edits)
+}
+
+/// The names of the uses of the local, when it is only read and every name of the value means the same everywhere
+/// in the function and is not written.
+fn usesOf(scan: *Scan, mentions: *Vec<*Mention>, path: str, target: i32, names: *Vec<String>, uses: *Vec<i32>)
+        -> bool {
+    local declared = Vec<i32>()
+    for n in names { declared.push(-3) }
+    for each in *mentions {
+        local m = *each
+        local word = (*m).word.text.asStr()
+        local local_ = scan.localOf(m, path)
+        if local_ == -2 { return false }
+        // One name, one meaning: a use must see the declaration the value sees.
+        for n, k in *names {
+            if k == 0 || n.asStr() != word || (*m).prev == K_DOT { continue }
+            if *declared.get(k) != -3 && *declared.get(k) != local_ { return false }
+            declared.set(k, local_)
+        }
+        if local_ < 0 { continue }
+        local fact = scan.facts.get(local_ as usize)
+        local at = scan.offset(m)
+        // The word of the declaration itself.
+        if (*m).word.line == (*fact).line && (*m).word.column == (*fact).column { continue }
+        local node = scan.nameAt(at, word)
+        if node < 0 || scan.useOf(node, (*fact).ty) != Use.Read { return false }
+        if local_ == target { uses.push(node) }
+    }
+    // A source of the value is never written and stays owned where it is.
+    for n, k in *names {
+        if k == 0 || *declared.get(k) < 0 { continue }
+        local fact = scan.facts.get(*declared.get(k) as usize)
+        if (*fact).bare || scan.drops((*fact).ty) { return false }
+    }
+    return true
+}
+
+/// Where the word `name` of the name expression `node` starts: its span may have parentheses.
+fn wordStart(scan: *Scan, node: i32, name: str) -> usize {
+    local at = scan.start(node)
+    while at + name.len as usize < scan.end(node) && scan.a.text.slice(at, at + name.len as usize) != name { at++ }
+    return at
+}
+
+/// Whether a value the compiler can fold may stand at the use: it may not be where that changes what is reported.
+fn mayBeConstant(scan: *Scan, use_: i32, isBool: bool) -> bool {
+    local p = scan.parent(use_)
+    for i in 0..scan.q.s.flat.r.stmtCount as i32 {
+        local st = *scan.q.s.stmtAt(i)
+        if st.expr == use_ && (st.kind == XS_SWITCH || isBool && (st.kind == XS_IF || st.kind == XS_WHILE)) {
+            return false
+        }
+    }
+    if p < 0 { return true }
+    local e = scan.expr(p)
+    if e.kind == XE_INDEX || e.kind == XE_SLICE || e.kind == XE_CAST || e.kind == XE_UNARY { return false }
+    if e.kind == XE_TERNARY { return !(isBool && e.lhs == use_) }
+    if e.kind != XE_BINARY { return true }
+    if isBool && (e.binaryOp == XB_AND || e.binaryOp == XB_OR) { return false }
+    if e.rhs == use_ && (e.binaryOp == XB_DIV || e.binaryOp == XB_MOD || e.binaryOp == XB_SHL ||
+            e.binaryOp == XB_SHR) {
+        return false
+    }
+    local other = e.lhs == use_ ? e.rhs : e.lhs
+    for each in scan.exprs {
+        local i = *each
+        if scan.start(i) < scan.start(other) || scan.end(i) > scan.end(other) { continue }
+        local inner = scan.expr(i)
+        if inner.kind == XE_CALL { return true }
+        if inner.kind == XE_NAME && scan.entry(i) != nil && (*scan.entry(i)).kind == SE_LOCAL { return true }
+    }
+    return false
+}
+
+/// Whether a value that is no variable may stand at the use: what becomes an interface value there has to be one.
+fn takesValue(scan: *Scan, use_: i32) -> bool {
+    local p = scan.parent(use_)
+    if p < 0 {
+        for i in 0..scan.q.s.flat.r.stmtCount as i32 {
+            local st = *scan.q.s.stmtAt(i)
+            if st.expr != use_ { continue }
+            if st.kind == XS_IF || st.kind == XS_WHILE || st.kind == XS_LOCAL && st.hasType == 0 { return true }
+            if st.kind == XS_RETURN { return scan.plainReturn }
+            return st.kind == XS_ASSIGN && scan.scalar(scan.type_(st.target))
+        }
+        // The bound of a `for` over a range.
+        return true
+    }
+    local e = scan.expr(p)
+    if e.kind == XE_BINARY || e.kind == XE_UNARY || e.kind == XE_CAST || e.kind == XE_INDEX { return true }
+    if e.kind != XE_CALL || scan.expr(e.lhs).kind != XE_NAME { return false }
+    local entry = scan.entry(e.lhs)
+    if entry == nil || (*entry).kind != SE_FUNCTION { return false }
+    local owner = (*entry).owner != nil ? (*entry).owner : scan.q.s
+    local items = (*entry).overloads.clone()
+    if items.length() == 0 { items.push((*entry).item) }
+    for k in 0..e.argsCount {
+        if scan.q.s.refAt("expr", (e.argsFirst + k) as i32) != use_ { continue }
+        // No function it may be takes an interface there.
+        for item in items {
+            local at = *item < 0 ? -1 : owner.declOfItem(*item)
+            if at < 0 || !takesAt(owner, at, k) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+/// Whether parameter `k` of the function `at` is written as what is no interface.
+fn takesAt(owner: *Sema, at: i32, k: u32) -> bool {
+    local d = *owner.declAt(at as usize)
+    // An overload with fewer parameters is not called with the argument.
+    if k >= d.paramsCount { return true }
+    local param = owner.flat.paramAt((d.paramsFirst + k) as i32)
+    local t = owner.flat.typeAt(param.typeIdx)
+    if isWrittenPlain(t.kind) { return true }
+    // A type parameter takes the type of the value.
+    if t.kind != XT_NAMED || t.pathCount != 1 { return false }
+    local name = owner.flat.strOf(owner.flat.pathSeg(t.pathFirst))
+    for g in 0..d.genericCount {
+        if owner.text(*owner.types.strs.get(d.genericFirst + g)) == name { return true }
+    }
+    return false
+}
+
+fn isWrittenPlain(kind: i32) -> bool {
+    return kind == XT_INT || kind == XT_FLOAT || kind == XT_BOOL || kind == XT_STR || kind == XT_POINTER
+}
+
+/// Whether what is around the use may choose by the type of what stands there: an overload, a type argument or an
+/// operator of a type.
+fn chooses(scan: *Scan, use_: i32) -> bool {
+    local p = scan.parent(use_)
+    if p < 0 { return false }
+    local e = scan.expr(p)
+    if e.kind == XE_CALL { return !scan.oneFunction(e.lhs) }
+    if e.kind == XE_BINARY { return !scan.scalar(scan.type_(e.lhs == use_ ? e.rhs : e.lhs)) }
+    return true
+}
+
+/// The value as it is put at the use, in parentheses when what is around it binds tighter.
+fn fitted(scan: *Scan, value: i32, use_: i32, text: String, cast: bool) -> String {
+    local v = scan.expr(value)
+    local atom = !cast && (isLiteralKind(v.kind) || v.kind == XE_NAME || v.kind == XE_FIELD)
+    local p = scan.parent(use_)
+    if atom || p < 0 || text.startsWith("(") && v.kind != XE_BINARY { return text }
+    local e = scan.expr(p)
+    local tight = e.kind == XE_BINARY || e.kind == XE_UNARY || e.kind == XE_CAST || e.kind == XE_TERNARY ||
+        (e.kind == XE_FIELD || e.kind == XE_INDEX || e.kind == XE_SLICE) && e.lhs == use_
+    return tight ? format("({})", &text) : text
+}
+
+/// The offset behind the line break of the line of `at`.
+fn afterLine(a: *Asking, at: usize) -> usize {
+    local text = a.q.file(a.q.m.file).text.asStr()
+    local end = at
+    while end < text.len && text[end] != b'\n' { end++ }
+    return end < text.len ? end + 1 : end
+}
+
+#if test
+/// What the uses of the local at the `^` of `marked` are replaced with, `|` between them.
+fn inlined(marked: str) -> String {
+    local at = String(marked).find("^") as usize
+    local line: u32 = 1
+    local column: u32 = 1
+    for c in marked[0..at] {
+        column++
+        if c != b'\n' { continue }
+        line++
+        column = 1
+    }
+    local session = new Session(new BuildConfig(), new DiagSettings())
+    defer delete session
+    session.comp.addOverlay("q/main.xl", format("{}{}", marked[0..at], marked[at + 1..]))
+    local out = String()
+    for action in actionsOf(session, "q/main.xl", line, column, 0, 0) {
+        if !action.title.equals("Inline the local") { continue }
+        for i in 1..action.edits.length() {
+            if i > 1 { out.append("|") }
+            out.append(action.edits.get(i).text.asStr())
+        }
+    }
+    return out
+}
+
+@test fn aNumberThatChoosesAnOverloadKeepsItsType() {
+    local head = format("{}{}", "fn cost(a: i32) -> i32 { return a }\nfn cost(a: u8) -> i32 { return 2 }\n",
+        "fn one(a: i32) -> i32 { return a }\nfn main() -> i32 {\n")
+    assert!(inlined(format("{}    ^local a: i32 = 5\n    return cost(a)\n}}\n", &head).asStr()).equals("5 as i32"))
+    assert!(inlined(format("{}    ^local a: i32 = 5\n    return one(a)\n}}\n", &head).asStr()).equals("5"))
+    assert!(inlined(format("{}    ^local a: u8 = 5\n    return cost(a)\n}}\n", &head).asStr()).equals("5 as u8"))
+    // An overloaded function as a value is chosen by the type of the local.
+    assert!(inlined(format("{}    ^local f: fn(i32) -> i32 = cost\n    return f(1)\n}}\n", &head).asStr()).length() == 0)
+}
+#endif

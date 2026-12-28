@@ -4,7 +4,11 @@
 from "std" import String, Vec, Option, format
 from "../lang/ast/ast" import XSpan, XE_CALL, XE_NAME, XE_FIELD, XE_UNARY, XE_INT_LITERAL, XE_FLOAT_LITERAL,
     XE_BOOL_LITERAL, XE_STRING_LITERAL, XE_BYTE_LITERAL, XD_FN, XD_STRUCT, XD_CLASS, XD_INTERFACE, XD_IMPL, XD_ENUM
-from "../lower/state" import ScopeEntry
+from "../lower/builder" import HirKeep
+from "../lower/state" import ScopeEntry, Probe
+from "../mir/builder/body" import buildBody
+from "../util/source" import Span
+from "./drops" import Dropped, dropsOf
 from "../sema/item" import SDecl
 from "../sema/sema" import Sema
 from "../util/source" import SourceFile
@@ -54,6 +58,22 @@ impl Hint {
     }
 }
 
+/// The locals dropped at one place of the text, in the order of their drops.
+struct DropLine {
+    line: u32
+    column: u32
+    names: Vec<String>
+    declared: Vec<u32>  ///< the lines of their declarations, which tells two locals of one name apart
+    maybe: Vec<bool>
+}
+
+fn isWord(text: str) -> bool {
+    for c in text {
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')) { return false }
+    }
+    return text.len > 0
+}
+
 /// Collects the hints of the lines `line..=endLine` of the root module of `q`.
 export class Hints {
     q: *Query
@@ -63,6 +83,8 @@ export class Hints {
     endLine: u32
     list: Vec<Hint>
     calls: Vec<i32>         ///< the calls of the function that is lowered that pass a literal
+    exits: Vec<Span>        ///< where the functions lowered so far run the cleanups of a frame
+    whole: Vec<usize>       ///< the functions of the HIR they are in
 
     fn init(self, q: *Query, line: u32, endLine: u32) {
         self.q = q
@@ -157,6 +179,94 @@ export class Hints {
         local k = e.kind == XE_UNARY ? (*self.s.exprAt(e.lhs)).kind : e.kind
         return k == XE_INT_LITERAL || k == XE_FLOAT_LITERAL || k == XE_BOOL_LITERAL || k == XE_STRING_LITERAL ||
             k == XE_BYTE_LITERAL
+    }
+
+    // ---- drops and moves ----
+
+    /// Takes what the lowering of one function noted in `probe`; the HIR has its functions from `first` on. One
+    /// with an error has no drop hints: MIR is made of a whole body only.
+    fn noted(self, probe: *Probe, first: usize) {
+        if probe.holes == 0 && probe.exits.length() > 0 {
+            for at in probe.exits { self.exits.push(*at) }
+            for i in first..self.q.l.b.fns.length() { self.whole.push(i) }
+        }
+        for at in probe.moves {
+            if at.file != self.q.m.file || at.endLine != at.line { continue }
+            local text = String(self.f.text.asStr()[offsetOf(self.f, at.line, at.column)..offsetOf(self.f, at.endLine, at.endColumn)])
+            if isWord(text.asStr()) { self.add("move", at.line, at.column, String("move"), "") }
+        }
+    }
+
+    /// A hint for each place where the functions lowered so far drop a local, from their MIR.
+    fn drops(self) {
+        if self.exits.length() == 0 { return }
+        local keep = new HirKeep()
+        defer delete keep
+        local hir = self.q.l.b.materialize(keep)
+        local found = Vec<Dropped>()
+        for at in self.whole {
+            local f = &hir.functions[*at]
+            if f.hasBody == 0 { continue }
+            local body = buildBody(&hir, f)
+            dropsOf(&body, &found)
+        }
+        local lines = Vec<DropLine>()
+        for d in found {
+            if d.at.file == self.q.m.file && self.isExit(d.at) { self.group(&lines, d) }
+        }
+        for l in lines {
+            local text = String("drop: ")
+            for name, i in l.names {
+                if i > 0 { text.append(", ") }
+                text.append(name.asStr())
+                if *l.maybe.get(i) { text.append(" if not moved") }
+            }
+            self.add("drop", l.line, l.column, text, "")
+        }
+    }
+
+    fn isExit(self, at: Span) -> bool {
+        for e in self.exits {
+            if e.file == at.file && e.line == at.line && e.column == at.column && e.endLine == at.endLine &&
+                e.endColumn == at.endColumn {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Puts `d` with the others of its place: the closing `}` of a block or a `return`, `break` or `continue`.
+    /// The early return of a `?` has no hint.
+    fn group(self, lines: *Vec<DropLine>, d: *Dropped) {
+        local end = offsetOf(self.f, d.at.endLine, d.at.endColumn)
+        local start = offsetOf(self.f, d.at.line, d.at.column)
+        local line = d.at.line
+        local column = d.at.column
+        if end > 0 && self.f.text.at(end - 1) == b'}' {
+            line = d.at.endLine
+            column = d.at.endColumn - 1
+        } else {
+            local text = String(self.f.text.asStr()[start..end])
+            if !text.startsWith("return") && !text.startsWith("break") && !text.startsWith("continue") { return }
+        }
+        for l in lines {
+            if l.line != line || l.column != column { continue }
+            for name, i in l.names {
+                if !name.equals(d.name.asStr()) || *l.declared.get(i) != d.declared.line { continue }
+                // Another path to the same place.
+                if d.maybe { l.maybe.set(i, true) }
+                return
+            }
+            l.names.push(d.name.clone())
+            l.declared.push(d.declared.line)
+            l.maybe.push(d.maybe)
+            return
+        }
+        local fresh = DropLine { line: line, column: column, names: Vec<String>(), declared: Vec<u32>(), maybe: Vec<bool>() }
+        fresh.names.push(d.name.clone())
+        fresh.declared.push(d.declared.line)
+        fresh.maybe.push(d.maybe)
+        lines.push(fresh)
     }
 
     // ---- the functions ----

@@ -1,0 +1,310 @@
+// The imports of one file, without the names it does not use and in order (docs/serve.md "Imports"). A name is used
+// when it stands anywhere else in the module, the code its macros and attributes generate and their strings
+// included. An import whose module does something on its own is not dropped.
+from "std" import String, Vec, format
+from "std/str" import startsWith
+from "../lang/ast/ast" import XD_IMPORT, XD_IMPL, XIMP_NAMES, XIMP_STAR_AS
+from "../lang/edition" import editionRules
+from "../lang/lexer/lexer" import lexText
+from "../lang/lexer/tokens" import K_END, K_IDENT, K_DOT, K_COMMA, K_IMPORT, K_STRING
+from "../session/compilation" import Compilation, Module
+from "../session/imports" import TextEdit, isConditional, endOfLine
+from "../session/session" import Session
+from "../util/source" import SourceFile
+from "./text" import offsetOf
+
+/// One name of a clause: the bytes it takes and the name it binds.
+struct Named {
+    start: usize
+    end: usize
+    local_: String
+}
+
+/// One `import` or `from` of the file.
+struct Clause {
+    line: u32
+    endLine: u32
+    start: usize                ///< the offsets of the declaration
+    end: usize
+    group: i32                  ///< 0 the stdlib, 1 a package, 2 the program
+    spec: String
+    target: *Module
+    names: Vec<Named>           ///< of a `from`, and the alias of `import * as`
+    text: String                ///< the declaration as it is to be, "" for one that goes
+}
+
+/// The edits that organize the imports of the root file of `session`, which is `root`. None when the program cannot
+/// be loaded, the session is stopped or the file has syntax errors.
+export fn organizedImports(session: *Session, root: str) -> Vec<TextEdit> {
+    local out = Vec<TextEdit>()
+    session.diag.beginQuiet()
+    defer session.diag.endQuiet()
+    if !session.loadRoot(root) || session.stopped() { return out }
+    local comp = session.comp
+    local m = comp.root
+    if m == nil || m.parsed.errCount > 0 { return out }
+    local f = comp.sources.file(m.file)
+    local clauses = clausesOf(comp, m, f)
+    dropUnused(comp, m, f, &clauses)
+    local first: usize = 0
+    while first < clauses.length() {
+        local last = first
+        while last + 1 < clauses.length() && isBetween(f, clauses.get(last).endLine, clauses.get(last + 1).line) {
+            last++
+        }
+        rewrite(f, &clauses, first, last, &out)
+        first = last + 1
+    }
+    return out
+}
+
+/// The imports of the written text that stand under no `#if`, in the order of the source.
+fn clausesOf(comp: *Compilation, m: *Module, f: *SourceFile) -> Vec<Clause> {
+    local out = Vec<Clause>()
+    local s = &m.sema
+    for item in s.items {
+        local d = *s.declAt((*item).decl as usize)
+        if d.kind != XD_IMPORT { continue }
+        local at = s.span(d.span)
+        if m.written > 0 && at.line > m.written || isConditional(f, at.line) { continue }
+        local spec = s.text(d.module)
+        local target = comp.targetOf(spec, m.key.asStr())
+        if target == nil { continue }
+        local start = offsetOf(f, at.line, at.column)
+        local end = offsetOf(f, at.endLine, at.endColumn)
+        local names = Vec<Named>()
+        if d.form == XIMP_NAMES { names = namesOf(comp, m, f, start, end) }
+        if d.form == XIMP_STAR_AS { names.push(Named { start: start, end: end, local_: String(s.text(d.alias)) }) }
+        local group = 2
+        if target.isLibrary || comp.rootOf(target.key.asStr()) >= 0 {
+            group = spec == "std" || startsWith(spec, "std/") ? 0 : 1
+        }
+        out.push(Clause { line: at.line, endLine: at.endLine, start: start, end: end, group: group,
+            spec: String(spec), target: target, names: names, text: String(f.text.asStr()[start..end]) })
+    }
+    return out
+}
+
+/// The names between `import` and the end of the declaration at `start..end`.
+fn namesOf(comp: *Compilation, m: *Module, f: *SourceFile, start: usize, end: usize) -> Vec<Named> {
+    local out = Vec<Named>()
+    local scanner = lexText(f.text.asStr(), editionRules(m.edition))
+    defer delete scanner
+    local tokens = &scanner.tokens
+    local inside = false
+    local open = false
+    for i in 0..tokens.length() {
+        local t = tokens.get(i)
+        if t.kind == K_END { break }
+        local at = offsetOf(f, t.line, t.column)
+        if at < start { continue }
+        if at >= end { break }
+        if t.kind == K_IMPORT {
+            inside = true
+        } else if t.kind == K_COMMA {
+            open = false
+        } else if inside && t.kind == K_IDENT {
+            local stop = offsetOf(f, t.endLine, t.endColumn)
+            local word = String(f.text.asStr()[at..stop])
+            if !open {
+                out.push(Named { start: at, end: stop, local_: word })
+                open = true
+            } else if !word.equals("as") {
+                // The name an `as` gives.
+                local last = out.last()
+                last.end = stop
+                last.local_ = word
+            }
+        }
+    }
+    return out
+}
+
+/// Takes out of the clauses the names that nothing else in the module says.
+fn dropUnused(comp: *Compilation, m: *Module, f: *SourceFile, clauses: *Vec<Clause>) {
+    local used = usedNames(m, f, clauses)
+    local gone = Vec<bool>()
+    for i in 0..clauses.length() {
+        local c = clauses.get(i)
+        local kept = Vec<usize>()
+        for k in 0..c.names.length() { if used.contains(&c.names.get(k).local_) { kept.push(k) } }
+        gone.push(c.names.length() > 0 && kept.length() == 0)
+        if kept.length() == c.names.length() || kept.length() == 0 { continue }
+        c.text = withOnly(f, c, &kept)
+    }
+    for i in 0..clauses.length() {
+        if !*gone.get(i) || !isFree(comp, m, clauses, &gone, i) { continue }
+        clauses.get(i).text = String()
+    }
+}
+
+/// The text of the clause `c` with only its names `kept`, each with what separated it from the one before.
+fn withOnly(f: *SourceFile, c: *Clause, kept: *Vec<usize>) -> String {
+    local text = f.text.asStr()
+    local out = String(text[c.start..c.names.get(0).start])
+    for k, n in kept {
+        local name = c.names.get(*k)
+        if n > 0 { out.append(text[c.names.get(*k - 1).end..name.start]) }
+        out.append(text[name.start..name.end])
+    }
+    out.append(text[c.names.last().end..c.end])
+    return out
+}
+
+/// The names that stand in the module outside of its imports, not behind a `.`, and the words of its strings.
+fn usedNames(m: *Module, f: *SourceFile, clauses: *Vec<Clause>) -> Vec<String> {
+    local out = Vec<String>()
+    local text = f.text.asStr()
+    local scanner = lexText(text, editionRules(m.edition))
+    defer delete scanner
+    local tokens = &scanner.tokens
+    local behindDot = false
+    for i in 0..tokens.length() {
+        local t = tokens.get(i)
+        if t.kind == K_END { break }
+        local at = offsetOf(f, t.line, t.column)
+        local stop = offsetOf(f, t.endLine, t.endColumn)
+        local imported = false
+        for c in clauses { if at >= c.start && at < c.end { imported = true } }
+        if !imported && t.kind == K_IDENT && !behindDot { add(&out, text[at..stop]) }
+        if t.kind == K_STRING { addWords(&out, text[at..stop]) }
+        behindDot = t.kind == K_DOT
+    }
+    return out
+}
+
+fn add(out: *Vec<String>, word: str) {
+    local name = String(word)
+    if !out.contains(&name) { out.push(name) }
+}
+
+fn addWords(out: *Vec<String>, text: str) {
+    local from_: usize = 0
+    for i in 0..=text.len {
+        local c = i < text.len ? text[i] : b' '
+        if c == b'_' || (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') { continue }
+        if i > from_ { add(out, text[from_..i]) }
+        // An escape such as `\n` is no part of the word behind it.
+        if c == b'\\' && i + 1 < text.len { from_ = i + 2 } else { from_ = i + 1 }
+    }
+}
+
+/// Whether clause `which` can go: the program still loads its module in another way, or nothing that would not be
+/// loaded registers a function or has an `impl`, which count without a name.
+fn isFree(comp: *Compilation, m: *Module, clauses: *Vec<Clause>, gone: *Vec<bool>, which: usize) -> bool {
+    local reached = Vec<*Module>()
+    for implicit in comp.implicitModules { reach(*implicit, m, &reached) }
+    for c, i in clauses { if i != which && !*gone.get(i) { reach(c.target, m, &reached) } }
+    local lost = Vec<*Module>()
+    reach(clauses.get(which).target, m, &lost)
+    for each in lost {
+        local other = *each
+        if reached.contains(each) { continue }
+        if other.hasRegistered() { return false }
+        for i in 0..other.sema.decls.length() {
+            if (*other.sema.declAt(i)).kind == XD_IMPL { return false }
+        }
+    }
+    return true
+}
+
+/// Adds `from_` and what it imports to `out`, not by way of `root`.
+fn reach(from_: *Module, root: *Module, out: *Vec<*Module>) {
+    if from_ == nil || from_ == root || out.contains(&from_) { return }
+    out.push(from_)
+    for dep in from_.deps { reach(*dep, root, out) }
+}
+
+/// Whether only blank lines and `//` comments stand between the lines `above` and `below`.
+fn isBetween(f: *SourceFile, above: u32, below: u32) -> bool {
+    if below <= above { return false }
+    for line in above + 1..below {
+        local rest = lineText(f, line)
+        if rest.len > 0 && !startsWith(rest, "//") { return false }
+    }
+    return true
+}
+
+/// The line without its indentation and its end.
+fn lineText(f: *SourceFile, line: u32) -> str {
+    local text = f.text.asStr()
+    local start = offsetOf(f, line, 1)
+    local end = start + (endOfLine(f, line) - 1) as usize
+    while start < end && (text[start] == b' ' || text[start] == b'\t') { start++ }
+    return text[start..end]
+}
+
+/// The clauses `first..=last`, which follow each other, as one edit when they change.
+fn rewrite(f: *SourceFile, clauses: *Vec<Clause>, first: usize, last: usize, out: *Vec<TextEdit>) {
+    local text = f.text.asStr()
+    local parts = Vec<Part>()
+    local spaced = false
+    local top = clauses.get(first).line
+    local bottom = clauses.get(last).endLine
+    local shared = false
+    for i in first..=last {
+        local c = clauses.get(i)
+        local from_ = c.line
+        // The comment right above belongs to the clause, the one that starts the file to the file.
+        local floor = i == first ? 1 : clauses.get(i - 1).endLine + 1
+        while from_ > floor && startsWith(lineText(f, from_ - 1), "//") { from_-- }
+        if from_ == 1 && from_ < c.line && i == first { from_ = c.line }
+        if i == first { top = from_ }
+        if i > first && lineText(f, from_ - 1).len == 0 { spaced = true }
+        if i > first && c.line <= clauses.get(i - 1).endLine { shared = true }
+        if c.text.length() == 0 { continue }
+        // The lines of the clause, with the new text in place of the declaration.
+        local whole = String(text[offsetOf(f, from_, 1)..c.start])
+        whole.append(c.text.asStr())
+        whole.append(text[c.end..offsetOf(f, c.endLine, endOfLine(f, c.endLine))])
+        parts.push(Part { group: c.group, spec: c.spec.clone(), text: whole })
+    }
+    if shared { return }
+    parts.sortBy(|a: *Part, b: *Part| a.group != b.group ? a.group - b.group : compareBytes(a.spec.asStr(), b.spec.asStr()))
+    local made = String()
+    for p, i in parts {
+        if i > 0 {
+            made.push(b'\n')
+            if spaced && p.group != parts.get(i - 1).group { made.push(b'\n') }
+        }
+        made.append(p.text.asStr())
+    }
+    local stop = offsetOf(f, bottom, endOfLine(f, bottom))
+    if made.equals(text[offsetOf(f, top, 1)..stop]) { return }
+    local edit = TextEdit { path: f.path.clone(), line: top, column: 1, endLine: bottom, endColumn: endOfLine(f, bottom),
+        text: made }
+    if parts.length() == 0 && bottom as usize < f.lineStarts.length() {
+        // Nothing is left: the lines go, and a blank line that would now stand first or double.
+        edit.endLine = bottom + 1
+        edit.endColumn = 1
+        local next = bottom + 1
+        if next as usize < f.lineStarts.length() && lineText(f, next).len == 0 &&
+                (top == 1 || lineText(f, top - 1).len == 0) {
+            edit.endLine = next + 1
+        }
+    }
+    out.push(edit)
+}
+
+/// One clause as it will stand.
+struct Part {
+    group: i32
+    spec: String
+    text: String
+}
+
+fn compareBytes(a: str, b: str) -> i32 {
+    for i in 0..a.len {
+        if i >= b.len { return 1 }
+        if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+    }
+    return a.len == b.len ? 0 : -1
+}
+
+@test fn theWordsOfAStringAreNames() {
+    local found = Vec<String>()
+    addWords(&found, "\"fn f() -> Vec<i32>\\nPoint_2\"")
+    local wanted: [str; 3] = ["Vec", "Point_2", "i32"]
+    for name in wanted { assert!(found.contains(&String(*name))) }
+    assert!(!found.contains(&String("nPoint_2")))
+}

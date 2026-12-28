@@ -1,0 +1,457 @@
+// What the actions that move code know of the function around the selection (extract_local.xl,
+// extract_function.xl, inline_local.xl): the parent of each expression, its type and what its names are where it
+// stands, and what a use of a local does with it. The function is lowered once with a `Probe`.
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../lang/ast/ast" import XSpan, XExpr, XStmt, XDecl, XE_INT_LITERAL, XE_FLOAT_LITERAL, XE_BOOL_LITERAL,
+    XE_STRING_LITERAL, XE_BYTE_LITERAL, XE_NAME, XE_UNARY, XE_BINARY, XE_CALL, XE_INDEX, XE_SLICE, XE_FIELD, XE_CAST,
+    XE_TUPLE_LITERAL, XE_STRUCT_LITERAL, XE_TERNARY, XE_ARRAY_LIST, XE_ARRAY_REPEAT, XU_ADDROF, XU_DEREF, XB_DIV,
+    XB_MOD, XB_EQ, XB_GE, XB_SHL, XB_SHR, XS_ASSIGN, XS_FOR_EACH, XS_LOCAL, XS_RETURN, XS_EXPR, XS_IF, XS_SWITCH,
+    XD_FN, XT_INT, XT_FLOAT, XT_BOOL, XT_STR, XT_POINTER
+from "../lang/lexer/tokens" import K_DOT, K_COLON, K_COMMA, K_LBRACE
+from "../lower/own" import needsDrop
+from "../lower/state" import Probe, ScopeEntry, SE_TYPE, SE_LOCAL, SE_GLOBAL, SE_FUNCTION, SE_CONSTANT
+from "../lower/typing" import exprType
+from "../sema/types" import T_BOOL, T_INT, T_FLOAT, T_POINTER, T_FN_PTR, T_ENUM, T_STR, T_SLICE
+from "./actions" import Asking
+from "./locate" import Word, Site, functionAround, SITE_NONE
+from "./lowering" import lowererOf, lowerAround, placeLocal
+from "./occurrences" import Mention, Resolver, Probing, mentionsOf
+from "./query" import Query
+from "./text" import isWord, nameIn, sizeOfSpan
+
+/// What a use of a local does with the variable itself. What goes through a pointer or a slice is a read.
+export enum Use {
+    Read,
+    Written,
+    Address,     ///< `&x`, a slice of it, a `for` over it
+    Receiver,    ///< a method is called on it or on a part of it
+}
+
+/// A local or parameter of the function, by the place of its name.
+export struct Fact {
+    name: String
+    line: u32
+    column: u32
+    ty: i32
+    bare: bool           ///< declared without a value
+}
+
+/// An expression with its offsets, for the order.
+struct Placed {
+    lo: usize
+    hi: usize
+    expr: i32
+}
+
+export class Scan {
+    a: *Asking
+    q: *Query
+    lo: usize                 ///< the offsets of the function, attributes included
+    hi: usize
+    around: usize             ///< where the declaration that holds it ends: itself, or its class or `impl`
+    plain: bool               ///< no type parameters, contracts, `unsafe` or attribute beside `test` and `entry`
+    exprs: Vec<i32>           ///< the expressions of the function, outer before inner
+    parents: Vec<i32>         ///< per expression of the module, -1 = none
+    types: Vec<i32>           ///< per expression of the module, -1 = not known
+    entries: Vec<*ScopeEntry> ///< of a name, what it is where it stands; nil = not seen
+    facts: Vec<Fact>
+    plainReturn: bool         ///< its result type is written as a number, `bool`, `str` or pointer
+    ok: bool                  ///< there is a function, it is written here and has no macro call
+
+    fn init(self, a: *Asking, at: usize) {
+        self.a = a
+        self.ok = false
+        self.plain = false
+        self.q = new Query(a.q.comp, lowererOf(a.q.comp), false, Word(), Site { kind: SITE_NONE, index: -1, parent: -1 })
+        local word = Word()
+        word.file = a.q.m.file
+        local spot = a.text.spot(at, at)
+        word.line = spot.line
+        word.column = spot.column
+        word.endColumn = spot.column
+        local s = self.q.s
+        local around = functionAround(s, &word)
+        if around.item < 0 || around.decl < 0 { return }
+        local d = *s.declAt(around.decl as usize)
+        local owner = *s.declAt(s.declOfItem(around.item) as usize)
+        if d.kind != XD_FN || !a.writes(d.span) { return }
+        self.lo = a.text.lo(d.span)
+        self.hi = a.text.hi(d.span)
+        self.around = a.text.hi(owner.span)
+        local ret = d.hasRet != 0 ? (*s.flat.typeAt(d.ret)).kind : -1
+        self.plainReturn = ret == XT_INT || ret == XT_FLOAT || ret == XT_BOOL || ret == XT_STR || ret == XT_POINTER
+        self.plain = d.genericCount == 0 && owner.genericCount == 0 && d.isUnsafe == 0 && d.isGhost == 0 &&
+            d.requiresCount == 0 && d.ensuresCount == 0
+        for i in 0..d.attrsCount {
+            local name = s.text(s.flat.attrAt((d.attrsFirst + i) as i32).name)
+            if name != "test" && name != "entry" { self.plain = false }
+        }
+        if a.text.slice(self.lo, self.hi).len == 0 || hasMacro(a.text.slice(self.lo, self.hi)) { return }
+        self.index()
+        lowerAround(self.q, around, new Probe(self as *void, scanNode, scanLocal))
+        self.ok = true
+    }
+
+    /// The expressions of the function and the parent of each.
+    fn index(self) {
+        local count = self.q.s.flat.r.exprCount as i32
+        for i in 0..count {
+            self.parents.push(-1)
+            self.types.push(-1)
+            self.entries.push(nil)
+            local span = self.expr(i).span
+            if span.file != self.q.m.file || span.line == 0 { continue }
+            if self.a.text.lo(span) >= self.lo && self.a.text.hi(span) <= self.hi { self.exprs.push(i) }
+        }
+        local placed = Vec<Placed>()
+        for i in self.exprs { placed.push(Placed { lo: self.start(*i), hi: self.end(*i), expr: *i }) }
+        placed.sortBy(|x: *Placed, y: *Placed| {
+            if x.lo != y.lo { return x.lo < y.lo ? -1 : 1 }
+            return x.hi > y.hi ? -1 : x.hi < y.hi ? 1 : 0
+        })
+        for p, i in placed { self.exprs.set(i, (*p).expr) }
+        local open = Vec<i32>()
+        for each in self.exprs {
+            local i = *each
+            while open.length() > 0 && self.end(*open.get(open.length() - 1)) < self.end(i) { open.pop() }
+            if open.length() > 0 { self.parents.set(i as usize, *open.get(open.length() - 1)) }
+            local k = self.expr(i).kind
+            if k != XE_NAME && !isLiteralKind(k) { open.push(i) }
+        }
+    }
+
+    fn expr(self, i: i32) -> XExpr {
+        return *self.q.s.exprAt(i)
+    }
+
+    fn start(self, i: i32) -> usize {
+        return self.a.text.lo((*self.q.s.exprAt(i)).span)
+    }
+
+    fn end(self, i: i32) -> usize {
+        return self.a.text.hi((*self.q.s.exprAt(i)).span)
+    }
+
+    fn parent(self, i: i32) -> i32 {
+        return *self.parents.get(i as usize)
+    }
+
+    fn type_(self, i: i32) -> i32 {
+        return i < 0 ? -1 : *self.types.get(i as usize)
+    }
+
+    fn entry(self, i: i32) -> *ScopeEntry {
+        return *self.entries.get(i as usize)
+    }
+
+    fn kindOf(self, t: i32) -> i32 {
+        return t < 0 ? -1 : self.q.s.types.get(t).kind
+    }
+
+    fn drops(self, t: i32) -> bool {
+        return needsDrop(self.q.l, t)
+    }
+
+    /// A type a copy of which is the value itself.
+    fn scalar(self, t: i32) -> bool {
+        local k = self.kindOf(t)
+        return k == T_BOOL || k == T_INT || k == T_FLOAT || k == T_POINTER || k == T_FN_PTR || k == T_ENUM ||
+            k == T_STR
+    }
+
+    /// Whether `i` itself, its operands left aside, only reads and cannot fail.
+    fn quiet(self, i: i32) -> bool {
+        local e = self.expr(i)
+        if e.isUnsafe != 0 { return false }
+        if isLiteralKind(e.kind) || e.kind == XE_NAME { return true }
+        if e.kind == XE_UNARY {
+            return e.unaryOp == XU_ADDROF || e.unaryOp != XU_DEREF && self.scalar(self.type_(e.lhs))
+        }
+        if e.kind == XE_BINARY {
+            return e.binaryOp != XB_DIV && e.binaryOp != XB_MOD && self.scalar(self.type_(e.lhs)) &&
+                self.scalar(self.type_(e.rhs))
+        }
+        if e.kind == XE_CAST { return self.scalar(self.type_(e.lhs)) }
+        if e.kind == XE_FIELD {
+            // `E.Member`, or a field that no pointer is followed for.
+            local base = self.expr(e.lhs)
+            if base.kind == XE_NAME && self.entry(e.lhs) != nil && (*self.entry(e.lhs)).kind == SE_TYPE { return true }
+            local t = self.type_(e.lhs)
+            return t >= 0 && self.kindOf(t) != T_POINTER
+        }
+        return e.kind == XE_TUPLE_LITERAL || e.kind == XE_STRUCT_LITERAL || e.kind == XE_TERNARY
+    }
+
+    /// What the use of the local by the name `node` does with it; `root` is the type of the local.
+    fn useOf(self, node: i32, root: i32) -> Use {
+        local through = self.kindOf(root) == T_POINTER || self.kindOf(root) == T_SLICE
+        local cur = node
+        while true {
+            local p = self.parent(cur)
+            if p < 0 { break }
+            local e = self.expr(p)
+            if e.lhs != cur { break }
+            if e.kind == XE_UNARY && e.unaryOp == XU_ADDROF {
+                return through && cur != node ? Use.Read : Use.Address
+            }
+            if e.kind == XE_SLICE { return through ? Use.Read : Use.Address }
+            if e.kind == XE_FIELD {
+                local call = self.parent(p)
+                if call >= 0 && self.expr(call).kind == XE_CALL && self.expr(call).lhs == p {
+                    return through ? Use.Read : Use.Receiver
+                }
+            } else if e.kind != XE_INDEX {
+                break
+            }
+            cur = p
+        }
+        if through && cur != node { return Use.Read }
+        for i in 0..self.q.s.flat.r.stmtCount as i32 {
+            local st = *self.q.s.stmtAt(i)
+            if st.kind == XS_ASSIGN && st.target == cur { return Use.Written }
+            if st.kind == XS_FOR_EACH && st.expr == cur && !through { return Use.Address }
+        }
+        return Use.Read
+    }
+
+    /// The local declared at `line` and `column`, -1 for none.
+    fn fact(self, line: u32, column: u32) -> i32 {
+        for i in 0..self.facts.length() {
+            local f = self.facts.get(i)
+            if (*f).line == line && (*f).column == column { return i as i32 }
+        }
+        return -1
+    }
+
+    /// The local of the function a mention names: -1 for what is no local, -2 when that cannot be told.
+    fn localOf(self, m: *Mention, path: str) -> i32 {
+        // A field or a method, and the field of a literal, are no locals.
+        if (*m).prev == K_DOT || (*m).next == K_COLON && ((*m).prev == K_LBRACE || (*m).prev == K_COMMA) {
+            return -1
+        }
+        if (*m).found.length() == 1 {
+            local d = (*m).found.get(0)
+            return (*d).path.asStr() == path ? self.fact((*d).line, (*d).column) : -1
+        }
+        local name = (*m).word.text.asStr()
+        for f in self.facts { if (*f).name.asStr() == name { return -2 } }
+        return -1
+    }
+
+    /// The path of the root file as a mention names it.
+    fn path(self) -> String {
+        return self.q.comp.fullOf(self.a.q.file(self.q.m.file).path.asStr())
+    }
+
+    /// The words `names` of the function with what they name, in their order.
+    fn mentions(self, names: *Vec<String>) -> Vec<*Mention> {
+        local comp = self.q.comp
+        local first = self.a.text.spot(self.lo, self.hi)
+        local inside = Vec<*Mention>()
+        for each in mentionsOf(comp, self.q.m, names) {
+            local m = *each
+            if m.word.line >= first.line && m.word.line <= first.endLine { inside.push(m) }
+        }
+        // `fullOf` reads the current directory the resolver asks for.
+        comp.fullOf(self.a.q.file(self.q.m.file).path.asStr())
+        local resolver = new Resolver(comp, self.q.m, comp.cwd.asStr(), Probing { other: "", old: "" })
+        resolver.resolve(&inside)
+        return inside
+    }
+
+    /// The offset of the word of a mention.
+    fn offset(self, m: *Mention) -> usize {
+        return self.a.text.lo(XSpan { file: m.word.file, line: m.word.line, column: m.word.column,
+            endLine: m.word.line, endColumn: m.word.endColumn })
+    }
+
+    /// The name expression of the word at `at`, -1 for none.
+    fn nameAt(self, at: usize, name: str) -> i32 {
+        local out = -1
+        for each in self.exprs {
+            local i = *each
+            local e = self.expr(i)
+            if e.kind == XE_NAME && self.start(i) <= at && at < self.end(i) && self.q.s.flat.strOf(e.text) == name {
+                out = i
+            }
+        }
+        return out
+    }
+}
+
+impl Scan {
+    /// Whether the type of the expression comes from what gets it, such as that of a literal or of a constant:
+    /// alone it may get another one, or choose another overload.
+    fn fromContext(self: *Scan, at: i32) -> bool {
+        local e = self.expr(at)
+        if e.kind == XE_INT_LITERAL || e.kind == XE_FLOAT_LITERAL || e.kind == XE_STRING_LITERAL { return true }
+        if e.kind == XE_NAME {
+            return self.q.s.flat.strOf(e.text) == "nil" ||
+                self.entry(at) != nil && (*self.entry(at)).kind == SE_CONSTANT
+        }
+        if e.kind == XE_UNARY && e.unaryOp != XU_ADDROF && e.unaryOp != XU_DEREF { return self.fromContext(e.lhs) }
+        if e.kind == XE_BINARY {
+            if e.binaryOp == XB_SHL || e.binaryOp == XB_SHR { return self.fromContext(e.lhs) }
+            if e.binaryOp >= XB_EQ && e.binaryOp <= XB_GE { return false }
+            return self.fromContext(e.lhs) && self.fromContext(e.rhs)
+        }
+        if e.kind == XE_TERNARY || e.kind == XE_ARRAY_LIST || e.kind == XE_ARRAY_REPEAT ||
+                e.kind == XE_TUPLE_LITERAL {
+            return true
+        }
+        return e.kind == XE_STRUCT_LITERAL && e.typeIdx < 0
+    }
+
+    /// Whether the name is of one function that is not generic, so that its use chooses nothing.
+    fn oneFunction(self: *Scan, name: i32) -> bool {
+        return self.oneOrGeneric(name) && self.genericsOf(name) == 0
+    }
+
+    fn genericsOf(self: *Scan, name: i32) -> u32 {
+        local entry = self.entry(name)
+        local owner = (*entry).owner != nil ? (*entry).owner : self.q.s
+        local item = (*entry).overloads.length() == 1 ? *(*entry).overloads.get(0) : (*entry).item
+        return (*owner.declAt(owner.declOfItem(item) as usize)).genericCount
+    }
+
+    /// Whether the name is of one function, with or without type parameters.
+    fn oneOrGeneric(self: *Scan, name: i32) -> bool {
+        if self.expr(name).kind != XE_NAME { return false }
+        local entry = self.entry(name)
+        if entry == nil || (*entry).kind != SE_FUNCTION || (*entry).overloads.length() > 1 { return false }
+        local owner = (*entry).owner != nil ? (*entry).owner : self.q.s
+        local item = (*entry).overloads.length() == 1 ? *(*entry).overloads.get(0) : (*entry).item
+        if item < 0 { return false }
+        return owner.declOfItem(item) >= 0
+    }
+
+    /// Whether the expression names a variable or a part of one, and no value that is made where it stands.
+    fn isPlace(self: *Scan, i: i32) -> bool {
+        local e = self.expr(i)
+        if e.kind == XE_NAME {
+            local entry = self.entry(i)
+            return entry != nil && ((*entry).kind == SE_LOCAL || (*entry).kind == SE_GLOBAL)
+        }
+        if e.kind == XE_UNARY { return e.unaryOp == XU_DEREF }
+        if e.kind != XE_FIELD && e.kind != XE_INDEX { return false }
+        local k = self.kindOf(self.type_(e.lhs))
+        return k == T_POINTER || k == T_SLICE || self.isPlace(e.lhs)
+    }
+}
+
+export fn isLiteralKind(k: i32) -> bool {
+    return k == XE_INT_LITERAL || k == XE_FLOAT_LITERAL || k == XE_BOOL_LITERAL || k == XE_STRING_LITERAL ||
+        k == XE_BYTE_LITERAL
+}
+
+/// Whether `text` calls a macro: `name!(`, `name![` or `name!{`.
+export fn hasMacro(text: str) -> bool {
+    for i in 1..text.len {
+        if text[i] != b'!' || !isWord(text[i - 1]) || i + 1 >= text.len { continue }
+        local next = text[i + 1]
+        if next == b'(' || next == b'[' || next == b'{' { return true }
+    }
+    return false
+}
+
+/// Whether `name` is a word of `text`.
+export fn hasWord(text: str, name: str) -> bool {
+    local i: usize = 0
+    while i + name.len <= text.len {
+        if text[i..i + name.len] == name && (i == 0 || !isWord(text[i - 1])) &&
+                (i + name.len == text.len || !isWord(text[i + name.len])) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+/// `base`, or `base2`, `base3`, ...: the first that is no word of `text`.
+export fn freshName(text: str, base: str) -> String {
+    local out = String(base)
+    local n = 2
+    while hasWord(text, out.asStr()) {
+        out = format("{}{}", base, n)
+        n++
+    }
+    return out
+}
+
+fn scanNode(ctx: *void, at: XSpan) {
+    local scan = ctx as *Scan
+    local q = scan.q
+    if q.busy { return }
+    q.busy = true
+    for each in scan.exprs {
+        if sameSpan(scan.expr(*each).span, at) {
+            scan.seeAll(*each)
+            break
+        }
+    }
+    // What a statement names is not always told of on its own, such as the target of an assignment.
+    for i in 0..q.s.flat.r.stmtCount as i32 {
+        local st = *q.s.stmtAt(i)
+        if !sameSpan(st.span, at) { continue }
+        if st.kind == XS_ASSIGN { scan.seeAll(st.target) }
+        if st.kind == XS_ASSIGN || st.kind == XS_LOCAL || st.kind == XS_RETURN || st.kind == XS_EXPR ||
+                st.kind == XS_IF || st.kind == XS_SWITCH {
+            scan.seeAll(st.expr)
+        }
+    }
+    q.busy = false
+}
+
+fn sameSpan(a: XSpan, b: XSpan) -> bool {
+    return a.file == b.file && a.line == b.line && a.column == b.column && a.endLine == b.endLine &&
+        a.endColumn == b.endColumn
+}
+
+fn scanLocal(ctx: *void, e: *ScopeEntry, region: XSpan) {
+    local scan = ctx as *Scan
+    local q = scan.q
+    if !placeLocal(q, e, region) { return }
+    local bare = false
+    for i in 0..q.s.flat.r.stmtCount as i32 {
+        local st = *q.s.stmtAt(i)
+        if st.kind == XS_LOCAL && st.expr < 0 && st.span.line == region.line && st.span.column == region.column {
+            bare = true
+        }
+    }
+    scan.facts.push(Fact { name: (*e).name.clone(), line: (*e).span.line, column: (*e).span.column, ty: (*e).ty,
+        bare: bare })
+}
+
+impl Scan {
+    /// `see` for `i` and all that is in it.
+    fn seeAll(self: *Scan, i: i32) {
+        if i < 0 { return }
+        for other in self.exprs {
+            local k = *other
+            if self.start(k) >= self.start(i) && self.end(k) <= self.end(i) { self.see(k) }
+        }
+    }
+
+    /// Notes the type of `i`, and for a name what it is in the scopes of now; what is known stays.
+    fn see(self: *Scan, i: i32) {
+        local e = self.expr(i)
+        if e.kind == XE_NAME && self.entry(i) == nil {
+            self.entries.set(i as usize, self.q.l.lookupName(self.q.s.flat.strOf(e.text)))
+        }
+        if *self.types.get(i as usize) < 0 {
+            self.types.set(i as usize, exprType(self.q.l, i))
+        }
+    }
+}
+
+#if test
+@test fn aMacroCallIsSeen() {
+    assert!(hasMacro("a(); assert!(x)") && !hasMacro("if a != (b) {}") && !hasMacro("!(a)"))
+}
+
+@test fn aNameThatIsFree() {
+    assert!(hasWord("a value+1", "value") && !hasWord("values", "value"))
+    assert!(freshName("value value2", "value").equals("value3"))
+}
+#endif

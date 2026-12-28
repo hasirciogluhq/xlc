@@ -1,0 +1,402 @@
+// What still costs time in the functions of some lines after `-O3`: the optimizer runs on the program as a build
+// does, and the optimized MIR of those functions is read. Why a call was left is what the inliner noted
+// (src/mir/opt/notes.xl).
+from "std" import String, Vec, format
+from "std/testing" import assert
+from "../codegen/common/layout" import Layouts
+from "../codegen/common/mirinfo" import loopDepths
+from "../hir/abi" import XlcHirModule, view
+from "../hir/prune" import xlcHirPrune, xlcHirPruneFree
+from "../mir/model" import Module as MirModule, Body, Operand, Place, Terminator, Statement, OK_CONSTANT, PK_INDEX, RK_USE, RK_SLICE,
+    RK_AGGREGATE, TK_CALL, TK_DROP, TK_BRANCH, TK_RETURN, TK_GOTO, CL_DIRECT, CL_VIRTUAL, CL_INDIRECT, CL_INTERFACE
+from "../mir/opt" import InlineNotes, Left, WHY_RECURSIVE, WHY_NOINLINE, WHY_NOT_COPIED, WHY_HOOK, WHY_ARGUMENTS,
+    WHY_SECTION, WHY_CATCH, WHY_ROOM, WHY_LARGE
+from "../session/config" import BuildConfig
+from "../session/session" import Session, DiagSettings
+from "../util/source" import Span
+from "../util/strindex" import StrIndex
+
+/// The bytes above which a copy is told.
+const LARGE_COPY: u64 = 64
+
+export struct Remark {
+    kind: str           ///< call, indirect, bounds, allocation, copy or drop
+    line: u32
+    column: u32
+    endLine: u32
+    endColumn: u32
+    text: String
+    times: u32          ///< how often it is so at this place
+}
+
+impl Remark {
+    fn clone(self: *Remark) -> Remark {
+        return Remark { kind: self.kind, line: self.line, column: self.column, endLine: self.endLine,
+            endColumn: self.endColumn, text: self.text.clone(), times: self.times }
+    }
+
+    fn isAt(self: *Remark, other: *Remark) -> bool {
+        return self.line == other.line && self.column == other.column && self.kind == other.kind &&
+            self.text.asStr() == other.text.asStr()
+    }
+}
+
+/// The remarks on the functions of the root file that meet the lines `line..=endLine`, in the order of their
+/// places. None for a program with errors.
+export fn remarksOf(session: *Session, line: u32, endLine: u32) -> Vec<Remark> {
+    local out = Vec<Remark>()
+    session.analyze()
+    session.lower()
+    local mir = session.mirModule()
+    if mir == nil || session.diag.hasErrors() || session.stopped() { return out }
+    local file = session.comp.root.file
+    local asked = Vec<u32>()
+    local notes = new InlineNotes()
+    defer delete notes
+    for i in 0..mir.bodies.length() {
+        local s = mir.bodies.get(i).span
+        if s.file != file || s.endLine < line || s.line > endLine { continue }
+        asked.push(i as u32)
+        notes.asked.put(mir.bodies.get(i).name.asStr(), 0)
+    }
+    if asked.length() == 0 { return out }
+    prune(session, notes)
+    session.opt.notes = notes
+    defer session.opt.notes = nil
+    if !session.optimize() || session.stopped() { return out }
+    mir = session.mirModule()
+    local reading = Reading(session, mir, notes)
+    for i in asked { reading.body(*i as usize, &out) }
+    sortByPlace(&out)
+    return out
+}
+
+/// Drops what an executable would not hold, as a build does before it optimizes. Not for a program without an
+/// entry, nor when a function that is asked about would go.
+fn prune(session: *Session, notes: *InlineNotes) {
+    local hir = session.hirModule()
+    local entry = false
+    for i in 0..hir.functionCount as usize { entry = entry || hir.functions[i].isEntry != 0 }
+    if !entry { return }
+    local k = xlcHirPrune(hir, 0, false)
+    defer xlcHirPruneFree(k)
+    local functions = Vec<u32>()
+    local globals = Vec<u32>()
+    local wanted: usize = 0
+    for i in 0..hir.functionCount as usize {
+        if notes.asked.find(view(hir.functions[i].name)) >= 0 { wanted++ }
+    }
+    for i in 0..k.functionCount as usize {
+        local f = k.functions[i]
+        functions.push(f)
+        if notes.asked.find(view(hir.functions[f as usize].name)) >= 0 { wanted-- }
+    }
+    if wanted > 0 { return }
+    for i in 0..k.globalCount as usize { globals.push(k.globals[i]) }
+    session.keep(&functions, &globals)
+}
+
+/// What the bodies of an optimized program are read with.
+class Reading {
+    mir: *MirModule
+    notes: *InlineNotes
+    lay: Layouts
+    names: StrIndex         ///< body name -> its index
+    alloc: str
+    panic: str
+    free: str
+    allocates: Vec<bool>    ///< per body: whether a call of it reaches the allocation
+
+    fn init(self, session: *Session, mir: *MirModule, notes: *InlineNotes) {
+        local hir = session.hirModule()
+        self.mir = mir
+        self.notes = notes
+        self.lay = Layouts(hir, session.opt.ptrBytes)
+        self.alloc = view(hir.allocFunction)
+        self.panic = view(hir.panicFunction)
+        self.free = view(hir.freeFunction)
+        for i in 0..mir.bodies.length() { self.names.put(mir.bodies.get(i).name.asStr(), i as u32) }
+        self.reachAllocation()
+    }
+
+    /// A function reaches the allocation when one of its calls on a way to a return does.
+    fn reachAllocation(self) {
+        local n = self.mir.bodies.length()
+        local callers = Vec<Vec<u32>>()
+        local work = Vec<u32>()
+        for i in 0..n {
+            callers.push(Vec<u32>())
+            self.allocates.push(false)
+        }
+        for i in 0..n {
+            local b = self.mir.bodies.get(i)
+            local warm = warmBlocks(b)
+            for k in 0..b.blocks.length() {
+                local t = &b.blocks.get(k).terminator
+                if !*warm.get(k) || t.kind != TK_CALL || t.callee.kind != CL_DIRECT { continue }
+                if t.callee.name.asStr() == self.alloc {
+                    if !*self.allocates.get(i) { work.push(i as u32) }
+                    self.allocates.set(i, true)
+                    continue
+                }
+                local j = self.names.find(t.callee.name.asStr())
+                if j >= 0 { callers.get(j as usize).push(i as u32) }
+            }
+        }
+        while work.length() > 0 {
+            local i = work.pop() as usize
+            for c in *callers.get(i) {
+                if *self.allocates.get(*c as usize) { continue }
+                self.allocates.set(*c as usize, true)
+                work.push(*c)
+            }
+        }
+    }
+
+    fn body(self, i: usize, out: *Vec<Remark>) {
+        local b = self.mir.bodies.get(i)
+        local warm = warmBlocks(b)
+        local depth = loopDepths(b)
+        local found = Vec<Remark>()
+        for k in 0..b.blocks.length() {
+            if !*warm.get(k) { continue }
+            local blk = b.blocks.get(k)
+            local looped = *depth.get(k) > 0
+            for s in 0..blk.statements.length() { self.statement(b, blk.statements.get(s), &found) }
+            self.terminator(b, &blk.terminator, looped, &found)
+        }
+        for r in found {
+            local known = false
+            for k in 0..out.length() {
+                local have = out.get(k)
+                if have.isAt(r) {
+                    // Another instance of a generic function says the same.
+                    have.times = have.times > r.times ? have.times : r.times
+                    known = true
+                    break
+                }
+            }
+            if !known { out.push(r.clone()) }
+        }
+    }
+
+    fn statement(self, b: *Body, s: *Statement, out: *Vec<Remark>) {
+        local r = &s.value
+        local checked = checkedIndex(&s.place) || checkedIndex(&r.place)
+        for k in 0..r.operands.length() { checked = checked || checkedIndex(&r.operands.get(k).place) }
+        if checked {
+            self.add(b, s.span, s.scope, "bounds", String("an index is checked here; compare it with the length once, before the loop."), out)
+        }
+        if r.kind == RK_SLICE && r.checked {
+            self.add(b, s.span, s.scope, "bounds", String("the bounds of this slice are checked here."), out)
+        }
+        if r.kind != RK_USE && r.kind != RK_AGGREGATE { return }
+        for k in 0..r.operands.length() { self.copy(b, r.operands.get(k), s.span, s.scope, out) }
+    }
+
+    fn terminator(self, b: *Body, t: *Terminator, looped: bool, out: *Vec<Remark>) {
+        local checked = checkedIndex(&t.operand.place) || checkedIndex(&t.destination) || checkedIndex(&t.place)
+        for k in 0..t.args.length() { checked = checked || checkedIndex(&t.args.get(k).place) }
+        if checked {
+            self.add(b, t.span, t.scope, "bounds", String("an index is checked here; compare it with the length once, before the loop."), out)
+        }
+        if t.kind == TK_DROP && looped {
+            local type_ = shortName(typeOfPlace(b, &t.place))
+            self.add(b, t.span, t.scope, "drop", format("`{}` is dropped in each turn of the loop; keep it outside and use it again.", &type_), out)
+        }
+        if t.kind == TK_RETURN { self.copy(b, &t.operand, t.span, t.scope, out) }
+        if t.kind != TK_CALL { return }
+        for k in 0..t.args.length() { self.copy(b, t.args.get(k), t.span, t.scope, out) }
+        local kind = t.callee.kind
+        if kind == CL_VIRTUAL || kind == CL_INTERFACE || kind == CL_INDIRECT {
+            local through = kind == CL_VIRTUAL ? "a virtual call" : kind == CL_INTERFACE ? "a call through an interface" :
+                "a call of a function value"
+            self.add(b, t.span, t.scope, "indirect", format("{} is not inlined; call the function itself where it is known.", through), out)
+        }
+        local name = t.callee.name.asStr()
+        if kind != CL_DIRECT || name == self.panic || name == self.free { return }
+        local shown = shortName(name)
+        local j = self.names.find(name)
+        if name == self.alloc || (j >= 0 && *self.allocates.get(j as usize)) {
+            self.add(b, t.span, t.scope, "allocation", format("`{}` allocates{}", &shown,
+                looped ? " in each turn of the loop; allocate once before it." : "."), out)
+        }
+        if name == self.alloc { return }
+        // The note is with the body the call was written in: an inlined one took its calls with it.
+        local home = t.scope == 0 ? self.names.find(b.name.asStr()) : self.names.find(b.inlined.get(t.scope as usize - 1).callee.asStr())
+        local left = home >= 0 ? self.notes.find(home as usize, name) : nil
+        self.add(b, t.span, t.scope, "call", whyLeft(left, shown.asStr(), j >= 0), out)
+    }
+
+    fn copy(self, b: *Body, o: *Operand, span: Span, scope: u32, out: *Vec<Remark>) {
+        if o.kind == OK_CONSTANT { return }
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(typeOfPlace(b, &o.place), &size, &align)
+        if size <= LARGE_COPY { return }
+        self.add(b, span, scope, "copy", format("{} bytes are copied; take a pointer instead.", size), out)
+    }
+
+    /// Adds a remark at the place in the function itself: of what was inlined, at its outermost call.
+    fn add(self, b: *Body, span: Span, scope: u32, kind: str, text: String, out: *Vec<Remark>) {
+        local told = String()
+        local at = span
+        if scope > 0 {
+            local inner = shortName(b.inlined.get(scope as usize - 1).callee.asStr())
+            told = format("in `{}`, inlined here: {}", &inner, &text)
+        } else {
+            told = text.clone()
+        }
+        local s = scope
+        while s > 0 {
+            local call = b.inlined.get(s as usize - 1).call
+            at = call.span
+            s = call.scope
+        }
+        if at.file != b.span.file { return }
+        local r = Remark { kind: kind, line: at.line, column: at.column, endLine: at.endLine, endColumn: at.endColumn,
+            text: told, times: 1 }
+        for k in 0..out.length() {
+            local have = out.get(k)
+            if have.isAt(&r) {
+                have.times++
+                return
+            }
+        }
+        out.push(r.clone())
+    }
+}
+
+/// The sentence on a direct call that was left, `body` when the callee has one here.
+fn whyLeft(left: *Left, name: str, body: bool) -> String {
+    if left == nil {
+        return body ? format("`{}` stays a call.", name)
+            : format("`{}` has no body here, so it stays a call.", name)
+    }
+    local why = left.why
+    if why == WHY_RECURSIVE { return format("`{}` is recursive, so it stays a call.", name) }
+    if why == WHY_NOINLINE { return format("`{}` is `@noinline`.", name) }
+    if why == WHY_NOT_COPIED { return format("`{}` cannot be inlined: it has a `try`, `asm` or a value to drop when a panic passes.", name) }
+    if why == WHY_HOOK { return format("`{}` is called by name by the runtime, so it stays a call.", name) }
+    if why == WHY_ARGUMENTS { return format("`{}` gets other arguments than it declares, so it stays a call.", name) }
+    if why == WHY_SECTION { return format("`{}` is in another section, so it stays a call.", name) }
+    if why == WHY_CATCH { return format("`{}` is not inlined into a function with a `try`; move the `try` out.", name) }
+    if why == WHY_ROOM {
+        return format("`{}` (cost {}) is not inlined, as this function has taken all it may; split the function.", name,
+            left.cost)
+    }
+    return format("`{}` is too large to inline (cost {}, limit {}); add `@inline` or split off what runs often.", name,
+        left.cost, left.limit)
+}
+
+fn checkedIndex(p: *Place) -> bool {
+    for i in 0..p.projections.length() {
+        if p.projections.get(i).kind == PK_INDEX && p.projections.get(i).checked { return true }
+    }
+    return false
+}
+
+fn typeOfPlace(b: *Body, p: *Place) -> str {
+    local n = p.projections.length()
+    return n > 0 ? p.projections.get(n - 1).typeName.asStr() : b.locals.get(p.localId as usize).typeName.asStr()
+}
+
+/// Per block: whether a return is reached from it, so that it is not only on the way to a panic or in the landing
+/// pad. All but the pad for a function that never returns.
+fn warmBlocks(b: *Body) -> Vec<bool> {
+    local n = b.blocks.length()
+    local warm = Vec<bool>()
+    local back = Vec<Vec<u32>>()
+    for i in 0..n {
+        warm.push(false)
+        back.push(Vec<u32>())
+    }
+    local work = Vec<u32>()
+    for i in 0..n {
+        local t = &b.blocks.get(i).terminator
+        if t.kind == TK_RETURN {
+            warm.set(i, true)
+            work.push(i as u32)
+        }
+        for k in t.targets { back.get(*k as usize).push(i as u32) }
+        if t.hasUnwind { back.get(t.unwind as usize).push(i as u32) }
+    }
+    if work.length() == 0 {
+        for i in 0..n { warm.set(i, !b.hasPad || i < b.padBlock as usize) }
+        return warm
+    }
+    while work.length() > 0 {
+        local i = work.pop() as usize
+        for p in *back.get(i) {
+            if *warm.get(*p as usize) { continue }
+            warm.set(*p as usize, true)
+            work.push(*p)
+        }
+    }
+    return warm
+}
+
+/// `name` without the module paths in it: `a/b::Vec<c::D>.push` is `Vec<D>.push`.
+fn shortName(name: str) -> String {
+    local out = String()
+    local i: usize = 0
+    while i < name.len as usize {
+        if name[i] == b':' && i + 1 < name.len as usize && name[i + 1] == b':' {
+            local cut = out.length()
+            while cut > 0 {
+                local c = out.asStr()[cut - 1]
+                if c == b'<' || c == b'>' || c == b',' || c == b' ' || c == b'*' || c == b'(' || c == b'&' ||
+                    c == b'[' || c == b']' { break }
+                cut--
+            }
+            out = String(out.asStr()[0..cut])
+            i += 2
+            continue
+        }
+        out.push(name[i])
+        i++
+    }
+    return out
+}
+
+fn sortByPlace(list: *Vec<Remark>) {
+    for i in 1..list.length() {
+        local j = i
+        while j > 0 && (list.get(j).line < list.get(j - 1).line ||
+            (list.get(j).line == list.get(j - 1).line && list.get(j).column < list.get(j - 1).column)) {
+            local moved = list.get(j - 1).clone()
+            list.set(j - 1, list.get(j).clone())
+            list.set(j, moved)
+            j--
+        }
+    }
+    for r in *list {
+        if r.times > 1 { r.text.append(format(" ({} times here)", r.times).asStr()) }
+    }
+}
+
+#if test
+@test fn whatIsLeftAfterTheOptimizerIsSaid() {
+    local config = new BuildConfig()
+    config.optLevel = 3
+    local session = new Session(config, new DiagSettings())
+    defer delete session
+    session.comp.addOverlay("q/r.xl", String("@noinline fn keep(x: i32) -> i32 { return x + 1 }\nfn down(n: i32) -> i32 { if n < 2 { return n } return down(n - 1) - down(n - 2) }\nfn f(v: []i32, g: fn(i32) -> i32, i: usize) -> i32 {\n    return keep(v[i]) + down(g(1))\n}\n"))
+    assert!(session.loadRoot("q/r.xl"))
+    local said = String()
+    for r in remarksOf(session, 3, 5) { said.append(format("{} {};", r.kind, &r.text).asStr()) }
+    local text = said.asStr()
+    assert!(String(text).contains("bounds an index is checked here"))
+    assert!(String(text).contains("call `keep` is `@noinline`."))
+    assert!(String(text).contains("indirect a call of a function value"))
+    assert!(String(text).contains("`down` is recursive"))
+    // The first line has nothing to say.
+    assert!(remarksOf(session, 1, 1).length() == 0)
+}
+
+@test fn aNameIsShownWithoutItsModules() {
+    assert!(shortName("std/collections/vec::Vec<i32>.push").equals("Vec<i32>.push"))
+    assert!(shortName("a::f<b/c::D, e::G>").equals("f<D, G>"))
+    assert!(shortName("main").equals("main"))
+}
+#endif
