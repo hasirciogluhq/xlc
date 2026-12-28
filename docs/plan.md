@@ -51,21 +51,31 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   link 27, sema 25. At `-O3` opt takes 481 ms and codegen 157.
 - The largest passes at `-O3`, summed over all threads: copy-prop 431 ms, licm 357, bce 327,
   simplify-cfg 289, gvn 258, sroa 251.
-- Generated code at `-O3` against Rust, the cases over 2x: hashmap/lookup-miss 8.9x, vec/clone 8.8x,
-  std-sort 6.9x, hashmap/lookup-hit 5.5x, hashmap/remove 5.5x, vec/pop-all 4.8x, vec/push-grow 4.0x,
-  hashmap/iterate 3.5x, vec/string-build 3.4x, hashmap/string-keys 3.3x, hashmap/insert 3.0x,
-  vec/struct-vec 2.0x. Target: none over 2x.
+- Generated code at `-O3`, 2026-12-28, 60 cases, geometric mean: 1.08x the time of Rust, 0.81x of Go, 1.10x of C,
+  0.98x of C++. The cases that miss the rule are in step 1.
 
 ## Steps
 
 ### 1. Speed of generated code
 
-The items follow each other. Times are ms on macOS arm64.
+The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
+`bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
-- 1.1 `bench_langs` with all of bench/cmp. Each case that misses the rule of 1 percent becomes an item here.
-- 1.2 A `HashMap` lookup takes about 262 instructions a hit, Rust 77 (hashmap/lookup-hit 102, Rust 60): about
-  200 of them in the caller, where the hash is inlined and its constants are made in the loop; `find` saves
-  10 registers and loads the fields of the map again.
+- 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), dp/knapsack 9.4
+  (4.1), primes/sieve 55.2 (26.9), numeric/matmul-f64 4.0 (2.4), hash/splitmix64 22 (15.2), numeric/mandelbrot
+  46.4 (34.6), memory/sum-rows 22.4 (17.7), strings/naive 22.2 (17.7), hash/adler32 89 (72).
+- 1.2 `Vec` and `String`: vec/struct-vec 18.6 (C 8.6), vec/pop-all 17 (9.6), vec/push-grow 23.8 (13.8),
+  vec/string-build 46.4 (31.6), vec/insert-front 67.7 (51.4), vec/index-sum 20.7 (17.1), vec/reverse 21.6 (19.2).
+- 1.3 Sorting: sort10/std-sort 29.9 (Rust 13.4), merge 68.4 (47.5), comb 79.4 (63.8), heap 56.1 (46.9), shell 89
+  (79), radix 4.3 (3.8).
+- 1.4 `HashMap`: lookup-hit 94.8 (Rust 58.9, C 30), string-keys 79.7 (48), lookup-miss 30.2 (21.6), remove 19.5
+  (14.4), insert 34.3 (27.6). A hit takes about 262 instructions, Rust 77: about 200 of them in the caller,
+  where the hash is inlined and its constants are made in the loop; `find` saves 10 registers and loads the
+  fields of the map again.
+- 1.5 The rest over 1 percent: dp/lcs 46.9 (39.8), graph/dijkstra 24.1 (20.1), graph/union-find 24.1 (20.6),
+  graph/bfs-grid 16.6 (14.2), search/binary-search 117 (105), memory/pointer-chase 333 (299), strings/kmp 26.8
+  (23.7), memory/memcpy 37.6 (34.2), memory/alloc-small 39.3 (35.4), primes/miller-rabin 49.5 (46.2),
+  search/open-addressing 43.7 (41.3), fileio/lines 53.7 (50.7), fileio/small-writes 272 (257).
 - Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a
   comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants before the
   loop (numeric/mandelbrot stays at 43 on arm64), the removal of loops with no effect (xlc and bench/cmp have
@@ -76,7 +86,6 @@ The items follow each other. Times are ms on macOS arm64.
 - Every "Missing" of docs/pc-windows-msvc/docs.md. The order: own import tables with `--crt=ucrt`, security
   features (`/GS`, guard checks before the calls of xlang), stack probes on arm64 and i686, the comparison
   with link.exe and the PDB comparison on a Windows runner, i686.
-- src/link/pe.xl is over 2300 lines and is split.
 
 ### 3. Metaprogramming (docs/metaprogramming.md)
 
