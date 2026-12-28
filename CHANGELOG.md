@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0-rc.31](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.30...v1.0.0-rc.31) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lower:** the value of `f()?` in a switch is dropped when the switch ends ([502adfa](https://github.com/hasirciogluhq/xlc/commit/502adfa9637ee8ffc579a27f9ed859f66bd17f40))
+* **opt:** a parameter the body writes once is not a local with one value ([62afcc7](https://github.com/hasirciogluhq/xlc/commit/62afcc733af62ca53ada2ebfd205b2c9e0f7ebf5))
+
 ## [1.0.0-rc.30](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.29...v1.0.0-rc.30) (2026-12-28)
 
 
