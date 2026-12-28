@@ -122,6 +122,8 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   openssl, clang-cl and a machine that runs with test signing on, and starts none; a faulty driver stops that
   Windows. Its files (C:/xlcdrv) and services (`xlcdrv_NAME`) are removed after each driver.
 - `test [XLC]`: `unit`, then `e2e`.
+- `exports read OUT`: what each system DLL of this Windows exports, one line per name. `exports write IN...` puts such
+  files of an x64 and an arm64 system together into src/link/exports, the own import tables of xlc.
 - `fuzz [XLC] [-s SEED] [-n COUNT] [-j N] [--ways LIST] [--reduce] [--print]`: random programs
   whose output is known (below). XLC defaults to $XLC, else build/xlc.
 - `native [-j N] [--xlc XLC]`: the encoders against the system assembler (macOS). Each case
