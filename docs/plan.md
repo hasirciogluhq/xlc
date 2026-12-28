@@ -61,6 +61,12 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
 `bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
+- 1.0 Compiler bugs, before every other item of this plan. Random programs (docs/harness.md, "fuzz") that fail at `-O0`
+  too, with every release from rc.24 on: seeds 10516 and 11964 drop a value at the wrong time or never, seed 9534 drops
+  one too early and prints a wrong number, seed 10418 is refused with E0780. No cause is known yet; the expected output
+  comes from the interpreter of the harness, which may be the one that is wrong. Run one with
+  `bun tools/harness/main.ts fuzz XLC -s 10516 -n 1 --ways O0 --reduce --print`. After the fix 6000 fresh seeds at `-O0`,
+  `-O2` and `-O3`. CI runs the seeds 1 to 150 at `-O0` only, so it does not see these.
 - 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
   minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
   primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
