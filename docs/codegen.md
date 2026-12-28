@@ -517,6 +517,24 @@ u32      0
 - A function with no source position (compiler glue) has a name and no row.
 - test/e2e/backtrace.xl is a reader with no stdlib.
 
+### Names of source files
+
+- The table, and the site of a `--test` test (docs/tests.md), name a file the same way on every host
+  and hold no path of the machine that built the program. `Compilation.nameOf`
+  (src/session/compilation.xl) is the one place that makes the name.
+- A file below a module root (`-M NAME=DIR`) is `NAME/PATH-IN-IT`: `std/collections/vec.xl`. A file of
+  a unit is named the same way.
+- Another file of the program, when the root file is given by a relative path, is named as the
+  command line and the imports spell it, with `.` and `x/..` resolved: `src/net/f.xl`.
+- When the root file is given by a full path, files are named from its directory: `main.xl`,
+  `net/f.xl`, `../lib/y.xl`. A file on another drive (Windows) is named by its file name.
+- The separator is `/`.
+- The message of a failed contract names a file by its module key (src/lower/contracts.xl).
+- Diagnostics keep the path of the file. So does the debug data of `-g`, which a debugger needs: DWARF
+  has the paths of the files (of a unit, full ones) and the current directory, CodeView full paths.
+  A program built with `-g` therefore holds paths of the machine that built it; its backtrace table
+  is the same as without `-g`.
+
 ## Switch dispatch
 
 - MIR has no multi-way branch: a `switch` or `match` on an integer or enum tag is a chain of

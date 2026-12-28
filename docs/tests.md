@@ -27,7 +27,8 @@ src/session/tests.xl, after the attributes are expanded (src/session/compilation
 
 - Each module of the program's own (not one found through a module root, not one of a unit) that
   has tests gets an `@init` function. It calls the function registered for role `test`, once per
-  test, in item order: `fn(name: *u8, site: *u8, body: fn())`. `site` is `PATH:LINE`.
+  test, in item order: `fn(name: *u8, site: *u8, body: fn())`. `site` is `FILE:LINE`, the file named as
+  in a stack trace (docs/codegen.md, "Names of source files").
 - The root module gets the entry `__xlTestMain(argc: i32, argv: **u8) -> i32`, which returns the
   result of the function registered for role `testMain`: `fn(argc: i32, argv: **u8) -> i32`.
   Under `--test` it is the only `@entry`; the program's own `@entry` is a plain function.

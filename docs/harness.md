@@ -244,7 +244,8 @@ otool, nm, readelf, dumpbin), run (the program, natively or in Docker), compare 
    lowered in an executable but is under `--check`; `--log` writes a JSON record with the
    stages; compile-time evaluation on a 1 MB stack;
    units and `--previous` (units.ts); `--incremental` (incremental.ts), also with packages and a
-   shared cache root (ready.ts); `--serve` driven over its stdin and stdout (serve.ts); argv and the compiler's
+   shared cache root (ready.ts); the same bytes with the stdlib and the program in two directories
+   (paths.ts); `--serve` driven over its stdin and stdout (serve.ts); argv and the compiler's
    worker threads with the stdlib;
    the C convention with a C peer and the C header (host.ts); on macOS x86-64 under Rosetta,
    libSystem, dylibs and C++ under `--crt` (macos.ts); on Linux `--crt`.
