@@ -53,9 +53,20 @@ interface Row {
   file?: string;
   line?: number;
   column?: number;
+  value?: string;
+  layout?: { size: number; align: number; padding: number; offset?: number; repr?: string; otherSize?: number };
+}
+
+interface Hint {
+  kind: string;
+  line: number;
+  column: number;
+  text: string;
+  repr?: string;
 }
 
 interface Message {
+  hints?: Hint[];
   id?: number | string | null;
   ok?: boolean;
   path?: string;
@@ -439,6 +450,14 @@ async function symbols(env: E2eEnv): Promise<void> {
       const at = rows.map((r) => `${r.file} ${r.line}:${r.column}`).join();
       expect(brief(rows) === wanted && at === `${file} ${place}`, `${code} is not ${wanted} at ${file} ${place}`, rows);
     }
+    // What the compiler has computed is the same for a type of a unit.
+    const [field] = await c.rows("symbol", "app/main.xl", main("return pet.^age"));
+    const [pet] = await c.rows("symbol", "app/main.xl", main("return ^pet.age"));
+    expect(field?.layout?.offset === 0 && field.layout.size === 4 && pet?.layout?.size === 4 && pet.layout.repr === "xl", "no layout", [field, pet]);
+    const lines = c.request("hints", { path: p.file("app/main.xl"), line: 1, endLine: 99 });
+    c.raw(c.edit("app/main.xl", main("return scaled(1)")), lines.line);
+    const texts = (await c.answer(lines.id)).hints?.map((h) => h.text).join();
+    expect(texts === ": Animal,x:", "the hints are not a type and a parameter", texts);
   };
   await run();
   const used = await c.rows("symbol", "app/main.xl", `${MAIN}@level(amount = 2, lo^ud = true) fn f() { }\n`);
@@ -498,6 +517,9 @@ async function completes(env: E2eEnv): Promise<void> {
         c.raw(q.line);
         expect((await c.answer(q.id)).rows !== undefined, `no answer to ${request} ${line}:${column} of ${JSON.stringify(text)}`, c.messages.at(-1));
       }
+      const q = c.request("hints", { ...main_, line: 1, endLine: line });
+      c.raw(q.line);
+      expect((await c.answer(q.id)).hints !== undefined, `no hints of ${JSON.stringify(text)}`, c.messages.at(-1));
     }
   }
   const absent = c.request("symbol", { path: join(p.dir, "absent.xl"), line: 1, column: 1 });

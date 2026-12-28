@@ -21,10 +21,10 @@ in src/query.
   LF; CR LF is taken too. Empty lines are skipped.
 - stdout carries nothing else. What is on stderr is for a person.
 - A client MUST ignore a member and an event it does not know.
-- Requests are read in their order. A `check`, a `symbol` and a `complete` are answered when they are done; every
-  other request when it is read, also while one of these runs.
-- A `symbol` or `complete` is done before a `check` that waits, and a check before the units of the packages. So
-  answers MAY come in another order than their requests: the client goes by the `id`.
+- Requests are read in their order. A `check`, a `symbol`, a `complete` and `hints` are answered when they are done;
+  every other request when it is read, also while one of these runs.
+- A `symbol` or `complete` is done before `hints`, each of them before a `check` that waits, and a check before the units
+  of the packages. So answers MAY come in another order than their requests: the client goes by the `id`.
 - A check that runs stops for them and starts again after them, at most twice. It has one answer all the same.
 
 ## Requests
@@ -37,11 +37,12 @@ in src/query.
 | `check` | `id`, `path` | The diagnostics of the program with the root file `path` |
 | `symbol` | `id`, `path`, `line`, `column` | What the name at the place is: for a hover and a definition |
 | `complete` | `id`, `path`, `line`, `column` | The names that can stand at the place |
-| `cancel` | `cancels` | The answer to the `check`, `symbol` or `complete` with this id is not needed |
+| `hints` | `id`, `path`, `line`, `endLine` | What the compiler can add to the lines from `line` to `endLine`, both included |
+| `cancel` | `cancels` | The answer to the `check`, `symbol`, `complete` or `hints` with this id is not needed |
 | `shutdown` | `id` | Ends the server |
 
 - `id` is a number or a string that is not empty. The answer has it as it was written. `check`, `symbol`,
-  `complete` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
+  `complete`, `hints` and `shutdown` need one. The others MAY have one; without it only a failure is answered. An id SHOULD
   be used once.
 - `version` is an integer of the client. The server gives it back and does not compare it.
 - `open` on an open file is a `change`. The file need not exist on disk.
@@ -49,7 +50,7 @@ in src/query.
   client SHOULD name a file the way the module roots do.
 - `path` of `check` is a root file, the one a build is given. It need not be open. For a file that is only
   imported, the client checks the program it belongs to. A file checked as a root file is a program of its own.
-- `path` of `symbol` and `complete` is the file the place is in, which counts as the root file. It need not be open.
+- `path` of `symbol`, `complete` and `hints` is the file the place is in, which counts as the root file. It need not be open.
 - `line` and `column` are integers from 1; the column counts bytes of UTF-8, not UTF-16 units as LSP does. A column
   past the end of its line is the end of the line, a line past the last one the end of the text. No place ends the
   server.
@@ -67,7 +68,8 @@ in src/query.
   - `{"id":ID,"path":PATH,"version":N,"rows":[ROW...]}`: the result. Without an answer the list is empty; that is
     no error.
   - `{"id":ID,"path":PATH,"version":N,"cancelled":true}`.
-- Each `check`, `symbol` and `complete` has exactly one answer. Its `version` is that of the file in `path`; the
+- To `hints`: `{"id":ID,"path":PATH,"version":N,"hints":[HINT...]}`, or as a failed or cancelled `symbol`.
+- Each `check`, `symbol`, `complete` and `hints` has exactly one answer. Its `version` is that of the file in `path`; the
   answer is about the text of that version.
 
 FILE is `{"path":PATH,"version":N,"diagnostics":[DIAGNOSTIC...]}`.
@@ -99,6 +101,9 @@ ROW is an object:
 - `doc`: the `///` lines above the declaration, or the comment after a field.
 - `file`, `line`, `column`, `endLine`, `endColumn`: the place of the name in its declaration. `file` is spelled as
   the `path` of FILE. They are absent when it has none, like `len` of a `str`.
+- `value`, only in `symbol`: the value of a constant (`const`, `define`) or of a member of an enum without payloads,
+  as text. Absent when it is not known or longer than 120 bytes.
+- `layout`, only in `symbol`: see "Layouts and values".
 
 `symbol`:
 
@@ -131,11 +136,37 @@ Limits:
   of its file: the client SHOULD go to the end of the file then.
 - A builtin function (`__builtin_*`) is not offered.
 
+## Layouts and values
+
+`layout` is an object with numbers of bytes, for the target of the server. A type, a variable (that of its type) and a
+field have one. A generic type has none, a value of `Box<i32>` has. It is absent when there is no size.
+
+- `size`, `align`.
+- `padding`: the bytes nothing uses. Of a field, those behind it up to the next field or the end of the type. Of a
+  type, all between and behind its fields; what is unused inside of a field is not in it. It is 0 for an enum with
+  payloads, where it depends on the variant.
+- `offset`: only of a field.
+- `repr`: only of a type with fields. `c` for `@repr(c)`, `packed` for `@packed`, else `xl`: xlang places the fields with
+  the largest alignment first.
+- `otherSize`: only of a struct with the `repr` `c` or `xl`: its size with the other one.
+
+HINT is `{"kind":KIND,"line":N,"column":N,"text":TEXT}`. The text belongs before the byte at `column`. The hints are in
+the order of their places. KIND is one of:
+
+- `type`: the type of a local, a loop variable or a name of a pattern that is written without one: `: i32`.
+- `parameter`: the name of the parameter a literal is passed for: `by:`. A call whose function is not certain and the
+  arguments of a pack have none.
+- `value`: the value of a module constant or an enum member that its source does not say: `= 32` behind `1 << 5`. Not
+  of an array, a tuple or a struct.
+- `layout`: behind the name of a type `size 24, align 8, padding 13`, behind the type of a field
+  `offset 0, size 1, padding 7`. `repr` is that of the type, so that a client can show those of `c` only.
+
 ## Cancelling
 
 - `open`, `change` and `close` of a file cancel the checks of that root file and the questions about that file that
   are not answered.
-- A new `check` of a root file cancels the older ones, and a new `complete` in a file the older ones. A new `symbol`
+- A new `check` of a root file cancels the older ones, and so do a new `complete` and a new `hints` in a
+  file. A new `symbol`
   cancels nothing, because an editor asks for a hover and a definition at once; the client sends `cancel`.
 - A change to another file cancels nothing: the answer names the versions it read, and the client asks again.
 - The input is read between two steps of a compilation. There the answer `cancelled` is sent and the work stops:
@@ -226,6 +257,8 @@ Events tell of it. They have no `id`:
   is lowered with its type parameters as opaque types of the same name.
 - For `complete` a placeholder name replaces the word at the place. A few endings are tried (closing brackets, an
   empty body) and the one with the fewest syntax errors is used.
+- For `hints` each function that meets the lines is lowered so (src/query/hints.xl): the `Probe` tells of each local
+  when it is bound and of each call. Sizes and values come from src/query/figures.xl.
 - The names of attributes and macros and their arguments are found in the tokens (src/query/place.xl), so they
   answer also where nothing parses. When a macro call leaves nothing of the argument with the place, the file is parsed
   again with that argument in place of the call.
