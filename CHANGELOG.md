@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.0.0-rc.33](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.32...v1.0.0-rc.33) (2026-12-28)
+
+
+### Features
+
+* **serve:** imports, fills, extraction, drop hints, expansion, runs and remarks ([e48a6a8](https://github.com/hasirciogluhq/xlc/commit/e48a6a83987d1b474e61b5dee3cc996e8b875f37))
+* **serve:** references, rename, outline, signatures, tokens, calls, names and fixes ([d8dc573](https://github.com/hasirciogluhq/xlc/commit/d8dc573e04f469ef48d9b2533bae55a881d93375))
+
+
+### Bug Fixes
+
+* **analysis:** a defer in a try reads its locals before their drops ([694ccd0](https://github.com/hasirciogluhq/xlc/commit/694ccd05ebc2c8e4944d6903e79807bd38de3a80))
+* **interp:** a compile-time call of a generic function with an error does not crash ([749c18c](https://github.com/hasirciogluhq/xlc/commit/749c18cb3df3a58b302733249ca01f36dc0d369c))
+* **lower:** an alias of a class is called like the class ([749c18c](https://github.com/hasirciogluhq/xlc/commit/749c18cb3df3a58b302733249ca01f36dc0d369c))
+* **lower:** operands run in the order they are written ([749c18c](https://github.com/hasirciogluhq/xlc/commit/749c18cb3df3a58b302733249ca01f36dc0d369c))
+* **lower:** the call of a type that is no class is E0709 ([749c18c](https://github.com/hasirciogluhq/xlc/commit/749c18cb3df3a58b302733249ca01f36dc0d369c))
+* **sema:** a function with an unknown parameter type has no type as a value ([8505c29](https://github.com/hasirciogluhq/xlc/commit/8505c297bea2707790bb3606c9c1f3460c24ccd8))
+* **serve:** signature help on a parameter of unknown type does not crash ([e48a6a8](https://github.com/hasirciogluhq/xlc/commit/e48a6a83987d1b474e61b5dee3cc996e8b875f37))
+
 ## [1.0.0-rc.32](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.31...v1.0.0-rc.32) (2026-12-28)
 
 
