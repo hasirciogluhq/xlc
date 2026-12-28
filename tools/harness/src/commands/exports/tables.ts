@@ -1,8 +1,12 @@
 // The source of the own import tables: one file per DLL in src/link/dlls, read by its index.xl.
 import type { Arch } from "../../lib/pe/image";
 
-/** The DLLs with a table: the file, the constant, and whether it is one of the kernel. */
-export const LIBRARIES: readonly { dll: string; kernel?: boolean }[] = [
+/** The API sets of the Universal CRT: names that Windows leads to ucrtbase.dll. */
+const CRT_SETS = ["conio", "convert", "environment", "filesystem", "heap", "locale", "math", "multibyte", "private", "process", "runtime",
+  "stdio", "string", "time", "utility"];
+
+/** The DLLs with a table: the file, and the directory of System32 it lies in when it is not System32 itself. */
+export const LIBRARIES: readonly { dll: string; kernel?: boolean; dir?: string }[] = [
   { dll: "kernel32.dll" },
   { dll: "ntdll.dll" },
   { dll: "user32.dll" },
@@ -11,9 +15,10 @@ export const LIBRARIES: readonly { dll: string; kernel?: boolean }[] = [
   { dll: "ws2_32.dll" },
   { dll: "bcrypt.dll" },
   { dll: "ucrtbase.dll" },
+  ...CRT_SETS.map((set) => ({ dll: `api-ms-win-crt-${set}-l1-1-0.dll`, dir: "downlevel" })),
   { dll: "ntoskrnl.exe", kernel: true },
   { dll: "hal.dll", kernel: true },
-  { dll: "fltmgr.sys", kernel: true },
+  { dll: "fltmgr.sys", kernel: true, dir: "drivers" },
 ];
 
 const LETTER: Record<Arch, string> = { x64: "x", arm64: "a", x86: "i" };
@@ -45,6 +50,11 @@ export function entries(text: string): Map<string, string[]> {
     one.data ||= kind === "data";
     arches.set(dll, (arches.get(dll) ?? new Set()).add(arch));
   }
+  // An API set only forwards, so its file does not say what is data: ucrtbase.dll does.
+  const real = found.get("ucrtbase.dll");
+  for (const [dll, names] of found) {
+    if (dll.startsWith("api-ms-win-crt-")) for (const [name, one] of names) one.data = real?.get(name)?.data ?? false;
+  }
   const out = new Map<string, string[]>();
   for (const [dll, names] of found) {
     const all = arches.get(dll)!.size;
@@ -57,6 +67,9 @@ export function entries(text: string): Map<string, string[]> {
   }
   return out;
 }
+
+/** The name of the constant with the table of `dll`. */
+export const constantOf = (dll: string) => fileOf(dll).toUpperCase().replaceAll("-", "_");
 
 export const fileOf = (dll: string) => dll.replace(/\..*/, "");
 
@@ -74,6 +87,6 @@ export function source(dll: string, list: readonly string[]): string {
   if (row) rows.push(row);
   return (
     `// What ${dll} of Windows exports. Made by \`exports write\` of the harness (docs/harness.md); not edited by hand.\n` +
-    `export const ${fileOf(dll).toUpperCase()}: str = """\n${rows.map((r) => `    ${r}\n`).join("")}    """\n`
+    `export const ${constantOf(dll)}: str = """\n${rows.map((r) => `    ${r}\n`).join("")}    """\n`
   );
 }
