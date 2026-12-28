@@ -55,6 +55,21 @@ local p = Point.origin()
 - A generic method MUST be the only method of its name in the class and its `impl` blocks (E0405).
 - A method of an inherent `impl` that is not static MUST take `self`.
 
+## Base classes
+
+- A base is written `Name` or `module.Name`. It MAY be an alias, also of an alias, of another
+  module or of a generic class (`type IntCell = Cell<i32>`). All name the same base. It takes no type
+  arguments where it is written. A base that is unknown or no class is an error.
+- One place of the compiler resolves it (src/sema/base.xl).
+- The fields of the base come first; the own fields lie behind them and behind the vptr
+  (src/util/classlayout.xl has the rules and their proof).
+- The vptr stands at offset 0. A class with a virtual method MUST NOT derive from a class that has
+  fields and no virtual method (E0804). A base without fields is fine.
+- No pointer to a derived class converts to one to its base without `as`.
+- An operator a derived class writes itself, in its body, in an `impl` or as a function that takes
+  it, comes before one in the body of a base class. An operator of an `impl` of a base class is not
+  inherited.
+
 ## Inherited impl methods
 
 ```
