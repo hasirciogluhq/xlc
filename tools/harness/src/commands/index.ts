@@ -6,6 +6,7 @@ import { cross } from "./cross";
 import { e2e } from "./e2e";
 import { exportsCommand } from "./exports";
 import { fuzz } from "./fuzz";
+import { listingCommand } from "./listing";
 import { native } from "./native";
 import { run } from "./run";
 import { selfhost } from "./selfhost";
@@ -24,6 +25,7 @@ export const commands: readonly CommandFactory[] = [
   test,
   native,
   exportsCommand,
+  listingCommand,
   fuzz,
   selfhost,
   cross,

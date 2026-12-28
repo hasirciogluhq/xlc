@@ -424,6 +424,56 @@ function winUcrt(target: string): E2eCase {
   });
 }
 
+/** The cl.exe that makes objects for `target`, empty without one. */
+async function msvcCompiler(env: E2eEnv, target: string): Promise<string> {
+  const { vsLib } = env.os === "windows" ? await env.once("msvc", () => findMsvc(env)) : { vsLib: "" };
+  if (!vsLib) return "";
+  for (const from of ["Hostx64", "Hostarm64"]) {
+    const cl = `${vsLib}/../bin/${from}/${target === ARM64 ? "arm64" : "x64"}/cl.exe`;
+    if (await exists(cl)) return cl;
+  }
+  return "";
+}
+
+/**
+ * win_ucrt_cpp.xl: C++ on ucrtbase.dll with the defaults of the compiler, by clang-cl and by cl.exe where it is, as a
+ * program and as a DLL. The destructors of the globals print when the program ends or the DLL leaves.
+ */
+function winUcrtCpp(target: string): E2eCase {
+  return single(`${target}/win_ucrt_cpp`, async (env) => {
+    const cl = await msvcCompiler(env, target);
+    const compilers = [...(env.has("clang-cl") ? [["clang-cl", `--target=${target}`]] : []), ...(cl ? [[cl]] : [])];
+    if (compilers.length === 0) return { kind: "skip", why: "no clang-cl or cl.exe" };
+    const src = env.src("win_ucrt_cpp.xl");
+    const allow = ["--allow", "W0301", "--target", target];
+    for (const [i, compiler] of compilers.entries()) {
+      const dir = await env.dir(`win-ucrt-cpp-${i}-${target}`);
+      const at = (name: string) => join(dir, name);
+      const c = await exec("peer", [...compiler, "-nologo", "-O1", "-std:c++17", "-EHsc", "-GR", "-c", "-Fopeer.obj", ...(i === 0 && env.has("clang-cl") ? ["--"] : []), env.src("win_ucrt_cpp.cpp")], { cwd: dir });
+      if (c.code !== 0) return bad(`peer by ${compiler[0]}`, c.output);
+      const crt = [at("peer.obj"), "--crt=ucrt", ...allow];
+      const builds = [
+        [src, ...crt, "-o", at("program.exe")],
+        [src, "-Dsmash", ...crt, "-o", at("smash.exe")],
+        [src, "-Ddll", "--emit=shared", ...crt, "-o", at("ucrt_cpp.dll")],
+        [src, "-Dhost", at("ucrt_cpp.lib"), ...allow, "-o", at("host.exe")],
+      ];
+      for (const args of builds) {
+        const b = await env.build(args, { env: { LIB: "" } });
+        if (b.code !== 0) return bad(`build ${args.at(-1)}`, b.output);
+      }
+      if (!runsHere(env, target)) continue;
+      for (const name of ["program.exe", "host.exe"]) {
+        const r = await runProgram([at(name)], { cwd: dir });
+        if (r.code !== 42 || !/work\s+once is gone\s+global is gone/.test(r.output)) return bad(`${compiler[0]}, ${name}: exit ${r.code}, want 42`, r.output);
+      }
+      const smashed = await runProgram([at("smash.exe")], { cwd: dir });
+      if ([0, 42, 43, 44].includes(smashed.code)) return bad(`${compiler[0]}: the cookie check let a write past the array go (exit ${smashed.code})`, smashed.output);
+    }
+    return runsHere(env, target) ? ok(` (${compilers.map((k) => k[0]!.split(/[\\/]/).at(-1)).join(", ")})`) : ok(" (linked; run skipped: needs Windows)");
+  });
+}
+
 /** win_cookie.xl: a write past the end of a local array ends the program (exit 42), but not with `--gs=off`. */
 function winCookie(target: string): E2eCase {
   return single(`${target}/win_cookie`, async (env) => {
@@ -444,14 +494,14 @@ function winCookie(target: string): E2eCase {
 }
 
 /** win_crt_dll.xl: a DLL with the C runtime, whose `@init` hook runs after the runtime started, and its program. */
-function crtDll(mode: "static" | "dynamic", target: string, dir: string, msdir: string): E2eCase {
+function crtDll(mode: "static" | "dynamic" | "ucrt", target: string, dir: string, msdir: string): E2eCase {
   return single(`${target}/crt-dll-${mode}`, async (env) => {
-    const lib = await crtLib(env, dir, msdir);
-    if (!lib) return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
+    const lib = mode === "ucrt" ? "" : await crtLib(env, dir, msdir);
+    if (!lib && mode !== "ucrt") return { kind: "skip", why: `no XLC_WIN_CRT, Visual Studio ${msdir} libraries or LIB` };
     const work = await env.dir(`crt-dll-${mode}-${target}`);
     const dll = join(work, "crt_dll.dll");
     const bin = join(work, "crt_dll_host.exe");
-    const splat = Bun.env.XLC_WIN_CRT;
+    const splat = mode === "ucrt" ? undefined : Bun.env.XLC_WIN_CRT;
     const where = splat ? ["--sysroot", splat] : [];
     const src = env.src("win_crt_dll.xl");
     const allow = ["--allow", "W0301", "--target", target];
@@ -662,6 +712,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard), ...all.map(winCookie));
   cases.push(...all.map((t) => (env.has("clang-cl") ? winUcrt(t) : skipCase(`${t}/win_ucrt`, "no clang-cl"))));
+  cases.push(winUcrtCpp(X64), winUcrtCpp(ARM64), crtDll("ucrt", X64, "", ""), crtDll("ucrt", ARM64, "", ""));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));

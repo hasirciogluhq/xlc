@@ -14,7 +14,11 @@ private:
     bool owned;
 };
 class bad_alloc : public exception {};
+struct nothrow_t {};
 } // namespace std
+
+void *operator new[](size_t, const std::nothrow_t &) noexcept;
+static const std::nothrow_t nothing;
 
 static int steps;
 struct Step {
@@ -77,7 +81,39 @@ static __declspec(noinline) int withArray(int n) {
     return room[0];
 }
 
+// The same in a function with `__try`, whose handler checks the cookie too.
+extern "C" __declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const size_t *);
+static __declspec(noinline) int triedArray(int n) {
+    char room[64];
+    __try {
+        _itoa(n, room, 10);
+        if (n == 3) RaiseException(0xe0000001, 0, 0, 0);
+    } __except (1) {
+        return room[0] + 1;
+    }
+    return room[0];
+}
+
+// Writes over the cookie: the check ends the program before the return.
+extern "C" int cppSmash(int n) {
+    char room[16];
+    _itoa(n, room, 10);
+    for (int i = 0; i < 64; i++) ((volatile char *)room)[i] = (char)n;
+    return room[0] ? 43 : 44;
+}
+
 static volatile size_t huge = (size_t)-1 / 4;
+static volatile int many = 9;
+static char *volatile kept;
+
+static int elements;
+struct Part {
+    Part() { if (++elements == 4) throw 4; }
+    ~Part() { steps++; }
+};
+static Part *volatile manyParts;
+
+struct alignas(64) Wide { char room[64]; };
 
 // 42, or the number of the check that failed.
 extern "C" int cppWork() {
@@ -101,16 +137,35 @@ extern "C" int cppWork() {
         if (v != 6 || steps != 200) return 10;
     }
     try {
-        char *p = new char[huge];
-        p[0] = 1;
+        kept = new char[huge];
         return 11;
     } catch (std::bad_alloc &e) {
         const char *w = e.what();
         if (w[0] != 'b' || !dynamic_cast<std::bad_alloc *>((std::exception *)&e)) return 12;
     }
-    int *many = new int[100];
-    many[99] = 1;
-    delete[] many;
+    if (triedArray(2) != '2' || triedArray(3) != '4') return 18;
+    kept = new char[100];
+    kept[99] = 1;
+    delete[] kept;
+    // The array that throws at its fourth element destroys the three that are there.
+    steps = 0;
+    elements = 0;
+    try {
+        manyParts = new Part[many];
+        return 13;
+    } catch (int v) {
+        if (v != 4 || steps != 3) return 14;
+    }
+    elements = -100;
+    manyParts = new Part[many];
+    delete[] manyParts;
+    if (steps != 3 + 9) return 15;
+    kept = new (nothing) char[huge];
+    if (kept) return 16;
+    Wide *w = new Wide;
+    kept = (char *)w;
+    if ((size_t)kept % 64) return 17;
+    delete w;
     puts("work");
     return 42;
 }
