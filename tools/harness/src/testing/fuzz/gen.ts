@@ -456,14 +456,22 @@ class Gen {
 
   call(f: Fun, depth: number): Expr | undefined {
     if (!f.name.startsWith("new") && !this.spend(f.cost)) return undefined;
-    const args = f.params.map((p): Expr => (p.ref ? this.reference(p.ty, depth) : this.value(p.ty, { depth, typed: true })));
+    // What one argument lends stays where it is while the others are made.
+    const lent: [Var, boolean][] = [];
+    const args = f.params.map((p): Expr => {
+      if (!p.ref) return this.value(p.ty, { depth, typed: true });
+      const a = this.lend(p.ty, depth);
+      const v = this.vars.find((x) => x.name === rootOf(a));
+      if (v) {
+        lent.push([v, v.pinned]);
+        v.pinned = true;
+      }
+      return { op: "un", sign: "&", a, ty: p.ty };
+    });
+    for (const [v, pinned] of lent.reverse()) v.pinned = pinned;
     return { op: "call", fn: f.name, args, method: f.method, ty: f.ret ?? I32 };
   }
 
-  /** `&place`, or `&` of a temporary. */
-  reference(ty: Ty, depth: number): Expr {
-    return { op: "un", sign: "&", a: this.lend(ty, depth), ty };
-  }
   /** Something to read a value of the type from. */
   lend(ty: Ty, depth: number): Expr {
     // A function may write through the reference, so the counter of a loop and the target of an update are not lent.
@@ -639,12 +647,16 @@ class Gen {
       const to = this.labels[at]!;
       if (!inner && !to.name) return [];
       const label = !inner || (to.name && r.chance(30)) ? to.name : undefined;
-      if (r.chance(35)) return [{ op: "continue", label }];
+      if (r.chance(35)) {
+        this.jumps.push(this.save());
+        return [{ op: "continue", label }];
+      }
       this.leaving = true;
       this.leftLoops = to.loop;
       const last = r.chance(60) ? this.consume() : [];
       this.leaving = false;
       to.exits.push(this.save());
+      this.jumps.push(this.save());
       return [...last, { op: "break", label }];
     }
     if (this.inTry) return [];
@@ -892,6 +904,8 @@ class Gen {
 
   /** Inside a `try`, where no `return` may stand (KNOWN.tryReturn). */
   inTry = false;
+  /** The states at each `break` and `continue` made so far. */
+  jumps: Map<Var, State>[] = [];
   /** For each `try` body around, the outer variables it assigned. */
   tries: Set<Var>[] = [];
 
@@ -899,6 +913,7 @@ class Gen {
     const before = this.save();
     const { fails, inTry, tryLoops } = this;
     this.tryLoops = this.loops;
+    const jumped = this.jumps.length;
     const touched = new Set<Var>();
     this.tries.push(touched);
     if (KNOWN.tryReturn) Object.assign(this, { fails: undefined, inTry: true });
@@ -906,8 +921,8 @@ class Gen {
     Object.assign(this, { fails, inTry, tryLoops });
     this.tries.pop();
     const done = this.save();
-    // The body may have stopped anywhere.
-    this.join([before, done]);
+    // The body may have stopped anywhere, on a path that leaves it with a jump too.
+    this.join([before, done, ...this.jumps.slice(jumped)]);
     for (const v of touched) v.state = State.Maybe;
     const start = this.save();
     const rest = this.block(2);

@@ -261,8 +261,16 @@ class Interp {
       if (!(e.op === "un" && e.sign === "&") && owned(e.ty)) this.pending.push(c);
       return c;
     });
+    // A later operand may have moved what an earlier one points to.
+    for (const e of es) if (e.op === "un" && e.sign === "&") this.lentStays(e.a);
     this.pending.length = mark;
     return cells;
+  }
+
+  /** Refuses a program whose reference points into a variable that moved away since. */
+  lentStays(e: Expr): void {
+    if (e.op === "field" || e.op === "item" || e.op === "index") this.lentStays(e.of);
+    else if (e.op === "var") this.place(e);
   }
 
   /** The value of a statement's expression: its `?` operands run first. */
