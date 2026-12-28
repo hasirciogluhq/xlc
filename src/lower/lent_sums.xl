@@ -1,0 +1,449 @@
+// The sums of the lent check (lent.xl): what each function and each dynamic call may change, to their fixpoint
+// over the call graph.
+from "std" import String, Vec, format
+from "std/str" import startsWith, endsWith
+from "../util/collections/bitset" import BitSet
+from "../util/collections/sparse" import Worklist
+from "../util/collections/textmap" import TextMap
+from "../util/strindex" import StrIndex
+from "../hir/abi" import XlcHirModule, XlcHirExpr, view, E_FUNC_REF, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL,
+    E_CALL_ITABLE, E_CALL_EXTERNAL, E_CAST, E_FIELD, E_ADDR_OF, E_LOCAL_REF, E_NEW, E_CONSTRUCT, E_RAW_READ,
+    S_LOCAL, S_ASSIGN
+from "./lent_known" import KnownChanges
+from "./lent_keep" import takeKnown, fromKnown, knownSum
+from "./lent_sets" import WriteKey, KeySet, CallSite, FnInfo, addTo
+from "./lent_roots" import R_NONE, R_ABS, merge, valueRoot, pathRoot, expand
+
+/// The earlier check of a program that is checked again, and the keys of the modules whose bodies are as they were
+/// then and are not here.
+export struct Before {
+    known: *KnownChanges
+    standing: *StrIndex
+}
+
+export fn stripPointer(t: str) -> str {
+    return startsWith(t, "*") ? t[1..t.len] : t
+}
+
+/// It lives as long as the compilation, which is dropped as a whole.
+export class LentCheck {
+    m: *XlcHirModule
+    functions: StrIndex  ///< by name: the index in `m.functions`
+    aggregates: StrIndex ///< ... and in `m.aggregates`
+    nodes: Vec<*FnInfo>  ///< per function, nil until `info` makes it; the groups come after them
+    groups: TextMap<i32> ///< the node of the functions a dynamic call may run, by what it names
+    typeIds: TextMap<i32>
+    typeNames: Vec<String>
+    keyIds: TextMap<i32>
+    keys: Vec<*WriteKey> ///< what the sums hold: indices into this
+    addressTaken: Vec<i32>
+    glueFns: Vec<i32>    ///< the drop glue functions
+    glueTypes: Vec<i32>  ///< the type each one drops, parallel
+    owner: Vec<i32>      ///< per expression: the function whose body holds it, -1 = none
+    before: *Before      ///< nil: every body is here
+    unsure: bool         ///< a group is needed that the earlier check did not have
+
+    fn init(self, m: *XlcHirModule, before: *Before) {
+        self.m = m
+        self.before = nil
+        if before != nil { self.before = new Before { known: before.known, standing: before.standing } }
+        self.unsure = false
+        for i in 0..m.functionCount as usize {
+            self.functions.put(view(m.functions[i].name), i as u32)
+            self.nodes.push(nil as *FnInfo)
+        }
+        for i in 0..m.aggregateCount as usize { self.aggregates.put(view(m.aggregates[i].name), i as u32) }
+        for i in 0..m.exprCount as usize { self.owner.push(-1) }
+        for i in 0..m.functionCount as usize {
+            local f = &m.functions[i]
+            for j in 0..f.bodyCount as usize { self.ownStmt(f.bodyFirst as usize + j, i as i32) }
+            for j in 0..f.unwindCount as usize { self.ownStmt(f.unwindFirst as usize + j, i as i32) }
+            if endsWith(view(f.name), "$dropGlue") && f.paramCount > 0 && f.localCount > 0 {
+                local pt = view(f.locals[0].typeName)
+                if startsWith(pt, "*") {
+                    self.glueFns.push(i as i32)
+                    self.glueTypes.push(self.typeId(pt[1..pt.len]))
+                }
+            }
+        }
+        local taken = BitSet()
+        taken.resize(m.functionCount as usize)
+        for i in 0..m.exprCount as usize {
+            if m.exprs[i].kind == E_FUNC_REF {
+                local f = self.functionOf(view(m.exprs[i].text))
+                if f >= 0 && taken.insert(f as usize) { self.addressTaken.push(f) }
+            }
+        }
+        takeKnown(self)
+    }
+
+    /// The index of the function `name` in the module, or -1.
+    fn functionOf(self, name: str) -> i32 {
+        return self.functions.find(name) as i32
+    }
+
+    /// The index of the aggregate `name` in the module, or -1.
+    fn aggregateOf(self, name: str) -> i32 {
+        return self.aggregates.find(name) as i32
+    }
+
+    fn typeId(self, name: str) -> i32 {
+        local next = self.typeNames.length() as i32
+        local id = *self.typeIds.entry(name, next)
+        if id == next { self.typeNames.push(String(name)) }
+        return id
+    }
+
+    /// The key of a write of a value of type `ty`, into the field `field` of a `owner` ("" for a
+    /// whole value).
+    fn keyId(self, ty: str, owner: str, field: str) -> i32 {
+        local text = format("{}|{}|{}", ty, owner, field)
+        local next = self.keys.length() as i32
+        local id = *self.keyIds.entry(text.asStr(), next)
+        if id == next { self.keys.push(new WriteKey(self.typeId(ty), owner, field)) }
+        return id
+    }
+
+    /// The key of a write into the place `idx`: a field names its owner, anything else is a
+    /// whole value.
+    fn placeKey(self, idx: i32) -> i32 {
+        local e = &self.m.exprs[idx as usize]
+        if e.kind == E_FIELD {
+            local owner = stripPointer(view(self.m.exprs[e.lhs as usize].typeName))
+            return self.keyId(view(e.typeName), owner, view(e.text))
+        }
+        return self.keyId(view(e.typeName), "", "")
+    }
+
+    /// The key of a change of what the pointer `idx` points at: `&x.f` names the field.
+    fn pointeeKey(self, idx: i32) -> i32 {
+        local at = idx
+        while self.m.exprs[at as usize].kind == E_CAST { at = self.m.exprs[at as usize].lhs }
+        local e = &self.m.exprs[at as usize]
+        if e.kind == E_ADDR_OF { return self.placeKey(e.lhs) }
+        return self.keyId(stripPointer(view(self.m.exprs[idx as usize].typeName)), "", "")
+    }
+
+    fn ownStmt(self, s: usize, f: i32) {
+        local st = &self.m.stmts[s]
+        if st.target >= 0 { self.ownExpr(st.target, f) }
+        if st.value >= 0 { self.ownExpr(st.value, f) }
+        for i in 0..st.bodyCount as usize { self.ownStmt(st.bodyFirst as usize + i, f) }
+        for i in 0..st.elseCount as usize { self.ownStmt(st.elseFirst as usize + i, f) }
+        for i in 0..st.stepCount as usize { self.ownStmt(st.stepFirst as usize + i, f) }
+    }
+
+    fn ownExpr(self, idx: i32, f: i32) {
+        if idx < 0 { return }
+        self.owner.set(idx as usize, f)
+        local e = &self.m.exprs[idx as usize]
+        self.ownExpr(e.lhs, f)
+        self.ownExpr(e.rhs, f)
+        for i in 0..e.argCount as usize { self.ownExpr(self.m.refs[e.argFirst as usize + i] as i32, f) }
+        for i in 0..e.fieldCount as usize { self.ownExpr(self.m.fields[e.fieldFirst as usize + i].value, f) }
+        for i in 0..e.operandCount as usize { self.ownExpr(self.m.operands[e.operandFirst as usize + i].value, f) }
+    }
+
+    fn arg(self, e: *XlcHirExpr, i: usize) -> i32 {
+        return self.m.refs[e.argFirst as usize + i] as i32
+    }
+
+    /// The node `f`: a function, whose body is read at the first use, or a group.
+    fn info(self, f: i32) -> *FnInfo {
+        local have = *self.nodes.get(f as usize)
+        if have != nil { return have }
+        local sum = knownSum(self, f as usize)
+        if sum != nil {
+            self.nodes.set(f as usize, fromKnown(self, sum))
+            return *self.nodes.get(f as usize)
+        }
+        local info = new FnInfo()
+        self.nodes.set(f as usize, info)
+        local func = &self.m.functions[f as usize]
+        for k in 0..func.paramCount as usize { info.par.push(KeySet()) }
+        for x in 0..func.localCount as usize {
+            info.roots.push(x < func.paramCount as usize ? x as i32 : R_NONE)
+        }
+        // The locals' roots: what is assigned to them, until nothing changes.
+        local more = true
+        local rounds = 0
+        while more && rounds < 8 {
+            more = false
+            rounds = rounds + 1
+            for j in 0..func.bodyCount as usize {
+                if self.rootsOf(info, func.bodyFirst as usize + j) { more = true }
+            }
+        }
+        for j in 0..func.bodyCount as usize { self.direct(info, func.bodyFirst as usize + j) }
+        for j in 0..func.unwindCount as usize { self.direct(info, func.unwindFirst as usize + j) }
+        return info
+    }
+
+    fn rootsOf(self, info: *FnInfo, s: usize) -> bool {
+        local st = &self.m.stmts[s]
+        local changed = false
+        local x = -1
+        if st.kind == S_LOCAL && st.value >= 0 { x = st.localId as i32 }
+        if st.kind == S_ASSIGN && st.target >= 0 && self.m.exprs[st.target as usize].kind == E_LOCAL_REF {
+            x = self.m.exprs[st.target as usize].localId as i32
+        }
+        if x >= 0 && (x as usize) < info.roots.length() {
+            local was = *info.roots.get(x as usize)
+            local now = merge(was, valueRoot(self.m, info, st.value))
+            if now != was {
+                info.roots.set(x as usize, now)
+                changed = true
+            }
+        }
+        for i in 0..st.bodyCount as usize { if self.rootsOf(info, st.bodyFirst as usize + i) { changed = true } }
+        for i in 0..st.elseCount as usize { if self.rootsOf(info, st.elseFirst as usize + i) { changed = true } }
+        for i in 0..st.stepCount as usize { if self.rootsOf(info, st.stepFirst as usize + i) { changed = true } }
+        return changed
+    }
+
+    /// Records the change `key` through memory from `root` in `info`.
+    fn note(self, info: *FnInfo, root: i32, key: i32) -> bool {
+        if root == R_ABS { return info.abs.add(key) }
+        if root >= 0 && (root as usize) < info.par.length() { return info.par.get(root as usize).add(key) }
+        return false
+    }
+
+    fn direct(self, info: *FnInfo, s: usize) {
+        local st = &self.m.stmts[s]
+        if st.kind == S_ASSIGN && st.target >= 0 {
+            self.note(info, pathRoot(self.m, info, st.target), self.placeKey(st.target))
+        }
+        if st.target >= 0 { self.directExpr(info, st.target) }
+        if st.value >= 0 { self.directExpr(info, st.value) }
+        for i in 0..st.bodyCount as usize { self.direct(info, st.bodyFirst as usize + i) }
+        for i in 0..st.elseCount as usize { self.direct(info, st.elseFirst as usize + i) }
+        for i in 0..st.stepCount as usize { self.direct(info, st.stepFirst as usize + i) }
+    }
+
+    fn directExpr(self, info: *FnInfo, idx: i32) {
+        if idx < 0 { return }
+        info.exprs.push(idx)
+        local e = &self.m.exprs[idx as usize]
+        local k = e.kind
+        if k == E_RAW_READ {
+            self.note(info, valueRoot(self.m, info, e.lhs), self.keyId(view(e.typeName), "", ""))
+        }
+        if k == E_CALL || k == E_CALL_INDIRECT || k == E_CALL_VIRTUAL || k == E_CALL_ITABLE ||
+            k == E_CALL_EXTERNAL || k == E_CONSTRUCT || k == E_NEW {
+            local site = self.site(info, idx)
+            info.calls.push(site)
+            self.callEffects(info, idx)
+        }
+        self.directExpr(info, e.lhs)
+        self.directExpr(info, e.rhs)
+        for i in 0..e.argCount as usize { self.directExpr(info, self.arg(e, i)) }
+        for i in 0..e.fieldCount as usize { self.directExpr(info, self.m.fields[e.fieldFirst as usize + i].value) }
+        for i in 0..e.operandCount as usize { self.directExpr(info, self.m.operands[e.operandFirst as usize + i].value) }
+    }
+
+    /// What the call `idx` itself changes, before its callees' sums: drop glue drops what its
+    /// argument points at, and a callee without a body may change what any pointer argument
+    /// points at.
+    fn callEffects(self, info: *FnInfo, idx: i32) {
+        local roots = Vec<i32>()
+        local keys = Vec<i32>()
+        self.ownEffects(info, idx, &roots, &keys)
+        for i in 0..roots.length() { self.note(info, *roots.get(i), *keys.get(i)) }
+    }
+
+    /// The changes the call `idx` of `info`'s function makes itself (callEffects), with the
+    /// frame roots kept: where each pointer comes from in `roots`, what it changes in `keys`.
+    fn ownEffects(self, info: *FnInfo, idx: i32, roots: *Vec<i32>, keys: *Vec<i32>) {
+        local e = &self.m.exprs[idx as usize]
+        local bodiless = e.kind == E_CALL_EXTERNAL
+        local glue = false
+        if e.kind == E_CALL {
+            local f = self.functionOf(view(e.text))
+            bodiless = f < 0 || (self.m.functions[f as usize].hasBody == 0 && knownSum(self, f as usize) == nil)
+            glue = endsWith(view(e.text), "$dropGlue")
+        }
+        if !bodiless && !glue { return }
+        for i in 0..e.argCount as usize {
+            local a = self.arg(e, i)
+            local at = view(self.m.exprs[a as usize].typeName)
+            if !startsWith(at, "*") { continue }
+            roots.push(valueRoot(self.m, info, a))
+            keys.push(self.pointeeKey(a))
+            if glue { break }
+        }
+    }
+
+    /// The node of what the call `idx` may run, and where each parameter's pointer comes from.
+    fn site(self, info: *FnInfo, idx: i32) -> *CallSite {
+        local e = &self.m.exprs[idx as usize]
+        local k = e.kind
+        // The parameter the first argument goes to, and where parameter 0 comes from before it.
+        local shift: usize = 0
+        local first = R_NONE
+        if k == E_CONSTRUCT || k == E_NEW {
+            // The object is new: what `init` writes into it changes no place.
+            shift = 1
+        } else if k == E_CALL_ITABLE {
+            shift = 1
+            first = valueRoot(self.m, info, e.lhs)
+        }
+        local named = k == E_CALL || k == E_CONSTRUCT || k == E_NEW
+        local target = named ? self.functionOf(view(e.text)): self.groupOf(e)
+        local site = new CallSite(idx, target)
+        if target < 0 { return site }
+        for p in 0..self.paramCount(target) {
+            if shift == 1 && p == 0 {
+                site.roots.push(first)
+            } else if p - shift < e.argCount as usize {
+                site.roots.push(valueRoot(self.m, info, self.arg(e, p - shift)))
+            } else {
+                site.roots.push(R_NONE)
+            }
+        }
+        return site
+    }
+
+    /// The parameters of the node `f`.
+    fn paramCount(self, f: i32) -> usize {
+        if (f as usize) < self.m.functionCount as usize { return self.m.functions[f as usize].paramCount as usize }
+        return (*self.nodes.get(f as usize)).par.length()
+    }
+
+    /// The group of the functions the dynamic call `e` may run; -1 for a call that is none.
+    fn groupOf(self, e: *XlcHirExpr) -> i32 {
+        local virtually = e.kind == E_CALL_VIRTUAL
+        local throughTable = e.kind == E_CALL_ITABLE
+        if !virtually && !throughTable && e.kind != E_CALL_INDIRECT { return -1 }
+        local head = virtually ? view(e.text) : throughTable ? view(self.m.exprs[e.lhs as usize].typeName) : ""
+        local slot = e.kind == E_CALL_INDIRECT ? 0 : e.index // a call through a value has one group
+        local name = format("{}|{}|{}", e.kind, head, slot)
+        local have = self.groups.get(name.asStr())
+        if have != nil { return *have }
+        if self.before != nil {
+            // Its members in the other modules are in the sum the earlier check has of it.
+            local sum = self.before.known.sums.get(name.asStr())
+            if sum != nil {
+                self.groups.put(name.asStr(), self.nodes.length() as i32)
+                self.nodes.push(fromKnown(self, sum))
+                return self.nodes.length() as i32 - 1
+            }
+            self.unsure = true
+        }
+        local members = Vec<i32>()
+        if virtually {
+            self.slotTargets(head, e.index as usize, &members)
+        } else if throughTable {
+            self.implTargets(head, e.index, &members)
+        } else {
+            members = self.addressTaken.clone()
+        }
+        local group = new FnInfo()
+        for f in members {
+            local member = new CallSite(-1, *f)
+            for p in 0..self.paramCount(*f) {
+                if p == group.par.length() { group.par.push(KeySet()) }
+                member.roots.push(p as i32) // a parameter of the group is that of each member
+            }
+            group.calls.push(member)
+        }
+        local node = self.nodes.length() as i32
+        self.nodes.push(group)
+        self.groups.put(name.asStr(), node)
+        return node
+    }
+
+    /// The method `index` of every impl of the interface `iface`.
+    fn implTargets(self, iface: str, index: u32, out: *Vec<i32>) {
+        for i in 0..self.m.implCount as usize {
+            local im = &self.m.impls[i]
+            if view(im.interfaceName) != iface || index >= im.methodCount { continue }
+            local f = self.functionOf(view(self.m.strings[(im.methodFirst + index) as usize]))
+            if f >= 0 { addTo(out, f) }
+        }
+    }
+
+    /// Every function in slot `slot` of a vtable whose method there is the method of `func`.
+    fn slotTargets(self, func: str, slot: usize, out: *Vec<i32>) {
+        local method = String("")
+        for i in 0..self.m.aggregateCount as usize {
+            local a = &self.m.aggregates[i]
+            if slot < a.vtableCount as usize && view(a.vtable[slot].function) == func {
+                method = String(view(a.vtable[slot].method))
+            }
+        }
+        for i in 0..self.m.aggregateCount as usize {
+            local a = &self.m.aggregates[i]
+            if slot >= a.vtableCount as usize { continue }
+            if view(a.vtable[slot].method) != method.asStr() && view(a.vtable[slot].function) != func { continue }
+            local f = self.functionOf(view(a.vtable[slot].function))
+            if f >= 0 { addTo(out, f) }
+        }
+    }
+
+    /// The sums of every node reachable from `roots`, to their fixpoint.
+    fn solve(self, roots: *Vec<i32>) {
+        local order = Vec<i32>()
+        for f in *roots { self.reach(*f, &order) }
+        for f in self.glueFns { self.reach(*f, &order) }
+        local waiting = Worklist()
+        waiting.reset(self.nodes.length())
+        for f in order { waiting.push(*f as u32) }
+        while !waiting.isEmpty() {
+            local info = self.info(waiting.pop() as i32)
+            local grew = false
+            for site in info.calls { if self.mapCall(info, *site) { grew = true } }
+            if !grew { continue }
+            for f in info.callers { waiting.push(*f as u32) }
+        }
+    }
+
+    /// Appends to `order` the nodes reachable from `root` that are in no order yet, a callee before
+    /// its callers where the calls make no cycle, and tells each node its callers.
+    fn reach(self, root: i32, order: *Vec<i32>) {
+        if self.info(root).reached { return }
+        self.info(root).reached = true
+        local open = Vec<i32>()
+        open.push(root)
+        while !open.isEmpty() {
+            local f = *open.last()
+            local info = self.info(f)
+            if info.walked == info.calls.length() {
+                order.push(open.pop())
+                continue
+            }
+            local target = (*info.calls.get(info.walked)).target
+            info.walked += 1
+            if target < 0 { continue }
+            local callee = self.info(target)
+            callee.callers.push(f)
+            if callee.reached { continue }
+            callee.reached = true
+            open.push(target)
+        }
+    }
+
+    /// Adds what the callee's sums gained since the last time to `info`; true when a sum of it grew.
+    fn mapCall(self, info: *FnInfo, site: *CallSite) -> bool {
+        if site.target < 0 { return false }
+        local grew = false
+        local callee = self.info(site.target)
+        // The length is read again each time: a function that calls itself adds to the set it reads.
+        while site.absTaken < callee.abs.items.length() {
+            if info.abs.add(*callee.abs.items.get(site.absTaken)) { grew = true }
+            site.absTaken += 1
+        }
+        for p in 0..callee.par.length() {
+            if p == site.parTaken.length() { site.parTaken.push(0) }
+            local taken = site.parTaken.get(p)
+            local given = &callee.par.get(p).items
+            if *taken == given.length() { continue }
+            local through = expand(info, *site.roots.get(p))
+            while *taken < given.length() {
+                local key = *given.get(*taken)
+                *taken += 1
+                for r in through { if self.note(info, *r, key) { grew = true } }
+            }
+        }
+        return grew
+    }
+}

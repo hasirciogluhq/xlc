@@ -1,0 +1,200 @@
+// Whether an event of an arm of a lent `switch` may change its place (lent.xl), decided on the sums of
+// lent_sums.xl and on which types hold which.
+from "std" import String, Vec
+from "std/str" import startsWith, endsWith
+from "../hir/abi" import XlcHirFunction, view, E_CALL, E_CALL_INDIRECT, E_CALL_VIRTUAL, E_CALL_ITABLE,
+    E_CALL_EXTERNAL, E_CAST, E_ADDR_OF, E_NEW, E_CONSTRUCT, S_LOCAL
+from "./lent" import LentEvent
+from "./lent_sets" import KeySet, CallSite
+from "./lent_sums" import LentCheck
+from "./lent_roots" import R_NONE, frameOf, isFrame, frameLocal, pathRoot, expand
+
+/// True when a value of type `t` holds a value of type `s` by value.
+fn holds(c: *LentCheck, t: str, s: str, depth: i32) -> bool {
+    if t == s { return true }
+    if depth > 32 { return false }
+    if startsWith(t, "(") {
+        // A tuple: its elements, split at the top level.
+        local level = 0
+        local start: usize = 1
+        for i in 1..t.len {
+            local ch = t[i]
+            if ch == b'(' || ch == b'<' || ch == b'[' { level = level + 1 }
+            if ch == b')' || ch == b'>' || ch == b']' { level = level - 1 }
+            if (ch == b',' && level == 0) || (ch == b')' && level < 0) {
+                local part = t[start..i]
+                while part.len > 0 && part[0] == b' ' { part = part[1..part.len] }
+                if holds(c, part, s, depth + 1) { return true }
+                start = i + 1
+            }
+        }
+        return false
+    }
+    local a = c.aggregateOf(t)
+    if a < 0 {
+        local parts = knownParts(c, t)
+        if parts == nil { return false }
+        for part in parts { if part.length() > 0 && holds(c, part.asStr(), s, depth + 1) { return true } }
+        return false
+    }
+    local rec = &c.m.aggregates[a as usize]
+    if rec.base.len > 0 && holds(c, view(rec.base), s, depth + 1) { return true }
+    for i in 0..rec.fieldCount as usize {
+        if holds(c, view(rec.fields[i].typeName), s, depth + 1) { return true }
+    }
+    return false
+}
+
+/// True when a change of a value of type id `t` changes a value of type `s`: `t` holds it,
+/// or the drop of a `t` releases one through a pointer (`Box<S>`).
+fn changes(c: *LentCheck, t: i32, s: str) -> bool {
+    local name = (*c.typeNames.get(t as usize)).asStr()
+    if holds(c, name, s, 0) { return true }
+    for i in 0..c.glueTypes.length() {
+        if *c.glueTypes.get(i) != t { continue }
+        local g = c.info(*c.glueFns.get(i))
+        if g.par.length() == 0 { continue }
+        for key in g.par.get(0).items {
+            local kt = (*c.keys.get(*key as usize)).ty
+            if kt != t && holds(c, (*c.typeNames.get(kt as usize)).asStr(), s, 0) { return true }
+        }
+    }
+    return false
+}
+
+/// True when one of `a` and `b` is the other or a class derived from it.
+fn related(c: *LentCheck, a: str, b: str) -> bool {
+    return a == b || derives(c, a, b) || derives(c, b, a)
+}
+
+fn derives(c: *LentCheck, a: str, base: str) -> bool {
+    local at = String(a)
+    for depth in 0..32 {
+        local i = c.aggregateOf(at.asStr())
+        local parts = i < 0 ? knownParts(c, at.asStr()) : nil as *Vec<String>
+        if i < 0 && parts == nil { return false }
+        local b = i < 0 ? parts.get(0).asStr() : view(c.m.aggregates[i as usize].base)
+        if b.len == 0 { return false }
+        if b == base { return true }
+        at = String(b)
+    }
+    return false
+}
+
+/// What the earlier check knows of the aggregate `name`, which is not here; nil for nothing.
+fn knownParts(c: *LentCheck, name: str) -> *Vec<String> {
+    return c.before == nil ? nil as *Vec<String> : c.before.known.aggregates.get(name)
+}
+
+/// True when the change `key` may change the place of the event `ev`. A place that is a field
+/// of an `A` changes only by a write into that field (of an `A` or a related class) or by a
+/// change of a value that holds an `A`; any other place by a change of a value that holds it.
+fn hitsPlace(c: *LentCheck, key: i32, ev: *LentEvent) -> bool {
+    local k = *c.keys.get(key as usize)
+    local s = ev.sumType.asStr()
+    if ev.placeOwner.length() == 0 { return changes(c, k.ty, s) }
+    local a = ev.placeOwner.asStr()
+    if k.field.length() > 0 {
+        if k.field.asStr() == ev.placeField.asStr() && related(c, k.owner.asStr(), a) { return true }
+    } else if (*c.typeNames.get(k.ty as usize)).asStr() == s {
+        return true
+    }
+    return changes(c, k.ty, a)
+}
+
+fn anyHits(c: *LentCheck, set: *KeySet, ev: *LentEvent) -> bool {
+    for key in set.items { if hitsPlace(c, *key, ev) { return true } }
+    return false
+}
+
+/// True when the function `f` lets the address of its local `x` go somewhere a pointer
+/// write or a call could reach it from: anything but a call argument, a `switch` subject or
+/// a binding of one.
+fn escapes(c: *LentCheck, f: i32, x: i32) -> bool {
+    local info = c.info(f)
+    local func = &c.m.functions[f as usize]
+    // The expressions that are a call's argument or a `switch` subject.
+    local allowed = Vec<i32>()
+    for i in 0..info.exprs.length() {
+        local e = &c.m.exprs[*info.exprs.get(i) as usize]
+        if e.kind == E_CALL || e.kind == E_CALL_INDIRECT || e.kind == E_CALL_VIRTUAL ||
+            e.kind == E_CALL_ITABLE || e.kind == E_CALL_EXTERNAL || e.kind == E_CONSTRUCT || e.kind == E_NEW {
+            for a in 0..e.argCount as usize { allowed.push(c.arg(e, a)) }
+            if e.kind == E_CALL_ITABLE { allowed.push(e.lhs) }
+        }
+    }
+    switchSubjects(c, func, &allowed)
+    for i in 0..info.exprs.length() {
+        local idx = *info.exprs.get(i)
+        local e = &c.m.exprs[idx as usize]
+        if e.kind != E_ADDR_OF { continue }
+        if pathRoot(c.m, info, e.lhs) != frameOf(x as u32) { continue }
+        local ok = false
+        for a in 0..allowed.length() {
+            local at = *allowed.get(a)
+            // A cast of the address is the same pointer.
+            while at >= 0 && at != idx && c.m.exprs[at as usize].kind == E_CAST { at = c.m.exprs[at as usize].lhs }
+            if at == idx { ok = true }
+        }
+        if !ok { return true }
+    }
+    return false
+}
+
+fn switchSubjects(c: *LentCheck, func: *XlcHirFunction, out: *Vec<i32>) {
+    for j in 0..func.bodyCount as usize { subjectsIn(c, func, func.bodyFirst as usize + j, out) }
+}
+
+fn subjectsIn(c: *LentCheck, func: *XlcHirFunction, s: usize, out: *Vec<i32>) {
+    local st = &c.m.stmts[s]
+    if st.kind == S_LOCAL && st.value >= 0 && st.localId < func.localCount {
+        // A `switch` subject and the bindings that view its payload.
+        local name = view(func.locals[st.localId as usize].name)
+        if startsWith(name, "$sw") || endsWith(name, "$view") { out.push(st.value) }
+    }
+    for i in 0..st.bodyCount as usize { subjectsIn(c, func, st.bodyFirst as usize + i, out) }
+    for i in 0..st.elseCount as usize { subjectsIn(c, func, st.elseFirst as usize + i, out) }
+    for i in 0..st.stepCount as usize { subjectsIn(c, func, st.stepFirst as usize + i, out) }
+}
+
+/// True when the event `ev` may change its place.
+export fn decide(c: *LentCheck, ev: *LentEvent) -> bool {
+    if ev.anchor < 0 || ev.anchor as usize >= c.owner.length() { return false }
+    local f = *c.owner.get(ev.anchor as usize)
+    if f < 0 { return false }
+    // Whether a pointer that is not into one of the function's own locals can reach the place.
+    local reach = ev.placeRoot < 0 || escapes(c, f, ev.placeRoot)
+    if !ev.isCall {
+        local key = c.keyId(ev.targetType.asStr(), ev.targetOwner.asStr(), ev.targetField.asStr())
+        if !hitsPlace(c, key, ev) { return false }
+        if ev.targetRoot >= 0 { return ev.placeRoot < 0 && escapes(c, f, ev.targetRoot) }
+        return reach
+    }
+    local info = c.info(f)
+    local site = nil as *CallSite
+    for i in 0..info.calls.length() {
+        if (*info.calls.get(i)).expr == ev.expr { site = *info.calls.get(i) }
+    }
+    // A call built while lowering and then dropped is not in the body.
+    if site == nil { return false }
+    // What the call itself changes: drop glue, a callee without a body.
+    local effRoots = Vec<i32>()
+    local effKeys = Vec<i32>()
+    c.ownEffects(info, ev.expr, &effRoots, &effKeys)
+    for i in 0..effRoots.length() {
+        local r = *effRoots.get(i)
+        local hits = isFrame(r) ? frameLocal(r) == ev.placeRoot : (r != R_NONE && reach)
+        if hits && hitsPlace(c, *effKeys.get(i), ev) { return true }
+    }
+    if site.target < 0 { return false }
+    local g = c.info(site.target)
+    if reach && anyHits(c, &g.abs, ev) { return true }
+    for p in 0..g.par.length() {
+        // Through a pointer into a local: that local, and what the pointers it holds point at.
+        for r in expand(info, *site.roots.get(p)) {
+            local hits = isFrame(*r) ? frameLocal(*r) == ev.placeRoot : (*r != R_NONE && reach)
+            if hits && anyHits(c, g.par.get(p), ev) { return true }
+        }
+    }
+    return false
+}
