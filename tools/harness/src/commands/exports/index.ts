@@ -7,7 +7,7 @@ export const exportsCommand = defineCommand({
   group: groups.build,
   details:
     "`read OUT` runs on Windows and writes what each DLL exports to OUT: one line per name. `write IN...` puts such " +
-    "files of an x64 and an arm64 system together into src/link/exports. The names come from the DLLs themselves " +
+    "files of an x64 and an arm64 system together into src/link/dlls. The names come from the DLLs themselves " +
     "(docs/pc-windows-msvc/docs.md, section 12).",
   examples: [
     { command: "exports read build/exports.txt", what: "on Windows" },

@@ -28,7 +28,7 @@ async function read(out: string): Promise<number> {
     for (const path of placesOf(dll, kernel ?? false)) {
       const { arch, names } = readExports(await readFile(path));
       for (const e of names) text += line(dll, arch, e.name, e.data);
-      await log.print(`${path}: ${arch}, ${names.length} names`);
+      await log.print(`${path}: ${arch}, ${names.length} names\n`);
     }
   }
   await writeFile(out, text);
@@ -37,11 +37,11 @@ async function read(out: string): Promise<number> {
 
 async function write(files: readonly string[]): Promise<number> {
   const text = (await Promise.all(files.map((f) => readFile(f, "utf8")))).join("");
-  const dir = join(repo.root, "src/link/exports");
+  const dir = join(repo.root, "src/link/dlls");
   await mkdir(dir, { recursive: true });
   for (const [dll, list] of entries(text)) {
     await writeFile(join(dir, `${fileOf(dll)}.xl`), source(dll, list));
-    await log.print(`${dll}: ${list.length} names`);
+    await log.print(`${dll}: ${list.length} names\n`);
   }
   return 0;
 }

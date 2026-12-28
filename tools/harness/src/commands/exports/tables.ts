@@ -1,4 +1,4 @@
-// The source of the own import tables: one file per DLL in src/link/exports, read by its index.xl.
+// The source of the own import tables: one file per DLL in src/link/dlls, read by its index.xl.
 import type { Arch } from "./pe";
 
 /** The DLLs with a table: the file, the constant, and whether it is one of the kernel. */

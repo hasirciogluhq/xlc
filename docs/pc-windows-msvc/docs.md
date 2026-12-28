@@ -170,9 +170,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
 - Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
-  been run.
-- Missing: `ucrt` (it needs the own import tables of section 9), and the CRT in an i686 DLL, whose `DllMain`
-  is stdcall.
+  been run. `ucrt` for programs.
+- Limits of `ucrt`: it has what ucrtbase.dll exports and no more. The parts of vcruntime are missing: the exceptions and
+  run-time types of C++, and the cookie check of cl.exe, so C is compiled with `/GS-`.
+- Missing: `ucrt` in a DLL, and the CRT in an i686 DLL, whose `DllMain` is stdcall.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 
@@ -199,7 +200,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     the DLLs themselves on the Windows CI runners (section 12).
 - Today: the search order above with both layouts; the e2e harness reads XLC_WIN_CRT (an xwin
   splat).
-- Missing: own tables beyond the `@library` imports.
+- Today: the tables of the DLLs above, of Windows Server 2025 (x86-64, i686) and Windows 11 (arm64). They hold names, not
+  ordinals. A name that only a newer Windows has needs the import library.
+- Missing: tables of the api-ms-win-crt-* sets; `ucrt` imports from ucrtbase.dll itself.
 
 ## 10. Kernel-mode drivers
 
@@ -247,7 +250,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - There is no `-windows-gnu` target; a `mingw` triple keeps meaning this target.
 - xlc's own import tables are generated, not copied: a harness command run on the Windows CI runners
   reads the export tables of the system DLLs, ntoskrnl.exe, hal.dll and fltmgr.sys and writes them as
-  xlang source under src/link/. The tables are committed, a unit test checks their shape, and the command
+  xlang source under src/link/dlls. The tables are committed, a unit test checks their shape, and the command
   runs again when a Windows release adds exports. mingw-w64 `.def` files are not used.
 - The SEH seam is a role `register(personality)`, added to the language docs and the closed role list in
   the xlang repository first. Its function has the signature of an EXCEPTION_ROUTINE; the compiler names
