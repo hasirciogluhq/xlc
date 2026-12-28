@@ -644,7 +644,7 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   function too, reached by a jump from the place of `sub esp` (i686/isel/probe.xl).
 - Stack cookie (`--gs`, all Windows targets, not for the kernel; common/cookie.xl): a body that takes the address of a
   local array, of an element of one or of a value with an array in it stores `__security_cookie` xor the frame pointer
-  above its locals. Before the epilog it compares the two, and a difference ends the process with the fast fail 2.
+  above its locals, and its locals with an array lie above the others. Before the epilog it compares the two, and a difference ends the process with the fast fail 2.
   Array accesses of xlang are checked, so other bodies need none. Such a body has no tail call (common/tail.xl).
 - System calls: see "System calls" (a constant number, `svc #number`).
 - Entry: `mainCRTStartup` (data.xl `emitWinStart`): argc/argv from the `register(args)`

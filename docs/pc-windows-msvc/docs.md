@@ -129,7 +129,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   checks the stack cookie of the image before it returns (docs/codegen.md, "Stack cookie"). test/e2e/win_cookie.xl
   has a write past the end of an array; a fast fail ends it, in Wine too.
 - Differences from `/GS`:
-  - The arrays are not moved above the other locals, so an overrun may change those before it meets the cookie.
+  - On arm64 the temporaries of an expression lie between the arrays and the cookie.
   - A parameter that the caller holds in its frame is not copied into the frame of the function.
   - No handler checks the cookie of a frame that an exception leaves (`__GSHandlerCheck`).
 - Difference: an object of xlc does not list the functions whose address it takes (`.gfids$y`), so the table has

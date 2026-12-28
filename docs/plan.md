@@ -86,7 +86,6 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
 What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 - 2.1 The comparison with link.exe (images by `dumpbin`, the PDB) on the Windows runners (section 11).
-- 2.2 `--gs` puts the arrays above the other locals of a frame.
 - 2.3 `--crt=ucrt` for a DLL, the api-ms-win-crt-* tables, and the parts of vcruntime that C++ code needs.
 - 2.4 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, the conventions.
   It waits for 8.1.
