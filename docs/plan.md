@@ -67,6 +67,9 @@ The items follow each other. Times are ms on macOS arm64: xl, then the fastest o
   comes from the interpreter of the harness, which may be the one that is wrong. Run one with
   `bun tools/harness/main.ts fuzz XLC -s 10516 -n 1 --ways O0 --reduce --print`. After the fix 6000 fresh seeds at `-O0`,
   `-O2` and `-O3`. CI runs the seeds 1 to 150 at `-O0` only, so it does not see these.
+  Also: `enum Message { Ping, Data(u16, i32) }` is refused with E0401, "Message$Data is defined twice" (rc.28). The parser
+  names the union of the payloads `E$Data` (src/lang/parser/items.xl), the same as the payload of a member `Data`; a
+  member `Tag` with a payload probably meets `E$Tag` in the same way.
 - 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
   minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
   primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
