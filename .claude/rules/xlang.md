@@ -171,7 +171,8 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - `*T` arithmetic and `as`, `@repr(c)`, `@packed`, `@align(N)`, `@section("x")`, `@naked`, `@threadLocal`, `@weak`,
   `sizeOf`, `offsetOf`, `staticAssert`, `__builtin_asm`, `__builtin_atomic*`, `__builtin_read` and `__builtin_write` (copy
   a value and drop or move nothing), `syscall`. A plain struct is reordered to save space; `@repr(c)` keeps the order.
-- C: `@library("name") declare fn f(...)`, `export(c) fn`, the function type `fn(c)(...)`. `--emit header` writes the C header.
+- C: `@library("name") declare fn f(...)`, `export(c) fn`, the function type `fn(c)(...)`. `--emit header` writes the header
+  for C and C++: what the program itself exports; a type without `@repr(c)` behind a pointer is only named.
 - **No OS** (`x86_64-unknown-none`, `thumbv7em-none-eabi`): `@entry` is `_start`, usually `@naked`; no stack and no hooks are set up.
 - **Windows driver**: `--emit driver` writes a `.sys`. A panic is a bug check. `test/e2e/driver/kernel` is the package with
   devices, locks, timers, threads and pool memory. It has no network part. What it lacks, network interfaces of the kernel
