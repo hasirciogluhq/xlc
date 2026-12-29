@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc.34](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.33...v1.0.0-rc.34) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lower:** an exported alias can be used from another module ([8d5957e](https://github.com/hasirciogluhq/xlc/commit/8d5957efbcec476aece5f28d3a0a95bcbe21d805))
+
 ## [1.0.0-rc.33](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.32...v1.0.0-rc.33) (2026-12-28)
 
 
