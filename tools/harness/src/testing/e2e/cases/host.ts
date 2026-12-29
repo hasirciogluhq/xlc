@@ -144,7 +144,7 @@ const cAbi = single("c_abi", async (env) => {
 });
 
 /**
- * The header of header_layout.xl must compile as C: every struct in it asserts its xlang size,
+ * The header of header_layout.xl must compile as C and as C++: every struct in it asserts its xlang size,
  * so a `@packed` or `@align(N)` the header leaves out fails here.
  */
 const headerLayout = single("header_layout", async (env) => {
@@ -152,12 +152,19 @@ const headerLayout = single("header_layout", async (env) => {
   const h = await env.build([env.src("header_layout.xl"), "--emit=header", "-o", join(dir, "header_layout.h")]);
   if (h.code !== 0) return bad("emit", h.output);
   await write(join(dir, "header_layout.c"), '#include "header_layout.h"\n');
-  const argv =
-    env.os === "windows"
-      ? ["clang-cl", "-nologo", "-Zs", "-TC", "header_layout.c"]
-      : [hostCc(env), "-std=c11", "-fsyntax-only", "header_layout.c"];
-  const c = await exec("compile", argv, { cwd: dir });
-  return c.code === 0 ? ok() : bad("the C compiler rejects it", c.output);
+  const languages = [
+    { name: "C", cl: "-TC", cc: ["-x", "c", "-std=c11"] },
+    { name: "C++", cl: "-TP", cc: ["-x", "c++", "-std=c++17"] },
+  ];
+  for (const { name, cl, cc } of languages) {
+    const argv =
+      env.os === "windows"
+        ? ["clang-cl", "-nologo", "-Zs", cl, "header_layout.c"]
+        : [hostCc(env), ...cc, "-fsyntax-only", "header_layout.c"];
+    const c = await exec("compile", argv, { cwd: dir });
+    if (c.code !== 0) return bad(`the ${name} compiler rejects it`, c.output);
+  }
+  return ok();
 });
 
 /** Section 2n: argv, threads and `--progress` with the stdlib, thread-locals in OS threads. */
