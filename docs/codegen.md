@@ -284,6 +284,11 @@ relies on, each with its source. Keep it current with every codegen change.
 - The places of the slots (common/slots.xl) are functions over numbers with proofs: for three locals of any size and
   alignment no two slots share a byte, each is aligned, and with a stack cookie the arrays lie between the other locals
   and the cookie.
+- A slot is aligned from the frame or stack pointer, so to 16 bytes at most (i686, arm32: 8). A local or an aggregate
+  parameter of a type with a larger `@align(N)` whose address is taken moves into a room of its size and N - 1 more
+  bytes, and is reached through a pointer computed at the entry (common/overalign.xl, on the MIR body before
+  selection, for every native CPU). The frame, the unwinder and a body without such a local do not change;
+  test/unit/local_align.test.xl.
 - A frame of 0 bytes has no `sub sp`, and a local no statement names has no slot (from `-O1`).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack
