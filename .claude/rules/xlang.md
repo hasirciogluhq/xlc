@@ -16,7 +16,8 @@ description: What xlang and xlc are, the syntax, the semantics, the compiler's s
 - Ownership without a borrow checker: values that need drop move and are dropped once. Lifetimes are not checked; frames are.
 - xlc is written in xlang and builds itself. Its code generators, assemblers and linker are its own: no LLVM, no C compiler.
 - xlc knows no library type. The stdlib plugs in through language forms and `register(role)` functions.
-- Targets: macOS arm64, x86-64; Linux arm64, x86-64, armv7, i686; Windows arm64, x86-64, i686; no OS: x86-64, arm64, Cortex-M.
+- Targets: macOS arm64, x86-64; Linux arm64, x86-64, armv7, i686; Windows arm64, x86-64, i686; no OS: x86-64, arm64, Cortex-M;
+  WebAssembly: `wasm32-wasip1`, `wasm32-unknown-unknown` (a page).
 - There is no compatibility promise before v1 and one edition, `2027-q1-merve`.
 
 ## The language by example
@@ -179,6 +180,8 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - C: `@library("name") declare fn f(...)`, `export(c) fn`, the function type `fn(c)(...)`. `--emit header` writes the header
   for C and C++: what the program itself exports; a type without `@repr(c)` behind a pointer is only named.
 - **No OS** (`x86_64-unknown-none`, `thumbv7em-none-eabi`): `@entry` is `_start`, usually `@naked`; no stack and no hooks are set up.
+- **WebAssembly**: `@library("MODULE") declare fn` imports from the host, `export(c) fn` is what a page calls. No threads,
+  sockets or `syscall`; `os` is `wasi` or `none`, `arch` is `wasm32`.
 - **Windows driver**: `--emit driver` writes a `.sys`. A panic is a bug check. `test/e2e/driver/kernel` is the package with
   devices, locks, timers, threads and pool memory. It has no network part. What it lacks, network interfaces of the kernel
   included, is declared with `@library("FILE") declare fn`; no example in this repository does that yet.
@@ -205,7 +208,7 @@ A build goes from top to bottom:
 | MIR | `src/mir/model.xl`, `builder` | the control-flow graph of each function |
 | checks on MIR | `src/analysis` | moves, frames, nil, unset locals |
 | optimizer | `src/mir/opt` | one table, `levelPasses` in `index.xl`, says what runs at each `-O` |
-| machine code | `src/codegen` | `arm64`, `x86_64`, `i686`, `arm32`: `isel` selects, `encode` writes bytes; `common` is shared |
+| machine code | `src/codegen` | `arm64`, `x86_64`, `i686`, `arm32`: `isel` selects, `encode` writes bytes; `common` is shared; `wasm` writes a whole module |
 | object, link | `src/codegen/{elf,macho,coff}`, `src/link`, `src/driver` | files and xlc's own linker |
 
 Beside it: `src/unit` (packages compiled ahead, `.xlu`), `src/cache` (`--incremental`), `src/verify` (`--verify`, own SAT solver),
@@ -236,7 +239,7 @@ xlc FILE.xl --dump-mir=PASS | --dump-hir | --dump-layout=TYPE | --time-passes
 | macros, attributes; proofs; `@test` | docs/metaprogramming.md, verification.md, tests.md |
 | a pass or a selector | the skill `xlc-optimizer-pass`, docs/codegen.md |
 | linker; units and cache; editor server | docs/linker.md, units.md, serve.md |
-| kernel, firmware, driver | docs/bare-metal.md, windows-driver.md |
+| kernel, firmware, driver; WebAssembly | docs/bare-metal.md, windows-driver.md; wasm.md |
 | tables and sorts of the compiler | docs/util.md |
 | tests and measurements | docs/harness.md, quick.md, bench.md |
 | what is open | docs/plan.md |

@@ -115,6 +115,7 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   program the stdin, stdout and stderr of the harness, without the clock.
 - `unit [XLC] [-j N] [--source] [--suite S]... [--slowest [N]] [patterns]`: the unit tests
   (below). XLC defaults to $XLC, else build/xlc. A pattern keeps the files whose path holds it.
+  `--target wasm32-wasip1` runs the programs of test/unit as WebAssembly in Node (docs/wasm.md).
 - `e2e [XLC] [-j N] [--slowest [N]] [patterns]`: the e2e tests (below). XLC defaults to $XLC,
   else build/xlc. A pattern keeps the cases whose name holds it.
 - `vm [XLC] [patterns]`: the Windows drivers of test/e2e/driver at `-O0` and `-O3`, signed and loaded in the

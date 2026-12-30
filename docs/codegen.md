@@ -151,6 +151,7 @@ relies on, each with its source. Keep it current with every codegen change.
   asm). Linux, macOS, the generic OS and Windows (see "x86-64 and i686").
 - **i686/isel/** The i686 selector (32-bit, Linux and Windows): gen, conv, expr, call, stmt, func,
   data, asm.
+- **wasm/** The WebAssembly backend, from MIR to a whole module: docs/wasm.md.
 - **Mach-O x86_64, ELF64/ELF32 x86, COFF AMD64/I386:** the writers below.
 - The link step is src/driver (one file per format, see "Linking").
 
@@ -177,7 +178,8 @@ relies on, each with its source. Keep it current with every codegen change.
   x86-64 on macos, linux, windows (`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
   `x86_64-pc-windows-msvc`, `x86_64-unknown`), x86 (i686, 32-bit) on linux and windows
   (`i686-unknown-linux-gnu`, `i686-pc-windows-msvc`, `i686-unknown`), and the generic OS for
-  aarch64, arm and x86-64 (`aarch64-unknown`, `armv7-unknown`, `x86_64-unknown`).
+  aarch64, arm and x86-64 (`aarch64-unknown`, `armv7-unknown`, `x86_64-unknown`). WebAssembly:
+  `wasm32-wasip1` and `wasm32-unknown-unknown` (docs/wasm.md); the generic OS rule does not hold for it.
 - x86 triples: arch words i386, i486, i586, i686, x86 (arch `x86`, pointer width 32); x86_64,
   amd64, x64 (arch `x86_64`). No macOS i386 (rejected by target/index.xl).
 - **The generic OS rule.** A triple with no known OS word (`aarch64`, `aarch64-unknown`,

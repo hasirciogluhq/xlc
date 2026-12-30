@@ -22,6 +22,7 @@ code: the code generators of every CPU (`src/codegen/`), the object writers and 
 | `i686-pc-windows-msvc` | Windows | COFF | built and run |
 | `x86_64-unknown-none`, `aarch64-unknown-none` | none: a kernel or firmware ([docs/bare-metal.md](docs/bare-metal.md)) | ELF64 | built and run (QEMU) |
 | `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `thumbv7em-none-eabihf` | none: Cortex-M3, M4 and M7 (STM32) firmware | ELF32 | built and run (QEMU) |
+| `wasm32-wasip1`, `wasm32-unknown-unknown` | WASI; a page ([docs/wasm.md](docs/wasm.md)) | WebAssembly module | built and run (Node) |
 
 A triple without an OS (`aarch64-unknown`) is Linux. `arm64` and `aarch64` name the same CPU;
 `x86_64`, `amd64` and `x64` name one, `i386` to `i686` and `x86` the other. macOS has no 32-bit
@@ -440,7 +441,7 @@ src/codegen/     the code generator (details in docs/codegen.md): target/ (tripl
                  selector and writer per target), arm64/ and arm32/ (encode/ the instruction
                  encoders, isel/ the instruction selectors), x86/ (encode/ the x86 encoder and
                  asm/ the `__builtin_asm` assembler, both modes), x86_64/ and i686/ (isel/ the
-                 selectors), common/ (layout and types shared by
+                 selectors), wasm/ (WebAssembly modules), common/ (layout and types shared by
                  the selectors), obj/ (the format-neutral object), macho/, elf/, coff/ (the
                  object writers), header.xl (the C header, `--emit=header`)
 src/driver/      the linker driver (`link.xl`, one file per format): finds the libraries and feeds
