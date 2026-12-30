@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.0.0-rc.36](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.35...v1.0.0-rc.36) (2026-12-30)
+
+
+### Features
+
+* **opt:** a loop for the least or the greatest element compares blocks of vectors ([1060912](https://github.com/hasirciogluhq/xlc/commit/1060912e8d43e88fc4f6d661bfdaf9291f6df38c))
+* **opt:** a loop that writes under a condition compares and writes blocks of vectors ([42f2b3e](https://github.com/hasirciogluhq/xlc/commit/42f2b3eb0f79ad379725b5c6a6b4c5c68e914f29))
+
+
+### Bug Fixes
+
+* **codegen:** a local or parameter of a type aligned to more than the stack gets an aligned address ([34de0b5](https://github.com/hasirciogluhq/xlc/commit/34de0b52f673f7a36ae2b11330ce37e544120c63))
+* **lower:** a temporary of a do-while condition is dropped on every test ([f1239e0](https://github.com/hasirciogluhq/xlc/commit/f1239e0c9876360a7afeb110f28fff7dddbb2a76))
+* **lower:** the condition and the step of a for run what they hoist on every round ([aae08d7](https://github.com/hasirciogluhq/xlc/commit/aae08d70c232169b0a4fc1f225f70d246ed43657))
+
 ## [1.0.0-rc.35](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.34...v1.0.0-rc.35) (2026-12-30)
 
 
