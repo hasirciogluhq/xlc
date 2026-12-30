@@ -4,6 +4,9 @@ import { bad, type E2eCase, ok, single } from "../check";
 import { runProgram } from "../env";
 import { WASM_TARGET as TARGET, wasiArgv } from "../../wasi";
 
+/** A module without WASI, for a page. */
+const PAGE = "wasm32-unknown-unknown";
+
 /** The `form` of exit.xl and the exit code it ends with. */
 const RUNS: [string, number][] = [
   ["zero", 0],
@@ -91,7 +94,40 @@ const nilCase = (level: string): E2eCase =>
     return node ? ok() : { kind: "skip", why: "built, not run: no node" };
   });
 
-const refusedCase =(): E2eCase =>
+/** page.xl: a module for a page, which page.mjs plays. */
+const pageCase = (level: string): E2eCase =>
+  single(`wasm/page${level}`, async (env) => {
+    const dir = await env.dir(`wasm-page${level}`);
+    const images = ["library", "entry"].map((form) => join(dir, `${form}.wasm`));
+    for (const [i, form] of ["library", "entry"].entries()) {
+      const b = await env.build([env.src("wasm", "page.xl"), "--target", PAGE, `-Dform="${form}"`, level, "-o", images[i]!]);
+      if (b.code !== 0) return bad(`build ${form}`, b.output);
+    }
+    if (!env.has("node")) return { kind: "skip", why: "built, not run: no node" };
+    const r = await runProgram(["node", env.src("wasm", "page.mjs"), ...images], { timeoutMs: 60_000 });
+    return r.code === 0 ? ok() : bad("a check of page.mjs failed", r.output);
+  });
+
+/** The forms of page.xl that are refused, and a part of the message. */
+const PAGE_REFUSED: [string, string][] = [
+  ["globals", "error[E0714]"],
+  ["taken", "error[E0714]"],
+  ["nothing", "error[E0739]"],
+  ["arguments", "error[E0755]"],
+];
+
+const pageRefusedCase = (): E2eCase =>
+  single("wasm/page-refused", async (env) => {
+    const dir = await env.dir("wasm-page-refused");
+    for (const [form, message] of PAGE_REFUSED) {
+      const b = await env.build([env.src("wasm", "page.xl"), "--target", PAGE, `-Dform="${form}"`, "-o", join(dir, "out")]);
+      if (b.code === 0) return bad(`${form}: built, want an error`, b.output);
+      if (!b.output.includes(message)) return bad(`${form}: another error`, b.output);
+    }
+    return ok();
+  });
+
+const refusedCase = (): E2eCase =>
   single("wasm/refused", async (env) => {
     const dir = await env.dir("wasm-refused");
     for (const [form, flags, message] of REFUSED) {
@@ -115,4 +151,7 @@ export const wasmCases = (): E2eCase[] => [
   nilCase("-O0"),
   nilCase("-O3"),
   refusedCase(),
+  pageCase("-O0"),
+  pageCase("-O3"),
+  pageRefusedCase(),
 ];
