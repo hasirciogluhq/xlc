@@ -45,7 +45,7 @@ const languageCase = (level: string): E2eCase =>
     const dir = await env.dir(`wasm-language${level}`);
     const node = env.has("node");
     const source = env.src("wasm", "language.xl");
-    const native = join(dir, "language");
+    const native = join(dir, `language${env.exe}`);
     const image = join(dir, "language.wasm");
     for (const args of [[level, "-o", native], ["--target", TARGET, level, "-o", image]]) {
       const b = await env.build([source, ...args]);
