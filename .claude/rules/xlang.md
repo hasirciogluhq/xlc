@@ -190,7 +190,7 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 
 - `Vec`, `HashMap`, `HashSet`, `BTreeMap`, `Deque`, `BinaryHeap`, `Option`, `Result`, `Box`, `Rc`, `Arc`; `String`, `format`,
   `println`; `io` (files, streams), `net` (TCP, UDP, DNS), `thread` (threads, `Mutex`, `Cond`), `time`, `math`, `random`, `regex`,
-  `encoding` (JSON, base64, ...), `crypto`, `checksum`, `testing`, `derive`.
+  `encoding` (JSON, base64, ...), `checksum`, `testing`, `derive`. Crypto, JWT and JWS are the package `xl-crypto`.
 - The source is below the path that `bun tools/harness/main.ts std` prints. Look there for a signature before writing a helper.
 
 ## The compiler
