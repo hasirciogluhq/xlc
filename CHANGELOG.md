@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.0-rc.35](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.34...v1.0.0-rc.35) (2026-12-30)
+
+
+### Features
+
+* **codegen:** the arm64 assembler knows carry chains, vectors, SHA, AES and pmull ([1406ae5](https://github.com/hasirciogluhq/xlc/commit/1406ae5986fe22ffc2b75027c34f1f546de9d7af))
+* **codegen:** the x86 assembler knows xmm and ymm, carry chains, SHA, AES and pclmulqdq ([f854614](https://github.com/hasirciogluhq/xlc/commit/f854614132c6b36a58c7fcb9c158fc3b0bb5f450))
+* **lower:** builtins for one CPU instruction: mulHigh, bit counts, byteSwap, rotations, sqrt ([6a58eec](https://github.com/hasirciogluhq/xlc/commit/6a58eec2583d1ed24b40f9b121bf0063866f2b2f))
+
 ## [1.0.0-rc.34](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.33...v1.0.0-rc.34) (2026-12-29)
 
 
