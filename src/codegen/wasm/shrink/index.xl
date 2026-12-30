@@ -1,0 +1,322 @@
+// Makes the finished code of a WebAssembly function shorter. The engine of the host compiles it again and finds the
+// same machine code either way, so this is about the bytes to load, not about the speed.
+//
+// It reads the instructions one after the other and writes them again, without knowing where they come from:
+//   - `local.set x; local.get x` is `local.tee x`, and is nothing when no one else reads x;
+//   - a write of a local that is never read is dropped, with the read or constant it stores;
+//   - a comparison and `eqz` are the opposite comparison, `i32.const 0; i32.eq` is `eqz`;
+//   - a branch to the place that comes next, and what stands behind a jump up to the next `end`, is dropped;
+//   - the locals left are numbered again: those of one type stand together, and the most used have the short numbers.
+// A change can make room for another one, so it goes over the code until nothing changes.
+//
+// Two instructions become one only when they stand side by side: a label is an instruction of its own, so no branch
+// comes in between them.
+from "std" import Vec
+#if test
+from "std/testing" import assert
+from "../encode" import T_F64, T_I32
+#endif
+from "../../../util/bytes/bytebuf" import ByteBuf
+from "../../../util/collections/vecs" import filled
+from "../encode" import Instruction, OP_UNREACHABLE, OP_LOOP, OP_BLOCK, OP_IF, OP_TRY_TABLE, OP_ELSE, OP_END, OP_BR,
+    OP_BR_TABLE, OP_RETURN, OP_THROW, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_DROP, OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE,
+    OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_I32_EQZ, OP_I64_EQZ, op, opIndex, readInstruction, integerOp,
+    oppositeOf
+from "../../../util/bits/arith" import IntOp
+
+/// The code in work.
+class Shrinker {
+    code: ByteBuf
+    out: ByteBuf
+    reads: Vec<u32>         // per local: how many instructions read it, `local.tee` not among them
+    last: Instruction       // the instruction at the end of `out`
+    hasLast: bool
+    opened: Vec<u8>         // the instructions that opened the blocks around, the innermost last
+    changed: bool
+
+    fn init(self, code: *ByteBuf, locals: usize) {
+        self.code = ByteBuf()
+        self.code.putStr(code.asStr())
+        self.out = ByteBuf()
+        self.reads = filled<u32>(locals, 0)
+        local at: usize = 0
+        while at < self.code.length() {
+            local i = readInstruction(&self.code, at)
+            if i.code == OP_LOCAL_GET { *self.reads.get(i.index as usize) += 1 }
+            at = i.end
+        }
+    }
+
+    fn isLast(self, code: u8) -> bool { return self.hasLast && self.last.code == code }
+
+    /// Takes the last instruction back. What stands in front of it is not known any more.
+    fn takeBack(self) {
+        self.out.truncate(self.last.start)
+        self.hasLast = false
+        self.changed = true
+    }
+
+    /// Writes `i` as it is.
+    fn keep(self, i: Instruction) {
+        local start = self.out.length()
+        self.out.putStr(self.code.asStr()[i.start..i.end])
+        self.last = Instruction { code: i.code, index: i.index, start: start, end: self.out.length() }
+        self.hasLast = true
+    }
+
+    /// Writes instruction `code`, with `index` behind it when it is one of a local, in place of what was read.
+    fn put(self, code: u8, index: u64) {
+        local start = self.out.length()
+        if code == OP_LOCAL_TEE || code == OP_LOCAL_SET { opIndex(&self.out, code, index as u32) } else { op(&self.out, code) }
+        self.last = Instruction { code: code, index: index, start: start, end: self.out.length() }
+        self.hasLast = true
+        self.changed = true
+    }
+
+    /// Drops the value on the stack, with the instruction that only pushed it.
+    fn dropValue(self) {
+        if self.isLast(OP_LOCAL_GET) { *self.reads.get(self.last.index as usize) -= 1 }
+        if self.isLast(OP_LOCAL_GET) || self.isLast(OP_I32_CONST) || self.isLast(OP_I64_CONST) || self.isLast(OP_F32_CONST)
+            || self.isLast(OP_F64_CONST) {
+            self.takeBack()
+        } else if self.isLast(OP_LOCAL_TEE) {
+            local x = self.last.index
+            self.takeBack()
+            self.put(OP_LOCAL_SET, x)
+        } else {
+            self.put(OP_DROP, 0)
+        }
+    }
+
+    /// Whether the code at `at` closes blocks up to the one of label `label`, whose end a branch to it goes to.
+    fn endsNext(self, at: usize, label: u64) -> bool {
+        local n = self.opened.length()
+        if label >= n as u64 || *self.opened.get(n - 1 - label as usize) == OP_LOOP { return false }
+        for k in 0..label as usize + 1 {
+            if at + k >= self.code.length() || self.code.at(at + k) != OP_END { return false }
+        }
+        return true
+    }
+
+    /// Whether the last instruction never goes on to the next one.
+    fn leaves(self) -> bool {
+        if !self.hasLast { return false }
+        switch self.last.code {
+            case OP_BR, OP_BR_TABLE, OP_RETURN, OP_UNREACHABLE, OP_THROW, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT { return true }
+            default { return false }
+        }
+    }
+
+    /// Writes instruction `i`, or something shorter.
+    fn step(self, i: Instruction) {
+        if self.leaves() && !(i.code == OP_END || i.code == OP_ELSE || opens(i.code)) {
+            // Never reached. What a nested block has in it is not looked at.
+            if i.code == OP_LOCAL_GET { *self.reads.get(i.index as usize) -= 1 }
+            self.changed = true
+            return
+        }
+        switch i.code {
+            case OP_LOCAL_GET {
+                if self.isLast(OP_LOCAL_SET) && self.last.index == i.index {
+                    *self.reads.get(i.index as usize) -= 1
+                    self.takeBack()
+                    if *self.reads.get(i.index as usize) > 0 { self.put(OP_LOCAL_TEE, i.index) }
+                    return
+                }
+            }
+            case OP_LOCAL_SET {
+                if *self.reads.get(i.index as usize) == 0 {
+                    self.dropValue()
+                    return
+                }
+                if self.isLast(OP_LOCAL_GET) && self.last.index == i.index {
+                    self.dropValue()
+                    return
+                }
+            }
+            case OP_LOCAL_TEE {
+                if *self.reads.get(i.index as usize) == 0 {
+                    self.changed = true
+                    return
+                }
+            }
+            case OP_I32_EQZ {
+                local opposite: u8 = self.hasLast ? oppositeOf(self.last.code) : 0
+                if opposite != 0 {
+                    self.takeBack()
+                    self.put(opposite, 0)
+                    return
+                }
+            }
+            case OP_BR {
+                if self.endsNext(i.end, i.index) {
+                    self.changed = true
+                    return
+                }
+            }
+            default {
+                local wide = i.code == integerOp(IntOp.Eq, true, false)
+                if (wide || i.code == integerOp(IntOp.Eq, false, false)) && self.isLast(wide ? OP_I64_CONST : OP_I32_CONST)
+                    && self.last.index == 0 {
+                    self.takeBack()
+                    self.put(wide ? OP_I64_EQZ : OP_I32_EQZ, 0)
+                    return
+                }
+            }
+        }
+        if opens(i.code) { self.opened.push(i.code) }
+        if i.code == OP_END { self.opened.pop() }
+        self.keep(i)
+    }
+
+    /// One time over the code.
+    fn pass(self) {
+        self.changed = false
+        self.hasLast = false
+        self.out.clear()
+        local at: usize = 0
+        while at < self.code.length() {
+            local i = readInstruction(&self.code, at)
+            self.step(i)
+            at = i.end
+        }
+        // The end of the function returns what is on the stack.
+        if self.isLast(OP_RETURN) { self.takeBack() }
+        self.code.clear()
+        self.code.putStr(self.out.asStr())
+    }
+}
+
+fn opens(code: u8) -> bool { return code == OP_BLOCK || code == OP_LOOP || code == OP_IF || code == OP_TRY_TABLE }
+
+/// Shortens `code`, the instructions of a function without the last `end`. `locals` are the types of the locals behind
+/// the `params` parameters; those that are left stay in it, in their new order.
+export fn shrink(params: u32, locals: *Vec<u8>, code: *ByteBuf) {
+    local s = Shrinker(code, params as usize + locals.length())
+    s.pass()
+    while s.changed { s.pass() }
+    local uses = filled<u32>(params as usize + locals.length(), 0)
+    local at: usize = 0
+    while at < s.code.length() {
+        local i = readInstruction(&s.code, at)
+        if isLocal(i.code) { *uses.get(i.index as usize) += 1 }
+        at = i.end
+    }
+    local numbers = renumber(params as usize, locals, &uses)
+    code.clear()
+    at = 0
+    while at < s.code.length() {
+        local i = readInstruction(&s.code, at)
+        if isLocal(i.code) {
+            opIndex(code, i.code, *numbers.get(i.index as usize))
+        } else {
+            code.putStr(s.code.asStr()[i.start..i.end])
+        }
+        at = i.end
+    }
+}
+
+fn isLocal(code: u8) -> bool { return code == OP_LOCAL_GET || code == OP_LOCAL_SET || code == OP_LOCAL_TEE }
+
+/// The new number of each local, of which `uses` says how often it is named. The type with the most used local comes
+/// first, and in a type the most used local. `locals` gets the types in the new order, without the unused ones.
+fn renumber(params: usize, locals: *Vec<u8>, uses: *Vec<u32>) -> Vec<u32> {
+    local numbers = filled<u32>(uses.length(), 0)
+    for i in 0..params { numbers.set(i, i as u32) }
+    local types = Vec<u8>()
+    local placed = filled(locals.length(), false)
+    local kind: u8 = 0
+    while true {
+        // The most used one of the type at work; without one, of all types.
+        local best = locals.length()
+        for t, i in locals {
+            if *placed.get(i) || (kind != 0 && *t != kind) || *uses.get(params + i) == 0 { continue }
+            if best == locals.length() || *uses.get(params + i) > *uses.get(params + best) { best = i }
+        }
+        if best == locals.length() {
+            if kind == 0 { break }
+            kind = 0
+            continue
+        }
+        kind = *locals.get(best)
+        placed.set(best, true)
+        numbers.set(params + best, (params + types.length()) as u32)
+        types.push(kind)
+    }
+    locals.len = 0
+    for t in types { locals.push(*t) }
+    return numbers
+}
+
+#if test
+/// `code` shortened, for a function of one parameter and two `i32` locals.
+fn shrunk(code: str) -> ByteBuf {
+    local b = ByteBuf()
+    b.putStr(code)
+    local locals = Vec<u8>()
+    locals.push(T_I32)
+    locals.push(T_I32)
+    shrink(1, &locals, &b)
+    return b
+}
+
+fn becomes(code: str, want: str) -> bool {
+    local b = shrunk(code)
+    return b.asStr() == want
+}
+
+@test fn aWriteAndItsOnlyReadAreGone() {
+    // get 0; set 1; get 1; drop
+    assert!(becomes("\x20\0\x21\x01\x20\x01\x1a", "\x20\0\x1a"))
+    // get 0; set 1; get 1; get 1; i32.add: the second read is left
+    assert!(becomes("\x20\0\x21\x01\x20\x01\x20\x01\x6a", "\x20\0\x22\x01\x20\x01\x6a"))
+    // Another local, or a label between the two: nothing changes but the numbers.
+    assert!(becomes("\x20\0\x21\x01\x20\x02\x20\x01\x6a", "\x20\0\x21\x01\x20\x02\x20\x01\x6a"))
+    assert!(becomes("\x20\0\x21\x01\x03\x40\x20\x01\x0d\0\x0b", "\x20\0\x21\x01\x03\x40\x20\x01\x0d\0\x0b"))
+}
+
+@test fn aWriteNobodyReadsIsGone() {
+    // i32.const 5; set 2 | get 0; i32.load; set 2: the load may trap and stays
+    assert!(becomes("\x41\x05\x21\x02", ""))
+    assert!(becomes("\x20\0\x28\x02\0\x21\x02", "\x20\0\x28\x02\0\x1a"))
+    assert!(becomes("\x20\0\x22\x02\x1a", "\x20\0\x1a"))
+}
+
+@test fn aBranchToTheNextPlaceIsGone() {
+    // block; block; br 1; end; end
+    assert!(becomes("\x02\x40\x02\x40\x0c\x01\x0b\x0b", "\x02\x40\x02\x40\x0b\x0b"))
+    // A loop starts again, and the label is not the next place.
+    assert!(becomes("\x03\x40\x0c\0\x0b", "\x03\x40\x0c\0\x0b"))
+    assert!(becomes("\x02\x40\x02\x40\x0c\x01\x0b\x01\x0b", "\x02\x40\x02\x40\x0c\x01\x0b\x01\x0b"))
+}
+
+@test fn nothingStandsBehindAReturn() {
+    // get 0; return; unreachable
+    assert!(becomes("\x20\0\x0f\0", "\x20\0"))
+    // Inside of a block the return stays.
+    assert!(becomes("\x02\x40\x20\0\x0f\0\x0b\0", "\x02\x40\x20\0\x0f\x0b\0"))
+}
+
+@test fn aNegatedComparisonIsTheOppositeOne() {
+    // get 0; get 0; i32.lt_u; i32.eqz | i64.const 0; i64.eq
+    assert!(becomes("\x20\0\x20\0\x49\x45", "\x20\0\x20\0\x4f"))
+    assert!(becomes("\x20\0\xad\x42\0\x51", "\x20\0\xad\x50"))
+    // The opposite of a float comparison is none: NaN.
+    assert!(becomes("\x20\0\xb2\x43\0\0\0\0\x5d\x45", "\x20\0\xb2\x43\0\0\0\0\x5d\x45"))
+}
+
+@test fn theLocalsOfATypeStandTogether() {
+    local locals = Vec<u8>()
+    local uses = Vec<u32>()
+    uses.push(9)
+    local types: [u8; 5] = [T_I32, T_F64, T_I32, T_F64, T_I32]
+    local counts: [u32; 5] = [1, 5, 2, 0, 3]
+    for i in 0..5 {
+        locals.push(types[i])
+        uses.push(counts[i])
+    }
+    local numbers = renumber(1, &locals, &uses)
+    assert!(locals.length() == 4 && *locals.get(0) == T_F64 && *locals.get(1) == T_I32)
+    assert!(*numbers.get(0) == 0 && *numbers.get(2) == 1 && *numbers.get(5) == 2 && *numbers.get(3) == 3 && *numbers.get(1) == 4)
+}
+#endif
