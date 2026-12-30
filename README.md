@@ -460,5 +460,6 @@ src/cli/         the options (`args.xl`) and the output step: `emit.xl` (the orc
 test/native/     the arm64 and x86 encoders and the x86 `__builtin_asm` assembler checked against the
                  system assembler
 test/e2e/        the binary on the host OS: starts, links only the OS, builds and runs programs
+examples/        whole programs that check themselves on every target, some for open issues (docs/examples.md)
 actions/build/   the GitHub Action that builds xlang projects with xlc (docs/build-action.md)
 ```

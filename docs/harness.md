@@ -3,6 +3,7 @@
 The harness builds xlc, drives its tests and measures it. It serves CI, agents and people. It is
 TypeScript on Bun, in tools/harness, as the quick checks on top of it are (docs/quick.md); all
 other code of this repository is xlang. It holds no compiler logic. The `xl` tool is not used.
+tools/examples, a file of its own, runs the programs of examples/ (docs/examples.md).
 
 Run it from anywhere in the tree; `help` lists the commands, `help COMMAND` gives the options and
 examples of one:

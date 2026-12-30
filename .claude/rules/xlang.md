@@ -242,4 +242,5 @@ xlc FILE.xl --dump-mir=PASS | --dump-hir | --dump-layout=TYPE | --time-passes
 | kernel, firmware, driver; WebAssembly | docs/bare-metal.md, windows-driver.md; wasm.md |
 | tables and sorts of the compiler | docs/util.md |
 | tests and measurements | docs/harness.md, quick.md, bench.md |
+| the programs of examples/ | docs/examples.md |
 | what is open | docs/plan.md |
