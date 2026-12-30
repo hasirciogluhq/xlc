@@ -57,7 +57,7 @@ relies on, each with its source. Keep it current with every codegen change.
 - **Vectors** (common/vector.xl holds the types and the statements; vec.xl of each 64-bit selector, avx.xl
   for 32 bytes). Only `-O3` passes make them: src/mir/opt/vectorize.xl for loops, search.xl for loops
   that look for an element, extreme.xl for the least or the greatest one,
-  condstore.xl for loops that write under a condition, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
+  condstore.xl for loops that write under a condition, condsum.xl for those that add under one, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
   - arm64 uses NEON, x86-64 SSE2. A `--cpu` with AVX2 (`hasAvx2`: x86-64-v3, haswell, znver1 and later)
     gives loops vectors of 32 bytes; the output then runs only on such a CPU. slp.xl stays at 16 bytes.
   - Every instruction on a ymm register is VEX-coded, and `vzeroupper` stands where a block follows that has no
@@ -73,7 +73,15 @@ relies on, each with its source. Keep it current with every codegen change.
     down, compares aligned blocks. It writes a block only when a condition holds in it, so a page the program does not
     write stays unwritten; the other elements get back what was read. A NaN must decide as the lanes do, so floats
     with `<=` or `>=` stay scalar. Proofs stand in condstore.xl; test/unit/condstore_page.test.xl.
+  - A loop that adds only under a condition (src/mir/opt/condsum.xl) counts the lanes with a hit. A value no turn
+    changes is multiplied by that count behind the loop; for an index the loop also adds up the places of the hits, 16 bytes at a
+    time, since the numbers of 32 byte lanes do not fit a byte. Elements without a hit are added as 0.
+  - `fold` gives an integer of the width of a lane with the sign of its result type: the lanes of an order keep the
+    type of their elements, unsigned or float.
   - A sum of floats keeps its order and is not vectorized.
+- **Runs** (src/mir/opt/runs.xl, `-O3`): `Vec.push` in a loop tests in every turn whether the buffer is full. The turns up to
+  that limit make a loop of one block without the test, which the vector passes, widen.xl and `unroll` take. It is
+  entered from outside and from the path that grows the buffer; below 8 turns the old loop runs.
 - **Unrolled loops** (src/mir/opt/vectorize.xl `unroll`, `-O3`): a loop of one block with up to 12 statements and no
   check runs 4 turns per jump, the rest in the loop as it was. The turns keep the order of the statements, so a local
   may be written twice (widen.xl `reassigns`); it has no step then. Every turn has its own temporaries, which the

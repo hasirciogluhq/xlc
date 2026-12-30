@@ -1,0 +1,374 @@
+// condsum: a loop that adds only under a condition compares and adds vectors.
+//
+//   bb1: c = p[i] != 0; if c bb2 else bb3
+//   bb2: n = n + 1; s = s + i; goto bb3
+//   bb3: i = i + 1; d = i < n; if d bb1 else bb4
+//
+// It is the loop of three blocks extreme.xl reads: `head` compares, `hit` adds, `last` steps and jumps back. A hit may add
+//
+//   - a value no turn changes: it is multiplied by the number of hits behind the loop;
+//   - a value that grows by the same step each turn, such as the index: the loop adds up the places of the hits, and the
+//     value of the first turn and the step make the sum of that (`sumOfPlaces`);
+//   - elements, or what is computed of them: those of the lanes without a hit are added as 0.
+//
+// All sums are integers of 32 or 64 bits and wrap, so their order is free. The loop writes no memory, `hit` reads
+// none that `head` does not read, and the lanes of the condition tell the hits and nothing else.
+//
+// The vector turns stand before the old loop, which makes the turns left, one at least.
+from "std" import Vec, format
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/bits/bits" import log2Floor
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT, canonical
+from "../../codegen/common/vector" import V_FOLD, elemName, laneOf
+from "../model" import Body, Operand, Statement, OK_CONSTANT, OK_COPY, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Uses, countUses, mayLoop
+from "extreme" import Extreme, endsPlainly, findExtreme
+from "vectorize" import HitSum, Lanes, SUM_LANES, SUM_SAME, SUM_STEP, enterAt, laneOfHit, tellsOnlyHits
+from "widen" import Ending, Shape, Writer, copyOf, deref, endingWith, use_, V_UNSEEN
+
+/// What `hits` turns add of a value that is `first` in turn 0 and grows by `step`, `places` being the sum of the numbers of
+/// those turns. `finish` puts this rule into MIR.
+fn sumOfPlaces(first: u8, step: u8, hits: u8, places: u8) -> u8 {
+    return __builtin_wrappingAdd(__builtin_wrappingMul(first, hits), __builtin_wrappingMul(step, places))
+}
+
+/// One more hit adds the value of its turn: so by induction any set of hits does. In 8 bits, as the solver knows products.
+@proof fn thePlacesMakeTheSum() {
+    local first = __builtin_any<u8>()
+    local hits = __builtin_any<u8>()
+    local places = __builtin_any<u8>()
+    local turn = __builtin_any<u8>()
+    for step in [1, 2, 3, 4, 8, 24, 255] {
+        local by = *step as u8
+        local value = __builtin_wrappingAdd(first, __builtin_wrappingMul(by, turn))
+        local before = sumOfPlaces(first, by, hits, places)
+        local after = sumOfPlaces(first, by, __builtin_wrappingAdd(hits, 1 as u8), __builtin_wrappingAdd(places, turn))
+        assert!(after == __builtin_wrappingAdd(before, value))
+    }
+    assert!(sumOfPlaces(first, 1, 0, 0) == 0)
+}
+
+/// The most the numbers of the lanes of one register add up to.
+fn mostPlaces(lanes: u64) -> u64 { return lanes * (lanes - 1) / 2 }
+
+/// The sum of the numbers of any set of `lanes` lanes stays within `mostPlaces`, which fits a byte up to 16 lanes.
+@proof fn sixteenPlacesFitAByte() {
+    local set = __builtin_any<u32>()
+    for lanes in [2, 4, 8, 16] {
+        local sum: u64 = 0
+        for i in 0..*lanes as u32 { sum += (set >> i & 1) != 0 ? i as u64 : 0 }
+        assert!(sum <= mostPlaces(*lanes as u64) && mostPlaces(*lanes as u64) <= 255)
+    }
+    assert!(mostPlaces(32) > 255)
+}
+
+/// The numbers of an even count of turns, as `others` computes them: two more turns add theirs.
+@proof fn allPlacesAreHalfAProduct() {
+    local half = __builtin_any<u8>()
+    local n = half as u32 * 2
+    if n >= 2 { assert!((n + 2) / 2 * (n + 1) == n / 2 * (n - 1) + n + (n + 1)) }
+}
+
+/// Whether the statements of `hit` compute only what they read themselves, but for its sums.
+fn hitIsOwn(u: *Uses, lanes: *Lanes, hit: *Vec<Statement>) -> bool {
+    local refs = Vec<u32>()
+    for s in hit { statementRefs(s, false, &refs) }
+    for s in hit {
+        if !s.place.isLocal() { return false }
+        local id = s.place.localId
+        if lanes.isHitSum(id) { continue }
+        local n: u32 = 0
+        for r in refs { if *r == id { n += 1 } }
+        if n != u.readCount(id) { return false }
+    }
+    return true
+}
+
+/// Whether a sum adds a value that grows.
+fn hasPlaces(lanes: *Lanes) -> bool {
+    for s in lanes.sums { if s.kind == SUM_STEP { return true } }
+    return false
+}
+
+/// Whether the numbers of the lanes of one register add up in one lane. The compare of 16-bit elements becomes one of
+/// bytes.
+fn placesFit(lanes: *Lanes, bits: u32) -> bool {
+    local most = bits == 16 ? 8 : bits
+    return !hasPlaces(lanes) || most > 8 || mostPlaces((lanes.bits / most) as u64) <= 255
+}
+
+/// Whether the lanes read are those of such a loop.
+fn lanesFit(lanes: *Lanes, cond: u32) -> bool {
+    local sh = lanes.sh
+    local m = lanes.matchOf(&copyOf(cond))
+    if m == nil || lanes.matches.length() != 1 || !tellsOnlyHits(m.differ, m.elem.kind == KIND_FLOAT) || lanes.sums.length() == 0 ||
+        sh.store >= 0 || !placesFit(lanes, m.elem.bits) { return false }
+    // What only a hit reads may not exist without one.
+    for l in sh.loads { if l.at >= lanes.hitFrom && l.at < lanes.hitTo { return false } }
+    for s, i in lanes.streams {
+        local at = lanes.streams.get(lanes.sameStream(i)).at
+        if at >= lanes.hitFrom && at < lanes.hitTo { return false }
+    }
+    return true
+}
+
+/// The vector with the number of each lane, of element `e`: written to the frame and loaded, once before the loop.
+fn numbers(w: *Writer, lanes: *Lanes, e: Scalar) -> u32 {
+    local vec = lanes.vectorOf(e)
+    local words = lanes.bits as u64 / 64
+    local ty = format("[u64; {}]", words)
+    local at = w.address(placeOf(w.temp(ty.asStr())), ty.asStr())
+    local each = 64 / e.bits as u64
+    for j in 0..words {
+        local bits: u64 = 0
+        for l in 0..each { bits = bits | (j * each + l) << (l * e.bits as u64) }
+        local q = w.cast(w.word(at, "+", 8 * j), "*u64")
+        w.push(deref(q, "u64"), use_("u64", w.constant("u64", bits)))
+    }
+    return w.hold(vec.asStr(), placeOperand(OK_COPY, deref(w.cast(at, format("*{}", &vec).asStr()), vec.asStr())))
+}
+
+/// What the vector turns count: `set` lanes that are set in the condition, and with `numbers` the sum of their places, `at`
+/// being the number of turns before this one.
+struct Tally {
+    set: u32
+    places: u32
+    at: u32
+    numbers: u32
+}
+
+/// The lanes of `v` added up, each a number with a sign: a word. The lanes of an order have the type of its elements.
+fn total(w: *Writer, lanes: *Lanes, v: u32) -> u32 {
+    local e = laneOf(w.typeOf(v).asStr())
+    local signed = elemName(Scalar { kind: KIND_INT, bits: e.bits, signed: true })
+    return w.cast(lanes.unary(w, format("{}+ ", V_FOLD).asStr(), signed.asStr(), copyOf(v)), "usize")
+}
+
+/// Adds the set lanes of a vector turn to `t`; `masks` are the lanes of the condition, of element `e`.
+fn tally(w: *Writer, lanes: *Lanes, t: *Tally, masks: *Vec<u32>, e: Scalar, places: bool) {
+    local signed = Scalar { kind: KIND_INT, bits: e.bits, signed: true }
+    local plain = Scalar { kind: KIND_INT, bits: e.bits, signed: false }
+    local vec = lanes.vectorOf(signed)
+    if !places {
+        local all = *masks.get(0)
+        for i in 1..masks.length() { all = w.binary(vec.asStr(), all, "+", copyOf(*masks.get(i))) }
+        // A set lane is -1.
+        w.binaryInto(t.set, "usize", t.set, "-", copyOf(total(w, lanes, all)))
+        return
+    }
+    // Minus the set lanes of the turn.
+    local turn: u32 = 0
+    for m, r in masks {
+        local n = total(w, lanes, *m)
+        local own = w.binary(lanes.vectorOf(plain).asStr(), *m, "&", copyOf(t.numbers))
+        local sum = w.cast(lanes.unary(w, format("{}+ ", V_FOLD).asStr(), elemName(plain).asStr(), copyOf(own)), "usize")
+        w.binaryInto(t.places, "usize", t.places, "+", copyOf(sum))
+        if r > 0 { w.binaryInto(t.places, "usize", t.places, "-", copyOf(w.word(n, "*", r as u64 * (lanes.bits / e.bits) as u64))) }
+        turn = r == 0 ? n : w.binary("usize", turn, "+", copyOf(n))
+    }
+    w.binaryInto(t.places, "usize", t.places, "-", copyOf(w.binary("usize", t.at, "*", copyOf(turn))))
+    w.binaryInto(t.set, "usize", t.set, "-", copyOf(turn))
+    w.binaryInto(t.at, "usize", t.at, "+", w.constant("usize", lanes.turn))
+}
+
+/// Makes `t` that of the lanes that are not set, of `done` turns: a whole number of vector turns.
+fn others(w: *Writer, t: *Tally, done: u32, places: bool) {
+    t.set = w.binary("usize", done, "-", copyOf(t.set))
+    if !places { return }
+    local all = w.binary("usize", w.word(done, ">>", 1), "*", copyOf(w.word(done, "-", 1)))
+    t.places = w.binary("usize", all, "-", copyOf(t.places))
+}
+
+/// Adds the elements of the lanes with a hit to the registers of their sum.
+fn addLanes(w: *Writer, lanes: *Lanes, s: *HitSum, statements: *Vec<Statement>, masks: *Vec<u32>, from_: Scalar, hit: bool) {
+    local c = lanes.collectorOf(s.id)
+    local vec = lanes.vectorOf(c.elem)
+    local x = lanes.lanes(w, statements.get(s.at).value.operands.get(s.k), s.at, s.k, c.elem)
+    local wide = lanes.convert(w, masks.clone(), from_, Scalar { kind: KIND_INT, bits: c.elem.bits, signed: true })
+    for p in 0..x.length() {
+        local set = w.binary(vec.asStr(), *x.get(p), "&", copyOf(*wide.get(p)))
+        if !hit { set = w.binary(vec.asStr(), *x.get(p), "^", copyOf(set)) }
+        w.binaryInto(*c.parts.get(p), vec.asStr(), *c.parts.get(p), "+", copyOf(set))
+    }
+}
+
+/// Adds what `t` counted to the locals of the sums.
+fn finish(w: *Writer, lanes: *Lanes, t: *Tally, statements: *Vec<Statement>) {
+    for s in lanes.sums {
+        if s.kind == SUM_LANES { continue }
+        local ty = w.typeOf(s.id)
+        local v = statements.get(s.at).value.operands.get(s.k).clone()
+        for h in lanes.sames { if h.at == s.at && h.k == s.k { v = copyOf(h.held) } }
+        local hits = ty.asStr() == "usize" ? t.set : w.cast(t.set, ty.asStr())
+        w.binaryInto(s.id, ty.asStr(), s.id, "+", copyOf(w.binary(ty.asStr(), hits, "*", v)))
+        if s.kind == SUM_SAME { continue }
+        local places = ty.asStr() == "usize" ? t.places : w.cast(t.places, ty.asStr())
+        local step = w.constant(ty.asStr(), canonical(s.step as u64, lanes.sh.cx.lay.scalar(ty.asStr())))
+        w.binaryInto(s.id, ty.asStr(), s.id, "+", copyOf(w.binary(ty.asStr(), places, "*", step)))
+    }
+}
+
+/// Writes the blocks before the loop; `statements` are those of its three blocks.
+fn write(b: *Body, x: *Extreme, lanes: *Lanes, end: *Ending, statements: *Vec<Statement>) {
+    local sh = lanes.sh
+    local count = b.blocks.length()
+    local shift = log2Floor(lanes.turn) as u64
+    local cond = b.blocks.get(x.head as usize).terminator.operand.place.localId
+    local m = *lanes.matchOf(&copyOf(cond))
+    local hit = laneOfHit(x.side == 0, m.differ)
+    local places = hasPlaces(lanes)
+    local counts = false
+    for s in lanes.sums { if s.kind != SUM_LANES { counts = true } }
+    local mask = Scalar { kind: KIND_INT, bits: m.elem.bits, signed: true }
+    // No target adds up the lanes of 16 bits.
+    local small = Scalar { kind: KIND_INT, bits: m.elem.bits == 16 ? 8 : m.elem.bits, signed: true }
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    local entry = w.block()
+    local fixed = Vec<u32>()
+    local more = lanes.firstTurn(&w, end, statements, &fixed)
+    local turns = w.word(more, ">>", shift)
+    w.check(turns, "!=", w.constant("usize", 0), x.head)
+    local done = w.word(turns, "<<", shift)
+    lanes.splatSames(&w, statements)
+    lanes.startCollectors(&w)
+    local t = Tally { set: 0, places: 0, at: 0, numbers: 0 }
+    if counts { t.set = w.hold("usize", w.constant("usize", 0)) }
+    if places {
+        t.places = w.hold("usize", w.constant("usize", 0))
+        t.at = w.hold("usize", w.constant("usize", 0))
+        t.numbers = numbers(&w, lanes, Scalar { kind: KIND_INT, bits: small.bits, signed: false })
+    }
+    local before = w.at
+
+    local top = w.block()
+    w.goto_(before, top)
+    lanes.body(&w, statements)
+    local masks = lanes.values.get(cond as usize).clone()
+    for s in lanes.sums { if s.kind == SUM_LANES { addLanes(&w, lanes, s, statements, &masks, mask, hit) } }
+    if counts {
+        local all = lanes.convert(&w, masks.clone(), mask, small)
+        tally(&w, lanes, &t, &all, small, places)
+    }
+    for s, i in lanes.streams {
+        if lanes.sameStream(i) == i { w.binaryInto(s.address, "usize", s.address, "+", w.constant("usize", lanes.turn * s.elem.bits as u64 / 8)) }
+    }
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local on = w.compare(turns, "!=", w.constant("usize", 0))
+    local then = w.block()
+    w.branch(top, on, top, then)
+    for c in lanes.collectors { lanes.join(&w, c) }
+    if counts && !hit { others(&w, &t, done, places) }
+    finish(&w, lanes, &t, statements)
+    lanes.moveCounters(&w, done)
+    w.goto_(then, x.head)
+
+    // The edge of `last` stays: it is the jump back of the old loop.
+    local back = b.blocks.get(x.last as usize).terminator.clone()
+    enterAt(b, count, x.head, entry)
+    b.blocks.get(x.last as usize).terminator = back
+}
+
+/// Gives loop `x` its vector turns in vectors of `bits` bits; false when it has no form for them.
+fn takeLoop(cx: *OptContext, b: *Body, x: *Extreme, bits: u32) -> bool {
+    local u = countUses(b)
+    local head = b.blocks.get(x.head as usize).clone()
+    local hit = b.blocks.get(x.hit as usize)
+    local last = b.blocks.get(x.last as usize)
+    local cond = head.terminator.operand.place.localId
+    // One block while the loop is read.
+    local whole = b.blocks.get(x.head as usize)
+    for s in hit.statements { whole.statements.push(s.clone()) }
+    for s in last.statements { whole.statements.push(s.clone()) }
+    whole.terminator = last.terminator.clone()
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, &u, x.head)
+    sh.size = WIDE_BYTES
+    sh.findCounters()
+    // A local only a hit steps is a sum.
+    local kept = Vec<u32>()
+    for id in sh.ivs {
+        local counts = true
+        for s in hit.statements { if s.place.isLocal() && s.place.localId == *id { counts = false } }
+        if counts { kept.push(*id) } else { sh.state.set(*id as usize, V_UNSEEN) }
+    }
+    sh.ivs = kept
+    local lanes = Lanes(&sh)
+    lanes.bits = bits
+    lanes.ordered = true
+    lanes.hitFrom = head.statements.length()
+    lanes.hitTo = lanes.hitFrom + hit.statements.length()
+    local ok = sh.ok && sh.ivs.length() > 0 && lanes.read() && hitIsOwn(&u, &lanes, &hit.statements) && lanesFit(&lanes, cond) &&
+        endingWith(&sh, &end, true) &&
+        sh.compare as usize + 1 == whole.statements.length() && u.readCount(last.terminator.operand.place.localId) == 1 &&
+        u.readCount(cond) == 1 && endsPlainly(&sh, &end, lanes.turn)
+    local statements = Vec<Statement>()
+    for s in whole.statements { statements.push(s.clone()) }
+    b.blocks.set(x.head as usize, head)
+    if !ok { return false }
+    write(b, x, &lanes, &end, &statements)
+    return true
+}
+
+/// Whether the last statement of block `i` adds to a local: cheap, and wrong for most loops of three blocks.
+fn endsInSum(b: *Body, i: u32) -> bool {
+    local n = b.blocks.get(i as usize).statements.length()
+    if n == 0 { return false }
+    local s = b.blocks.get(i as usize).statements.get(n - 1)
+    return s.place.isLocal() && s.value.op.asStr() == "+"
+}
+
+/// `condsum`.
+export fn condSum(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local changed = false
+    for i in 1..b.blocks.length() {
+        local x = Extreme { head: 0, hit: 0, last: 0, side: 0 }
+        if !findExtreme(b, i as u32, &x) || !endsInSum(b, x.hit) { continue }
+        // The places of 32 bytes do not fit one: 16 bytes at a time then.
+        if takeLoop(cx, b, &x, cx.opts.vectorBits) || (cx.opts.vectorBits > 128 && takeLoop(cx, b, &x, 128)) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// Whether the loop `loop_` over `p` and `q`, `n` elements, has vectors after the pass.
+fn hasVectors(loop_: str) -> bool {
+    return mirAfter(String("""
+export fn f(p: *u32, q: *i32, d: *f64, w: *u8, h: *u16, n: usize, v: u32, far: *u64) -> u64 {
+    local m: u64 = 0
+    local s: u64 = 0
+    local g: f64 = 0.0
+    LOOP
+    return m + s + g as u64
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("LOOP", loop_).asStr(), "condsum").contains("fold")
+}
+
+@test fn sumsUnderAConditionHaveVectors() {
+    assert!(hasVectors("for i in 0..n { if w[i] != 0 {\n m += 1\n s += i as u64 } }"))
+    assert!(hasVectors("for i in 0..n { if p[i] > v { m += 1 } }"))
+    assert!(hasVectors("for i in 0..n { if h[i] < 9 { s += v as u64 * i as u64 } }") == false)
+    assert!(hasVectors("for i in 0..n { if h[i] < 9 { s += i as u64 } }"))
+    assert!(hasVectors("for i in 0..n { if p[i] > v { s += p[i] as u64 } }"))
+    assert!(hasVectors("for i in 0..n { if q[i] < 0 { s += (q[i] as i64) as u64 } }"))
+    assert!(hasVectors("for i in 0..n {\n if d[i] >= 0.5 { continue }\n m += 1 }") == false)
+    assert!(hasVectors("for i in 0..n { if d[i] < 0.5 { m += 3 } }"))
+}
+
+@test fn otherSumsUnderAConditionStay() {
+    // Memory only a hit reads, a sum of floats, a sum read in the loop, a store.
+    assert!(!hasVectors("for i in 0..n { if p[i] > v { s += *far } }"))
+    assert!(!hasVectors("for i in 0..n { if p[i] > v { s += q[i] as u64 } }"))
+    assert!(!hasVectors("for i in 0..n { if d[i] < 0.5 { g += d[i] } }"))
+    assert!(!hasVectors("for i in 0..n { if p[i] > v {\n m += 1\n s += m } }"))
+    assert!(!hasVectors("for i in 0..n { if p[i] > v {\n m += 1\n p[i] = 0 } }"))
+}
+#endif

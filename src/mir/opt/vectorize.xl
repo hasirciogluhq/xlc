@@ -90,6 +90,7 @@ class Same {
     elem: Scalar
     held: u32       ///< the scalar local with its value before the loop
     vector: u32
+    scalar: bool    ///< only `held` is needed
     flip: bool      ///< `vector` has the top bit of every lane flipped, for a compare
 
     fn init(self, at: usize, k: usize, value: Operand, elem: Scalar) {
@@ -99,6 +100,7 @@ class Same {
         self.elem = elem
         self.held = 0
         self.vector = 0
+        self.scalar = false
         self.flip = false
     }
 }
@@ -125,6 +127,19 @@ struct Match {
     differ: bool
     order: bool
     swap: bool
+}
+
+export const SUM_SAME: u8 = 0     ///< a value no turn changes
+export const SUM_STEP: u8 = 1     ///< a value that grows by `step` each turn
+export const SUM_LANES: u8 = 2    ///< elements; a `Collector` has the registers
+
+/// `x = x + v` of the turns with a hit (condsum.xl): local `id`, and `v`, operand `k` of statement `at`.
+export struct HitSum {
+    id: u32
+    at: usize
+    k: usize
+    kind: u8
+    step: i64
 }
 
 /// How lanes that only know `x > y` compute an order.
@@ -194,6 +209,9 @@ export class Lanes {
     way: i64               ///< 1 when the addresses grow, -1 when they fall; 0 until the first one tells (condstore.xl)
     keeps: bool            ///< the values of the store go to `kept`, and the caller writes them
     kept: Vec<u32>
+    hitFrom: usize         ///< the statements only a turn with a hit runs, sums and what they add (condsum.xl); none elsewhere
+    hitTo: usize
+    sums: Vec<HitSum>
     matches: Vec<Match>    ///< the locals in the state V_MATCH
     counted: bool          ///< a local counts matches
     neon: bool
@@ -214,6 +232,8 @@ export class Lanes {
         self.ordered = false
         self.way = 1
         self.keeps = false
+        self.hitFrom = 0
+        self.hitTo = 0
         self.counted = false
         self.neon = sh.cx.opts.fixedWidth
         self.bits = sh.cx.opts.vectorBits
@@ -347,6 +367,53 @@ export class Lanes {
         return false
     }
 
+    /// Whether statement `s` of a hit is a sum.
+    fn takesSum(self, s: *Statement, at: usize) -> bool {
+        local v = &s.value
+        local id = s.place.localId
+        if v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" { return false }
+        local e: Scalar = self.elemOf(self.sh.typeOf(id))
+        if e.kind != KIND_INT || e.bits < 32 || self.reads(id) != 1 { return false }
+        for own in 0..2 as usize {
+            local x = v.operands.get(own)
+            if x.kind == OK_CONSTANT || !x.place.isLocal() || x.place.localId != id { continue }
+            local k = 1 - own
+            local o = v.operands.get(k)
+            local sum = HitSum { id: id, at: at, k: k, kind: SUM_SAME, step: 0 }
+            if o.kind == OK_CONSTANT {
+                if o.constant.kind != CK_INT { return false }
+                self.sums.push(sum)
+                return true
+            }
+            local from_ = o.place.localId as usize
+            local moves = o.place.isLocal() && *self.sh.defined.get(from_) && *self.sh.state.get(from_) == V_STEP
+            if o.place.isLocal() && (moves || !*self.sh.defined.get(from_)) {
+                if self.sh.u.isTaken(from_ as u32) { return false }
+                if moves {
+                    sum.kind = SUM_STEP
+                    sum.step = *self.sh.step.get(from_)
+                }
+                local held = Same(at, k, o.clone(), e)
+                held.scalar = true
+                self.sames.push(held)
+                self.sums.push(sum)
+                return true
+            }
+            if !self.operand(o, at, k, e) { return false }
+            sum.kind = SUM_LANES
+            self.collectors.push(Collector(id, "+", e))
+            self.sums.push(sum)
+            return true
+        }
+        return false
+    }
+
+    /// Whether local `id` is one of `sums`.
+    fn isHitSum(self, id: u32) -> bool {
+        for s in self.sums { if s.id == id { return true } }
+        return false
+    }
+
     /// The match local `o` holds; nil when it holds none.
     fn matchOf(self, o: *Operand) -> *Match {
         if o.kind == OK_CONSTANT || !o.place.isLocal() { return nil }
@@ -428,6 +495,10 @@ export class Lanes {
                 sh.state.set(id, V_OTHER)
                 continue
             }
+            if si >= self.hitFrom && si < self.hitTo && self.takesSum(s, si) {
+                sh.state.set(id, V_COLLECT)
+                continue
+            }
             local loads = sh.loads.length()
             local by = sh.valueStep(&s.value, sh.typeOf(id as u32), si)
             if sh.ok {
@@ -455,7 +526,7 @@ export class Lanes {
             sh.state.set(id, V_LANES)
         }
         if self.search >= 0 { return self.readSearch() }
-        if sh.compare < 0 || self.streams.length() == 0 || (sh.store < 0 && self.collectors.length() == 0 && !self.counted) { return false }
+        if sh.compare < 0 || self.streams.length() == 0 || (sh.store < 0 && self.collectors.length() == 0 && self.sums.length() == 0 && !self.counted) { return false }
         local wide: u64 = (self.neon ? 4 : 2) * self.bits as u64 / self.most as u64
         local narrow: u64 = (self.bits / self.least) as u64
         self.turn = wide > narrow ? wide : narrow
@@ -696,6 +767,8 @@ export class Lanes {
             local state = *sh.state.get(id as usize)
             if state == V_MATCH {
                 self.values.set(id as usize, self.match_(w, s, si))
+            } else if state == V_COLLECT && self.isHitSum(id) {
+                continue
             } else if state == V_COLLECT && self.collectorOf(id) == nil {
                 self.count(w, s)
             } else if state == V_LANES {
@@ -778,14 +851,14 @@ export class Lanes {
             }
         }
         for t, k in self.sames {
-            if isShift(statements.get(t.at)) && t.k == 1 { continue }
+            if t.scalar || (isShift(statements.get(t.at)) && t.k == 1) { continue }
             local s = statements.get(t.at)
             local m = s.place.isLocal() ? self.matchOf(&copyOf(s.place.localId)) : nil
             t.flip = m != nil && m.order && self.flips(t.elem)
             local earlier: i64 = -1
             for j in 0..k {
                 local r = self.sames.get(j)
-                if !r.flip && !t.flip && r.elem.bits == t.elem.bits && r.elem.kind == t.elem.kind && sameValue(&r.value, &t.value, &sh.defined) { earlier = j as i64 }
+                if !r.scalar && !r.flip && !t.flip && r.elem.bits == t.elem.bits && r.elem.kind == t.elem.kind && sameValue(&r.value, &t.value, &sh.defined) { earlier = j as i64 }
             }
             t.vector = earlier >= 0 ? self.sames.get(earlier as usize).vector
                 : self.splat(w, t.value.kind == OK_CONSTANT ? t.value.clone() : copyOf(t.held), t.elem)
@@ -810,6 +883,14 @@ export class Lanes {
         }
     }
 
+    /// Makes the registers the collectors start with.
+    fn startCollectors(self, w: *Writer) {
+        for c in self.collectors {
+            local none = w.constant(elemName(c.elem).asStr(), c.op.equals("&") ? canonical(~(0 as u64), c.elem) : 0)
+            for p in 0..self.partsOf(c.elem) { c.parts.push(self.splat(w, none.clone(), c.elem)) }
+        }
+    }
+
     /// Puts the vector turns before the loop, which `end` ends.
     fn rewrite(self, end: *Ending) {
         local sh = self.sh
@@ -829,11 +910,7 @@ export class Lanes {
         self.guard(&w, done, &fixed)
 
         self.splatSames(&w, &statements)
-        for c in self.collectors {
-            local none = w.constant(elemName(c.elem).asStr(), c.op.equals("&") ? canonical(~(0 as u64), c.elem) : 0)
-            for p in 0..self.partsOf(c.elem) { c.parts.push(self.splat(&w, none.clone(), c.elem)) }
-        }
-
+        self.startCollectors(&w)
         local before = w.at
         local top = w.block()
         w.goto_(before, top)
@@ -925,7 +1002,7 @@ fn sameValue(x: *Operand, y: *Operand, defined: *Vec<bool>) -> bool {
 
 /// Writes the test that a turn follows the first one, and returns the word with how many do. `x` and `y`
 /// hold the compared values of the first turn.
-fn turnsAfter(w: *Writer, sh: *Shape, end: *Ending, x: u32, y: u32, cty: str) -> u32 {
+export fn turnsAfter(w: *Writer, sh: *Shape, end: *Ending, x: u32, y: u32, cty: str) -> u32 {
     if !end.equal { w.check(x, end.by > 0 ? "<" : ">", copyOf(y), sh.blk) }
     local more = end.by > 0 ? w.binary(cty, y, "-", copyOf(x)) : w.binary(cty, x, "-", copyOf(y))
     if sh.cx.lay.scalar(cty).bits == 32 { more = w.cast(more, "u32") }
@@ -945,8 +1022,8 @@ export fn enterAt(b: *Body, count: usize, blk: u32, entry: u32) {
 
 // ---- unrolling ----------------------------------------------------------------------------------
 
-/// Reads the loop for `unroll`: what moves with its counters. False when it is no loop for it.
-fn readSteps(sh: *Shape) -> bool {
+/// Reads the loop for `unroll` and runs.xl: what moves with its counters. False when it is no loop for it.
+export fn readSteps(sh: *Shape) -> bool {
     local blk = sh.b.blocks.get(sh.blk as usize)
     local cond = blk.terminator.operand.place.localId
     local stores = false
@@ -973,7 +1050,7 @@ fn readSteps(sh: *Shape) -> bool {
 
 /// Whether nothing after the compare changes what the next turn compares, and the loop reads its
 /// condition only to jump.
-fn endsClean(sh: *Shape) -> bool {
+export fn endsClean(sh: *Shape) -> bool {
     local blk = sh.b.blocks.get(sh.blk as usize)
     return sh.compare as usize + 1 == blk.statements.length() && sh.u.readCount(blk.terminator.operand.place.localId) == 1
 }
