@@ -62,6 +62,9 @@ These forms also work on an OS target of the same CPU.
 - The system instructions are listed at the top of src/codegen/x86/asm/system.xl: descriptor
   tables, control, debug and segment registers, model specific registers, ports, interrupt
   returns, string moves.
+- The other instructions are listed at the top of three files beside it: integer.xl (shifts, long products, carry
+  chains, bits), sse.xl (SSE, SHA, AES, `pclmulqdq`) and avx.xl (AVX2, scalar FMA). `clobber("xmm6")` names a
+  vector register the template writes; a vector register cannot be an operand.
 - `.code32` and `.code64` switch the mode for the rest of one template. Each `__builtin_asm` starts
   in the mode of the target, so a 32-bit boot stub writes `.code32` in each one.
 - `rdseed` and `rdrand` take a 16, 32 or 64-bit register and set CF when it holds a number.
@@ -72,6 +75,8 @@ These forms also work on an OS target of the same CPU.
 - The system instructions are listed at the top of src/codegen/arm64/isel/system.xl: `mrs` and
   `msr` of the named registers or of any register as `S3_0_C1_C0_0`, `eret`, `hvc`, `smc`, the
   barriers, the cache, TLB and address operations, and pairs of q registers.
+- The arithmetic, vector, float and cryptography instructions are listed at the top of wide.xl, vector.xl, fpu.xl,
+  crypto.xl and access.xl beside it.
 - `.balign N` in a `@naked` function pads with `nop`. An exception vector table is one `@naked
   @align(2048)` function with a `.balign 128` between its entries.
 
