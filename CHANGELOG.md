@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.0.0-rc.37](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.36...v1.0.0-rc.37) (2026-12-30)
+
+
+### Features
+
+* **codegen:** wasm32-unknown-unknown, a module that a page calls and that calls the page ([2ed134b](https://github.com/hasirciogluhq/xlc/commit/2ed134b8ab6374e3367091ab8753250294b790ed))
+* **interp:** code made of memory.copy and memory.fill runs at compile time ([18872b3](https://github.com/hasirciogluhq/xlc/commit/18872b3acb3495eadf60aba6f210ea8c53af7ad7))
+* **opt:** pushes with room run without the test for it, and sums under a condition get vectors ([483f17c](https://github.com/hasirciogluhq/xlc/commit/483f17c3b8faf70b3c7ef99f85e4b48b2e2b3bd6))
+
+
+### Performance
+
+* **codegen:** keep more locals in registers and join shifts on arm64 ([2da32e4](https://github.com/hasirciogluhq/xlc/commit/2da32e42e040eeb535d9bf53f32caf290a44e2a2))
+* **codegen:** wasm32 makes tail calls, copies memory in bulk and writes modules a sixth smaller ([06f0781](https://github.com/hasirciogluhq/xlc/commit/06f0781293786e9628c59ab34960fc34dfd6a784))
+
 ## [1.0.0-rc.36](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.35...v1.0.0-rc.36) (2026-12-30)
 
 
