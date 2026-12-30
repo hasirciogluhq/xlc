@@ -1,0 +1,163 @@
+// The nil check of the WebAssembly selector. Address 0 is ordinary memory there, so a pointer that may be nil is tested
+// before the program reads or writes through it, and nil runs `unreachable`: a trap ends the program as the segmentation
+// fault of a native target does, and `try` does not catch it. Every address below `NIL_END` counts as nil, as
+// `&(*p).field` with a nil `p` is `offsetOf(field)`; the deepest bytes of the stack (gen.xl) are lost by that. A field
+// farther from the start of its object is not found.
+//
+// No check is needed for a pointer that is known not to be nil:
+//   - it is the address of a local, a global or a text;
+//   - it is a local tested before on every way here and not written since (`Tested`).
+// Only a local in a WebAssembly local can be known: nothing else than an assignment changes it.
+from "std" import Vec
+#if test
+from "std/testing" import assert
+#endif
+from "../../../mir/model" import Rvalue, Operand, OK_CONSTANT, CK_STR, CK_GLOBAL, CK_THREAD_LOCAL, RK_USE, RK_ADDRESS_OF
+from "../../../util/bits/arith" import IntOp
+from "../../../util/collections/vecs" import filled
+from "../../common/mirinfo" import addressesRoot
+from "../encode" import T_I32, OP_UNREACHABLE, OP_IF, OP_END, op, open
+from "gen" import Gen, Home
+
+/// The first address that is not taken for nil.
+const NIL_END: u64 = 1024
+
+/// The pointer locals that were tested on every way to the code being written.
+///
+/// A block is written inside the one that dominates it (flow.xl), so what a block tested holds in every block between
+/// its `enter` and `leave`, for a local with one value only. The value of any other local may be another one after a
+/// branch: it is known up to the end of the basic block. Outside of a block nothing is remembered.
+export class Tested {
+    known: Vec<bool>        // per MIR local
+    lasting: Vec<u32>       // the known ones with one value, in the order of their tests
+    passing: Vec<u32>       // the known ones that are forgotten where the next block starts
+    depth: u32              // how many blocks are open
+
+    fn init(self, locals: usize) { self.known = filled(locals, false) }
+
+    /// Starts a block; `leave` takes the result.
+    fn enter(self) -> usize {
+        self.depth += 1
+        self.forgetPassing()
+        return self.lasting.length()
+    }
+
+    /// Ends the block and forgets what was tested in it.
+    fn leave(self, mark: usize) {
+        self.depth -= 1
+        self.forgetPassing()
+        while self.lasting.length() > mark { self.forget(self.lasting.pop()) }
+    }
+
+    fn forgetPassing(self) {
+        for i in self.passing { self.forget(*i) }
+        self.passing.len = 0
+    }
+
+    fn isKnown(self, i: u32) -> bool { return *self.known.get(i as usize) }
+
+    /// Local `i` is not nil from here on; `lasts` when it has one value only.
+    fn note(self, i: u32, lasts: bool) {
+        if self.depth == 0 || self.isKnown(i) { return }
+        self.known.set(i as usize, true)
+        if lasts { self.lasting.push(i) } else { self.passing.push(i) }
+    }
+
+    /// Local `i` gets another value.
+    fn forget(self, i: u32) { self.known.set(i as usize, false) }
+}
+
+@test fn aTestHoldsInTheBlocksInside() {
+    local t = Tested(3)
+    t.note(0, true)
+    assert!(!t.isKnown(0))
+    local outer = t.enter()
+    t.note(0, true)
+    t.note(1, false)
+    assert!(t.isKnown(0) && t.isKnown(1) && !t.isKnown(2))
+    local inner = t.enter()
+    t.note(2, true)
+    assert!(t.isKnown(0) && !t.isKnown(1) && t.isKnown(2))
+    t.leave(inner)
+    assert!(t.isKnown(0) && !t.isKnown(2))
+    t.forget(0)
+    assert!(!t.isKnown(0))
+    t.note(0, true)
+    t.leave(outer)
+    assert!(!t.isKnown(0))
+}
+
+/// Whether local `i` has one value only: a parameter nothing writes, or the target of one statement or one call.
+fn hasOneValue(g: *Gen, i: u32) -> bool {
+    local defs = *g.info.defs.get(i as usize)
+    if i < g.body.paramCount { return defs == 0 }
+    if defs != 2 { return defs == 1 }
+    // A call counts twice (common/mirinfo.xl); its place is behind the last statement.
+    local block = g.body.blocks.get(*g.info.defBlock.get(i as usize) as usize)
+    return *g.info.defStmt.get(i as usize) as usize == block.statements.length()
+}
+
+/// Whether `r` is the address of something the program or the compiler made, which is never nil.
+export fn isAddress(g: *Gen, r: *Rvalue) -> bool {
+    if r.kind == RK_ADDRESS_OF { return addressesRoot(g.body, &r.place) }
+    if r.kind != RK_USE { return false }
+    local o = r.operands.get(0)
+    if o.kind != OK_CONSTANT { return false }
+    return o.constant.kind == CK_GLOBAL || o.constant.kind == CK_THREAD_LOCAL || o.constant.kind == CK_STR
+}
+
+/// Whether pointer local `i`, which is not folded, is known not to be nil here.
+export fn isNotNil(g: *Gen, i: u32) -> bool {
+    switch *g.homes.get(i as usize) {
+        case Home.Wasm(_) {}
+        default { return false }
+    }
+    if g.tested.isKnown(i) { return true }
+    if i < g.body.paramCount || *g.info.defs.get(i as usize) != 1 { return false }
+    local block = g.body.blocks.get(*g.info.defBlock.get(i as usize) as usize)
+    return isAddress(g, &block.statements.get(*g.info.defStmt.get(i as usize) as usize).value)
+}
+
+/// Traps when WebAssembly local `id` holds nil.
+fn trapIfNil(g: *Gen, id: u32) {
+    g.get(id)
+    g.constant(NIL_END)
+    g.word(IntOp.Lt)
+    open(&g.code, OP_IF)
+    op(&g.code, OP_UNREACHABLE)
+    op(&g.code, OP_END)
+}
+
+/// Traps when the pointer on the stack, which stays there, is nil.
+export fn checkPointer(g: *Gen) {
+    local id = g.temp(T_I32)
+    g.set(id)
+    trapIfNil(g, id)
+    g.get(id)
+}
+
+/// Traps when pointer local `i`, which is not folded, is nil; pushes nothing.
+export fn checkLocal(g: *Gen, i: u32) {
+    if isNotNil(g, i) { return }
+    switch *g.homes.get(i as usize) {
+        case Home.Wasm(id) {
+            trapIfNil(g, id)
+            g.tested.note(i, hasOneValue(g, i))
+        }
+        default { g.fail("internal error: a nil check of a local in memory") }
+    }
+}
+
+/// Traps when the object that operand `o` points at, whose address WebAssembly local `id` holds, is nil.
+export fn checkObject(g: *Gen, o: *Operand, id: u32) {
+    if o.kind != OK_CONSTANT && o.place.isLocal() && !g.info.isFolded(o.place.localId) {
+        switch *g.homes.get(o.place.localId as usize) {
+            case Home.Wasm(_) {
+                checkLocal(g, o.place.localId)
+                return
+            }
+            default {}
+        }
+    }
+    trapIfNil(g, id)
+}

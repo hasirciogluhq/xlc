@@ -5,22 +5,25 @@
 // before each return. A function that needs no memory has none, which is known only once its code is there: it is
 // then generated a second time.
 from "std" import Vec
-from "../../../hir/abi" import XlcHirFunction
+from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Statement, Terminator, Operand, Rvalue, OK_CONSTANT, CK_NONE, RK_ADDRESS_OF,
-    RK_AGGREGATE, RK_REPEAT, RK_ZERO, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_RETURN, TK_UNREACHABLE
+    RK_AGGREGATE, RK_REPEAT, RK_ZERO, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_RETURN, TK_UNREACHABLE, TK_TRY, TK_RESUME,
+    placeOf
 from "../../../util/bits/arith" import IntOp
 from "../../../util/bits/bits" import alignUp
 from "../../../util/bytes/bytebuf" import ByteBuf
+from "../../../util/collections/vecs" import filled
 from "../../common/mirinfo" import analyzeBody, placeType
 from "../encode" import T_I32, OP_UNREACHABLE, OP_BLOCK, OP_LOOP, OP_IF, OP_END, OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
-    OP_GLOBAL_GET, OP_GLOBAL_SET, OP_LOCAL_TEE, OP_I32_EQZ, op, opIndex, open, i32Const, integerOp
-from "call" import genCall, genDrop
+    OP_GLOBAL_GET, OP_GLOBAL_SET, OP_LOCAL_TEE, OP_I32_EQZ, op, opIndex, open, tryTable, i32Const, integerOp
+from "call" import genCall, genDrop, callUnwind
 from "flow" import Flow
 from "gen" import Gen, Base, Home
 from "place" import genOperand, genPlace, holdPlace, storeToPlace, isPlain, foldedDef
+from "unwind" import connectPanics
 from "value" import genRvalue, buildAt
 
-/// A label that no branch goes to by its block: an `if`, or the blocks of a dispatch.
+/// A label that no branch goes to by its block: an `if`, the blocks of a dispatch, what stands around a call.
 const NO_BLOCK: u32 = 0xffffffff
 
 /// The alignment every frame has.
@@ -28,6 +31,7 @@ const FRAME_ALIGN: u32 = 16
 
 /// Generates HIR function `f` with the body `body` as function `index` of the module.
 export fn genFunction(g: *Gen, f: *XlcHirFunction, body: *Body, index: u32) {
+    connectPanics(body, g.out.tag >= 0, view(g.m.unwindFunction))
     g.info = analyzeBody(body, &g.lay)
     local flow = Flow(body)
     genBody(g, f, body, &flow, needsFrame(g, body))
@@ -201,11 +205,17 @@ class Writer {
     flow: *Flow
     labels: Vec<u32>
     state: i32      ///< of a dispatch: the WebAssembly local with the number of the block to run, else -1
+    lands: Vec<bool>    ///< per block: a panic goes on in it
 
     fn init(self, g: *Gen, flow: *Flow) {
         self.g = g
         self.flow = flow
         self.state = -1
+        self.lands = filled(g.body.blocks.length(), false)
+        for b in flow.order {
+            local t = &g.body.blocks.get(*b as usize).terminator
+            if t.hasUnwind { self.lands.set(t.unwind as usize, true) }
+        }
     }
 
     fn open(self, code: u8, block: u32) {
@@ -229,6 +239,7 @@ class Writer {
 
     /// Writes block `b` and all it dominates.
     fn block(self, b: u32) {
+        local tested = self.g.tested.enter()
         local loops = *self.flow.loops.get(b as usize)
         if loops { self.open(OP_LOOP, b) }
         local inner = self.flow.inner.get(b as usize)
@@ -241,6 +252,7 @@ class Writer {
             self.block(*j)
         }
         if loops { self.close() }
+        self.g.tested.leave(tested)
     }
 
     /// Every block as a case of one loop, for a graph that cannot be nested.
@@ -255,7 +267,9 @@ class Writer {
         for k in 0..n as u32 { code.uleb(k as u64) }
         for b in self.flow.order {
             self.close()
+            local tested = self.g.tested.enter()
             self.content(*b)
+            self.g.tested.leave(tested)
         }
         self.close()
     }
@@ -278,34 +292,99 @@ class Writer {
         }
     }
 
+    /// The start of block `b`, in which a panic goes on: the functions it left did not give their frames back, and a
+    /// `try` whose `catch` this is has ended. Both may run again without harm when other code comes here too.
+    fn land(self, b: u32) {
+        local g = self.g
+        if g.framed {
+            g.get(g.framePointer)
+            opIndex(&g.code, OP_GLOBAL_SET, g.stackPointer)
+        }
+        for v in self.flow.order {
+            local t = &g.body.blocks.get(*v as usize).terminator
+            if t.kind != TK_TRY || *t.targets.get(1) != b { continue }
+            callUnwind(g, 0, &t.place, nil)
+            g.release()
+        }
+    }
+
+    /// Block `b` without the blocks it dominates. What a panic may leave stands in a `try_table`, whose `catch` is a
+    /// branch; when the block it goes to has this one way in, it is written behind a `block` of its own.
     fn content(self, b: u32) {
+        if *self.lands.get(b as usize) { self.land(b) }
+        local t = &self.g.body.blocks.get(b as usize).terminator
+        if !t.hasUnwind {
+            self.compute(b)
+            self.leave(b, t)
+            return
+        }
+        // A panic skips the nil tests behind it, so only the blocks written before the way of the panic know of them.
+        local tested = self.g.tested.enter()
+        local own = !self.isBranch(b, t.unwind)
+        if own { self.open(OP_BLOCK, NO_BLOCK) }
+        tryTable(&self.g.code, 0, own ? 0 : self.depthOf(t.unwind))
+        self.labels.push(NO_BLOCK)
+        self.compute(b)
+        // A `try_table` that leaves a value would need its type; a condition crosses its end in a local.
+        local condition: u32 = 0
+        if t.kind == TK_BRANCH { condition = self.g.hold(T_I32) }
+        self.close()
+        if t.kind == TK_BRANCH { self.g.get(condition) }
+        self.g.release()
+        self.leave(b, t)
+        self.g.tested.leave(tested)
+        if own {
+            self.close()
+            self.goTo(b, t.unwind)
+        }
+    }
+
+    /// The statements of block `b` and what its end computes: a call, a drop, the condition of a branch, the result.
+    fn compute(self, b: u32) {
         local g = self.g
         local block = g.body.blocks.get(b as usize)
         for s in block.statements { genStatement(g, s) }
         local t = &block.terminator
         switch t.kind {
+            case TK_CALL { genCall(g, t) }
+            case TK_DROP { genDrop(g, t) }
+            case TK_BRANCH { genOperand(g, &t.operand) }
+            case TK_RETURN { genReturn(g, t) }
+            default { }
+        }
+        g.release()
+    }
+
+    /// Goes on behind block `b` that ends in `t`; the condition of a branch is on the stack.
+    fn leave(self, b: u32, t: *Terminator) {
+        local g = self.g
+        switch t.kind {
             case TK_GOTO { self.goTo(b, *t.targets.get(0)) }
             case TK_BRANCH { self.branch(b, t) }
             case TK_CALL, TK_DROP {
-                if t.kind == TK_CALL { genCall(g, t) } else { genDrop(g, t) }
-                g.release()
                 if t.targets.length() > 0 { self.goTo(b, *t.targets.get(0)) }
             }
-            case TK_RETURN {
-                genReturn(g, t)
+            case TK_TRY {
+                local message = placeOf(t.message)
+                callUnwind(g, 1, &t.place, &message)
                 g.release()
+                self.goTo(b, *t.targets.get(0))
             }
+            case TK_RESUME {
+                callUnwind(g, 2, nil, nil)
+                op(&g.code, OP_UNREACHABLE)
+            }
+            case TK_RETURN { }
             case TK_UNREACHABLE { op(&g.code, OP_UNREACHABLE) }
-            default { g.fail("`try` is not supported yet") }
+            default { g.fail("internal error: an unknown terminator") }
         }
     }
 
+    /// A branch on the condition on the stack.
     fn branch(self, b: u32, t: *Terminator) {
         local code = &self.g.code
         local yes = *t.targets.get(0)
         local no = *t.targets.get(1)
-        genOperand(self.g, &t.operand)
-        self.g.release()
         if self.isBranch(b, yes) {
             opIndex(code, OP_BR_IF, self.depthOf(yes))
             self.goTo(b, no)
