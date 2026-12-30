@@ -12,7 +12,9 @@ export const unit = defineCommand<UnitOptions>({
     "The other operands are patterns: a program runs when its path holds one. Each suite runs " +
     "`jobs` programs at a time; each prints a start line, its steps and one `ok` or `FAIL` line when it ends. " +
     "The test programs read the stdlib from its unit (written once per compiler) unless --source " +
-    "is given; --verify-mir is passed when the compiler has it.",
+    "is given; --verify-mir is passed when the compiler has it. --target wasm32-wasip1 runs only the " +
+    "programs, built as WebAssembly with std from its source (HARNESS_STD, for a stdlib with sys/wasi) " +
+    "and run by Node, 4 at a time unless -j is given; a `// wasm32: no REASON` line skips a program.",
   notes: [
     "Suites:",
     "  source    the `@test` functions in src, built from src/main.xl with --test",
@@ -26,6 +28,7 @@ export const unit = defineCommand<UnitOptions>({
     { command: "unit build/xlc diag/borrow", what: "the diag programs whose path holds diag/borrow" },
     { command: "unit --suite programs --slowest 5", what: "only the test programs; the 5 slowest after" },
     { command: "--time unit -j 4", what: "4 at a time, then the CPU and memory of every process" },
+    { command: "unit --target wasm32-wasip1 build/xlc", what: "the test programs as WebAssembly in Node" },
   ],
   options: (c) =>
     c
@@ -33,6 +36,7 @@ export const unit = defineCommand<UnitOptions>({
       .option("--xlc <file>", "the compiler under test")
       .option("--source", "compile std from its source for every test program, not its unit")
       .option("--suite <name>", `run only this suite (${SUITE_NAMES.join(", ")}); repeat it for more`, collect)
-      .option("--slowest [n]", "after the run, the n slowest programs (default 10)", positiveInt),
+      .option("--slowest [n]", "after the run, the n slowest programs (default 10)", positiveInt)
+      .option("--target <triple>", "run the test programs as wasm32-wasip1 in Node"),
   action,
 });
