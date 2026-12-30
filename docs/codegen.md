@@ -56,7 +56,8 @@ relies on, each with its source. Keep it current with every codegen change.
   - A variable has no place in this code. test/unit/early_return.test.xl.
 - **Vectors** (common/vector.xl holds the types and the statements; vec.xl of each 64-bit selector, avx.xl
   for 32 bytes). Only `-O3` passes make them: src/mir/opt/vectorize.xl for loops, search.xl for loops
-  that look for an element, extreme.xl for the least or the greatest one, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
+  that look for an element, extreme.xl for the least or the greatest one,
+  condstore.xl for loops that write under a condition, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
   - arm64 uses NEON, x86-64 SSE2. A `--cpu` with AVX2 (`hasAvx2`: x86-64-v3, haswell, znver1 and later)
     gives loops vectors of 32 bytes; the output then runs only on such a CPU. slp.xl stays at 16 bytes.
   - Every instruction on a ymm register is VEX-coded, and `vzeroupper` stands where a block follows that has no
@@ -68,6 +69,10 @@ relies on, each with its source. Keep it current with every codegen change.
     elements and NaN keep their rule. After a hit in the first block the copy runs over twice as many blocks, so a falling
     sequence is not slower. The hit must change what the loop compares with: a count of elements below a bound stays
     scalar. SSE2 orders no 64-bit integers; AVX2 does. Proofs stand in extreme.xl and vectorize.xl.
+  - A loop that writes an element only under a condition, and reads it each turn (src/mir/opt/condstore.xl), going up or
+    down, compares aligned blocks. It writes a block only when a condition holds in it, so a page the program does not
+    write stays unwritten; the other elements get back what was read. A NaN must decide as the lanes do, so floats
+    with `<=` or `>=` stay scalar. Proofs stand in condstore.xl; test/unit/condstore_page.test.xl.
   - A sum of floats keeps its order and is not vectorized.
 - **Unrolled loops** (src/mir/opt/vectorize.xl `unroll`, `-O3`): a loop of one block with up to 12 statements and no
   check runs 4 turns per jump, the rest in the loop as it was. The turns keep the order of the statements, so a local
