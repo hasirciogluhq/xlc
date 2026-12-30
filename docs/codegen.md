@@ -56,14 +56,32 @@ relies on, each with its source. Keep it current with every codegen change.
   - A variable has no place in this code. test/unit/early_return.test.xl.
 - **Vectors** (common/vector.xl holds the types and the statements; vec.xl of each 64-bit selector, avx.xl
   for 32 bytes). Only `-O3` passes make them: src/mir/opt/vectorize.xl for loops, search.xl for loops
-  that look for an element, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
+  that look for an element, extreme.xl for the least or the greatest one,
+  condstore.xl for loops that write under a condition, condsum.xl for those that add under one, slp.xl for neighbours in memory. No vector lives across a call, so no callee has to save one.
   - arm64 uses NEON, x86-64 SSE2. A `--cpu` with AVX2 (`hasAvx2`: x86-64-v3, haswell, znver1 and later)
     gives loops vectors of 32 bytes; the output then runs only on such a CPU. slp.xl stays at 16 bytes.
   - Every instruction on a ymm register is VEX-coded, and `vzeroupper` stands where a block follows that has no
     such vectors and that none lives through (`clearAfter`, `clearBefore`). The peephole pass does not look into VEX forms.
   - A search may end before its bound, and the memory behind the hit may not exist. It reads aligned blocks of
     two vectors, each in one page, and the first element of each is surely read. test/unit/search_page.test.xl.
+  - A loop that keeps the least or the greatest element, or its index (src/mir/opt/extreme.xl), passes over blocks of
+    four vectors without a better element. A block with one goes through a copy of the old turns, which decides, so equal
+    elements and NaN keep their rule. After a hit in the first block the copy runs over twice as many blocks, so a falling
+    sequence is not slower. The hit must change what the loop compares with: a count of elements below a bound stays
+    scalar. SSE2 orders no 64-bit integers; AVX2 does. Proofs stand in extreme.xl and vectorize.xl.
+  - A loop that writes an element only under a condition, and reads it each turn (src/mir/opt/condstore.xl), going up or
+    down, compares aligned blocks. It writes a block only when a condition holds in it, so a page the program does not
+    write stays unwritten; the other elements get back what was read. A NaN must decide as the lanes do, so floats
+    with `<=` or `>=` stay scalar. Proofs stand in condstore.xl; test/unit/condstore_page.test.xl.
+  - A loop that adds only under a condition (src/mir/opt/condsum.xl) counts the lanes with a hit. A value no turn
+    changes is multiplied by that count behind the loop; for an index the loop also adds up the places of the hits, 16 bytes at a
+    time, since the numbers of 32 byte lanes do not fit a byte. Elements without a hit are added as 0.
+  - `fold` gives an integer of the width of a lane with the sign of its result type: the lanes of an order keep the
+    type of their elements, unsigned or float.
   - A sum of floats keeps its order and is not vectorized.
+- **Runs** (src/mir/opt/runs.xl, `-O3`): `Vec.push` in a loop tests in every turn whether the buffer is full. The turns up to
+  that limit make a loop of one block without the test, which the vector passes, widen.xl and `unroll` take. It is
+  entered from outside and from the path that grows the buffer; below 8 turns the old loop runs.
 - **Unrolled loops** (src/mir/opt/vectorize.xl `unroll`, `-O3`): a loop of one block with up to 12 statements and no
   check runs 4 turns per jump, the rest in the loop as it was. The turns keep the order of the statements, so a local
   may be written twice (widen.xl `reassigns`); it has no step then. Every turn has its own temporaries, which the
@@ -274,6 +292,11 @@ relies on, each with its source. Keep it current with every codegen change.
 - The places of the slots (common/slots.xl) are functions over numbers with proofs: for three locals of any size and
   alignment no two slots share a byte, each is aligned, and with a stack cookie the arrays lie between the other locals
   and the cookie.
+- A slot is aligned from the frame or stack pointer, so to 16 bytes at most (i686, arm32: 8). A local or an aggregate
+  parameter of a type with a larger `@align(N)` whose address is taken moves into a room of its size and N - 1 more
+  bytes, and is reached through a pointer computed at the entry (common/overalign.xl, on the MIR body before
+  selection, for every native CPU). The frame, the unwinder and a body without such a local do not change;
+  test/unit/local_align.test.xl.
 - A frame of 0 bytes has no `sub sp`, and a local no statement names has no slot (from `-O1`).
 - The xlang convention (internal) is the same on every arm64 OS: ints/pointers in x0-x7, floats
   in d0-d7, aggregates by the address of a caller copy, aggregate result through x8, stack

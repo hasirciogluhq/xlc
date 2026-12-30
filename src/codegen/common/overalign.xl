@@ -1,0 +1,265 @@
+// Locals whose type asks for more than the frame gives (`@align(64)`): a slot is aligned from the frame pointer or the
+// stack pointer, which are only at a multiple of the target's stack alignment. Before a function is selected its MIR body
+// is changed, the same way for every CPU: the local moves into a room of its size and its alignment - 1 more
+// bytes, and a new local holds the first aligned address in that room, computed at the entry:
+//
+//   at = &room as usize; up = at + (align - 1); down = up & ~(align - 1); aligned = down as *T
+//
+// Every place `x.f` becomes `(*aligned).f`. The frame itself, the unwinder and the landing pad see nothing new. An
+// aggregate parameter is a copy in a slot of the caller, so it is copied into a room as well.
+//
+// Only a local whose address the body takes moves; nothing sees where any other one lies. A body without one is not touched.
+from "std" import Vec, format
+from "std/testing" import assert
+from "../../mir/model" import Body, BasicBlock, Local, Place, Projection, Operand, Rvalue, Statement, Terminator, Constant,
+    LK_TEMP, PK_DEREF, OK_COPY, OK_MOVE, OK_CONSTANT, CK_INT, RK_USE, RK_ADDRESS_OF, RK_SLICE, RK_BINARY, RK_CAST, TK_GOTO,
+    TK_DROP, TK_RETURN, placeOf, placeOperand, constantOperand, useRvalue
+from "../../mir/opt/rewrite" import reorderBlocks
+from "../../util/collections/vecs" import filled
+from "../../util/sym" import Sym, sym
+from "../../hir/abi" import XlcHirModule
+from "layout" import Layouts
+from "mirinfo" import addressesRoot
+
+/// The largest alignment a local gets: a frame may have less than 16 MiB, and the size of a type is at least its alignment.
+const WIDEST: u64 = 0x1000000
+
+/// The bytes of a room in which a value of `size` bytes has an aligned place wherever the room starts.
+fn roomFor(size: u64, align: u64) -> u64 { return size + (align - 1) }
+
+@proof fn aRoomHoldsTheAlignedValue() {
+    local start = __builtin_any<u64>()
+    local shift = __builtin_any<u64>()
+    assume(start <= 0xffffffffffff && shift <= 24)
+    local align = (1 as u64) << shift
+    // What `alignLocals` writes into the body.
+    local at = (start + (align - 1)) & ~(align - 1)
+    assert!((at & (align - 1)) == 0)
+    // The bytes before it are no more than a room has beyond its value.
+    assert!(at >= start && at - start <= roomFor(0, align))
+}
+
+/// Per local: whether the body gives its address, or that of a part of it, to something that can see it.
+fn addressed(b: *Body) -> Vec<bool> {
+    local out = filled(b.locals.length(), false)
+    for blk in b.blocks {
+        for s in blk.statements {
+            local k = s.value.kind
+            if (k == RK_ADDRESS_OF || k == RK_SLICE) && addressesRoot(b, &s.value.place) {
+                out.set(s.value.place.localId as usize, true)
+            }
+        }
+        local t = &blk.terminator
+        if t.kind == TK_DROP && addressesRoot(b, &t.place) { out.set(t.place.localId as usize, true) }
+    }
+    return out
+}
+
+/// Writes the statements of the entry and renames the places of the locals that move.
+class Mover {
+    b: *Body
+    entry: Vec<Statement>
+    word: Sym        ///< the spelling of an address as a number
+    wordMask: u64    ///< the bits it has on the target
+    movedTo: Vec<u32> ///< per local 1 + the one with its new address, or 0
+
+    fn init(self, b: *Body, pointerSize: u64) {
+        self.b = b
+        self.word = sym("usize")
+        self.wordMask = pointerSize == 8 ? ~(0 as u64) : 0xffffffff
+        self.movedTo = filled<u32>(b.locals.length(), 0)
+    }
+
+    fn newLocal(self, ty: Sym) -> u32 {
+        local l = Local()
+        l.kind = LK_TEMP
+        l.typeName = ty
+        self.b.locals.push(l)
+        return self.b.locals.length() as u32 - 1
+    }
+
+    /// `to = v` at the entry.
+    fn assign(self, to: Place, v: Rvalue) {
+        local s = Statement()
+        s.place = to
+        s.value = v
+        s.span = self.b.span
+        self.entry.push(s)
+    }
+
+    /// The new local with `x op v`.
+    fn number(self, x: u32, op: str, v: u64) -> u32 {
+        local c = Constant()
+        c.kind = CK_INT
+        c.typeName = self.word
+        c.intBits = v & self.wordMask
+        local r = Rvalue()
+        r.kind = RK_BINARY
+        r.op = sym(op)
+        r.typeName = self.word
+        r.operands.push(placeOperand(OK_COPY, placeOf(x)))
+        r.operands.push(constantOperand(c))
+        local id = self.newLocal(self.word)
+        self.assign(placeOf(id), r)
+        return id
+    }
+
+    /// The new local with `x as ty`.
+    fn cast(self, x: u32, ty: Sym) -> u32 {
+        local r = Rvalue()
+        r.kind = RK_CAST
+        r.typeName = ty
+        r.operands.push(placeOperand(OK_COPY, placeOf(x)))
+        local id = self.newLocal(ty)
+        self.assign(placeOf(id), r)
+        return id
+    }
+
+    /// Makes the room of local `i`, a type of `size` bytes at a multiple of `align`.
+    fn move(self, i: u32, size: u64, align: u64) {
+        local ty = self.b.locals.get(i as usize).typeName
+        local bytes = format("[u8; {}]", roomFor(size, align))
+        local room = self.newLocal(sym(bytes.asStr()))
+        local address = Rvalue()
+        address.kind = RK_ADDRESS_OF
+        address.place = placeOf(room)
+        local start = self.newLocal(sym(format("*{}", bytes).asStr()))
+        self.assign(placeOf(start), address)
+        local up = self.number(self.cast(start, self.word), "+", align - 1)
+        local aligned = self.cast(self.number(up, "&", ~(align - 1)), sym(format("*{}", ty.asStr()).asStr()))
+        self.movedTo.set(i as usize, aligned + 1)
+        self.b.locals.get(i as usize).movedTo = aligned + 1
+        if i >= self.b.paramCount { return }
+        local copy = placeOf(i)
+        self.place(&copy)
+        self.assign(copy, useRvalue(placeOperand(OK_MOVE, placeOf(i))))
+    }
+
+    fn place(self, p: *Place) {
+        // The locals made here do not move.
+        if p.localId as usize >= self.movedTo.length() { return }
+        local to = *self.movedTo.get(p.localId as usize)
+        if to == 0 { return }
+        local step = Projection()
+        step.kind = PK_DEREF
+        step.typeName = self.b.locals.get(p.localId as usize).typeName
+        p.projections.insert(0, step)
+        p.localId = to - 1
+    }
+
+    fn operand(self, o: *Operand) {
+        if o.kind != OK_CONSTANT { self.place(&o.place) }
+    }
+
+    /// Renames the places of the body. An index of a place is an integer, and so is no local that moves; an unused
+    /// place names local 0 and may be renamed.
+    fn rename(self) {
+        for blk in self.b.blocks {
+            for s in blk.statements {
+                self.place(&s.place)
+                self.place(&s.value.place)
+                for o in s.value.operands { self.operand(o) }
+            }
+            local t = &blk.terminator
+            self.operand(&t.operand)
+            self.operand(&t.callee.value)
+            for o in t.args { self.operand(o) }
+            self.place(&t.destination)
+            self.place(&t.place)
+        }
+    }
+
+    /// Puts the statements of the entry before all others. They run once: when a jump goes back to block 0 they get
+    /// a block of their own.
+    fn enter(self) {
+        local b = self.b
+        if entryIsTarget(b) {
+            local order = Vec<u32>()
+            order.push(b.blocks.length() as u32)
+            for i in 0..b.blocks.length() { order.push(i as u32) }
+            local first = BasicBlock()
+            first.terminator.kind = TK_GOTO
+            first.terminator.targets.push(0)
+            first.terminator.span = b.span
+            b.blocks.push(first)
+            reorderBlocks(b, &order)
+        }
+        for s, i in self.entry { b.blocks.get(0).statements.insert(i, s.clone()) }
+    }
+}
+
+/// Whether a block of `b` goes on at block 0.
+fn entryIsTarget(b: *Body) -> bool {
+    for blk in b.blocks {
+        local next = blk.terminator.successors()
+        for i in 0..next.length() { if *next.get(i) == 0 { return true } }
+    }
+    return false
+}
+
+/// Moves the locals of `b` that need more than `stackAlign`, the alignment of a slot of the target, and whose address is
+/// taken. A second call finds nothing to do.
+export fn alignLocals(b: *Body, lay: *Layouts, stackAlign: u64) {
+    // Most programs have no such type at all.
+    if lay.widest() <= stackAlign { return }
+    local seen = addressed(b)
+    local mover = Mover(b, lay.ptr)
+    for taken, i in seen {
+        if !*taken { continue }
+        local size: u64 = 0
+        local align: u64 = 1
+        lay.sizeAlign(b.locals.get(i).typeName.asStr(), &size, &align)
+        if align > stackAlign && align <= WIDEST { mover.move(i as u32, size, align) }
+    }
+    if mover.entry.length() == 0 { return }
+    mover.rename()
+    mover.enter()
+}
+
+#if test
+/// `fn(x: (T, T)) { loop { &x } }` where the loop starts at block 0; T is 8 bytes.
+fn loopOverParameter() -> Body {
+    local b = Body()
+    for ty in ["(u64, u64)", "*(u64, u64)"] as [str; 2] {
+        local l = Local()
+        l.typeName = sym(*ty)
+        b.locals.push(l)
+    }
+    b.paramCount = 1
+    local s = Statement()
+    s.place = placeOf(1)
+    s.value.kind = RK_ADDRESS_OF
+    s.value.place = placeOf(0)
+    local blk = BasicBlock()
+    blk.statements.push(s)
+    blk.terminator.kind = TK_GOTO
+    blk.terminator.targets.push(0)
+    b.blocks.push(blk)
+    return b
+}
+
+@test fn aParameterIsCopiedOnceBeforeALoopAtTheEntry() {
+    local b = loopOverParameter()
+    local mover = Mover(&b, 4)
+    mover.move(0, 16, 64)
+    mover.rename()
+    mover.enter()
+    assert!(b.blocks.length() == 2 && *b.blocks.get(1).terminator.targets.get(0) == 1)
+    local entry = &b.blocks.get(0).statements
+    // The address, its number, up, down, the pointer and the copy.
+    assert!(entry.length() == 6 && entry.get(5).value.operands.get(0).place.isLocal())
+    assert!(entry.get(3).value.operands.get(1).constant.intBits == 0xffffffc0)
+    assert!(b.locals.get(2).typeName.asStr() == "[u8; 79]")
+    local seen = &b.blocks.get(1).statements.get(0).value.place
+    assert!(seen.localId == b.locals.get(0).movedTo - 1 && seen.projections.get(0).kind == PK_DEREF)
+    assert!(!*addressed(&b).get(0))
+}
+
+@test fn aBodyWithoutAWideTypeIsNotTouched() {
+    local m: XlcHirModule
+    local lay = Layouts(&m, 8)
+    local b = loopOverParameter()
+    alignLocals(&b, &lay, 16)
+    assert!(b.blocks.length() == 1 && b.locals.length() == 2)
+}
+#endif

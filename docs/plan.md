@@ -61,10 +61,8 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
 `bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
-- 1.1 Loops the others run in vectors or with fewer instructions: sort10/selection 28.2 (C++ 7.6), the index of the
-  minimum in vectors; dp/knapsack 9.1 (4.1), a store that has to be proved safe without its condition;
-  primes/sieve 52 (26.9), the push loop and the count; hash/splitmix64 21 (15.4); numeric/mandelbrot 44 (34.6);
-  strings/naive 20.5 (17.7); memory/sum-rows 26 (23.5).
+- 1.1 Loops the others run in vectors or with fewer instructions: hash/splitmix64 21 (15.4); numeric/mandelbrot
+  44 (34.6); strings/naive 20.5 (17.7); memory/sum-rows 26 (23.5).
 - 1.2 `Vec` and `String`: vec/struct-vec 10.7 (C 8.7) and vec/push-grow 16.6 (14.1), more page faults than C
   (`LARGE_SIZE` of the xl-std allocator at 1 MB may give 1 ms of struct-vec, nothing of push-grow); vec/string-build 34.1 with the next std (30), no cause
   proved; vec/insert-front 54.3 (51.4); vec/reverse 20.9 (18.6).

@@ -1,0 +1,377 @@
+// extreme: a loop that looks for the least or the greatest element compares a block of them per turn.
+//
+//   bb1: c = p[i] < p[m]; if c bb2 else bb3
+//   bb2: m = i; goto bb3
+//   bb3: i = i + 1; d = i < n; if d bb1 else bb4
+//
+// It is a loop of three blocks: `head` compares, `hit` runs when a better element is found, `last` steps and jumps back.
+// A turn without a hit changes nothing but the counters, so a block of elements without one is passed over at once.
+// A block with one goes through the old turns, which find the place and keep the rule for equal elements.
+//
+// The pass takes a loop when
+//   - `head` loads the elements of one array and compares them by order (common/vector.xl `orderLanes`), and neither it nor
+//     `last` writes memory;
+//   - `hit` only writes locals that nothing else of a turn writes and `last` does not read, and cannot panic. So the
+//     number of turns is known before the loop, and every element of them is surely read;
+//   - the lanes tell every hit (`tellsEveryHit`); one too many costs time only, since the old turns decide;
+//   - `head` reads one of those locals: a hit makes the next one rarer. A loop that counts the elements below a bound has
+//     hits all the time and would lose.
+//
+// The new blocks before the loop are
+//
+//   entry    how many turns follow the first one; the old loop when they do not fill two blocks
+//   turns    compare a block; on when it has no hit
+//   found    the counters move to the block with the hit, and a copy of the old turns runs over it, then `entry` again
+//   done     the counters move behind the last block, and the old loop makes the turns left, one at least
+//
+// In a falling sequence every block has a hit. When the first block behind `entry` has one, the copy runs over twice as
+// many blocks as the last time, so the compares in vain get rare.
+from "std" import Vec
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/bits/bits" import log2Floor
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../../codegen/common/types" import KIND_FLOAT
+from "../model" import Body, BasicBlock, Operand, Statement, OK_CONSTANT, RK_USE, RK_UNARY, RK_BINARY, RK_CAST, TK_BRANCH, TK_GOTO
+from "context" import OptContext
+from "cfg" import Uses, countUses, mayLoop
+from "facts" import hasCheckedIndex
+from "loops" import landsAt
+from "rewrite" import mapPlace, mapRvalue
+from "search" import branches, joinMatches
+from "vectorize" import Lanes, enterAt, entries, laneOfHit, tellsEveryHit, turnLocals
+from "widen" import Ending, Shape, Writer, copyOf, endingOf, use_
+
+/// The blocks the copy of the old turns runs over after a hit behind `passed` blocks without one, `turns` being left; it ran
+/// over `stretch` the last time. `write` puts these rules into MIR.
+fn nextStretch(stretch: u64, passed: u64, turns: u64) -> u64 {
+    if passed != 0 { return 1 }
+    local twice = stretch << 1
+    return twice > turns ? turns : twice
+}
+
+/// For every number of turns behind the first one and every place of the hit: the copy makes one turn at least, it ends within
+/// the turns that surely follow, so `entry` finds one more, and nothing wraps. `stretch` keeps the bound it is assumed to
+/// have, so that holds however often `entry` runs.
+@proof fn theCopyEndsBeforeTheLoop() {
+    local more = __builtin_any<u64>()
+    local stretch = __builtin_any<u64>()
+    local turns = __builtin_any<u64>()
+    for shift in 3..7 as u64 {
+        local whole = more >> shift
+        if whole < 2 || turns < 1 || turns > whole || stretch < 1 || stretch > ~(0 as u64) >> shift { continue }
+        local passed = whole - turns
+        local next = nextStretch(stretch, passed, turns)
+        assert!(next >= 1 && next <= turns && next <= ~(0 as u64) >> shift)
+        assert!((next << shift) >> shift == next)
+        assert!(passed + next <= whole && (passed + next) << shift <= more)
+    }
+}
+
+/// The least element's index as the old loop finds it.
+ghost fn leastSlow(x: *[u8; 8], n: u64) -> u64 {
+    local m: u64 = 0
+    for i in 1..8 as u64 { if i < n && x[i] < x[m] { m = i } }
+    return m
+}
+
+/// The same through the blocks `write` makes, of two elements each.
+ghost fn leastFast(x: *[u8; 8], n: u64) -> u64 {
+    local m: u64 = 0
+    local i: u64 = 1
+    local stretch: u64 = 1
+    // Each time but the last passes two elements or more.
+    for round in 0..4 {
+        local more = n - 1 - i
+        if more < 4 { break }
+        local whole = more >> 1
+        local turns = whole
+        for block in 0..3 {
+            if turns == 0 || x[i + 2 * (whole - turns)] < x[m] || x[i + 2 * (whole - turns) + 1] < x[m] { break }
+            turns -= 1
+        }
+        local passed = whole - turns
+        i += passed << 1
+        if turns == 0 { break }
+        stretch = nextStretch(stretch, passed, turns)
+        local left = stretch << 1
+        for turn in 0..6 {
+            if left == 0 { break }
+            if x[i] < x[m] { m = i }
+            i += 1
+            left -= 1
+        }
+    }
+    assert!(i < n)
+    for turn in 0..7 {
+        if i >= n { break }
+        if x[i] < x[m] { m = i }
+        i += 1
+    }
+    assert!(i == n)
+    return m
+}
+
+/// Every order of up to eight elements, equal ones too: the blocks find the element the old loop finds.
+@proof fn theBlocksFindTheSameElement() {
+    local x = __builtin_any<[u8; 8]>()
+    local n = __builtin_any<u64>()
+    assume(n >= 2 && n <= 8)
+    assert!(leastFast(&x, n) == leastSlow(&x, n))
+}
+
+/// The blocks of such a loop; condstore.xl reads the same form.
+export struct Extreme {
+    head: u32
+    hit: u32
+    last: u32
+    side: usize    ///< the target of `head` that is `hit`
+}
+
+/// Whether block `head` starts a loop of three blocks that nothing else enters in the middle.
+export fn findExtreme(b: *Body, head: u32, out: *Extreme) -> bool {
+    if !branches(b, head) { return false }
+    local t = &b.blocks.get(head as usize).terminator
+    for side in 0..2 as usize {
+        local hit = *t.targets.get(side)
+        local last = *t.targets.get(1 - side)
+        if hit == last || hit == head || last == head { continue }
+        local on = &b.blocks.get(hit as usize).terminator
+        if on.kind != TK_GOTO || *on.targets.get(0) != last || !branches(b, last) { continue }
+        local back = &b.blocks.get(last as usize).terminator
+        if (*back.targets.get(0) == head) == (*back.targets.get(1) == head) || entries(b, hit) != 1 || entries(b, last) != 2 ||
+            landsAt(b, head) || landsAt(b, hit) || landsAt(b, last) { continue }
+        *out = Extreme { head: head, hit: hit, last: last, side: side }
+        return true
+    }
+    return false
+}
+
+/// Whether statement `s` only computes a local, and cannot panic.
+fn isPlain(s: *Statement) -> bool {
+    local v = &s.value
+    if !s.place.isLocal() || v.checked { return false }
+    if v.kind != RK_USE && v.kind != RK_UNARY && v.kind != RK_BINARY && v.kind != RK_CAST { return false }
+    if v.kind == RK_BINARY && (v.op.asStr() == "/" || v.op.asStr() == "%") { return false }
+    for o in v.operands { if o.kind != OK_CONSTANT && hasCheckedIndex(&o.place) { return false } }
+    return true
+}
+
+/// Whether one of `statements` reads one of the locals `ids`.
+fn readsOne(statements: *Vec<Statement>, ids: *Vec<u32>) -> bool {
+    local refs = Vec<u32>()
+    for s in statements { statementRefs(s, false, &refs) }
+    for r in refs { if ids.contains(r) { return true } }
+    return false
+}
+
+/// Whether block `hit` leaves the counters, the bound and memory alone, and changes what `head` compares with. `sh` is the
+/// loop without it.
+fn hitIsPlain(u: *Uses, sh: *Shape, head: *BasicBlock, hit: *BasicBlock, last: *BasicBlock) -> bool {
+    local written = Vec<u32>()
+    for s in hit.statements {
+        if !isPlain(s) || u.isTaken(s.place.localId) || *sh.defined.get(s.place.localId as usize) { return false }
+        written.push(s.place.localId)
+    }
+    return readsOne(&head.statements, &written) && !readsOne(&last.statements, &written)
+}
+
+/// Whether the loop ends by a counter itself against a constant or a local it does not write, with room for two blocks.
+export fn endsPlainly(sh: *Shape, end: *Ending, turn: u64) -> bool {
+    local v = &sh.b.blocks.get(sh.blk as usize).statements.get(sh.compare as usize).value
+    local x = v.operands.get(end.side)
+    local y = v.operands.get(1 - end.side)
+    if x.kind == OK_CONSTANT || !x.place.isLocal() || !sh.ivs.contains(&x.place.localId) { return false }
+    if y.kind == OK_CONSTANT { return end.by < 0 || y.constant.intBits > 2 * turn }
+    return y.place.isLocal() && !*sh.defined.get(y.place.localId as usize)
+}
+
+/// Appends to block `at` the statements `from_` with their locals renamed through `map`, but for the last `without`.
+export fn copyInto(b: *Body, at: u32, from_: *Vec<Statement>, without: usize, map: *Vec<u32>) {
+    for i in 0..from_.length() - without {
+        local s = from_.get(i).clone()
+        mapPlace(&s.place, map)
+        mapRvalue(&s.value, map)
+        b.blocks.get(at as usize).statements.push(s)
+    }
+}
+
+/// Writes a copy of the loop that makes `left` turns, one at least, and goes to `next`; returns its first block. `own` tells
+/// the temporaries of a turn: the copy has others, so the selectors still fold those of both loops.
+export fn copyLoop(w: *Writer, x: *Extreme, own: *Vec<bool>, left: u32, next: u32) -> u32 {
+    local b = w.b
+    local head = b.blocks.get(x.head as usize).clone()
+    local hit = b.blocks.get(x.hit as usize).clone()
+    local last = b.blocks.get(x.last as usize).clone()
+    local cond = head.terminator.operand.place.localId
+    local map = Vec<u32>()
+    for mine, id in own { map.push(*mine || id as u32 == cond ? w.temp(w.typeOf(id as u32).asStr()) : id as u32) }
+    local head1 = w.block()
+    local hit1 = w.block()
+    local last1 = w.block()
+    copyInto(b, head1, &head.statements, 0, &map)
+    w.branch(head1, *map.get(cond as usize), x.side == 0 ? hit1 : last1, x.side == 0 ? last1 : hit1)
+    copyInto(b, hit1, &hit.statements, 0, &map)
+    w.goto_(hit1, last1)
+    // The compare that ends the loop is the last statement: the count stands in for it.
+    copyInto(b, last1, &last.statements, 1, &map)
+    w.binaryInto(left, "usize", left, "-", w.constant("usize", 1))
+    w.branch(last1, w.compare(left, "!=", w.constant("usize", 0)), head1, next)
+    return head1
+}
+
+/// Writes the blocks before the loop; `statements` are those of `head` and `last`.
+fn write(b: *Body, x: *Extreme, lanes: *Lanes, end: *Ending, statements: *Vec<Statement>, own: *Vec<bool>) {
+    local sh = lanes.sh
+    local count = b.blocks.length()
+    local shift = log2Floor(lanes.turn) as u64
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    // The blocks the next copy runs over.
+    local outside = w.block()
+    local stretch = w.hold("usize", w.constant("usize", 1))
+    local entry = w.block()
+    w.goto_(outside, entry)
+    local fixed = Vec<u32>()
+    local more = lanes.firstTurn(&w, end, statements, &fixed)
+    w.check(more, ">=", w.constant("usize", 2 * lanes.turn), x.head)
+    local whole = w.word(more, ">>", shift)
+    local turns = w.hold("usize", copyOf(whole))
+    lanes.splatSames(&w, statements)
+    local before = w.at
+
+    local top = w.block()
+    w.goto_(before, top)
+    lanes.body(&w, statements)
+    local cond = b.blocks.get(x.head as usize).terminator.operand.place.localId
+    local hit = laneOfHit(x.side == 0, lanes.matchOf(&copyOf(cond)).differ)
+    local bits = joinMatches(&w, lanes, lanes.values.get(cond as usize), hit)
+    local any = w.compare(bits, "!=", w.constant("u64", hit ? 0 : ~(0 as u64)))
+    local next = w.block()
+    local at = lanes.streams.get(0).address
+    w.binaryInto(at, "usize", at, "+", w.constant("usize", lanes.turn * lanes.streams.get(0).elem.bits as u64 / 8))
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local on = w.compare(turns, "!=", w.constant("usize", 0))
+    local done = w.block()
+    w.branch(next, on, top, done)
+    lanes.moveCounters(&w, w.word(whole, "<<", shift))
+    w.goto_(done, x.head)
+
+    local found = w.block()
+    w.branch(top, any, found, next)
+    local passed = w.binary("usize", whole, "-", copyOf(turns))
+    lanes.moveCounters(&w, w.word(passed, "<<", shift))
+    local moved = w.compare(passed, "!=", w.constant("usize", 0))
+    local again = w.block()
+    w.set(stretch, use_("usize", w.constant("usize", 1)))
+    local longer = w.block()
+    w.branch(found, moved, again, longer)
+    w.binaryInto(stretch, "usize", stretch, "<<", w.constant("usize", 1))
+    local over = w.compare(stretch, ">", copyOf(turns))
+    local cut = w.block()
+    w.set(stretch, use_("usize", copyOf(turns)))
+    local run = w.block()
+    w.branch(longer, over, cut, run)
+    w.goto_(again, run)
+    w.goto_(cut, run)
+    local left = w.word(stretch, "<<", shift)
+    w.goto_(run, copyLoop(&w, x, own, left, entry))
+
+    // The edge of `last` stays: it is the jump back of the old loop.
+    local back = b.blocks.get(x.last as usize).terminator.clone()
+    enterAt(b, count, x.head, outside)
+    b.blocks.get(x.last as usize).terminator = back
+}
+
+/// Whether the lanes of the condition tell every hit of `x`.
+fn told(lanes: *Lanes, x: *Extreme) -> bool {
+    local m = lanes.matchOf(&copyOf(lanes.search as u32))
+    return m != nil && tellsEveryHit(x.side == 0, m.differ, m.elem.kind == KIND_FLOAT)
+}
+
+/// Gives loop `x` its vector turns; false when it has no form for them.
+fn takeExtreme(cx: *OptContext, b: *Body, x: *Extreme) -> bool {
+    local u = countUses(b)
+    local head = b.blocks.get(x.head as usize).clone()
+    local hit = b.blocks.get(x.hit as usize)
+    local last = b.blocks.get(x.last as usize)
+    // One block while the loop is read.
+    local whole = b.blocks.get(x.head as usize)
+    for s in last.statements { whole.statements.push(s.clone()) }
+    whole.terminator = last.terminator.clone()
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, &u, x.head)
+    sh.size = WIDE_BYTES
+    sh.findCounters()
+    local lanes = Lanes(&sh)
+    lanes.search = head.terminator.operand.place.localId as i64
+    lanes.ordered = true
+    local ok = sh.ok && sh.ivs.length() > 0 && hitIsPlain(&u, &sh, &head, hit, last) && lanes.read() && told(&lanes, x) &&
+        endingOf(&sh, &end) &&
+        sh.compare as usize + 1 == whole.statements.length() && u.readCount(last.terminator.operand.place.localId) == 1 &&
+        u.readCount(head.terminator.operand.place.localId) == 1 && endsPlainly(&sh, &end, lanes.turn)
+    local statements = Vec<Statement>()
+    for s in whole.statements { statements.push(s.clone()) }
+    b.blocks.set(x.head as usize, head)
+    if !ok { return false }
+    // In the order of a turn.
+    local all = Vec<Statement>()
+    for from_ in [x.head, x.hit, x.last] {
+        for s in b.blocks.get(*from_ as usize).statements { all.push(s.clone()) }
+    }
+    local own = turnLocals(&sh, &all)
+    write(b, x, &lanes, &end, &statements, &own)
+    return true
+}
+
+/// `extreme`.
+export fn extreme(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local changed = false
+    for i in 1..b.blocks.length() {
+        local x = Extreme { head: 0, hit: 0, last: 0, side: 0 }
+        if findExtreme(b, i as u32, &x) && takeExtreme(cx, b, &x) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// Whether the loop `loop_` over `p`, `n` elements, has vectors after the pass.
+fn hasVectors(loop_: str) -> bool {
+    return mirAfter(String("""
+export fn f(p: *u32, q: *f64, w: *u8, n: usize, bound: u32) -> usize {
+    local m: usize = 0
+    local end = n
+    local best = p[0]
+    LOOP
+    return m + best as usize
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("LOOP", loop_).asStr(), "extreme").contains("fold")
+}
+
+@test fn anExtremeHasVectors() {
+    assert!(hasVectors("for i in 1..n { if p[i] < p[m] { m = i } }"))
+    assert!(hasVectors("for i in 1..n { if p[i] >= p[m] { m = i } }"))
+    assert!(hasVectors("for i in 1..n { if best < p[i] { best = p[i] } }"))
+    assert!(hasVectors("for i in 1..n { if q[i] < q[m] { m = i } }"))
+    assert!(hasVectors("for i in 1..n {\n if w[i] <= w[m] { continue }\n m = i }"))
+}
+
+@test fn otherLoopsOfThreeBlocksStay() {
+    // A NaN is a hit no lane tells.
+    assert!(!hasVectors("for i in 1..n {\n if q[i] <= q[m] { continue }\n m = i }"))
+    assert!(hasVectors("for i in 1..n {\n if q[i] < q[m] { continue }\n m = i }"))
+    // Hits that do not get rarer, a store, a way out, a hit that moves the bound or the counter, two arrays, a few turns.
+    assert!(!hasVectors("for i in 1..n { if p[i] < bound { m = i } }"))
+    assert!(!hasVectors("for i in 1..n { if p[i] < p[m] {\n p[m] = 0\n m = i } }"))
+    assert!(!hasVectors("for i in 1..n { if p[i] < p[m] {\n m = i\n break } }"))
+    assert!(!hasVectors("local i: usize = 1\n while i < end {\n if p[i] < p[m] {\n m = i\n end = end - 1 }\n i += 1 }"))
+    assert!(!hasVectors("local i: usize = 1\n while i < n {\n if p[i] < p[m] {\n m = i\n i += 1 }\n i += 1 }"))
+    assert!(!hasVectors("for i in 1..n { if p[i] < p[i + n] + best { best = p[i] } }"))
+    assert!(!hasVectors("for i in 1..9 as usize { if p[i] < p[m] { m = i } }"))
+}
+#endif

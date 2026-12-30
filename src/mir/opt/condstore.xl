@@ -1,0 +1,342 @@
+// condstore: a loop that writes an element only under a condition compares and writes a block of them per turn.
+//
+//   bb1: t = p[i - k] + v; c = t > p[i]; if c bb2 else bb3
+//   bb2: p[i] = t; goto bb3
+//   bb3: i = i - 1; d = i >= k; if d bb1 else bb4
+//
+// It is the loop of three blocks extreme.xl reads: `head` compares, `hit` writes, `last` steps and jumps back.
+//
+// The program writes nothing where the condition fails, so the memory there may be read-only. The new turns write an
+// aligned block of elements, and only when one of them has a hit. Such a block lies in one page, which the program writes
+// too; the other elements of the block get back what was read from them.
+//
+// The pass takes a loop when
+//   - `head` reads the element `hit` writes, so every element of a block is surely read, hit or not;
+//   - `hit` has one store and computes, without memory of its own, what nothing else reads;
+//   - all addresses move by one element of the same size in the same direction, up or down, and the number of turns is known
+//     before the loop;
+//   - the lanes of the condition tell the hits and nothing else (`tellsOnlyHits`): here no old turn decides again.
+//
+// The new blocks before the loop are
+//
+//   entry    how many turns follow the first one; the old loop when they do not fill two blocks, when a block would read
+//            an element an earlier turn of it writes (`keepsOrder`), or when the elements are not aligned
+//   first    a copy of the old turns, up to the first aligned block (`turnsBefore`)
+//   turns    compare a block, and write it when it has a hit
+//   then     the counters move over the blocks, and the old loop makes the turns left, one at least
+from "std" import Vec, format
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/bits/bits" import log2Floor
+from "../../codegen/common/mirinfo" import statementRefs
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../../codegen/common/types" import Scalar, KIND_INT, KIND_FLOAT
+from "../model" import Body, Statement
+from "context" import OptContext
+from "cfg" import Uses, countUses, mayLoop
+from "extreme" import Extreme, copyLoop, endsPlainly, findExtreme
+from "search" import joinMatches
+from "vectorize" import Lanes, enterAt, laneOfHit, tellsOnlyHits, turnLocals
+from "widen" import Ending, Shape, Writer, copyOf, endingWith, use_
+
+/// The turns before the first aligned block of `bytes` bytes, a power of two; the first turn has its element of `size` bytes
+/// at `at`. Going down a block ends with the element of its first turn. `write` puts this rule into MIR.
+fn turnsBefore(at: u64, size: u64, bytes: u64, down: bool) -> u64 {
+    return ((down ? __builtin_wrappingAdd(at, size) : __builtin_wrappingSub(0 as u64, at)) & (bytes - 1)) >> log2Floor(size) as u64
+}
+
+/// Whether blocks of `bytes` bytes do what the turns did: no turn reads at `src` what an earlier one of its block wrote
+/// at `dst`. 0 is the element itself, read and then written. `write` puts this rule into MIR.
+fn keepsOrder(dst: u64, src: u64, bytes: u64, down: bool) -> bool {
+    return __builtin_wrappingSub(down ? __builtin_wrappingSub(src, dst) : __builtin_wrappingSub(dst, src), 1 as u64) >= bytes - 1
+}
+
+/// For every aligned address, element and block: the turns before the blocks are fewer than a block has, so with two blocks of
+/// turns behind the first one there is a whole one and the old loop keeps a turn. The first block starts at a
+/// multiple of its size, so every one lies in one page.
+@proof fn everyBlockLiesInOnePage() {
+    local at = __builtin_any<u64>()
+    local more = __builtin_any<u64>()
+    for k in 0..4 as u64 {
+        local size = (1 as u64) << k
+        if (at & (size - 1)) != 0 { continue }
+        for shift in 5..7 as u64 {
+            local bytes = (1 as u64) << shift
+            local perBlock = shift - k
+            if more < (2 as u64) << perBlock { continue }
+            for down in [false, true] {
+                local before = turnsBefore(at, size, bytes, *down)
+                assert!(before < (1 as u64) << perBlock)
+                local blocks = (more - before) >> perBlock
+                assert!(blocks >= 1 && before + (blocks << perBlock) <= more)
+                local far = (before << k) + (*down ? bytes - size : 0)
+                local first = *down ? __builtin_wrappingSub(at, far) : __builtin_wrappingAdd(at, far)
+                assert!((first & (bytes - 1)) == 0)
+                assert!(first >> 12 == (first + (bytes - 1)) >> 12)
+            }
+        }
+    }
+}
+
+/// While `x <= y` going up, or `x >= y` going down, the turns counted as for `<` or `>` stay in the loop and do not wrap.
+@proof fn oneTurnFewerIsCounted() {
+    local x = __builtin_any<u64>()
+    local y = __builtin_any<u64>()
+    local k = __builtin_any<u64>()
+    if x < y && k <= y - x { assert!(x + k <= y && x + k >= x) }
+    if x > y && k <= x - y { assert!(x - k >= y && x - k <= x) }
+}
+
+/// Two turns that keep the greater of `m[dst]` and `m[src] + v`.
+ghost fn slow(m: *[u8; 6], dst: u64, src: u64, v: u8, down: bool) {
+    for i in 0..2 as u64 {
+        local d = down ? dst - i : dst + i
+        local t = __builtin_wrappingAdd(m[down ? src - i : src + i], v)
+        if t > m[d] { m[d] = t }
+    }
+}
+
+/// The same as one block of two elements, as `write` makes it.
+ghost fn fast(m: *[u8; 6], dst: u64, src: u64, v: u8, down: bool) {
+    local d = down ? dst - 1 : dst
+    local s = down ? src - 1 : src
+    local old0 = m[d]
+    local old1 = m[d + 1]
+    local t0 = __builtin_wrappingAdd(m[s], v)
+    local t1 = __builtin_wrappingAdd(m[s + 1], v)
+    local hit0: u8 = t0 > old0 ? 255 : 0
+    local hit1: u8 = t1 > old1 ? 255 : 0
+    if (hit0 | hit1) != 0 {
+        m[d] = old0 ^ ((old0 ^ t0) & hit0)
+        m[d + 1] = old1 ^ ((old1 ^ t1) & hit1)
+    }
+}
+
+/// Every distance the rule allows, in both directions, leaves the same memory behind a block, so behind all of them.
+@proof fn aBlockWritesTheSame() {
+    local a = __builtin_any<[u8; 6]>()
+    local v = __builtin_any<u8>()
+    for down in [false, true] {
+        for dst in 0..5 as u64 {
+            for src in 0..5 as u64 {
+                local d = *down ? dst + 1 : dst
+                local s = *down ? src + 1 : src
+                if !keepsOrder(d, s, 2, *down) { continue }
+                local x = a
+                local y = a
+                slow(&x, d, s, v, *down)
+                fast(&y, d, s, v, *down)
+                for i in 0..6 { assert!(x[i] == y[i]) }
+            }
+        }
+    }
+}
+
+/// Whether the statements of `hit`, which start at `from_` in the loop `sh`, move no counter and compute only what they read
+/// themselves.
+fn hitIsOwn(u: *Uses, sh: *Shape, hit: *Vec<Statement>, from_: usize) -> bool {
+    if sh.store < from_ as i64 || sh.store >= (from_ + hit.length()) as i64 { return false }
+    local refs = Vec<u32>()
+    for s in hit { statementRefs(s, false, &refs) }
+    for s in hit {
+        if !s.place.isLocal() { continue }
+        local id = s.place.localId
+        local n: u32 = 0
+        for r in refs { if *r == id { n += 1 } }
+        if sh.ivs.contains(&id) || n != u.readCount(id) { return false }
+    }
+    return true
+}
+
+/// The stream of the store.
+fn storedIn(lanes: *Lanes) -> usize {
+    for s, i in lanes.streams { if s.stored { return i } }
+    return 0
+}
+
+/// Whether the lanes read are those of such a loop: `head` ends before statement `from_`.
+fn lanesFit(lanes: *Lanes, cond: u32, from_: usize) -> bool {
+    local sh = lanes.sh
+    local m = lanes.matchOf(&copyOf(cond))
+    if m == nil || lanes.matches.length() != 1 || !tellsOnlyHits(m.differ, m.elem.kind == KIND_FLOAT) || lanes.counted || lanes.collectors.length() > 0 ||
+        sh.loads.length() > 0 { return false }
+    local bits = m.elem.bits
+    for s, i in lanes.streams {
+        // What only a hit reads may not exist without one.
+        if s.elem.bits != bits || lanes.streams.get(lanes.sameStream(i)).at >= from_ { return false }
+    }
+    return lanes.sameStream(storedIn(lanes)) != storedIn(lanes)
+}
+
+/// Writes the blocks before the loop; `statements` are those of its three blocks.
+fn write(b: *Body, x: *Extreme, lanes: *Lanes, end: *Ending, statements: *Vec<Statement>, own: *Vec<bool>) {
+    local sh = lanes.sh
+    local count = b.blocks.length()
+    local shift = log2Floor(lanes.turn) as u64
+    local down = lanes.way < 0
+    local w = Writer(b, statements.get(sh.compare as usize).clone())
+    local entry = w.block()
+    local fixed = Vec<u32>()
+    local more = lanes.firstTurn(&w, end, statements, &fixed)
+    w.check(more, ">=", w.constant("usize", 2 * lanes.turn), x.head)
+    local target = lanes.sameStream(storedIn(lanes))
+    local elem = lanes.streams.get(target).elem
+    local size = elem.bits as u64 / 8
+    local bytes = lanes.turn * size
+    local dst = lanes.streams.get(target).address
+    if size > 1 { w.check(w.word(dst, "&", size - 1), "==", w.constant("usize", 0), x.head) }
+    for s, i in lanes.streams {
+        if i == target || lanes.sameStream(i) != i { continue }
+        local gap = down ? w.binary("usize", s.address, "-", copyOf(dst)) : w.binary("usize", dst, "-", copyOf(s.address))
+        w.check(w.word(gap, "-", 1), ">=", w.constant("usize", bytes - 1), x.head)
+    }
+    local edge = down ? w.word(dst, "+", size) : w.binary("usize", w.hold("usize", w.constant("usize", 0)), "-", copyOf(dst))
+    local skip = w.word(edge, "&", bytes - 1)
+    local before = w.word(skip, ">>", log2Floor(size) as u64)
+    local whole = w.word(w.binary("usize", more, "-", copyOf(before)), ">>", shift)
+    local turns = w.hold("usize", copyOf(whole))
+    // `skip` has whole elements, as the address has. Going down the block starts below its first element.
+    local far = down ? w.word(skip, "+", bytes - size) : skip
+    for s, i in lanes.streams {
+        if lanes.sameStream(i) == i { w.binaryInto(s.address, "usize", s.address, down ? "-" : "+", copyOf(far)) }
+    }
+    lanes.splatSames(&w, statements)
+    local none = w.compare(before, "==", w.constant("usize", 0))
+    local start = w.at
+
+    local top = w.block()
+    w.branch(start, none, top, copyLoop(&w, x, own, before, top))
+    w.at = top
+    lanes.body(&w, statements)
+    local cond = b.blocks.get(x.head as usize).terminator.operand.place.localId
+    local hit = laneOfHit(x.side == 0, lanes.matchOf(&copyOf(cond)).differ)
+    local bits = joinMatches(&w, lanes, lanes.values.get(cond as usize), hit)
+    local any = w.compare(bits, "!=", w.constant("u64", hit ? 0 : ~(0 as u64)))
+
+    local found = w.block()
+    local next = w.block()
+    w.branch(top, any, found, next)
+    w.at = found
+    // The bits of the new elements where the lanes say hit, else those of the old ones.
+    local word = Scalar { kind: KIND_INT, bits: elem.bits, signed: false }
+    local vec = lanes.vectorOf(word)
+    local tuple = lanes.tupleOf(word)
+    local masks = lanes.values.get(cond as usize)
+    local old = &lanes.streams.get(target).parts
+    local q = w.cast(dst, format("*{}", &tuple).asStr())
+    for p in 0..lanes.kept.length() {
+        local from_ = hit ? *old.get(p) : *lanes.kept.get(p)
+        local to = hit ? *lanes.kept.get(p) : *old.get(p)
+        local apart = w.binary(vec.asStr(), from_, "^", copyOf(to))
+        local change = w.binary(vec.asStr(), apart, "&", copyOf(*masks.get(p)))
+        local new_ = w.binary(vec.asStr(), from_, "^", copyOf(change))
+        w.push(lanes.part(q, tuple.asStr(), vec.asStr(), p), use_(vec.asStr(), copyOf(new_)))
+    }
+    w.goto_(found, next)
+
+    w.at = next
+    for s, i in lanes.streams {
+        if lanes.sameStream(i) == i { w.binaryInto(s.address, "usize", s.address, down ? "-" : "+", w.constant("usize", bytes)) }
+    }
+    w.binaryInto(turns, "usize", turns, "-", w.constant("usize", 1))
+    local on = w.compare(turns, "!=", w.constant("usize", 0))
+    local done = w.block()
+    w.branch(next, on, top, done)
+    lanes.moveCounters(&w, w.word(whole, "<<", shift))
+    w.goto_(done, x.head)
+
+    // The edge of `last` stays: it is the jump back of the old loop.
+    local back = b.blocks.get(x.last as usize).terminator.clone()
+    enterAt(b, count, x.head, entry)
+    b.blocks.get(x.last as usize).terminator = back
+}
+
+/// Gives loop `x` its vector turns; false when it has no form for them.
+fn takeLoop(cx: *OptContext, b: *Body, x: *Extreme) -> bool {
+    // Cheap, and wrong for most loops of three blocks: the hit writes memory.
+    local stores: usize = 0
+    for s in b.blocks.get(x.hit as usize).statements { if !s.place.isLocal() { stores += 1 } }
+    if stores != 1 { return false }
+    local u = countUses(b)
+    local head = b.blocks.get(x.head as usize).clone()
+    local hit = b.blocks.get(x.hit as usize)
+    local last = b.blocks.get(x.last as usize)
+    local cond = head.terminator.operand.place.localId
+    local from_ = head.statements.length()
+    // One block while the loop is read.
+    local whole = b.blocks.get(x.head as usize)
+    for s in hit.statements { whole.statements.push(s.clone()) }
+    for s in last.statements { whole.statements.push(s.clone()) }
+    whole.terminator = last.terminator.clone()
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, &u, x.head)
+    sh.size = WIDE_BYTES
+    sh.findCounters()
+    local lanes = Lanes(&sh)
+    lanes.ordered = true
+    lanes.way = 0
+    lanes.keeps = true
+    local ok = sh.ok && sh.ivs.length() > 0 && lanes.read() && hitIsOwn(&u, &sh, &hit.statements, from_) &&
+        lanesFit(&lanes, cond, from_) && endingWith(&sh, &end, true) &&
+        sh.compare as usize + 1 == whole.statements.length() && u.readCount(last.terminator.operand.place.localId) == 1 &&
+        u.readCount(cond) == 1 && endsPlainly(&sh, &end, lanes.turn)
+    local statements = Vec<Statement>()
+    for s in whole.statements { statements.push(s.clone()) }
+    b.blocks.set(x.head as usize, head)
+    if !ok { return false }
+    local own = turnLocals(&sh, &statements)
+    write(b, x, &lanes, &end, &statements, &own)
+    return true
+}
+
+/// `condstore`.
+export fn condStore(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local changed = false
+    for i in 1..b.blocks.length() {
+        local x = Extreme { head: 0, hit: 0, last: 0, side: 0 }
+        if findExtreme(b, i as u32, &x) && takeLoop(cx, b, &x) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// Whether the loop `loop_` over `p` and `q`, `n` elements, has vectors after the pass.
+fn hasVectors(loop_: str) -> bool {
+    return mirAfter(String("""
+export fn f(p: *u32, q: *u32, d: *f64, w: *u8, n: usize, k: usize, v: u32) -> usize {
+    local m: usize = 0
+    local i = n
+    LOOP
+    return m + i
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("LOOP", loop_).asStr(), "condstore").contains("fold")
+}
+
+@test fn aStoreUnderAConditionHasVectors() {
+    assert!(hasVectors("for j in 0..n { if p[j] > v { p[j] = v } }"))
+    assert!(hasVectors("for j in 0..n { if q[j] < p[j] { p[j] = q[j] } }"))
+    assert!(hasVectors("for j in 0..n { if p[j] == 0 { p[j] = v + 1 } }"))
+    assert!(hasVectors("for j in 0..n { if d[j] < 0.0 { d[j] = 0.0 } }"))
+    assert!(hasVectors("for j in 0..n {\n if w[j] >= 9 { continue }\n w[j] = 9 }"))
+    assert!(hasVectors("while i >= k {\n local t = p[i - k] + v\n if t > p[i] { p[i] = t }\n i -= 1 }"))
+}
+
+@test fn otherStoresUnderAConditionStay() {
+    // What the hit writes, or only it reads, is not surely there.
+    assert!(!hasVectors("for j in 0..n { if q[j] > v { p[j] = v } }"))
+    assert!(!hasVectors("for j in 0..n { if p[j] > v { p[j] = q[j] } }"))
+    // The opposite of an order, which a NaN tells wrongly.
+    assert!(!hasVectors("for j in 0..n { if d[j] <= 0.0 { d[j] = 0.0 } }"))
+    // The hit counts, two directions, two stores, a way out, elements of two sizes.
+    assert!(!hasVectors("for j in 0..n { if p[j] > v {\n p[j] = v\n m += 1 } }"))
+    assert!(!hasVectors("for j in 0..n { if p[j] > q[n - j] { p[j] = v } }"))
+    assert!(!hasVectors("for j in 0..n { if p[j] > v {\n p[j] = v\n q[j] = v } }"))
+    assert!(!hasVectors("for j in 0..n { if p[j] > v {\n p[j] = v\n break } }"))
+    assert!(!hasVectors("for j in 0..n { if p[j] > w[j] as u32 { p[j] = v } }"))
+}
+#endif

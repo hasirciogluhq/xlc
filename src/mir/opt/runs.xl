@@ -1,0 +1,242 @@
+// runs: the turns of a loop that surely do not reach a limit make a loop of their own, without the test for it.
+//
+//   bb1: c = len == cap; if c bb3 else bb2      bb3: ...grow, cap changes...; goto bb2
+//   bb2: data[len] = v; len = len + 1; i = i + 1; d = i < n; if d bb1 else bb4
+//
+// This is `Vec.push` in a loop. `head` compares a counter that moves by one with a limit the turns without the slow path
+// leave alone; `last` steps and jumps back. The turns up to the limit are known, `limit - counter` of them (`runOf`), so
+//
+//   entry    the turns up to the limit, or up to the last one of the loop when those are fewer; the old loop when
+//            they are fewer than LEAST
+//   run      `head` and `last` that many times, one block without the test: the passes behind this one give it
+//            vectors, a fill, or several turns in one
+//
+// goes before `head`, for what enters the loop and for what comes back from the slow path; the latter gets a copy
+// of `last` that jumps to `entry`. A run leaves all locals as its turns do, so the old loop goes on behind it.
+from "std" import Vec
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../codegen/common/repeat" import WIDE_BYTES
+from "../model" import Body, Operand, Statement, OK_CONSTANT, RK_BINARY, TK_BRANCH
+from "context" import OptContext
+from "cfg" import countUses, mayLoop, reachableBlocks
+from "extreme" import copyInto, endsPlainly
+from "loops" import landsAt
+from "search" import branches
+from "vectorize" import endsClean, enterAt, readSteps, turnLocals, turnsAfter
+from "widen" import Ending, Shape, Writer, copyOf, endingWith, use_
+
+/// The fewest turns a run is worth, and the most statements of one.
+const LEAST: u64 = 8
+const STATEMENTS: usize = 24
+
+/// The turns of a run: those before the counter `x`, which goes up or down by one, is `limit`, `more` at most. `write`
+/// puts this rule into MIR.
+fn runOf(x: u64, limit: u64, more: u64, down: bool) -> u64 {
+    local room = down ? __builtin_wrappingSub(x, limit) : __builtin_wrappingSub(limit, x)
+    return room < more ? room : more
+}
+
+/// While turns of a run are left the counter is not at the limit, and a turn leaves a run of one turn fewer: so by induction
+/// no turn of a run reaches the limit, wherever the two stand.
+@proof fn aRunDoesNotReachTheLimit() {
+    local x = __builtin_any<u64>()
+    local limit = __builtin_any<u64>()
+    local more = __builtin_any<u64>()
+    for down in [false, true] {
+        local run = runOf(x, limit, more, *down)
+        assert!(run <= more)
+        if run == 0 { continue }
+        assert!(x != limit)
+        local next = *down ? __builtin_wrappingSub(x, 1 as u64) : __builtin_wrappingAdd(x, 1 as u64)
+        assert!(runOf(next, limit, more - 1, *down) == run - 1)
+    }
+}
+
+/// The two blocks of such a loop.
+struct Run {
+    head: u32
+    last: u32
+    side: usize    ///< the target of `head` that is `last`
+}
+
+/// Whether block `head` tests for equality and goes on to a block that jumps back to it.
+fn findRun(b: *Body, head: u32, out: *Run) -> bool {
+    if !branches(b, head) { return false }
+    local blk = b.blocks.get(head as usize)
+    local n = blk.statements.length()
+    if n == 0 { return false }
+    local test = blk.statements.get(n - 1)
+    if !test.place.isLocal() || test.place.localId != blk.terminator.operand.place.localId || test.value.kind != RK_BINARY { return false }
+    local equal = test.value.op.asStr() == "=="
+    if !equal && test.value.op.asStr() != "!=" { return false }
+    local side: usize = equal ? 1 : 0
+    local last = *blk.terminator.targets.get(side)
+    if last == head || last == *blk.terminator.targets.get(1 - side) || !branches(b, last) { return false }
+    local back = &b.blocks.get(last as usize).terminator
+    if (*back.targets.get(0) == head) == (*back.targets.get(1) == head) || landsAt(b, head) || landsAt(b, last) { return false }
+    *out = Run { head: head, last: last, side: side }
+    return true
+}
+
+/// Which operand of `test` is the counter, a word that `last` alone moves by one, the other being one no turn changes; -1
+/// for neither.
+fn counterOf(sh: *Shape, test: *Statement, last: *Vec<Statement>) -> i64 {
+    for k in 0..2 as usize {
+        local x = test.value.operands.get(k)
+        local y = test.value.operands.get(1 - k)
+        if x.kind == OK_CONSTANT || !x.place.isLocal() || !sh.ivs.contains(&x.place.localId) || !sh.wordSized(sh.typeOf(x.place.localId)) { continue }
+        local by = *sh.step.get(x.place.localId as usize)
+        if by != 1 && by != -1 { continue }
+        if y.kind != OK_CONSTANT && (!y.place.isLocal() || *sh.defined.get(y.place.localId as usize) || sh.u.isTaken(y.place.localId)) { continue }
+        for s in last { if s.place.isLocal() && s.place.localId == x.place.localId { return k as i64 } }
+    }
+    return -1
+}
+
+/// Writes the run before loop `r`; `sh` is the loop without its slow path, `k` the counter in the test.
+fn write(sh: *Shape, end: *Ending, r: *Run, k: usize, own: *Vec<bool>) {
+    local b = sh.b
+    local count = b.blocks.length()
+    local head = b.blocks.get(r.head as usize).statements.clone()
+    local last = b.blocks.get(r.last as usize).clone()
+    local test = head.get(head.length() - 1).clone()
+    local ends = last.statements.get(last.statements.length() - 1).clone()
+    local w = Writer(b, ends.clone())
+    local entry = w.block()
+
+    // The turns of the loop behind the first one.
+    local i = ends.value.operands.get(end.side)
+    local cty = w.typeOf(i.place.localId)
+    local x1 = w.binary(cty.asStr(), i.place.localId, end.by > 0 ? "+" : "-", w.constant(cty.asStr(), 1))
+    local bound = w.hold(cty.asStr(), ends.value.operands.get(1 - end.side).clone())
+    local left = w.hold("usize", copyOf(turnsAfter(&w, sh, end, x1, bound, cty.asStr())))
+    local x = test.value.operands.get(k)
+    local ty = w.typeOf(x.place.localId)
+    local now = w.hold(ty.asStr(), copyOf(x.place.localId))
+    local limit = w.hold(ty.asStr(), test.value.operands.get(1 - k).clone())
+    local down = *sh.step.get(x.place.localId as usize) < 0
+    local room = w.cast(down ? w.binary(ty.asStr(), now, "-", copyOf(limit)) : w.binary(ty.asStr(), limit, "-", copyOf(now)), "usize")
+    local less = w.compare(room, "<", copyOf(left))
+    local here = w.at
+    local cut = w.block()
+    w.set(left, use_("usize", copyOf(room)))
+    local all = w.block()
+    w.branch(here, less, cut, all)
+    w.goto_(cut, all)
+    w.check(left, ">=", w.constant("usize", LEAST), r.head)
+    local before = w.at
+
+    local map = Vec<u32>()
+    for mine, id in own { map.push(*mine ? w.temp(w.typeOf(id as u32).asStr()) : id as u32) }
+    local run = w.block()
+    w.goto_(before, run)
+    copyInto(b, run, &head, 1, &map)
+    copyInto(b, run, &last.statements, 1, &map)
+    w.binaryInto(left, "usize", left, "-", w.constant("usize", 1))
+    w.branch(run, w.compare(left, "!=", w.constant("usize", 0)), run, r.head)
+
+    // What comes back from the slow path.
+    local again: i64 = -1
+    for bi in 0..count {
+        if bi as u32 == r.head { continue }
+        for t in 0..b.blocks.get(bi).terminator.targets.length() {
+            if *b.blocks.get(bi).terminator.targets.get(t) != r.last { continue }
+            if again < 0 {
+                local own2 = Vec<u32>()
+                for id in 0..own.length() { own2.push(id as u32) }
+                // Its condition has one definition, so the selectors keep it a compare and a jump.
+                local cond = last.terminator.operand.place.localId
+                own2.set(cond as usize, w.temp(w.typeOf(cond).asStr()))
+                again = w.block() as i64
+                copyInto(b, again as u32, &last.statements, 0, &own2)
+                local back = last.terminator.clone()
+                back.operand.place.localId = *own2.get(cond as usize)
+                back.targets.set(*back.targets.get(0) == r.head ? 0 : 1, entry)
+                b.blocks.get(again as usize).terminator = back
+            }
+            b.blocks.get(bi).terminator.targets.set(t, again as u32)
+        }
+    }
+
+    // The edge of `last` stays: it is the jump back of the old loop.
+    enterAt(b, count, r.head, entry)
+    b.blocks.get(r.last as usize).terminator = last.terminator.clone()
+}
+
+/// Gives loop `r` its run; false when the turns up to the limit are not known before it.
+fn takeRun(cx: *OptContext, b: *Body, r: *Run) -> bool {
+    local head = b.blocks.get(r.head as usize).clone()
+    local last = b.blocks.get(r.last as usize)
+    if head.statements.length() + last.statements.length() > STATEMENTS { return false }
+    local u = countUses(b)
+    if u.readCount(head.terminator.operand.place.localId) != 1 { return false }
+    // One block while the loop is read.
+    local whole = b.blocks.get(r.head as usize)
+    for s in last.statements { whole.statements.push(s.clone()) }
+    whole.terminator = last.terminator.clone()
+    local end = Ending { side: 0, by: 0, equal: false }
+    local sh = Shape(cx, b, &u, r.head)
+    sh.size = WIDE_BYTES
+    sh.reassigns = true
+    sh.findCounters()
+    local k: i64 = -1
+    if sh.ok && sh.ivs.length() > 0 {
+        readSteps(&sh)
+        if sh.compare >= 0 && endsClean(&sh) && endingWith(&sh, &end, true) && endsPlainly(&sh, &end, 1) {
+            k = counterOf(&sh, head.statements.get(head.statements.length() - 1), &last.statements)
+        }
+    }
+    local own = turnLocals(&sh, &whole.statements)
+    b.blocks.set(r.head as usize, head)
+    if k < 0 { return false }
+    write(&sh, &end, r, k as usize, &own)
+    return true
+}
+
+/// `runs`.
+export fn runs(b: *Body, cx: *OptContext) -> bool {
+    if cx.opts.ptrBytes != 8 || !mayLoop(b) { return false }
+    local changed = false
+    local reached = Vec<bool>()
+    for i in 1..b.blocks.length() {
+        local r = Run { head: 0, last: 0, side: 0 }
+        if !findRun(b, i as u32, &r) { continue }
+        if reached.length() == 0 { reached = reachableBlocks(b) }
+        if *reached.get(i) && takeRun(cx, b, &r) { changed = true }
+    }
+    return changed
+}
+
+#if test
+/// The MIR of `f` with `turn` in its loop, `len` and `cap` being those of a buffer that grows.
+fn grown(turn: str) -> String {
+    return mirAfter(String("""
+@noinline fn more(p: *u8, n: usize) -> *u8 { return p }
+export fn f(p: *u8, n: usize, v: u8) -> usize {
+    local data = p
+    local len: usize = 0
+    local cap: usize = 0
+    for i in 0..n {
+        TURN
+    }
+    return len + data as usize
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("TURN", turn).asStr(), "runs")
+}
+
+@test fn theTurnsWithRoomAreARun() {
+    local mir = grown("if len == cap {\n cap = cap * 2 + 8\n data = more(data, cap) }\n data[len] = v\n len += 1")
+    assert!(mir.contains(">= const 8"))
+}
+
+@test fn aLimitTheTurnsMoveMakesNoRun() {
+    // The limit moves in every turn, and the counter by two.
+    assert!(!grown("if len == cap { data = more(data, cap) }\n data[len] = v\n len += 1\n cap += 2").contains(">= const 8"))
+    assert!(!grown("if len == cap {\n cap = cap * 2 + 8\n data = more(data, cap) }\n data[len] = v\n len += 2").contains(">= const 8"))
+}
+#endif
