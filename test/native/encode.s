@@ -24,7 +24,9 @@ fsub s0, s1, s2
 fmul d0, d1, d2
 fdiv s0, s1, s2
 fneg d0, d1
-fmov d0, d1
+mov v0.16b, v1.16b
+fmov d0, #1.0
+fmov s3, #-0.125
 fcmp d1, d2
 fmov d0, x1
 fmov s0, w1
