@@ -1,0 +1,402 @@
+// The state of the WebAssembly selector and what every part of it shares: where a local lives, temporaries, loads and
+// stores, copies, literals and the panic path.
+//
+// The value model:
+//   - an expression leaves its value on the operand stack: an integer of up to 32 bits, a `bool` and a pointer as an
+//     `i32` in the canonical form of common/types.xl (extended by its sign or by zeros), an `i64`, an `f32` or an `f64`;
+//     a value held in memory (str, slice, array, tuple, struct, class, interface) is its address, an `i32`;
+//   - a scalar local is a WebAssembly local. One whose address is taken, and every local held in memory, has a slot in
+//     the frame, on a stack of our own in the memory: nothing can point at a WebAssembly local;
+//   - a parameter held in memory is the address of a copy the caller made for the callee, as on i686.
+//
+// The memory: 0 up to STACK_TOP is the stack, which grows down, so one that is too deep leaves the memory and traps
+// instead of running over the globals. Behind it are the globals that start as zero, then the bytes of the module.
+from "std" import Vec, format
+from "std/io" import fprint
+from "../../../hir/abi" import XlcHirModule, XlcHirFunction, view
+from "../../../mir/model" import Module as MirModule, Body
+from "../../../util/bits/arith" import IntOp
+from "../../../util/bits/bits" import alignUp
+from "../../../util/bytes/bytebuf" import ByteBuf
+from "../../../util/collections/textmap" import TextMap
+from "../../common/layout" import Layouts, K_VOID, K_NEVER, K_UNKNOWN, K_VEC
+from "../../common/mirinfo" import BodyInfo
+from "../../common/slots" import slotAbove
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_FLOAT
+from "../encode" import T_I32, T_I64, T_F32, T_F64, OP_UNREACHABLE, OP_IF, OP_END, OP_CALL, OP_DROP, OP_LOCAL_GET,
+    OP_LOCAL_SET, OP_LOCAL_TEE, op, opIndex, open, i32Const, i64Const, load, store, memoryCopy, memoryFill, integerOp
+from "../module" import WasmModule
+
+/// The end of the stack, where its first frame starts.
+export const STACK_TOP: u32 = 1048576
+
+/// Copies and zeros of up to this many bytes are single loads and stores.
+const INLINE_BYTES: u64 = 32
+
+/// Where a local lives.
+export enum Home {
+    None                ///< it holds nothing, or its use evaluates it (common/mirinfo.xl)
+    Wasm(u32)           ///< the WebAssembly local
+    Frame(u32)          ///< its first byte, from the frame pointer on
+    Reference(u32)      ///< the WebAssembly local that holds its address
+}
+
+/// A place in memory: the address in WebAssembly local `base` plus `offset`.
+export struct Base {
+    base: u32
+    offset: u32
+}
+
+/// The value type that holds a scalar.
+export fn valueType(s: Scalar) -> u8 {
+    if s.kind == KIND_FLOAT { return s.bits == 32 ? T_F32 : T_F64 }
+    return s.bits == 64 ? T_I64 : T_I32
+}
+
+/// The bytes a scalar takes in memory.
+export fn bytesOf(s: Scalar) -> u32 { return s.kind == KIND_BOOL ? 1 : s.bits / 8 }
+
+/// The WebAssembly locals of one value type that hold the values between the steps of a statement.
+class Pool {
+    ids: Vec<u32>
+    used: usize
+}
+
+export class Gen {
+    m: *XlcHirModule
+    mir: *MirModule
+    lay: Layouts
+    out: WasmModule
+    bodies: TextMap<u32>        // the MIR body of a function, by its name
+    functions: TextMap<u32>     // the HIR function, by its name
+    globals: TextMap<u32>       // the address of a global, by its name
+    tables: TextMap<u32>        // the address of `vtable.CLASS` and of `itable.TYPE|INTERFACE`
+    literals: TextMap<u32>      // the address of a text with a zero byte behind it
+    views: TextMap<u32>         // the address of the `str` of a text
+    indices: Vec<i32>           // per HIR function: its index in the module, -1 for one without a body
+    elements: Vec<u32>          // per HIR function: its element in the table, 0 for none yet
+    stackPointer: u32           // the global that holds the lowest address of the stack in use
+    textEqual: i32              // the function that compares two `str`, -1 while nothing uses it
+    failed: bool
+
+    // The function at work.
+    f: *XlcHirFunction          // nil outside of one
+    body: *Body
+    info: BodyInfo
+    code: ByteBuf
+    homes: Vec<Home>
+    paramCount: u32
+    locals: Vec<u8>             // the WebAssembly locals behind the parameters
+    pools: [Pool; 4]
+    framed: bool                // the function sets up a frame, whose size is known only behind the body (func.xl)
+    framePointer: u32
+    savedStack: u32             // the stack pointer of the caller
+    fixedEnd: u32               // the end of the slots of the locals in the frame
+    top: u32                    // the end of the slots in use
+    frame: u32                  // the bytes of the frame
+    frameAlign: u32
+    result: i32                 // the WebAssembly local with the address for a result held in memory, -1 for none
+
+    fn init(self, m: *XlcHirModule, mir: *MirModule) {
+        self.m = m
+        self.mir = mir
+        self.lay = Layouts(m, 4)
+        self.out = WasmModule()
+        self.bodies = TextMap<u32>()
+        self.functions = TextMap<u32>()
+        self.globals = TextMap<u32>()
+        self.tables = TextMap<u32>()
+        self.literals = TextMap<u32>()
+        self.views = TextMap<u32>()
+        self.stackPointer = self.out.addGlobal(STACK_TOP)
+        self.textEqual = -1
+        self.failed = false
+        self.f = nil
+        self.body = nil
+        self.info = BodyInfo()
+        self.code = ByteBuf()
+        self.result = -1
+        for b, i in mir.bodies { self.bodies.put(b.name.asStr(), i as u32) }
+        for i in 0..m.functionCount as usize { self.functions.put(view(m.functions[i].name), i as u32) }
+    }
+
+    fn fail(self, what: str) {
+        self.failed = true
+        local at: str = self.f == nil ? "" : view(self.f.name)
+        fprint(2, format("error[E0714]: native code generation (wasm32): {} (in `{}`)\n", what, at).asStr())
+    }
+
+    /// Starts function `f`, whose WebAssembly parameters are the first `paramCount` locals.
+    fn begin(self, f: *XlcHirFunction, body: *Body, paramCount: u32, framed: bool) {
+        self.f = f
+        self.body = body
+        self.code = ByteBuf()
+        self.homes = Vec<Home>()
+        self.paramCount = paramCount
+        self.locals = Vec<u8>()
+        for i in 0..4 { self.pools[i] = Pool { } }
+        self.framed = framed
+        self.framePointer = framed ? self.newLocal(T_I32) : 0
+        self.savedStack = framed ? self.newLocal(T_I32) : 0
+        self.fixedEnd = 0
+        self.top = 0
+        self.frame = 0
+        self.frameAlign = 16
+        self.result = -1
+    }
+
+    /// Frees the temporaries: a new statement starts.
+    fn release(self) {
+        for i in 0..4 { self.pools[i].used = 0 }
+        self.top = self.fixedEnd
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Types
+
+    fn scalar(self, ty: str) -> Scalar { return self.lay.scalar(ty) }
+    fn isMem(self, ty: str) -> bool { return self.lay.isMem(ty) }
+
+    fn sizeOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return size
+    }
+
+    fn alignOf(self, ty: str) -> u64 {
+        local size: u64 = 0
+        local align: u64 = 1
+        self.lay.sizeAlign(ty, &size, &align)
+        return align
+    }
+
+    /// Whether a value of type `ty` is nothing at all. The result of an indirect call that returns nothing has no type.
+    fn isVoid(self, ty: str) -> bool {
+        if ty.len == 0 { return true }
+        local k = self.lay.kind(ty)
+        return k == K_VOID || k == K_NEVER
+    }
+
+    /// The value type a value of type `ty` has on the operand stack.
+    fn typeOf(self, ty: str) -> u8 {
+        if self.isMem(ty) { return T_I32 }
+        local k = self.lay.kind(ty)
+        if k == K_UNKNOWN || k == K_VEC { self.fail(format("a value of type `{}`", ty).asStr()) }
+        return valueType(self.scalar(ty))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Locals and frame slots
+
+    /// A new WebAssembly local of value type `t`.
+    fn newLocal(self, t: u8) -> u32 {
+        self.locals.push(t)
+        return self.paramCount + self.locals.length() as u32 - 1
+    }
+
+    /// A WebAssembly local of value type `t` that is free until the statement ends.
+    fn temp(self, t: u8) -> u32 {
+        local pool = &self.pools[(T_I32 - t) as usize]
+        if pool.used == pool.ids.length() { pool.ids.push(self.newLocal(t)) }
+        pool.used += 1
+        return *pool.ids.get(pool.used - 1)
+    }
+
+    fn get(self, id: u32) { opIndex(&self.code, OP_LOCAL_GET, id) }
+    fn set(self, id: u32) { opIndex(&self.code, OP_LOCAL_SET, id) }
+    fn tee(self, id: u32) { opIndex(&self.code, OP_LOCAL_TEE, id) }
+
+    /// The value on the stack moves into a temporary.
+    fn hold(self, t: u8) -> u32 {
+        local id = self.temp(t)
+        self.set(id)
+        return id
+    }
+
+    /// A slot for a value of type `ty` that is free until the statement ends, or stays when a local gets it (func.xl).
+    fn slot(self, size: u64, align: u64) -> Base {
+        local s = slotAbove(self.top, size == 0 ? 1 : size as u32, align as u32)
+        self.top = s.end
+        if s.end > self.frame { self.frame = s.end }
+        if align as u32 > self.frameAlign { self.frameAlign = align as u32 }
+        return Base { base: self.framePointer, offset: s.at }
+    }
+
+    fn slotOf(self, ty: str) -> Base { return self.slot(self.sizeOf(ty), self.alignOf(ty)) }
+
+    // ---------------------------------------------------------------------------------------
+    // Memory
+
+    fn constant(self, v: u64) { i32Const(&self.code, v) }
+
+    /// The address on the stack plus `offset`.
+    fn addOffset(self, offset: u32) {
+        if offset == 0 { return }
+        self.constant(offset as u64)
+        self.word(IntOp.Add)
+    }
+
+    /// Operator `o` on the two `i32` on the stack, without a sign.
+    fn word(self, o: IntOp) { op(&self.code, integerOp(o, false, false)) }
+
+    fn address(self, b: Base) {
+        self.get(b.base)
+        self.addOffset(b.offset)
+    }
+
+    /// The scalar of type `ty` at the address on the stack plus `offset`; for a memory type that address itself.
+    fn loadAt(self, ty: str, offset: u32) {
+        if self.isMem(ty) {
+            self.addOffset(offset)
+            return
+        }
+        local s = self.scalar(ty)
+        if s.kind == KIND_OTHER {
+            op(&self.code, OP_DROP)
+            return
+        }
+        load(&self.code, self.typeOf(ty), bytesOf(s), s.kind == KIND_INT && s.signed, offset)
+    }
+
+    fn loadWord(self, offset: u32) { load(&self.code, T_I32, 4, false, offset) }
+    fn storeWord(self, offset: u32) { store(&self.code, T_I32, 4, offset) }
+
+    /// Stores the scalar of type `ty` on the stack at the address under it plus `offset`.
+    fn storeAt(self, ty: str, offset: u32) {
+        store(&self.code, self.typeOf(ty), bytesOf(self.scalar(ty)), offset)
+    }
+
+    /// Copies `size` bytes from the address on the stack to `to`.
+    fn copyTo(self, to: Base, size: u64) {
+        local source = self.hold(T_I32)
+        if size > INLINE_BYTES {
+            self.address(to)
+            self.get(source)
+            self.constant(size)
+            memoryCopy(&self.code)
+            return
+        }
+        local at: u32 = 0
+        while at < size as u32 {
+            local n = chunk(size as u32 - at)
+            local t: u8 = n == 8 ? T_I64 : T_I32
+            self.get(to.base)
+            self.get(source)
+            load(&self.code, t, n, false, at)
+            store(&self.code, t, n, to.offset + at)
+            at += n
+        }
+    }
+
+    /// Zeros `size` bytes at `to`.
+    fn zeroAt(self, to: Base, size: u64) {
+        if size > INLINE_BYTES {
+            self.address(to)
+            self.constant(0)
+            self.constant(size)
+            memoryFill(&self.code)
+            return
+        }
+        local at: u32 = 0
+        while at < size as u32 {
+            local n = chunk(size as u32 - at)
+            self.get(to.base)
+            if n == 8 { i64Const(&self.code, 0) } else { self.constant(0) }
+            store(&self.code, n == 8 ? T_I64 : T_I32, n, to.offset + at)
+            at += n
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Data
+
+    /// `size` new bytes of the image, zeros, at a multiple of `align`; returns their address.
+    fn reserve(self, size: u64, align: u64) -> u32 {
+        local data = &self.out.data
+        local end = self.out.dataAt as u64 + data.length() as u64
+        local at = alignUp(end, align)
+        data.fill(0, (at - end + size) as usize)
+        return at as u32
+    }
+
+    /// Writes the low `n` bytes of `v` at address `at` of the image.
+    fn poke(self, at: u32, v: u64, n: u32) {
+        for k in 0..n as usize {
+            *self.out.data.ptr((at - self.out.dataAt) as usize + k) = ((v >> (k * 8) as u64) & 0xff) as u8
+        }
+    }
+
+    /// The address of `text`, which has a zero byte behind it.
+    fn literal(self, text: str) -> u32 {
+        local found = self.literals.get(text)
+        if found != nil { return *found }
+        local data = &self.out.data
+        local at = self.out.dataAt + data.length() as u32
+        data.putStr(text)
+        data.putU8(0)
+        self.literals.put(text, at)
+        return at
+    }
+
+    /// The address of a `str` value of `text`. Nothing writes to it: who takes a value held in memory copies it.
+    fn textView(self, text: str) -> u32 {
+        local found = self.views.get(text)
+        if found != nil { return *found }
+        local bytes = self.literal(text)
+        local at = self.reserve(8, 4)
+        self.poke(at, bytes as u64, 4)
+        self.poke(at + 4, text.len as u64, 4)
+        self.views.put(text, at)
+        return at
+    }
+
+    /// The HIR function `name`; -1 when there is none.
+    fn findFunction(self, name: str) -> i32 {
+        local found = self.functions.get(name)
+        return found == nil ? -1 : *found as i32
+    }
+
+    /// The value of a pointer to HIR function `i`: its element in the table. 0, reported, when it has no body.
+    fn element(self, i: u32) -> u32 {
+        local index = *self.indices.get(i as usize)
+        if index < 0 {
+            self.fail(format("`{}` is declared only, and imports are not supported yet", view(self.m.functions[i as usize].name)).asStr())
+            return 0
+        }
+        if *self.elements.get(i as usize) == 0 { self.elements.set(i as usize, self.out.addElement(index as u32)) }
+        return *self.elements.get(i as usize)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Checks
+
+    /// Ends the program: `message` goes to the function registered as `panic`, when there is one.
+    fn panicWith(self, message: str) {
+        local i = view(self.m.panicFunction).len > 0 ? self.findFunction(view(self.m.panicFunction)) : -1
+        if i >= 0 && *self.indices.get(i as usize) >= 0 {
+            self.constant(self.literal(message) as u64)
+            opIndex(&self.code, OP_CALL, *self.indices.get(i as usize) as u32)
+        }
+        op(&self.code, OP_UNREACHABLE)
+    }
+
+    /// Panics with `message` when the `i32` on the stack is not 0.
+    fn panicIf(self, message: str) {
+        open(&self.code, OP_IF)
+        self.panicWith(message)
+        op(&self.code, OP_END)
+    }
+
+    /// Hands the code of the function at work, behind `prolog`, to function `index` of the module.
+    fn finish(self, index: u32, prolog: *ByteBuf) {
+        local f = self.out.function(index)
+        for t in self.locals { f.locals.push(*t) }
+        f.code.putStr(prolog.asStr())
+        f.code.putStr(self.code.asStr())
+        self.f = nil
+    }
+}
+
+/// The bytes of the next access of a copy with `left` bytes to go.
+fn chunk(left: u32) -> u32 { return left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1 }

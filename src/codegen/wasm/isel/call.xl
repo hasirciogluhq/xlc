@@ -1,0 +1,257 @@
+// Calls of the WebAssembly selector: direct, virtual, interface and indirect ones, the builtins and the drop glue.
+//
+// The convention, the same for every function of the module:
+//   - a scalar argument is passed as it is, one held in memory as the address of a copy that the callee owns;
+//   - `void` arguments and results are not there;
+//   - a result held in memory goes to the address in the last parameter. It is the last one because the address of the
+//     destination is computed behind the arguments (common/mirinfo.xl).
+// `call_indirect` compares the type of the callee with the one it names, so both come from `signatureOf`.
+from "std" import Vec, format
+#if test
+from "std/testing" import assert
+#endif
+from "../../../hir/abi" import XlcHirFunction, view
+from "../../../mir/model" import Terminator, Operand, CL_DIRECT, CL_INDIRECT, CL_VIRTUAL, CL_INTERFACE, CL_SYSCALL,
+    BI_ALLOC, BI_ATOMIC_LOAD, BI_ATOMIC_STORE, BI_ATOMIC_CAS, BI_ATOMIC_ADD, BI_FENCE, BI_ASM, isImageWord
+from "../../../util/bits/arith" import IntOp
+from "../../common/mirinfo" import operandType
+from "../encode" import T_I32, T_I64, OP_UNREACHABLE, OP_IF, OP_END, OP_CALL, OP_DROP, op, opIndex, open, callIndirect, integerOp
+from "../module" import Signature
+from "gen" import Gen
+from "place" import genOperand, genAddress, storeToPlace
+
+/// The signature of a function with parameters of the types `params` that returns `ret`.
+fn signatureOf(g: *Gen, params: *Vec<str>, ret: str) -> Signature {
+    local s = Signature()
+    for p in params {
+        if !g.isVoid(*p) { s.params.push(g.typeOf(*p)) }
+    }
+    if g.isMem(ret) {
+        s.params.push(T_I32)
+    } else if !g.isVoid(ret) {
+        s.results.push(g.typeOf(ret))
+    }
+    return s
+}
+
+export fn functionSignature(g: *Gen, f: *XlcHirFunction) -> Signature {
+    local params = Vec<str>()
+    for i in 0..f.paramCount as usize { params.push(view(f.locals[i].typeName)) }
+    return signatureOf(g, &params, view(f.ret))
+}
+
+/// The result type of the function pointer type `spelling`: what stands behind the arrow after its parameters.
+fn resultOf(spelling: str) -> str {
+    local depth = 0
+    local i: usize = 0
+    while i < spelling.len {
+        if spelling[i] == b'(' { depth += 1 }
+        if spelling[i] == b')' {
+            depth -= 1
+            // `fn(c)(...)` has the convention in parentheses of its own.
+            if depth == 0 && !(i + 1 < spelling.len && spelling[i + 1] == b'(') { break }
+        }
+        i += 1
+    }
+    return i + 5 <= spelling.len ? spelling[i + 5..] : "void"
+}
+
+@test fn theResultStandsBehindTheParameters() {
+    assert!(resultOf("fn() -> i32") == "i32" && resultOf("fn(c)(i32) -> *u8") == "*u8")
+    assert!(resultOf("fn(fn(i8) -> i16, (u8, u8)) -> fn(i32) -> void") == "fn(i32) -> void")
+}
+
+/// Calls HIR function `i`, whose arguments are on the stack.
+fn callFunction(g: *Gen, i: u32) {
+    local index = *g.indices.get(i as usize)
+    if index < 0 {
+        g.element(i)    // reports it
+        return
+    }
+    opIndex(&g.code, OP_CALL, index as u32)
+}
+
+/// The HIR function `name`; -1, reported, when there is none.
+fn functionNamed(g: *Gen, name: str, what: str) -> i32 {
+    local i = g.findFunction(name)
+    if i < 0 { g.fail(what) }
+    return i
+}
+
+/// Pushes argument `o`.
+fn genArgument(g: *Gen, o: *Operand) {
+    local ty = operandType(g.body, o)
+    genOperand(g, o)
+    if !g.isMem(ty) { return }
+    local copy = g.slotOf(ty)
+    g.copyTo(copy, g.sizeOf(ty))
+    g.address(copy)
+}
+
+/// Pushes where the result of type `ty` of call `t` goes, when it is held in memory.
+fn genResultAddress(g: *Gen, t: *Terminator, ty: str) {
+    if !g.isMem(ty) { return }
+    if t.hasDestination { genAddress(g, &t.destination) } else { g.address(g.slotOf(ty)) }
+}
+
+/// Takes the scalar result of type `ty` of call `t` off the stack.
+fn takeResult(g: *Gen, t: *Terminator, ty: str) {
+    if g.isMem(ty) || g.isVoid(ty) { return }
+    if t.hasDestination { storeToPlace(g, &t.destination, ty) } else { op(&g.code, OP_DROP) }
+}
+
+fn genDirect(g: *Gen, t: *Terminator) {
+    local i = functionNamed(g, t.callee.name.asStr(), "a call of an unknown function")
+    if i < 0 { return }
+    local ret = view(g.m.functions[i as usize].ret)
+    for a in t.args { genArgument(g, a) }
+    genResultAddress(g, t, ret)
+    callFunction(g, i as u32)
+    takeResult(g, t, ret)
+}
+
+/// The result type of method `slot` of the interface `name`.
+fn methodResult(g: *Gen, name: str, slot: u32) -> str {
+    for i in 0..g.m.interfaceCount as usize {
+        local it = &g.m.interfaces[i]
+        if view(it.name) == name && slot < it.methodCount { return view(it.methods[slot as usize].ret) }
+    }
+    g.fail(format("internal error: no method {} in interface `{}`", slot, name).asStr())
+    return "void"
+}
+
+/// A call through the table: of a virtual method, of a method of an interface value, or of a function pointer.
+fn genIndirect(g: *Gen, t: *Terminator) {
+    local kind = t.callee.kind
+    local ret = "void"
+    local params = Vec<str>()
+    // What the element is read from: the object, the itable, or the element itself.
+    local source: u32 = 0
+    if kind == CL_VIRTUAL {
+        local i = functionNamed(g, t.callee.name.asStr(), "a virtual call of an unknown function")
+        if i < 0 { return }
+        ret = view(g.m.functions[i as usize].ret)
+        source = g.temp(T_I32)
+    } else {
+        local ty = operandType(g.body, &t.callee.value)
+        genOperand(g, &t.callee.value)
+        source = g.hold(T_I32)
+        if kind == CL_INTERFACE {
+            // `{ data, itable }` is read once, before the arguments; the data is the first one.
+            ret = methodResult(g, ty, t.callee.index)
+            params.push("*u8")
+            g.get(source)
+            g.loadWord(0)
+            g.get(source)
+            g.loadWord(4)
+            g.set(source)
+        } else {
+            ret = resultOf(ty)
+        }
+    }
+    for a, i in t.args {
+        params.push(operandType(g.body, a))
+        genArgument(g, a)
+        if kind == CL_VIRTUAL && i == 0 { g.tee(source) }
+    }
+    genResultAddress(g, t, ret)
+    g.get(source)
+    if kind == CL_VIRTUAL { g.loadWord(0) }
+    if kind != CL_INDIRECT { g.loadWord(t.callee.index * 4) }
+    local s = signatureOf(g, &params, ret)
+    callIndirect(&g.code, g.out.typeOf(&s))
+    takeResult(g, t, ret)
+}
+
+/// `new T`: the memory comes from the function registered as `alloc`.
+fn genAlloc(g: *Gen, t: *Terminator) {
+    local i = functionNamed(g, view(g.m.allocFunction), "`new` has no registered `alloc` function")
+    if i < 0 { return }
+    local ty = t.callee.typeName.asStr()
+    g.constant(g.sizeOf(ty))
+    g.constant(g.alignOf(ty))
+    callFunction(g, i as u32)
+    takeResult(g, t, view(g.m.functions[i as usize].ret))
+}
+
+/// The atomics are plain loads and stores: the module has one thread. The value read goes to the destination.
+fn genAtomic(g: *Gen, t: *Terminator) {
+    local kind = t.callee.builtin
+    local elem = g.lay.elemOf(operandType(g.body, t.args.get(0)))
+    local ty: str = elem.asStr()
+    genOperand(g, t.args.get(0))
+    if kind == BI_ATOMIC_LOAD {
+        g.loadAt(ty, 0)
+        takeResult(g, t, ty)
+        return
+    }
+    if kind == BI_ATOMIC_STORE {
+        genOperand(g, t.args.get(1))
+        g.storeAt(ty, 0)
+        return
+    }
+    local vt = g.typeOf(ty)
+    if vt != T_I32 && vt != T_I64 {
+        g.fail("an atomic of this type")
+        return
+    }
+    local at = g.hold(T_I32)
+    genOperand(g, t.args.get(1))
+    local value = g.hold(vt)
+    local desired = value
+    if kind == BI_ATOMIC_CAS {
+        genOperand(g, t.args.get(2))
+        desired = g.hold(vt)
+    }
+    g.get(at)
+    g.loadAt(ty, 0)
+    local old = g.hold(vt)
+    if kind == BI_ATOMIC_CAS {
+        g.get(old)
+        g.get(value)
+        op(&g.code, integerOp(IntOp.Eq, vt == T_I64, false))
+        open(&g.code, OP_IF)
+    }
+    g.get(at)
+    g.get(desired)
+    if kind == BI_ATOMIC_ADD {
+        g.get(old)
+        op(&g.code, integerOp(IntOp.Add, vt == T_I64, false))
+    }
+    g.storeAt(ty, 0)
+    if kind == BI_ATOMIC_CAS { op(&g.code, OP_END) }
+    g.get(old)
+    takeResult(g, t, ty)
+}
+
+fn genBuiltin(g: *Gen, t: *Terminator) {
+    local kind = t.callee.builtin
+    if kind == BI_ALLOC {
+        genAlloc(g, t)
+    } else if kind == BI_ASM {
+        g.fail("`__builtin_asm`: WebAssembly has no assembler here")
+    } else if isImageWord(kind) {
+        g.fail("the tables of a backtrace and of unwinding are not supported yet")
+    } else if kind != BI_FENCE {
+        genAtomic(g, t)
+    }
+}
+
+/// The `Call` terminator `t`, without the way on.
+export fn genCall(g: *Gen, t: *Terminator) {
+    switch t.callee.kind {
+        case CL_DIRECT { genDirect(g, t) }
+        case CL_VIRTUAL, CL_INTERFACE, CL_INDIRECT { genIndirect(g, t) }
+        case CL_SYSCALL { g.fail("`syscall`: WebAssembly has no system calls") }
+        default { genBuiltin(g, t) }
+    }
+    if t.targets.length() == 0 { op(&g.code, OP_UNREACHABLE) }
+}
+
+/// The `Drop` terminator: calls the glue with the address of the place.
+export fn genDrop(g: *Gen, t: *Terminator) {
+    local i = functionNamed(g, t.glue.asStr(), "a drop of an unknown glue function")
+    if i < 0 { return }
+    genAddress(g, &t.place)
+    callFunction(g, i as u32)
+}

@@ -1,0 +1,495 @@
+// Rvalues of the WebAssembly selector: arithmetic, comparisons, conversions, and the values built in memory.
+//
+// What WebAssembly does differently is evened out here:
+//   - a division by zero and the smallest integer by -1 trap: the first is checked and panics, the second wraps;
+//   - a shift takes its count modulo the width: a count of the width or more gives 0, or the sign for a signed `>>`;
+//   - there is no arithmetic below 32 bits: a result that can leave its width is cut back to it (`normalize`).
+from "std" import format
+from "../../../mir/model" import Rvalue, Operand, OK_CONSTANT, CK_NONE, RK_USE, RK_ADDRESS_OF, RK_UNARY, RK_BINARY,
+    RK_CAST, RK_AGGREGATE, RK_REPEAT, RK_ZERO, RK_SLICE, RK_TO_INTERFACE
+from "../../../util/bits/arith" import IntOp, intOp, isCompare
+from "../../common/layout" import K_STR, K_SLICE, K_ARRAY, K_STRUCT
+from "../../common/mirinfo" import placeType, operandType
+from "../../common/repeat" import REPEAT_UNROLLED, isZeroConstant
+from "../../common/types" import Scalar, KIND_OTHER, KIND_INT, KIND_BOOL, KIND_FLOAT
+from "../encode" import T_I32, T_I64, OP_LOOP, OP_IF, OP_ELSE, OP_END, OP_BR_IF, OP_CALL, OP_DROP, OP_SELECT, OP_I32_EQZ,
+    OP_I64_EQZ, OP_F32_NEG, OP_F32_SQRT, OP_F64_NEG, OP_F64_SQRT, OP_I32_WRAP, OP_I64_EXTEND_S, OP_I64_EXTEND_U,
+    OP_F32_DEMOTE, OP_F64_PROMOTE, OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, op, opIndex, open, i64Const, zeroConst, truncate,
+    convert, integerOp, floatOp, memoryFill
+from "gen" import Gen, Base, valueType
+from "place" import genOperand, genWord, genAddress, genPlace, genZero, scale, constantOf
+from "runtime" import textEqual
+
+/// The value of rvalue `r` of type `ty`; one held in memory is built in the frame, and its address is the value.
+export fn genRvalue(g: *Gen, r: *Rvalue, ty: str) {
+    switch r.kind {
+        case RK_USE { genOperand(g, r.operands.get(0)) }
+        case RK_ADDRESS_OF { genAddress(g, &r.place) }
+        case RK_UNARY { genUnary(g, r, ty) }
+        case RK_BINARY { genBinary(g, r, ty) }
+        case RK_CAST { genCast(g, r.operands.get(0), ty) }
+        default {
+            if g.isMem(ty) {
+                local to = g.slotOf(ty)
+                buildAt(g, r, ty, to)
+                g.address(to)
+            } else if r.kind == RK_ZERO {
+                genZero(g, ty)
+            } else {
+                g.fail(format("rvalue kind {} of type `{}`", r.kind, ty).asStr())
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Values in memory
+
+/// Writes rvalue `r` of memory type `ty` to `to`. An aggregate writes field after field, so `to` must not be read by
+/// its operands (stmt.xl).
+export fn buildAt(g: *Gen, r: *Rvalue, ty: str, to: Base) {
+    switch r.kind {
+        case RK_ZERO, RK_AGGREGATE { buildAggregate(g, r, ty, to) }
+        case RK_REPEAT { buildRepeat(g, r, ty, to) }
+        case RK_SLICE { buildSlice(g, r, to) }
+        case RK_TO_INTERFACE {
+            // `{ data, itable }`
+            genOperand(g, r.operands.get(0))
+            local data = g.hold(T_I32)
+            g.get(to.base)
+            g.get(data)
+            g.storeWord(to.offset)
+            g.get(to.base)
+            g.constant(tableAddress(g, format("itable.{}|{}", r.name.asStr(), ty).asStr()) as u64)
+            g.storeWord(to.offset + 4)
+        }
+        default {
+            genRvalue(g, r, ty)
+            g.copyTo(to, g.sizeOf(ty))
+        }
+    }
+}
+
+/// The address of the table `name` (data.xl); 0, reported, when there is none.
+export fn tableAddress(g: *Gen, name: str) -> u32 {
+    local at = g.tables.get(name)
+    if at != nil { return *at }
+    g.fail(format("internal error: no table `{}`", name).asStr())
+    return 0
+}
+
+/// What the first word of an object of class `name` holds; 0 when it has none.
+export fn vtableOf(g: *Gen, name: str) -> u32 {
+    local l = g.lay.of(name)
+    if l == nil || !l.hasVptr { return 0 }
+    local a = g.lay.aggregate(name)
+    // An `@repr(c)` class has two words in front of the functions, as on every target.
+    return tableAddress(g, format("vtable.{}", name).asStr()) + (a != nil && a.reprC != 0 ? 8 : 0)
+}
+
+fn buildAggregate(g: *Gen, r: *Rvalue, ty: str, to: Base) {
+    g.zeroAt(to, g.sizeOf(ty))
+    local lk = g.lay.kind(ty)
+    local vtable = lk == K_STRUCT ? vtableOf(g, ty) : 0
+    if vtable != 0 {
+        g.get(to.base)
+        g.constant(vtable as u64)
+        g.storeWord(to.offset)
+    }
+    if r.kind == RK_ZERO { return }
+    local size = lk == K_ARRAY ? g.sizeOf(g.lay.elemOf(ty).asStr()) : 0
+    for o, i in r.operands {
+        local at = lk == K_ARRAY ? size * i as u64 : g.lay.fieldOff(ty, r.fields.length() > 0 ? *r.fields.get(i) : i as u32)
+        storeOperand(g, o, operandType(g.body, o), Base { base: to.base, offset: to.offset + at as u32 })
+    }
+}
+
+/// Stores the value of `o` of type `ty` at `to`.
+fn storeOperand(g: *Gen, o: *Operand, ty: str, to: Base) {
+    if g.isVoid(ty) { return }
+    if g.isMem(ty) {
+        genOperand(g, o)
+        g.copyTo(to, g.sizeOf(ty))
+        return
+    }
+    g.get(to.base)
+    genOperand(g, o)
+    g.storeAt(ty, to.offset)
+}
+
+/// `[v; n]`: zeros are one fill, a few elements single stores, and more a loop.
+fn buildRepeat(g: *Gen, r: *Rvalue, ty: str, to: Base) {
+    local elem = g.lay.elemOf(ty)
+    local size = g.sizeOf(elem.asStr())
+    local o = r.operands.get(0)
+    if isZeroConstant(o) {
+        g.zeroAt(to, size * r.count)
+        return
+    }
+    genOperand(g, o)
+    if r.count == 0 || size == 0 {
+        op(&g.code, OP_DROP)
+        return
+    }
+    local value = g.hold(g.typeOf(elem.asStr()))
+    if r.count <= REPEAT_UNROLLED {
+        for i in 0..r.count { storeElement(g, elem.asStr(), value, Base { base: to.base, offset: to.offset + (size * i) as u32 }) }
+        return
+    }
+    if size == 1 && !g.isMem(elem.asStr()) {
+        g.address(to)
+        g.get(value)
+        g.constant(r.count)
+        memoryFill(&g.code)
+        return
+    }
+    local at = g.temp(T_I32)
+    g.address(to)
+    g.set(at)
+    open(&g.code, OP_LOOP)
+    storeElement(g, elem.asStr(), value, Base { base: at, offset: 0 })
+    g.get(at)
+    g.addOffset(size as u32)
+    g.tee(at)
+    g.address(Base { base: to.base, offset: to.offset + (size * r.count) as u32 })
+    g.word(IntOp.Ne)
+    opIndex(&g.code, OP_BR_IF, 0)
+    op(&g.code, OP_END)
+}
+
+/// Stores the value of type `ty` that WebAssembly local `value` holds at `to`.
+fn storeElement(g: *Gen, ty: str, value: u32, to: Base) {
+    if g.isMem(ty) {
+        g.get(value)
+        g.copyTo(to, g.sizeOf(ty))
+        return
+    }
+    g.get(to.base)
+    g.get(value)
+    g.storeAt(ty, to.offset)
+}
+
+/// Whether a slice bound is there.
+fn hasBound(o: *Operand) -> bool { return o.kind != OK_CONSTANT || o.constant.kind != CK_NONE }
+
+/// `place[lo..hi]`: `{ data + lo * size, hi - lo }`. Everything is read before `to` is written, which may be the place.
+fn buildSlice(g: *Gen, r: *Rvalue, to: Base) {
+    local ty: str = placeType(g.body, &r.place)
+    local lk = g.lay.kind(ty)
+    local size = lk == K_STR ? 1 : g.sizeOf(g.lay.elemOf(ty).asStr())
+    local offset = genPlace(g, &r.place)
+    local data = g.temp(T_I32)
+    local length = g.temp(T_I32)
+    if lk == K_STR || lk == K_SLICE {
+        local header = g.hold(T_I32)
+        g.get(header)
+        g.loadWord(offset)
+        g.set(data)
+        g.get(header)
+        g.loadWord(offset + 4)
+    } else {
+        g.addOffset(offset)
+        g.set(data)
+        g.constant(g.lay.arrayLen(ty))
+    }
+    g.set(length)
+    local lo = r.operands.get(0)
+    local hi = r.operands.get(1)
+    if hasBound(lo) { genWord(g, lo) } else { g.constant(0) }
+    local from_ = g.hold(T_I32)
+    if hasBound(hi) { genWord(g, hi) } else { g.get(length) }
+    local end = g.hold(T_I32)
+    if r.checked {
+        g.get(from_)
+        g.get(end)
+        g.word(IntOp.Gt)
+        g.panicIf("slice start past its end")
+        g.get(end)
+        g.get(length)
+        g.word(IntOp.Gt)
+        g.panicIf("slice end past the length")
+    }
+    g.get(to.base)
+    g.get(data)
+    g.get(from_)
+    scale(g, size)
+    g.word(IntOp.Add)
+    g.storeWord(to.offset)
+    g.get(to.base)
+    g.get(end)
+    g.get(from_)
+    g.word(IntOp.Sub)
+    g.storeWord(to.offset + 4)
+}
+
+// -------------------------------------------------------------------------------------------
+// Arithmetic
+
+/// Brings the `i32` on the stack back into the width of `s`, extended as its canonical form is.
+export fn normalize(g: *Gen, s: Scalar) {
+    if s.kind == KIND_BOOL {
+        g.constant(1)
+        g.word(IntOp.And)
+    } else if s.kind == KIND_INT && s.bits < 32 {
+        if s.signed {
+            op(&g.code, s.bits == 8 ? OP_I32_EXTEND8_S : OP_I32_EXTEND16_S)
+        } else {
+            g.constant(((1 as u64) << s.bits as u64) - 1)
+            g.word(IntOp.And)
+        }
+    }
+}
+
+/// `v` as an integer of the width of `s` on the stack.
+fn number(g: *Gen, s: Scalar, v: u64) {
+    if s.bits == 64 { i64Const(&g.code, v) } else { g.constant(v) }
+}
+
+/// Integer operator `o` in the width of `s`.
+fn compute(g: *Gen, o: IntOp, s: Scalar) {
+    op(&g.code, integerOp(o, s.bits == 64, s.kind == KIND_INT && s.signed))
+}
+
+fn genUnary(g: *Gen, r: *Rvalue, ty: str) {
+    local s = g.scalar(ty)
+    local o = r.operands.get(0)
+    local double = s.bits == 64
+    local spelling: str = r.op.asStr()
+    if s.kind == KIND_FLOAT {
+        genOperand(g, o)
+        switch spelling {
+            case "-" { op(&g.code, double ? OP_F64_NEG : OP_F32_NEG) }
+            case "sqrt " { op(&g.code, double ? OP_F64_SQRT : OP_F32_SQRT) }
+            default { g.fail(format("float operator `{}`", spelling).asStr()) }
+        }
+        return
+    }
+    switch spelling {
+        case "-" {
+            number(g, s, 0)
+            genOperand(g, o)
+            compute(g, IntOp.Sub, s)
+        }
+        case "!", "~" {
+            genOperand(g, o)
+            if s.kind == KIND_BOOL {
+                op(&g.code, OP_I32_EQZ)
+                return
+            }
+            number(g, s, ~(0 as u64))
+            compute(g, IntOp.Xor, s)
+        }
+        default { g.fail(format("operator `{}`", spelling).asStr()) }
+    }
+    normalize(g, s)
+}
+
+fn genBinary(g: *Gen, r: *Rvalue, ty: str) {
+    local o = intOp(r.op.asStr())
+    local lhs = r.operands.get(0)
+    local rhs = r.operands.get(1)
+    local lt: str = operandType(g.body, lhs)
+    if g.lay.kind(lt) == K_STR {
+        genOperand(g, lhs)
+        genOperand(g, rhs)
+        opIndex(&g.code, OP_CALL, textEqual(g))
+        if o == IntOp.Ne { op(&g.code, OP_I32_EQZ) }
+        if o != IntOp.Eq && o != IntOp.Ne { g.fail("this operator on `str`") }
+        return
+    }
+    local s = g.scalar(lt)
+    if s.kind == KIND_OTHER || (s.kind == KIND_FLOAT ? floatOp(o, true) : integerOp(o, true, true)) == 0 {
+        g.fail(format("operator `{}` on `{}`", r.op.asStr(), lt).asStr())
+        return
+    }
+    if s.kind == KIND_FLOAT {
+        genOperand(g, lhs)
+        genOperand(g, rhs)
+        op(&g.code, floatOp(o, s.bits == 64))
+        return
+    }
+    if isCompare(o) {
+        genOperand(g, lhs)
+        genOperand(g, rhs)
+        compute(g, o, s)
+        return
+    }
+    switch o {
+        case IntOp.Shl, IntOp.Shr { genShift(g, r, o, g.scalar(ty)) }
+        case IntOp.Div, IntOp.Rem { genDivide(g, r, o, s) }
+        default {
+            genOperand(g, lhs)
+            genOperand(g, rhs)
+            compute(g, o, s)
+        }
+    }
+    // These stay in the width their operands have.
+    if o != IntOp.And && o != IntOp.Or && o != IntOp.Xor && o != IntOp.Rem && o != IntOp.Shr { normalize(g, g.scalar(ty)) }
+}
+
+fn genDivide(g: *Gen, r: *Rvalue, o: IntOp, s: Scalar) {
+    local t = valueType(s)
+    local rhs = r.operands.get(1)
+    genOperand(g, r.operands.get(0))
+    genOperand(g, rhs)
+    local v: u64 = 0
+    local known = constantOf(g, rhs, &v)
+    // Only the smallest integer of the full width has no negative to hold; a narrower one is cut back by `normalize`.
+    local wraps = o == IntOp.Div && s.signed && s.bits >= 32 && !(known && v as i64 != -1 && v as u32 != 0xffffffff)
+    local checked = r.checked && !(known && v != 0)
+    if !wraps && !checked {
+        compute(g, o, s)
+        return
+    }
+    local right = g.hold(t)
+    if checked {
+        g.get(right)
+        op(&g.code, t == T_I64 ? OP_I64_EQZ : OP_I32_EQZ)
+        g.panicIf("division by zero")
+    }
+    if !wraps {
+        g.get(right)
+        compute(g, o, s)
+        return
+    }
+    local left = g.hold(t)
+    local quotient = g.temp(t)
+    g.get(right)
+    number(g, s, ~(0 as u64))
+    compute(g, IntOp.Eq, s)
+    open(&g.code, OP_IF)
+    number(g, s, 0)
+    g.get(left)
+    compute(g, IntOp.Sub, s)
+    g.set(quotient)
+    op(&g.code, OP_ELSE)
+    g.get(left)
+    g.get(right)
+    compute(g, o, s)
+    g.set(quotient)
+    op(&g.code, OP_END)
+    g.get(quotient)
+}
+
+/// A shift of a value of type `s`. The count has a type of its own and is read without a sign, so a negative one is a
+/// large one.
+fn genShift(g: *Gen, r: *Rvalue, o: IntOp, s: Scalar) {
+    local rhs = r.operands.get(1)
+    local ct = g.typeOf(operandType(g.body, rhs))
+    local width: u64 = s.bits == 64 ? 64 : 32
+    local fills = o == IntOp.Shr && s.signed
+    genOperand(g, r.operands.get(0))
+    local v: u64 = 0
+    if constantOf(g, rhs, &v) {
+        if v < width || fills {
+            number(g, s, v < width ? v : width - 1)
+            compute(g, o, s)
+        } else {
+            op(&g.code, OP_DROP)
+            number(g, s, 0)
+        }
+        return
+    }
+    genOperand(g, rhs)
+    if r.inWidth {
+        toWidth(g, ct, s)
+        compute(g, o, s)
+        return
+    }
+    local count = g.hold(ct)
+    if fills {
+        // The count, at most the last bit.
+        g.get(count)
+        toWidth(g, ct, s)
+        number(g, s, width - 1)
+        inWidth(g, count, ct, width)
+        op(&g.code, OP_SELECT)
+        compute(g, o, s)
+        return
+    }
+    g.get(count)
+    toWidth(g, ct, s)
+    compute(g, o, s)
+    number(g, s, 0)
+    inWidth(g, count, ct, width)
+    op(&g.code, OP_SELECT)
+}
+
+/// Whether the count in WebAssembly local `count` of value type `ct` is below `width`.
+fn inWidth(g: *Gen, count: u32, ct: u8, width: u64) {
+    g.get(count)
+    if ct == T_I64 { i64Const(&g.code, width) } else { g.constant(width) }
+    op(&g.code, integerOp(IntOp.Lt, ct == T_I64, false))
+}
+
+/// The shift count of value type `ct` on the stack in the width of `s`.
+fn toWidth(g: *Gen, ct: u8, s: Scalar) {
+    if ct == T_I64 && s.bits != 64 { op(&g.code, OP_I32_WRAP) }
+    if ct != T_I64 && s.bits == 64 { op(&g.code, OP_I64_EXTEND_U) }
+}
+
+// -------------------------------------------------------------------------------------------
+// Conversions
+
+/// `o as ty`.
+fn genCast(g: *Gen, o: *Operand, ty: str) {
+    local from_ = operandType(g.body, o)
+    genOperand(g, o)
+    local s = g.scalar(from_)
+    local to = g.scalar(ty)
+    if s.kind == KIND_OTHER || to.kind == KIND_OTHER {
+        // A value held in memory keeps its address; a scalar cast to `void` is gone.
+        if s.kind != KIND_OTHER && g.isVoid(ty) { op(&g.code, OP_DROP) }
+        return
+    }
+    local wide = s.bits == 64
+    if to.kind == KIND_BOOL {
+        zeroConst(&g.code, valueType(s))
+        op(&g.code, s.kind == KIND_FLOAT ? floatOp(IntOp.Ne, wide) : integerOp(IntOp.Ne, wide, false))
+        return
+    }
+    if s.kind == KIND_FLOAT {
+        if to.kind != KIND_FLOAT {
+            floatToInteger(g, wide, to)
+        } else if s.bits != to.bits {
+            op(&g.code, wide ? OP_F32_DEMOTE : OP_F64_PROMOTE)
+        }
+        return
+    }
+    local signed = s.kind == KIND_INT && s.signed
+    if to.kind == KIND_FLOAT {
+        convert(&g.code, wide, to.bits == 64, signed)
+        return
+    }
+    if to.bits == 64 {
+        if !wide { op(&g.code, signed ? OP_I64_EXTEND_S : OP_I64_EXTEND_U) }
+        return
+    }
+    if wide { op(&g.code, OP_I32_WRAP) }
+    local widens = s.bits < to.bits && (!signed || (to.kind == KIND_INT && to.signed))
+    if !widens { normalize(g, to) }
+}
+
+/// The float on the stack to an integer of type `to`, held at the bounds of `to`; NaN gives 0.
+fn floatToInteger(g: *Gen, double: bool, to: Scalar) {
+    local signed = to.kind == KIND_INT && to.signed
+    if to.bits >= 32 {
+        truncate(&g.code, to.bits == 64, double, signed)
+        return
+    }
+    truncate(&g.code, false, double, true)
+    local top = (1 as i64) << (to.bits - (signed ? 1 : 0)) as i64
+    bound(g, signed ? -top : 0, IntOp.Gt)
+    bound(g, top - 1, IntOp.Lt)
+}
+
+/// The signed `i32` on the stack, or `limit` unless value `o` limit holds.
+fn bound(g: *Gen, limit: i64, o: IntOp) {
+    local v = g.temp(T_I32)
+    g.tee(v)
+    g.constant(limit as u64)
+    g.get(v)
+    g.constant(limit as u64)
+    op(&g.code, integerOp(o, false, true))
+    op(&g.code, OP_SELECT)
+}

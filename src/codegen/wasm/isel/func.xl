@@ -1,0 +1,323 @@
+// One function of the WebAssembly selector: the places of its locals, its frame, its statements, and its blocks nested
+// as flow.xl says.
+//
+// The frame: `local.saved = stack pointer; local.frame = stack pointer = saved - size`, and the saved value goes back
+// before each return. A function that needs no memory has none, which is known only once its code is there: it is
+// then generated a second time.
+from "std" import Vec
+from "../../../hir/abi" import XlcHirFunction
+from "../../../mir/model" import Body, Statement, Terminator, Operand, Rvalue, OK_CONSTANT, CK_NONE, RK_ADDRESS_OF,
+    RK_AGGREGATE, RK_REPEAT, RK_ZERO, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_RETURN, TK_UNREACHABLE
+from "../../../util/bits/arith" import IntOp
+from "../../../util/bits/bits" import alignUp
+from "../../../util/bytes/bytebuf" import ByteBuf
+from "../../common/mirinfo" import analyzeBody, placeType
+from "../encode" import T_I32, OP_UNREACHABLE, OP_BLOCK, OP_LOOP, OP_IF, OP_END, OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
+    OP_GLOBAL_GET, OP_GLOBAL_SET, OP_LOCAL_TEE, OP_I32_EQZ, op, opIndex, open, i32Const, integerOp
+from "call" import genCall, genDrop
+from "flow" import Flow
+from "gen" import Gen, Base, Home
+from "place" import genOperand, genPlace, holdPlace, storeToPlace, isPlain, foldedDef
+from "value" import genRvalue, buildAt
+
+/// A label that no branch goes to by its block: an `if`, or the blocks of a dispatch.
+const NO_BLOCK: u32 = 0xffffffff
+
+/// The alignment every frame has.
+const FRAME_ALIGN: u32 = 16
+
+/// Generates HIR function `f` with the body `body` as function `index` of the module.
+export fn genFunction(g: *Gen, f: *XlcHirFunction, body: *Body, index: u32) {
+    g.info = analyzeBody(body, &g.lay)
+    local flow = Flow(body)
+    genBody(g, f, body, &flow, needsFrame(g, body))
+    if g.frame > 0 && !g.framed && !g.failed { genBody(g, f, body, &flow, true) }
+    local prolog = ByteBuf()
+    writeProlog(g, &prolog)
+    g.finish(index, &prolog)
+}
+
+/// Whether local `i` has a slot in the frame. A parameter held in memory has the copy of the caller.
+fn livesInFrame(g: *Gen, body: *Body, i: u32) -> bool {
+    if g.info.isFolded(i) || g.info.isUnused(i) { return false }
+    local ty: str = body.locals.get(i as usize).typeName.asStr()
+    return g.isMem(ty) ? i >= body.paramCount : g.info.isTaken(i)
+}
+
+fn needsFrame(g: *Gen, body: *Body) -> bool {
+    for i in 0..body.locals.length() as u32 {
+        if livesInFrame(g, body, i) { return true }
+    }
+    return false
+}
+
+fn genBody(g: *Gen, f: *XlcHirFunction, body: *Body, flow: *Flow, framed: bool) {
+    local params: u32 = 0
+    for i in 0..body.paramCount as usize {
+        if !g.isVoid(body.locals.get(i).typeName.asStr()) { params += 1 }
+    }
+    local inMemory = g.isMem(body.ret.asStr())
+    g.begin(f, body, params + (inMemory ? 1 : 0), framed)
+    if inMemory { g.result = params as i32 }
+    placeLocals(g)
+    local w = Writer(g, flow)
+    if flow.nested { w.block(0) } else { w.dispatch() }
+    // The end of the function is not reached, which the type check cannot see behind the last block.
+    op(&g.code, OP_UNREACHABLE)
+}
+
+/// Gives each local its home. A scalar parameter that needs an address moves into its slot.
+fn placeLocals(g: *Gen) {
+    local next: u32 = 0
+    for l, k in g.body.locals {
+        local i = k as u32
+        local ty: str = l.typeName.asStr()
+        local isParam = i < g.body.paramCount
+        local param = next
+        if isParam && !g.isVoid(ty) { next += 1 }
+        if g.isVoid(ty) || g.info.isFolded(i) || g.info.isUnused(i) {
+            g.homes.push(Home.None)
+        } else if livesInFrame(g, g.body, i) {
+            local at = g.slotOf(ty)
+            g.homes.push(Home.Frame(at.offset))
+            if isParam {
+                g.get(at.base)
+                g.get(param)
+                g.storeAt(ty, at.offset)
+            }
+        } else if isParam {
+            g.homes.push(g.isMem(ty) ? Home.Reference(param) : Home.Wasm(param))
+        } else {
+            g.homes.push(Home.Wasm(g.newLocal(g.typeOf(ty))))
+        }
+    }
+    g.fixedEnd = g.top
+}
+
+fn writeProlog(g: *Gen, out: *ByteBuf) {
+    if !g.framed { return }
+    opIndex(out, OP_GLOBAL_GET, g.stackPointer)
+    opIndex(out, OP_LOCAL_TEE, g.savedStack)
+    i32Const(out, alignUp(g.frame, FRAME_ALIGN) as u64)
+    op(out, integerOp(IntOp.Sub, false, false))
+    if g.frameAlign > FRAME_ALIGN {
+        i32Const(out, ~(g.frameAlign as u64 - 1))
+        op(out, integerOp(IntOp.And, false, false))
+    }
+    opIndex(out, OP_LOCAL_TEE, g.framePointer)
+    opIndex(out, OP_GLOBAL_SET, g.stackPointer)
+}
+
+// -------------------------------------------------------------------------------------------
+// Statements
+
+/// Whether evaluating `o` reads only constants and locals other than `avoid`: then an aggregate can be built over
+/// `avoid` while `o` is read.
+fn readsNot(g: *Gen, o: *Operand, avoid: u32) -> bool {
+    if o.kind == OK_CONSTANT { return true }
+    if !o.place.isLocal() || o.place.localId == avoid { return false }
+    if !g.info.isFolded(o.place.localId) { return true }
+    local r = &foldedDef(g, o.place.localId).value
+    if r.kind == RK_ADDRESS_OF { return false }
+    for x in r.operands {
+        if !readsNot(g, x, avoid) { return false }
+    }
+    return true
+}
+
+fn buildsInPlace(g: *Gen, r: *Rvalue, avoid: u32) -> bool {
+    if r.kind != RK_AGGREGATE && r.kind != RK_REPEAT { return true }
+    for o in r.operands {
+        if !readsNot(g, o, avoid) { return false }
+    }
+    return true
+}
+
+fn genStatement(g: *Gen, s: *Statement) {
+    if s.place.isLocal() && g.info.isFolded(s.place.localId) { return }
+    local ty: str = placeType(g.body, &s.place)
+    if g.isVoid(ty) {
+        if s.value.kind != RK_ZERO { genRvalue(g, &s.value, ty) }
+    } else if !g.isMem(ty) {
+        genScalar(g, s, ty)
+    } else {
+        local to = holdPlace(g, &s.place)
+        if s.place.isLocal() && buildsInPlace(g, &s.value, s.place.localId) {
+            buildAt(g, &s.value, ty, to)
+        } else {
+            genRvalue(g, &s.value, ty)
+            g.copyTo(to, g.sizeOf(ty))
+        }
+    }
+    g.release()
+}
+
+/// The value goes before the address (common/mirinfo.xl), but an address that evaluates nothing may go first, where
+/// the store wants it.
+fn genScalar(g: *Gen, s: *Statement, ty: str) {
+    local direct = false
+    if s.place.isLocal() {
+        switch *g.homes.get(s.place.localId as usize) {
+            case Home.Wasm(_), Home.None { direct = true }
+            default {}
+        }
+    }
+    if direct || !isPlain(g, &s.place) {
+        genRvalue(g, &s.value, ty)
+        storeToPlace(g, &s.place, ty)
+        return
+    }
+    local offset = genPlace(g, &s.place)
+    genRvalue(g, &s.value, ty)
+    g.storeAt(ty, offset)
+}
+
+fn genReturn(g: *Gen, t: *Terminator) {
+    local ret: str = g.body.ret.asStr()
+    local o = &t.operand
+    if o.kind == OK_CONSTANT && o.constant.kind == CK_NONE {
+        if g.isMem(ret) || !g.isVoid(ret) {
+            op(&g.code, OP_UNREACHABLE)
+            return
+        }
+    } else {
+        genOperand(g, o)
+        if g.isMem(ret) { g.copyTo(Base { base: g.result as u32, offset: 0 }, g.sizeOf(ret)) }
+    }
+    if g.framed {
+        g.get(g.savedStack)
+        opIndex(&g.code, OP_GLOBAL_SET, g.stackPointer)
+    }
+    op(&g.code, OP_RETURN)
+}
+
+// -------------------------------------------------------------------------------------------
+// Blocks
+
+/// Writes the blocks of a function. `labels` are the blocks and loops that are open, the innermost last; a label has
+/// the basic block that a branch to it runs next.
+class Writer {
+    g: *Gen
+    flow: *Flow
+    labels: Vec<u32>
+    state: i32      ///< of a dispatch: the WebAssembly local with the number of the block to run, else -1
+
+    fn init(self, g: *Gen, flow: *Flow) {
+        self.g = g
+        self.flow = flow
+        self.state = -1
+    }
+
+    fn open(self, code: u8, block: u32) {
+        open(&self.g.code, code)
+        self.labels.push(block)
+    }
+
+    fn close(self) {
+        op(&self.g.code, OP_END)
+        self.labels.pop()
+    }
+
+    /// How many labels are open inside the one of `block`.
+    fn depthOf(self, block: u32) -> u32 {
+        local n = self.labels.length()
+        for k in 0..n {
+            if *self.labels.get(n - 1 - k) == block { return k as u32 }
+        }
+        panic("wasm: a branch to a block that is not open")
+    }
+
+    /// Writes block `b` and all it dominates.
+    fn block(self, b: u32) {
+        local loops = *self.flow.loops.get(b as usize)
+        if loops { self.open(OP_LOOP, b) }
+        local inner = self.flow.inner.get(b as usize)
+        local n = inner.length()
+        // The join that comes first in the order is left first, so its block is the innermost.
+        for k in 0..n { self.open(OP_BLOCK, *inner.get(n - 1 - k)) }
+        self.content(b)
+        for j in inner {
+            self.close()
+            self.block(*j)
+        }
+        if loops { self.close() }
+    }
+
+    /// Every block as a case of one loop, for a graph that cannot be nested.
+    fn dispatch(self) {
+        local code = &self.g.code
+        local n = self.flow.order.length()
+        self.state = self.g.newLocal(T_I32) as i32
+        self.open(OP_LOOP, 0)
+        for k in 0..n { self.open(OP_BLOCK, NO_BLOCK) }
+        self.g.get(self.state as u32)
+        opIndex(code, OP_BR_TABLE, n as u32 - 1)
+        for k in 0..n as u32 { code.uleb(k as u64) }
+        for b in self.flow.order {
+            self.close()
+            self.content(*b)
+        }
+        self.close()
+    }
+
+    /// Whether a branch to `to` from `source` is one instruction; else the block is written where it is needed.
+    fn isBranch(self, source: u32, to: u32) -> bool {
+        return self.state < 0 && (*self.flow.joins.get(to as usize) || self.flow.isBack(source, to))
+    }
+
+    /// Goes on with block `to` after `source`.
+    fn goTo(self, source: u32, to: u32) {
+        if self.state >= 0 {
+            self.g.constant(*self.flow.at.get(to as usize) as u64)
+            self.g.set(self.state as u32)
+            opIndex(&self.g.code, OP_BR, self.depthOf(0))
+        } else if self.isBranch(source, to) {
+            opIndex(&self.g.code, OP_BR, self.depthOf(to))
+        } else {
+            self.block(to)
+        }
+    }
+
+    fn content(self, b: u32) {
+        local g = self.g
+        local block = g.body.blocks.get(b as usize)
+        for s in block.statements { genStatement(g, s) }
+        local t = &block.terminator
+        switch t.kind {
+            case TK_GOTO { self.goTo(b, *t.targets.get(0)) }
+            case TK_BRANCH { self.branch(b, t) }
+            case TK_CALL, TK_DROP {
+                if t.kind == TK_CALL { genCall(g, t) } else { genDrop(g, t) }
+                g.release()
+                if t.targets.length() > 0 { self.goTo(b, *t.targets.get(0)) }
+            }
+            case TK_RETURN {
+                genReturn(g, t)
+                g.release()
+            }
+            case TK_UNREACHABLE { op(&g.code, OP_UNREACHABLE) }
+            default { g.fail("`try` is not supported yet") }
+        }
+    }
+
+    fn branch(self, b: u32, t: *Terminator) {
+        local code = &self.g.code
+        local yes = *t.targets.get(0)
+        local no = *t.targets.get(1)
+        genOperand(self.g, &t.operand)
+        self.g.release()
+        if self.isBranch(b, yes) {
+            opIndex(code, OP_BR_IF, self.depthOf(yes))
+            self.goTo(b, no)
+        } else if self.isBranch(b, no) {
+            op(code, OP_I32_EQZ)
+            opIndex(code, OP_BR_IF, self.depthOf(no))
+            self.goTo(b, yes)
+        } else {
+            self.open(OP_IF, NO_BLOCK)
+            self.goTo(b, yes)
+            self.close()
+            self.goTo(b, no)
+        }
+    }
+}

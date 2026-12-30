@@ -45,7 +45,27 @@ const runCase = (level: string): E2eCase =>
     return node ? ok() : { kind: "skip", why: "built, not run: no node" };
   });
 
-const refusedCase = (): E2eCase =>
+/** language.xl: the native build proves its checks, the module must pass the same ones. */
+const languageCase = (level: string): E2eCase =>
+  single(`wasm/language${level}`, async (env) => {
+    const dir = await env.dir(`wasm-language${level}`);
+    const node = env.has("node");
+    const source = env.src("wasm", "language.xl");
+    const native = join(dir, "language");
+    const image = join(dir, "language.wasm");
+    for (const args of [[level, "-o", native], ["--target", TARGET, level, "-o", image]]) {
+      const b = await env.build([source, ...args]);
+      if (b.code !== 0) return bad(`build ${args.join(" ")}`, b.output);
+    }
+    const runs = [[native], ...(node ? [["node", "--no-warnings", "-e", HOST, image]] : [])];
+    for (const cmd of runs) {
+      const r = await runProgram(cmd, { timeoutMs: 60_000 });
+      if (r.code !== 0) return bad(`${cmd[0]}: check ${r.code} failed`, r.output);
+    }
+    return node ? ok() : { kind: "skip", why: "the module is built, not run: no node" };
+  });
+
+const refusedCase =(): E2eCase =>
   single("wasm/refused", async (env) => {
     const dir = await env.dir("wasm-refused");
     for (const [form, flags, message] of REFUSED) {
@@ -57,4 +77,10 @@ const refusedCase = (): E2eCase =>
     return ok();
   });
 
-export const wasmCases = (): E2eCase[] => [runCase("-O0"), runCase("-O3"), refusedCase()];
+export const wasmCases = (): E2eCase[] => [
+  runCase("-O0"),
+  runCase("-O3"),
+  languageCase("-O0"),
+  languageCase("-O3"),
+  refusedCase(),
+];

@@ -1,0 +1,248 @@
+// Places and operands of the WebAssembly selector: the address of a MIR place, and what reading an operand leaves on
+// the operand stack (value model: gen.xl). Reading a folded temporary (common/mirinfo.xl) evaluates its definition
+// right there, so everything here keeps the order of common/mirinfo.xl.
+from "std" import format
+from "../../../mir/model" import Place, Projection, Operand, Constant, Statement, OK_CONSTANT, PK_FIELD,
+    PK_INDEX, RK_USE, CK_NONE, CK_INT, CK_FLOAT, CK_BOOL, CK_NIL, CK_STR, CK_FUNCTION, CK_GLOBAL, CK_THREAD_LOCAL
+from "../../../util/bits/arith" import IntOp
+from "../../common/layout" import K_INT, K_STR, K_SLICE, K_ARRAY
+from "../../common/mirinfo" import placeType, operandType
+from "../../common/types" import canonical, KIND_FLOAT, KIND_OTHER
+from "../encode" import T_I32, T_I64, OP_I32_WRAP, OP_I64_EXTEND_U, op, i64Const, f32Const, f64Const, integerOp, zeroConst
+from "gen" import Gen, Base, Home
+from "value" import genRvalue
+
+export fn localType(g: *Gen, i: u32) -> str { return g.body.locals.get(i as usize).typeName.asStr() }
+
+/// The definition of folded local `i`.
+export fn foldedDef(g: *Gen, i: u32) -> *Statement {
+    return g.body.blocks.get(*g.info.defBlock.get(i as usize) as usize).statements.get(*g.info.defStmt.get(i as usize) as usize)
+}
+
+/// The integer constant operand `o` is, directly or through folded copies.
+export fn constantOf(g: *Gen, o: *Operand, out: *u64) -> bool {
+    if o.kind == OK_CONSTANT {
+        *out = o.constant.intBits
+        return o.constant.kind == CK_INT
+    }
+    return o.place.isLocal() && constantLocal(g, o.place.localId, out)
+}
+
+fn constantLocal(g: *Gen, i: u32, out: *u64) -> bool {
+    if !g.info.isFolded(i) { return false }
+    local r = &foldedDef(g, i).value
+    return r.kind == RK_USE && constantOf(g, r.operands.get(0), out)
+}
+
+/// The value of local `i`; for a memory type its address.
+export fn genLocal(g: *Gen, i: u32) {
+    if g.info.isFolded(i) {
+        genRvalue(g, &foldedDef(g, i).value, localType(g, i))
+        return
+    }
+    switch *g.homes.get(i as usize) {
+        case Home.None {}
+        case Home.Wasm(id) { g.get(id) }
+        case Home.Reference(id) { g.get(id) }
+        case Home.Frame(offset) {
+            g.get(g.framePointer)
+            g.loadAt(localType(g, i), offset)
+        }
+    }
+}
+
+/// Whether the address of `p` can be computed before a value that stands in front of it: no step checks an index or
+/// evaluates a folded temporary.
+export fn isPlain(g: *Gen, p: *Place) -> bool {
+    if g.info.isFolded(p.localId) { return false }
+    for pr in p.projections {
+        if pr.kind == PK_INDEX && (pr.checked || g.info.isFolded(pr.index)) { return false }
+    }
+    return true
+}
+
+/// Leaves an address on the stack; place `p` is at the returned offset from it.
+export fn genPlace(g: *Gen, p: *Place) -> u32 {
+    local ty: str = localType(g, p.localId)
+    local offset: u32 = 0
+    // Whether the address of the value is on the stack; else the value is, a pointer.
+    local located = false
+    switch *g.homes.get(p.localId as usize) {
+        case Home.Frame(at) {
+            g.get(g.framePointer)
+            offset = at
+            located = true
+        }
+        case Home.Reference(id) {
+            g.get(id)
+            located = true
+        }
+        case Home.Wasm(_), Home.None {
+            genLocal(g, p.localId)
+            located = g.isMem(ty)
+        }
+    }
+    for pr in p.projections {
+        if pr.kind == PK_FIELD {
+            offset += g.lay.fieldOff(ty, pr.field) as u32
+        } else {
+            local lk = g.lay.kind(ty)
+            // The pointer that `*p` and `p[i]` go through.
+            if lk == K_INT {
+                if located { g.loadWord(offset) }
+                offset = 0
+                located = true
+            }
+            if pr.kind == PK_INDEX { offset = genIndex(g, ty, lk, pr, offset) }
+        }
+        ty = pr.typeName.asStr()
+    }
+    if !located { g.fail("the address of a value that is not in memory") }
+    return offset
+}
+
+/// Steps from the address on the stack plus `offset`, where an array, a view or the first element a pointer points at
+/// is, to the element `pr` names. Returns the offset of the element from the address it leaves.
+fn genIndex(g: *Gen, ty: str, lk: u32, pr: *Projection, offset: u32) -> u32 {
+    local size = lk == K_STR ? 1 : g.sizeOf(pr.typeName.asStr())
+    local known: u64 = 0
+    if lk == K_ARRAY && constantLocal(g, pr.index, &known) && known < g.lay.arrayLen(ty) {
+        return offset + (known * size) as u32
+    }
+    local view = lk == K_STR || lk == K_SLICE
+    local header = view ? g.hold(T_I32) : 0
+    genLocal(g, pr.index)
+    local t = g.typeOf(localType(g, pr.index))
+    local index = g.hold(t)
+    if pr.checked && (view || lk == K_ARRAY) {
+        // Without a sign, so a negative index is too large as well.
+        g.get(index)
+        if view {
+            g.get(header)
+            g.loadWord(offset + 4)
+        } else {
+            g.constant(g.lay.arrayLen(ty))
+        }
+        if t == T_I64 { op(&g.code, OP_I64_EXTEND_U) }
+        op(&g.code, integerOp(IntOp.Ge, t == T_I64, false))
+        g.panicIf(lk == K_STR ? "str index out of bounds" : lk == K_SLICE ? "slice index out of bounds" : "array index out of bounds")
+    }
+    if view {
+        g.get(header)
+        g.loadWord(offset)
+    }
+    g.get(index)
+    if t == T_I64 { op(&g.code, OP_I32_WRAP) }
+    scale(g, size)
+    g.word(IntOp.Add)
+    return view ? 0 : offset
+}
+
+/// The `i32` on the stack times `size`.
+export fn scale(g: *Gen, size: u64) {
+    if size == 1 { return }
+    g.constant(size)
+    g.word(IntOp.Mul)
+}
+
+/// The address of place `p`.
+export fn genAddress(g: *Gen, p: *Place) { g.addOffset(genPlace(g, p)) }
+
+/// The address of place `p`, held until the statement ends.
+export fn holdPlace(g: *Gen, p: *Place) -> Base {
+    local offset = genPlace(g, p)
+    return Base { base: g.hold(T_I32), offset: offset }
+}
+
+/// Stores the value of type `ty` on the stack at place `p`, whose address is computed after it.
+export fn storeToPlace(g: *Gen, p: *Place, ty: str) {
+    if g.isVoid(ty) { return }
+    if p.isLocal() {
+        switch *g.homes.get(p.localId as usize) {
+            case Home.Wasm(id) {
+                if !g.isMem(ty) {
+                    g.set(id)
+                    return
+                }
+            }
+            default {}
+        }
+    }
+    local value = g.hold(g.typeOf(ty))
+    if g.isMem(ty) {
+        local to = holdPlace(g, p)
+        g.get(value)
+        g.copyTo(to, g.sizeOf(ty))
+        return
+    }
+    local offset = genPlace(g, p)
+    g.get(value)
+    g.storeAt(ty, offset)
+}
+
+// -------------------------------------------------------------------------------------------
+// Operands
+
+fn genConstant(g: *Gen, c: *Constant) {
+    local ty: str = c.typeName.asStr()
+    switch c.kind {
+        case CK_NONE {}
+        case CK_INT, CK_BOOL, CK_NIL, CK_FLOAT {
+            local s = g.scalar(ty)
+            if s.kind == KIND_OTHER {
+                if !g.isVoid(ty) { g.fail("a constant of a type held in memory") }
+            } else if s.kind == KIND_FLOAT {
+                local v = c.kind == CK_FLOAT ? c.floatValue : (c.intBits as i64) as f64
+                if s.bits == 32 { f32Const(&g.code, v as f32) } else { f64Const(&g.code, v) }
+            } else {
+                local v = canonical(c.kind == CK_BOOL ? c.boolValue as u64 : c.kind == CK_INT ? c.intBits : 0, s)
+                if s.bits == 64 { i64Const(&g.code, v) } else { g.constant(v) }
+            }
+        }
+        case CK_STR { g.constant((ty == "str" ? g.textView(c.text.asStr()) : g.literal(c.text.asStr())) as u64) }
+        case CK_FUNCTION {
+            local i = g.findFunction(c.text.asStr())
+            if i < 0 {
+                g.fail("a reference to an unknown function")
+                return
+            }
+            g.constant(functionValue(g, i as u32) as u64)
+        }
+        case CK_GLOBAL, CK_THREAD_LOCAL {
+            // There is one thread, so what each thread has for itself is there once.
+            local at = g.globals.get(c.text.asStr())
+            if at == nil {
+                g.fail(format("global `{}` is declared only, and imports are not supported yet", c.text.asStr()).asStr())
+                return
+            }
+            g.constant(*at as u64)
+        }
+        default { g.fail("a thread-local global of a shared library") }
+    }
+}
+
+/// The value of a pointer to HIR function `i`; nil for a weak one that nothing defines.
+export fn functionValue(g: *Gen, i: u32) -> u32 {
+    local f = &g.m.functions[i as usize]
+    return f.weak != 0 && f.hasBody == 0 ? 0 : g.element(i)
+}
+
+/// The value of operand `o`; for a memory type its address.
+export fn genOperand(g: *Gen, o: *Operand) {
+    if o.kind == OK_CONSTANT {
+        genConstant(g, &o.constant)
+    } else if o.place.isLocal() {
+        genLocal(g, o.place.localId)
+    } else {
+        local offset = genPlace(g, &o.place)
+        g.loadAt(placeType(g.body, &o.place), offset)
+    }
+}
+
+/// The low 32 bits of integer operand `o`.
+export fn genWord(g: *Gen, o: *Operand) {
+    genOperand(g, o)
+    if g.typeOf(operandType(g.body, o)) == T_I64 { op(&g.code, OP_I32_WRAP) }
+}
+
+export fn genZero(g: *Gen, ty: str) { zeroConst(&g.code, g.typeOf(ty)) }
