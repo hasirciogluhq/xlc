@@ -51,8 +51,8 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
   link 27, sema 25. At `-O3` opt takes 481 ms and codegen 157.
 - The largest passes at `-O3`, summed over all threads: copy-prop 431 ms, licm 357, bce 327,
   simplify-cfg 289, gvn 258, sroa 251.
-- Generated code at `-O3`, 2026-12-28, 60 cases, geometric mean: 1.08x the time of Rust, 0.81x of Go, 1.10x of C,
-  0.98x of C++. The cases that miss the rule are in step 1.
+- Generated code at `-O3`, 2026-12-30, 60 cases, geometric mean: 0.95x the time of Rust, 0.71x of Go, 1.00x of C,
+  0.87x of C++. The cases that miss the rule are in step 1.
 
 ## Steps
 
@@ -61,31 +61,30 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
 `bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
 
-- 1.1 Loops the others run in vectors or with fewer instructions: hash/splitmix64 21 (15.4); numeric/mandelbrot
-  44 (34.6); strings/naive 20.5 (17.7); memory/sum-rows 26 (23.5).
+- 1.1 Loops the others run in vectors or with fewer instructions: hash/splitmix64 17.5 to 19 (15.4); numeric/mandelbrot
+  35 to 37 (33); strings/naive 20.6 (18.4); memory/sum-rows 19 (16.1).
 - 1.2 `Vec` and `String`: vec/struct-vec 10.7 (C 8.7) and vec/push-grow 16.6 (14.1), more page faults than C
   (`LARGE_SIZE` of the xl-std allocator at 1 MB may give 1 ms of struct-vec, nothing of push-grow); vec/string-build 34.1 with the next std (30), no cause
   proved; vec/insert-front 54.3 (51.4); vec/reverse 20.9 (18.6).
-- 1.3 Sorting: sort10/std-sort 23.4 (Rust 13.4), about 12 instructions an element in the partition
+- 1.3 Sorting: sort10/std-sort 21.2 (Rust 13.4), about 12 instructions an element in the partition
   against 7; merge 66 to 68 (47.5), its branch on the comparison: the form with selects takes 54 by hand, which needs a
   branch with loads, a store and two counters made into selects; comb 79 to 80 (63.8), heap 54.3 (46.9) and shell 84
   (79), no cause proved; radix 4.2 (3.8).
-- 1.4 `HashMap`: lookup-hit 94.8 (Rust 58.9, C 30), string-keys 79.7 (48), lookup-miss 30.2 (21.6), remove 19.5
-  (14.4), insert 34.3 (27.6). A hit takes about 262 instructions, Rust 77: about 200 of them in the caller,
-  where the hash is inlined and its constants are made in the loop; `find` saves 10 registers and loads the
-  fields of the map again.
-  Joining `ror` with the `eor`, `orr` or `and` behind it on arm64 makes lookup-hit 13 percent and sha1 30 percent faster,
-  but sha256 33, a chain of hashes 23 and siphash of a long text 29 percent slower: the joined word takes a cycle
-  more. It needs a rule that leaves chains alone.
-- 1.5 The rest over 1 percent: dp/lcs 46.9 (39.8), graph/dijkstra 24.1 (20.1), graph/union-find 24.1 (20.6),
-  graph/bfs-grid 16.6 (14.2), search/binary-search 117 (105), memory/pointer-chase 333 (299), strings/kmp 26.8
-  (23.7), memory/memcpy 37.6 (34.2), memory/alloc-small 39.3 (35.4), primes/miller-rabin 49.5 (46.2),
+- 1.4 `HashMap`: lookup-hit 80 (Rust 60, C 30), string-keys 78 (48), lookup-miss 27 (21), remove 15.5 (13.4), insert 33
+  (29.5). The table does not fit the caches, so the fewer instructions a lookup takes, the more of them run at once. Left in
+  the loop: two wide constants, the key that goes over the stack for `find`, the test of a slot number just set to `NO_SLOT`.
+- 1.5 The rest over 1 percent: dp/lcs 46.9 (39.8), graph/dijkstra 18.5 (16.3), graph/union-find 22 (19.6),
+  search/binary-search 117 (105), memory/pointer-chase 333 (299), strings/kmp 26.8
+  (23.7), memory/memcpy 34.2 (33.1), primes/miller-rabin 49.5 (46.2),
   search/open-addressing 43.7 (41.3), fileio/lines 53.7 (50.7), fileio/small-writes 272 (257).
 - Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a
   comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants before the
   loop (numeric/mandelbrot stays at 43 on arm64), 64-byte padding of every innermost loop before the blocks have
   their last place (code 9 to 15 percent larger, comb still off the line), the removal of loops with no effect (xlc and bench/cmp have
-  none).
+  none), variables of the source folded into their one use as temporaries are, more than four wide constants
+  before a loop (hashmap).
+- std/crypto/hash/sha256 takes 14.6 or 20.3 ms for 4 MB with the same instructions, by the place of its frame on the
+  stack: no measure of a change.
 
 ### 2. The Windows MSVC targets
 

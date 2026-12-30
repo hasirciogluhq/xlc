@@ -8,7 +8,9 @@
 //   mov a, b; mov b, a           -> mov a, b
 //   add t, b, #i ... ldr [t, #j] -> ldr [b, #(i + j)]
 //                                   (the low bits of the address of a global too)
-//   lsl t, a, #k; add d, b, t   -> add d, b, a, lsl #k
+//   lsl t, a, #k; add d, b, t   -> add d, b, a, lsl #k  (lsr and asr too; `feedsNextTurn`)
+//   ror d, a, #k; eor d, d, b   -> eor d, b, a, ror #k  (and, orr too; `d` may be a local's home:
+//                                   it is written once, with the result of both; `feedsNextTurn`)
 //   str a, [m]; ldr b, [m]       -> str a, [m]; mov b, a
 //   cmp a, #0; b.lt              -> tbnz a, #63          (b.ge: tbz)
 //   and t, a, #(1 << k); cbz t   -> tbz a, #k
@@ -744,6 +746,14 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
     if j0 < 0 { return false }
     local j = j0 as usize
     local v = wordAt(g, p, j)
+    local folded = rotatedInto(w, v)
+    if folded != 0 && !moved && *p.rel.get(j) < 0 && !feedsNextTurn(p, j, fieldD(w)) {
+        setWord(g, p, j, folded)
+        // The rotated register now lives up to here.
+        p.live.set(i, *p.live.get(i) | z(fieldN(w)))
+        p.gone.set(i, true)
+        return true
+    }
     if isMov(v) {
         // The value is computed where it is copied to.
         if temp && fieldM(v) == out && (*p.live.get(j) & bit(out)) == 0 && fieldD(v) != 31 {
@@ -777,9 +787,9 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
     }
     local after = p.ins.get(j)
     local dies = temp && ((*p.live.get(j) & bit(out)) == 0 || (after.defs & bit(out)) != 0)
-    if dies && (w & 0xffc00000) == 0xd3400000 && (w >> 10 & 63) + 1 == (w >> 16 & 63) {
-        // `lsl t, a, #k`, then a sum or a logical operation with `t` unshifted.
-        local k = 63 - (w >> 10 & 63)
+    local by = dies ? shiftField(w) : 0
+    if by != 0 {
+        // The shift, then a sum or a logical operation with `t` unshifted.
         local sum = (v & 0x9f20fc00) == 0x8b000000 && (v >> 22 & 3) == 0
         local logic = (v & 0x9fe0fc00) == 0x8a000000
         local a = fieldN(w)
@@ -790,8 +800,9 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
                 other = fieldM(v)
                 ok = true
             }
-            if ok {
-                setWord(g, p, j, (v & 0xffe0001f) & ~(0x1f0000 as u32) | (a << 16) | (k << 10) | (other << 5))
+            // To the right, the word reads both operands a cycle early: `x ^ x >> k` loses nothing by that.
+            if ok && ((by >> 22) == 0 || other == a || !feedsNextTurn(p, j, fieldD(v))) {
+                setWord(g, p, j, (v & 0xffe0001f) & ~(0x1f0000 as u32) | (a << 16) | by | (other << 5))
                 p.gone.set(i, true)
                 return true
             }
@@ -819,6 +830,109 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
                 return testBit(g, p, i, j, fieldN(w), (w >> 31) != 0 ? 63 : 31, c == 11 || c == 4)
             }
         }
+    }
+    return false
+}
+
+/// The shift type and the amount, in the fields of a shifted operand, of `lsl`, `lsr` or `asr t, a, #k` in 64 bits with
+/// `k` above 0; 0 for any other word.
+fn shiftField(w: u32) -> u32 {
+    local r = w >> 16 & 63
+    local last = w >> 10 & 63
+    if (w & 0xffc00000) == 0xd3400000 && last + 1 == r { return (63 - last) << 10 }
+    if last != 63 || r == 0 { return 0 }
+    if (w & 0xffc00000) == 0xd3400000 { return 1 << 22 | r << 10 }
+    return (w & 0xffc00000) == 0x93400000 ? 2 << 22 | r << 10 : 0
+}
+
+/// What `ubfm` and `sbfm` give in 64 bits, by the pseudocode of the manual, for the forms `shiftField` takes.
+ghost fn bitfield(w: u32, a: u64) -> u64 {
+    local r = (w >> 16 & 63) as u64
+    local last = (w >> 10 & 63) as u64
+    if last < r { return (a & (((1 as u64) << (last + 1)) - 1)) << (64 - r) }
+    return w >> 30 == 2 ? ((a as i64) >> (r as i64)) as u64 : a >> r
+}
+
+@proof fn aShiftFieldIsTheShift() {
+    local a = __builtin_any<u64>()
+    local w = (__builtin_any<bool>() ? 0xd3400000 : 0x93400000) | (__builtin_any<u32>() & 0x3fffff)
+    local f = shiftField(w)
+    if f != 0 {
+        local k = (f >> 10 & 63) as u64
+        local kind = f >> 22 & 3
+        local value = kind == 0 ? a << k : kind == 1 ? a >> k : ((a as i64) >> (k as i64)) as u64
+        assert!(k > 0 && value == bitfield(w, a))
+    }
+}
+
+/// `ror d, a, #n` and then `and`, `orr` or `eor d, d, b` (either operand order) as the one word
+/// `op d, b, a, ror #n`; 0 when `w` and `v` are not that pair. The rotated value is overwritten by the second word,
+/// so nothing reads it after. Both words have one width, `v` shifts nothing and inverts nothing, and `b` is not `d`,
+/// which would name the rotated value twice.
+fn rotatedInto(w: u32, v: u32) -> u32 {
+    // `ror` is `extr` with one register twice; bit 31 and bit 22 are the width.
+    local wide = (w & 0xffe00000) == 0x93c00000
+    if (!wide && (w & 0xffe08000) != 0x13800000) || fieldN(w) != fieldM(w) { return 0 }
+    // Shifted register, `lsl #0`, not `ands`.
+    if (v & 0x1fe0fc00) != 0x0a000000 || (v >> 29 & 3) == 3 || (v >> 31) != (w >> 31) { return 0 }
+    local d = fieldD(w)
+    if d == 31 || fieldD(v) != d || (fieldN(v) == d) == (fieldM(v) == d) { return 0 }
+    local other = fieldN(v) == d ? fieldM(v) : fieldN(v)
+    return (v & 0xff000000) | 0x00c00000 | (fieldN(w) << 16) | ((w >> 10 & 63) << 10) | (other << 5) | d
+}
+
+@test fn rotationJoinsTheLogicalWord() {
+    // ror x1, x2, #51
+    local ror: u32 = 0x93c2cc41
+    // eor x1, x1, x3 and eor x1, x3, x1: eor x1, x3, x2, ror #51
+    assert!(rotatedInto(ror, 0xca030021) == 0xcac2cc61)
+    assert!(rotatedInto(ror, 0xca010061) == 0xcac2cc61)
+    // orr and and keep their operation
+    assert!(rotatedInto(ror, 0xaa030021) == 0xaac2cc61)
+    assert!(rotatedInto(ror, 0x8a030021) == 0x8ac2cc61)
+    // ror w1, w2, #7; eor w1, w1, w3
+    assert!(rotatedInto(0x13821c41, 0x4a030021) == 0x4ac21c61)
+    // another destination, the rotated value twice, ands, eon, a shifted operand, add, another width, an extr of two
+    assert!(rotatedInto(ror, 0xca030024) == 0)
+    assert!(rotatedInto(ror, 0xca010021) == 0)
+    assert!(rotatedInto(ror, 0xea030021) == 0)
+    assert!(rotatedInto(ror, 0xca230021) == 0)
+    assert!(rotatedInto(ror, 0xca030421) == 0)
+    assert!(rotatedInto(ror, 0x8b030021) == 0)
+    assert!(rotatedInto(ror, 0x4a030021) == 0)
+    assert!(rotatedInto(0x93c4cc41, 0xca030021) == 0)
+}
+
+/// Whether the next turn of the innermost loop around word `i` computes with register `d`, which `i` writes; true
+/// outside of a loop, where nothing is known of the caller. The joined word takes two cycles for both operands, the
+/// rotation alone one: that lengthens a chain, as the state of a hash over a text is. A value that ends in its turn, such as
+/// the hash of a key, only gets shorter code, so more turns run at once. A load ends a chain: its address is
+/// only guessed at. The loop is walked in the order of its words; a wrong answer costs time and nothing else.
+fn feedsNextTurn(p: *Peephole, i: usize, d: u32) -> bool {
+    local head: usize = 0
+    local end: usize = p.n
+    for k in i..p.n {
+        local to = *p.to.get(k)
+        if to >= 0 && to as usize <= i && k - to as usize < end - head {
+            head = to as usize
+            end = k
+        }
+    }
+    if end == p.n { return true }
+    local fed = bit(d)
+    for k in i + 1..end + 1 {
+        if *p.gone.get(k) { continue }
+        local w: Ins = *p.ins.get(k)
+        local reads = (w.uses & fed & ~ALWAYS_LIVE) != 0 && w.flow == F_NEXT
+        fed = fed & ~w.defs
+        if reads && (w.form & PURE) != 0 { fed = fed | w.defs }
+    }
+    fed = fed & ~ALWAYS_LIVE & ~FLAGS
+    for k in head..i {
+        if *p.gone.get(k) { continue }
+        local w: Ins = *p.ins.get(k)
+        if w.flow != F_STOP && (w.uses & fed) != 0 { return true }
+        fed = fed & ~w.defs
     }
     return false
 }

@@ -231,7 +231,9 @@ relies on, each with its source. Keep it current with every codegen change.
   folded temporary's reads count at its use). Locals whose intervals do not overlap share a
   register. An interval that holds a value across a call terminator takes x19-x28 or d8-d15
   (saved by the prolog); any other may also take x12-x15 or d24-d31, which leave the expression
-  pool for that function only, so a leaf function saves nothing. `x = y` copies prefer one
+  pool for that function only, so a leaf function saves nothing. One that also meets no call, return or
+  prolog may take x8 and the last of x0-x7 (`RegSet.passing`). The pool keeps as many of those as the largest
+  expression of the function takes (`bodyNeed`, an upper bound, and `HELD` for what the generators hold beside it). `x = y` copies prefer one
   register (coalescing); when registers run out the lightest interval (uses weighted by loop
   depth) is spilled to a stack slot for its whole life. A statement whose value reads no local
   held in the destination's register is computed straight into it. A local the landing pad
@@ -242,8 +244,10 @@ relies on, each with its source. Keep it current with every codegen change.
   assignment. test/e2e/reg_alloc.xl, reg_locals.xl, zero_reg_local.xl.
 - Instruction selection (arm64/isel/expr.xl, func.xl, emit.xl): an operand that is a register
   local is read in its home (`srcI`, `srcF`), so no operation, store, argument or return copies
-  it first; a call result goes straight from x0 or d0 to a register local. A call argument is
-  computed straight in x0-x7 or d0-d7, which hold no local; the integer ones leave the temporary
+  it first; a call result goes straight from x0 or d0 to a register local. A float is built in the register of its
+  local also when its first operation reads that register (`builtInPlace`), and copied with `mov.16b`: `fmov` between
+  two `d` registers takes cycles on Apple CPUs. `fmov` with an immediate gives the floats it can name. A call argument is
+  computed straight in x0-x7 or d0-d7, which hold no local at a call; the integer ones leave the temporary
   pool until the call. Only when an argument may need more temporaries than x9-x15 have left (`operandNeed`,
   an upper bound) do the ones up to it wait in frame slots (call.xl). A call is a terminator, so no
   temporary is live across one and the frame has no spill area. An element access at a
@@ -272,6 +276,10 @@ relies on, each with its source. Keep it current with every codegen change.
   stores become `ldp` and `stp`, a compare with 0 or an `and` of one bit and its branch become `tbz` or
   `tbnz`, an `and` and its compare with 0 become `tst`, and the compare with 0 of a `cset` goes, as its flags are still there. Two loads stay apart when the function stores one of the two alone: a pair that waits for
   such a store was 13% slower in the loop of a map iterator.
+  - A rotation and a shift to the right move into the logical operation or sum behind them, but not on a value the
+    next turn of the loop computes with (`feedsNextTurn`): the joined word takes both operands a cycle earlier, which made
+    SipHash of a long text 29% slower. The hash of a key in a lookup loop ends in its turn; 17 words less there let more
+    lookups run at once. `x ^ x >> k` loses nothing and is always joined.
   - Words only go or change in place, so branches only get shorter: `tbz`, which reaches 32 KiB, is
     chosen by the distance before the pass, and past it the compare and the branch stay.
   - A form `decode` does not know reads every register. The register of a local is never dropped or
@@ -291,6 +299,10 @@ relies on, each with its source. Keep it current with every codegen change.
   once, and the index of a loop that walks is not. A later load of the same place takes the value, over a chain of
   blocks with one way in each, with no store into memory and no call between, and with no check the first load did not
   make. Comb sort is unchanged; shell and heap sort gained 4%; test/unit/reload.test.xl.
+  A product, a quotient or a sum of floats is not computed again either, as `x * x` of a loop's test and body.
+- A name for each value (mir/opt/rename.xl, from `-O2`): a local written several times in one block gets a new local for
+  each value but the last, so the passes that follow locals written once see through code that updates in place. The
+  rounds of an inlined SipHash lost their copies.
 - The places of the slots (common/slots.xl) are functions over numbers with proofs: for three locals of any size and
   alignment no two slots share a byte, each is aligned, and with a stack cookie the arrays lie between the other locals
   and the cookie.
