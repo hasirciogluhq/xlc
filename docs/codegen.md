@@ -232,7 +232,8 @@ relies on, each with its source. Keep it current with every codegen change.
   used in place. A folded `x * y` under `+` or `-` becomes `madd`/`msub` (no constant factor;
   operands evaluated left to right). `add`, `sub` and `cmp` take a 12-bit immediate or one
   shifted by 12; a compare with a small negative constant is `cmn`; `and`, `orr`, `eor` take
-  bitmask immediates. Two shifts that rotate a `u32` or `u64` local are one `ror`, `x & ~y` is `bic`,
+  bitmask immediates. Two shifts that rotate a `u32` or `u64` local, by a constant or by `k` and `w - k`, are one
+  `ror` (on x86-64 one `rol` or `ror`, x86_64/isel/rotate.xl), `x & ~y` is `bic`,
   and an operand shifted left by 1 to 4 is part of the operation; any other shift stays an instruction
   of its own, as a fused one delays both operands (crc32 was 13% slower). `x == 0` and `x != 0` (and nil)
   branch with `cbz`/`cbnz`. A select (common/select.xl: a branch whose arms only give one or two
@@ -949,6 +950,17 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
 - `type` and `str` are keywords and cannot name fields or variables.
 - `String` has no indexed store; build bytes in a `Vec<u8>` or in order.
 
+## Builtins for one instruction
+
+- `__builtin_mulHigh`, `popCount`, `leadingZeros`, `trailingZeros`, `byteSwap`, `rotateLeft` and `rotateRight` are lowered
+  by src/lower/cpu.xl to the word forms that mir/opt/idioms.xl and the rotation matchers know, so every target
+  and level computes them, and from `-O1` they are the instruction the CPU has. `mulHigh` of 64 bits is the MIR
+  operator `*^` on a 64-bit CPU (`umulh`, `mul`) and four products of halves elsewhere. A count of zeros of 0 is the
+  width, and a rotation counts modulo the width.
+- `__builtin_sqrt` is the MIR operator `sqrt `: `fsqrt`, `sqrtsd`, `vsqrt`. The interpreter and const-prop compute the
+  same bits with src/util/float/sqrt.xl.
+- test/unit/cpu_builtins.test.xl, test/unit/diag/cpu_builtins.xl, test/unit/diag/verify_cpu.xl (the proofs).
+
 ## Layout attributes, initializers and arm64 `asm`
 
 - Layout attributes: `@repr(c)`, `@packed`, `@align(N)` and `@layout(shuffle)` reach the codegen
@@ -962,7 +974,10 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   an object where the file padding differs.
 - arm64 `asm` (arm64/isel/asm.xl): a named operand is `xN` or `wN` (the register xN, the value
   extended by its type); any other name is an E0714 error. `{k}` expands to `wN` for an operand
-  named `wN`, else to `xN`; `{k:w}` and `{k:x}` pick the width. The assembler has the 32-bit
+  named `wN`, else to `xN`; `{k:w}` and `{k:x}` pick the width. The arithmetic, carry, vector, float,
+  SHA, AES and polynomial multiply forms are tables (table.xl, wide.xl, vector.xl, fpu.xl, crypto.xl,
+  access.xl over the parsed operands of operand.xl): each form is a function that gives the word, 0 when
+  the operands have no encoding (test/unit/arm64_asm_*.test.xl). The assembler has the 32-bit
   (w register) form of every instruction with general registers (mov, ldr/str, ldp/stp, add,
   sub, and, orr, eor, cmp, cbz, cbnz; encoders in arm64/encode, checked by
   test/native/encode.xl); one instruction takes x or w registers, not a mix, and an address is

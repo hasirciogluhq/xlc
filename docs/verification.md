@@ -84,6 +84,8 @@ and test/unit/diag/verify_*.xl).
   nothing is left, the line of the proof says that no input gets to its end.
 - `__builtin_wrappingAdd(a, b)`, `__builtin_wrappingSub` and `__builtin_wrappingMul` are the operators
   that may wrap, in any code.
+- The builtins for one instruction of the CPU (src/lower/cpu.xl) are plain operators in a proof. `__builtin_sqrt` has no
+  model (E0797), and a `__builtin_mulHigh` of two unknown 64-bit numbers is mostly too hard (E0798).
 - Proved are the `@proof` functions of the program's own modules, and each plain function of them
   with an `ensures` that stands alone: plain parameters and result, no parameter changed, and no
   global but `const` used in anything it calls. Its inputs are those `requires` allows. Any other

@@ -171,6 +171,11 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - `*T` arithmetic and `as`, `@repr(c)`, `@packed`, `@align(N)`, `@section("x")`, `@naked`, `@threadLocal`, `@weak`,
   `sizeOf`, `offsetOf`, `staticAssert`, `__builtin_asm`, `__builtin_atomic*`, `__builtin_read` and `__builtin_write` (copy
   a value and drop or move nothing), `syscall`. A plain struct is reordered to save space; `@repr(c)` keeps the order.
+- One instruction each, on integers of any width: `__builtin_mulHigh(a, b)` (the upper half of the double-width product),
+  `popCount`, `leadingZeros`, `trailingZeros` (a `u32`), `byteSwap`, `rotateLeft(x, n)`, `rotateRight`; `__builtin_sqrt` of a
+  float. They run at compile time too, and all but `sqrt` in proofs.
+- `__builtin_asm` knows the carry, vector, AES, SHA and carry-less multiply instructions; the flags do not live from one
+  template to the next. Whether the CPU has them is for the program to ask.
 - C: `@library("name") declare fn f(...)`, `export(c) fn`, the function type `fn(c)(...)`. `--emit header` writes the header
   for C and C++: what the program itself exports; a type without `@repr(c)` behind a pointer is only named.
 - **No OS** (`x86_64-unknown-none`, `thumbv7em-none-eabi`): `@entry` is `_start`, usually `@naked`; no stack and no hooks are set up.
