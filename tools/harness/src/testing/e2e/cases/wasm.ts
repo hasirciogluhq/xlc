@@ -1,0 +1,60 @@
+// WebAssembly programs of test/e2e/wasm, run by the WASI host of Node.
+import { join } from "pathe";
+import { bad, type E2eCase, ok, single } from "../check";
+import { runProgram } from "../env";
+
+const TARGET = "wasm32-wasip1";
+
+/** Runs the module argv[1] and ends with its exit code. */
+const HOST = `
+const { WASI } = require("node:wasi");
+const wasi = new WASI({ version: "preview1", returnOnExit: true });
+WebAssembly.instantiate(require("node:fs").readFileSync(process.argv[1]), wasi.getImportObject())
+  .then(({ instance }) => process.exit(wasi.start(instance)));
+`;
+
+/** The `form` of exit.xl and the exit code it ends with. */
+const RUNS: [string, number][] = [
+  ["zero", 0],
+  ["void", 0],
+  ["code", 100],
+  ["narrow", 200],
+];
+
+/** What is refused: the `form`, extra arguments of xlc and a part of the message. */
+const REFUSED: [string, string[], string][] = [
+  ["arguments", [], "error[E0714]"],
+  ["body", [], "error[E0714]"],
+  ["zero", ["--emit=obj"], "does not support another `--emit`"],
+  ["zero", ["--incremental"], "does not support `--incremental`"],
+  ["zero", ["-g"], "does not support `-g`"],
+];
+
+const runCase = (level: string): E2eCase =>
+  single(`wasm/exit${level}`, async (env) => {
+    const dir = await env.dir(`wasm-exit${level}`);
+    const node = env.has("node");
+    for (const [form, code] of RUNS) {
+      const image = join(dir, `${form}.wasm`);
+      const b = await env.build([env.src("wasm", "exit.xl"), "--target", TARGET, `-Dform="${form}"`, level, "-o", image]);
+      if (b.code !== 0) return bad(`build ${form}`, b.output);
+      if (!node) continue;
+      const r = await runProgram(["node", "--no-warnings", "-e", HOST, image], { timeoutMs: 60_000 });
+      if (r.code !== code) return bad(`${form}: exit ${r.code}, want ${code}`, r.output);
+    }
+    return node ? ok() : { kind: "skip", why: "built, not run: no node" };
+  });
+
+const refusedCase = (): E2eCase =>
+  single("wasm/refused", async (env) => {
+    const dir = await env.dir("wasm-refused");
+    for (const [form, flags, message] of REFUSED) {
+      const what = [form, ...flags].join(" ");
+      const b = await env.build([env.src("wasm", "exit.xl"), "--target", TARGET, `-Dform="${form}"`, ...flags, "-o", join(dir, "out")]);
+      if (b.code === 0) return bad(`${what}: built, want an error`, b.output);
+      if (!b.output.includes(message)) return bad(`${what}: another error`, b.output);
+    }
+    return ok();
+  });
+
+export const wasmCases = (): E2eCase[] => [runCase("-O0"), runCase("-O3"), refusedCase()];

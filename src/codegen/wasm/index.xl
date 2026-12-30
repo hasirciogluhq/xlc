@@ -1,0 +1,193 @@
+// The WebAssembly backend: MIR bodies (src/mir) and the declarations of the flat HIR (src/hir/abi.xl) to one
+// module for WASI preview 1 (`wasm32-wasip1`). The module is the program, so this entry stands beside the
+// objects and the linker of the other targets, not behind them.
+//
+//   encode/   instructions        module/   the module and its binary form
+//
+// The host calls `_start`, which calls `@entry` and gives what it returns to `proc_exit`, and finds the memory
+// under the name `memory`.
+// See https://github.com/WebAssembly/WASI/blob/main/legacy/application-abi.md
+//
+// A body is one block that returns a constant so far; every other form is refused with E0714, never skipped.
+from "std" import String, Vec, format
+from "std/io" import fprint
+from "../../hir/abi" import XlcHirModule, XlcHirFunction, view
+from "../../mir/model" import Module as MirModule, Body, Constant, CK_INT, CK_FLOAT, CK_BOOL, CK_NIL, CK_NONE,
+    OK_CONSTANT, TK_RETURN, TK_UNREACHABLE
+from "../../util/bytes/bytebuf" import ByteBuf
+from "../../util/collections/textmap" import TextMap
+from "../common/types" import Scalar, scalarOfW, canonical, KIND_OTHER, KIND_FLOAT
+from "encode" import T_I32, T_I64, T_F32, T_F64, OP_UNREACHABLE, OP_CALL, OP_LOCAL_GET, OP_LOCAL_TEE, OP_END,
+    op, opIndex, ifThen, i32Const, i64Const, f32Const, f64Const
+from "module" import WasmModule, Signature
+
+const POINTER_BITS: u32 = 32
+const WASI: str = "wasi_snapshot_preview1"
+
+/// The value type that holds a scalar.
+fn valueType(s: Scalar) -> u8 {
+    if s.kind == KIND_FLOAT { return s.bits == 32 ? T_F32 : T_F64 }
+    return s.bits == 64 ? T_I64 : T_I32
+}
+
+class Selector {
+    m: *XlcHirModule
+    mir: *MirModule
+    out: WasmModule
+    bodies: TextMap<u32>    // the MIR body of a function, by its name
+    f: *XlcHirFunction      // the function at work, nil outside of one
+    failed: bool
+
+    fn init(self, m: *XlcHirModule, mir: *MirModule) {
+        self.m = m
+        self.mir = mir
+        self.out = WasmModule(1)
+        self.bodies = TextMap<u32>()
+        self.f = nil
+        self.failed = false
+        for b, i in mir.bodies { self.bodies.put(b.name.asStr(), i as u32) }
+    }
+
+    fn fail(self, what: str) {
+        self.failed = true
+        local at: str = self.f == nil ? "" : view(self.f.name)
+        fprint(2, format("error[E0714]: native code generation (wasm32): {} (in `{}`)\n", what, at).asStr())
+    }
+
+    fn scalar(self, spelling: str) -> Scalar {
+        return scalarOfW(self.m, spelling, POINTER_BITS)
+    }
+
+    /// Puts the type of `spelling` into `types`; `void` and `never` have none.
+    fn addType(self, spelling: str, types: *Vec<u8>) {
+        if spelling == "void" || spelling == "never" { return }
+        local s = self.scalar(spelling)
+        if s.kind == KIND_OTHER {
+            self.fail(format("a parameter or result of type `{}` is not supported yet", spelling).asStr())
+            return
+        }
+        types.push(valueType(s))
+    }
+
+    fn signature(self, f: *XlcHirFunction) -> Signature {
+        local s = Signature()
+        for i in 0..f.paramCount as usize { self.addType(view(f.locals[i].typeName), &s.params) }
+        self.addType(view(f.ret), &s.results)
+        return s
+    }
+
+    /// Pushes the value of `c`; `void` pushes nothing.
+    fn constant(self, code: *ByteBuf, c: *Constant) {
+        if c.kind == CK_NONE { return }
+        local s = self.scalar(c.typeName.asStr())
+        if c.kind == CK_FLOAT && s.kind == KIND_FLOAT {
+            if s.bits == 32 { f32Const(code, c.floatValue as f32) } else { f64Const(code, c.floatValue) }
+            return
+        }
+        local plain = c.kind == CK_INT || c.kind == CK_BOOL || c.kind == CK_NIL
+        if !plain || s.kind == KIND_OTHER || s.kind == KIND_FLOAT {
+            self.fail(format("a constant of type `{}` is not supported yet", c.typeName.asStr()).asStr())
+            return
+        }
+        local bits = canonical(c.kind == CK_BOOL ? c.boolValue as u64 : c.kind == CK_NIL ? 0 : c.intBits, s)
+        if s.bits == 64 { i64Const(code, bits) } else { i32Const(code, bits) }
+    }
+
+    fn body(self, b: *Body, code: *ByteBuf) {
+        local first = b.blocks.get(0)
+        local t = &first.terminator
+        if first.statements.length() > 0 || (t.kind != TK_RETURN && t.kind != TK_UNREACHABLE) {
+            self.fail("a body that does more than return a constant is not supported yet")
+        } else if t.kind == TK_UNREACHABLE {
+            op(code, OP_UNREACHABLE)
+        } else if t.operand.kind != OK_CONSTANT {
+            self.fail("a returned value that is no constant is not supported yet")
+        } else {
+            self.constant(code, &t.operand.constant)
+        }
+    }
+
+    /// Adds function `f` with its body and returns its index.
+    fn define(self, f: *XlcHirFunction) -> u32 {
+        self.f = f
+        if f.naked != 0 || f.minAlign != 0 || f.section.len > 0 {
+            self.fail("`@naked`, `@align` and `@section` on a function have no meaning in WebAssembly")
+        }
+        local s = self.signature(f)
+        local index = self.out.declareFunction(&s)
+        local at = self.bodies.get(view(f.name))
+        if at == nil {
+            self.fail("internal error: a function without a MIR body")
+        } else {
+            self.body(self.mir.bodies.get(*at as usize), &self.out.function(index).code)
+        }
+        self.f = nil
+        return index
+    }
+
+    /// `_start`: a program that returns, or returns 0, just ends; another number goes to `proc_exit` (`procExit`).
+    fn boot(self, entry: *XlcHirFunction, entryIndex: u32, procExit: u32) {
+        local none = Signature()
+        local index = self.out.declareFunction(&none)
+        local f = self.out.function(index)
+        opIndex(&f.code, OP_CALL, entryIndex)
+        if view(entry.ret) != "void" {
+            f.locals.push(T_I32)
+            opIndex(&f.code, OP_LOCAL_TEE, 0)
+            ifThen(&f.code)
+            opIndex(&f.code, OP_LOCAL_GET, 0)
+            opIndex(&f.code, OP_CALL, procExit)
+            op(&f.code, OP_END)
+        }
+        self.out.exportFunction("_start", index)
+        self.out.exportMemory("memory")
+    }
+
+    fn program(self) {
+        local entry: *XlcHirFunction = nil
+        for i in 0..self.m.functionCount as usize {
+            if self.m.functions[i].isEntry != 0 && self.m.functions[i].hasBody != 0 { entry = &self.m.functions[i] }
+        }
+        if entry == nil {
+            self.fail("a program needs an `@entry` function")
+            return
+        }
+        self.f = entry
+        if entry.paramCount > 0 { self.fail("arguments of `@entry` are not supported yet") }
+        if self.m.initCount > 0 || self.m.finiCount > 0 { self.fail("`@init` and `@fini` are not supported yet") }
+        local procExit: u32 = 0
+        if view(entry.ret) != "void" {
+            if self.scalar(view(entry.ret)).kind == KIND_OTHER || valueType(self.scalar(view(entry.ret))) != T_I32 {
+                self.fail("`@entry` returns `i32` or nothing")
+            }
+            local exit = Signature()
+            exit.params.push(T_I32)
+            procExit = self.out.importFunction(WASI, "proc_exit", &exit)
+        }
+        local entryIndex: u32 = 0
+        for i in 0..self.m.functionCount as usize {
+            local f = &self.m.functions[i]
+            if f.hasBody == 0 { continue }
+            local index = self.define(f)
+            if f == entry { entryIndex = index }
+        }
+        self.boot(entry, entryIndex, procExit)
+    }
+}
+
+/// The program `m` with the bodies `mir` as the bytes of a `.wasm` file in `out`. False (reported) when it uses
+/// something this backend does not support yet; `out` is not written then.
+export fn wasmProgram(m: *XlcHirModule, mir: *MirModule, out: *ByteBuf) -> bool {
+    local s = Selector(m, mir)
+    s.program()
+    if s.failed { return false }
+    local bytes = s.out.write()
+    out.putStr(bytes.asStr())
+    return true
+}
+
+@test fn narrowValuesArePassedAsI32() {
+    assert!(valueType(Scalar { kind: KIND_FLOAT, bits: 32, signed: true }) == T_F32)
+    assert!(valueType(Scalar { kind: KIND_OTHER, bits: 8, signed: false }) == T_I32)
+    assert!(valueType(Scalar { kind: KIND_OTHER, bits: 64, signed: true }) == T_I64)
+}

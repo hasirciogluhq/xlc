@@ -6,7 +6,7 @@
 //   3. it writes an object file for every target, and links and reads back PE, ELF and Mach-O
 //      programs and libraries of every target, running them where the host can: natively, under
 //      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker), and
-//      kernels in QEMU (bare); Windows drivers are read back (drivers);
+//      kernels in QEMU (bare), WebAssembly in Node (wasm); Windows drivers are read back (drivers);
 //   4. `-o -` streams every output to stdout; 5. `--dump-layout` prints the layouts (objects).
 // `VmSuite` is the other set of cases: the drivers loaded in a virtual machine, only when asked for.
 // Each named check prints one line, `ok   [e2e/NAME]`, `FAIL [e2e/NAME] WHY` or
@@ -36,6 +36,7 @@ import { serveImportCases } from "./cases/serve-imports";
 import { hostSharedCases } from "./cases/shared";
 import { unitCases } from "./cases/units";
 import { linkExeCases } from "./cases/link-exe";
+import { wasmCases } from "./cases/wasm";
 import { windowsCases, windowsSharedCases, winSyscallCases } from "./cases/windows";
 import type { E2eCase } from "./check";
 import { E2eEnv } from "./env";
@@ -71,6 +72,7 @@ async function plan(env: E2eEnv): Promise<E2eCase[]> {
     ...winSyscallCases(),
     ...driverCases(env),
     ...bareCases(),
+    ...wasmCases(),
     ...hostSharedCases(env),
     ...macDylibCases(env),
     ...(await dockerSharedCases(env)),
