@@ -117,6 +117,7 @@ Results: one line per proof and a count on stdout, and for each condition that i
   equations between sums, products or quotients of unknown floats.
 - W0776: as E0798, with `--emit=smt2`: the condition is in the output file (`-o`, default
   `NAME.smt2`), one `(check-sat)` each, and `unsat` proves it.
+- W0799: the program has nothing to prove. The exit status stays 0.
 
 Options: `--unwind N` (default 32) and `@unwind(N)` on one proof limit how often a loop or a recursion
 runs; a loop that only constants drive has no limit. `--solver-conflicts N` (default 50000) limits
