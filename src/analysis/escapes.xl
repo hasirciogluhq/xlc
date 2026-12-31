@@ -47,10 +47,22 @@
 // else of a callee is followed: an argument it keeps in memory reached through another argument,
 // and every call of a function that is not known (no body in the module, through a pointer,
 // virtual, interface), whose result is never marked. The marks of the locals a call could write
-// through a pointer stay as they were. An address made by arithmetic is not followed. The end of
-// a block is not a source: every code generator gives each local its own frame slot for the whole
+// through a pointer stay as they were. An address made by arithmetic is not followed.
+//
+// The end of a block. Every code generator gives each local its own frame slot for the whole
 // function, so the address of a local of an ended block still points at that slot until the
-// function returns.
+// function returns, and using it is no error. A local that needs drop is different: its value is
+// gone after the drop. For the first 64 such locals whose address is taken, the walk keeps two more
+// facts per pointer, as sets: the locals it may point into on some path (`into`), and those of them
+// that were dropped since (`dead`). A drop moves its local from the first set to the second, a new
+// value of the whole local moves it back (the next turn of a loop, an assignment), and a move out of
+// the local removes it from the first, as the value lives on elsewhere. A read or a write through a
+// pointer with a dead local, and passing the pointer to a call, is reported, once per dropped local.
+// The sets are those of the whole value, or of the one field that holds an address; a value with
+// more than one marked part, an array, and a pointer that memory not followed may have changed (its
+// own address is taken, and a call, a drop or a store that may reach it came between) have none. A
+// copy, a comparison and a drop of a value that holds such a pointer are no use of it, and the way
+// from a `drop` that panics to a `catch` tells of no dropped local.
 //
 // Only the locals a flow-insensitive bound finds able to hold a frame address get a column in the
 // rows; every other local is never marked and has no target.
@@ -59,7 +71,8 @@ from "std/mem" import memcpy, memset
 from "../util/source" import Span
 from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, Projection,
     PK_FIELD, PK_DEREF, PK_INDEX, OK_CONSTANT, namesGlobal, RK_USE, RK_ADDRESS_OF, RK_CAST, RK_AGGREGATE,
-    RK_REPEAT, RK_SLICE, RK_TO_INTERFACE, TK_RETURN, TK_CALL, LK_TEMP
+    RK_REPEAT, RK_SLICE, RK_TO_INTERFACE, TK_RETURN, TK_CALL, TK_DROP, CL_INDIRECT, CL_INTERFACE, OK_MOVE,
+    LK_TEMP
 from "../util/collections/vecs" import withCapacity, filled, refill
 from "findings" import Finding, Findings
 from "summary" import Summaries, Summary, paramBit
@@ -97,12 +110,19 @@ fn retarget(t: u64, sel: u32) -> u64 {
     return t == 0 ? 0 : target(targetLocal(t), sel)
 }
 
+/// Whether a value with mask `m` holds one address, as a whole or in one field: `into` and `dead` then
+/// speak of that address.
+fn isOneAddress(m: u64) -> bool {
+    return m != 0 && (m & (m - 1)) == 0
+}
+
 /// The facts at every program point, as rows of `nl` columns, one per local that may ever hold a
 /// frame address (`col`: the column of each local, -1 for one that never does). Row `b` is the
 /// state on entry to block `b`; the last row is the working copy a block's effect is applied to. A
 /// row nothing reached yet is `bottom`. `at` and `obj` are one per local, not per row: where the
 /// address a local was last marked with was taken, and the local it was taken of. They only word
-/// the report.
+/// the report. `into` and `dead` are empty when no local that needs drop has its address taken:
+/// `dropBit` has the bit of each one in them, 0 for every other local.
 class Marks {
     nl: usize
     col: Vec<i32>
@@ -111,8 +131,20 @@ class Marks {
     pt: Vec<u64>
     at: Vec<Span>
     obj: Vec<u32>
+    into: Vec<u64>
+    dead: Vec<u64>
+    dropBit: Vec<u64>
+    taken: Vec<u32>     ///< the locals whose address is taken
+    told: u64           ///< the dropped locals a use was reported of
 
-    fn init(self, rows: usize, col: Vec<i32>, nl: usize) {
+    fn init(self, rows: usize, col: Vec<i32>, nl: usize, taken: Vec<u32>, dropBit: Vec<u64>) {
+        self.taken = taken
+        self.dropBit = dropBit
+        self.told = 0
+        if self.dropBit.length() > 0 {
+            self.into = filled<u64>(rows * nl, 0)
+            self.dead = filled<u64>(rows * nl, 0)
+        }
         self.nl = nl
         self.col = col
         local none: Span = Span { }
@@ -130,15 +162,23 @@ class Marks {
         }
         memcpy(self.mask.slot(dst * self.nl) as *void, self.mask.slot(src * self.nl) as *void, self.nl * 8)
         memcpy(self.pt.slot(dst * self.nl) as *void, self.pt.slot(src * self.nl) as *void, self.nl * 8)
+        if self.dropBit.length() > 0 {
+            memcpy(self.into.slot(dst * self.nl) as *void, self.into.slot(src * self.nl) as *void, self.nl * 8)
+            memcpy(self.dead.slot(dst * self.nl) as *void, self.dead.slot(src * self.nl) as *void, self.nl * 8)
+        }
     }
 
-    /// Merges an incoming edge. True when row `dst` changed.
-    fn join(self, dst: usize, src: usize) -> bool {
+    /// Merges an incoming edge. True when row `dst` changed. Without `drops` the edge tells of no dropped
+    /// local.
+    fn join(self, dst: usize, src: usize, drops: bool) -> bool {
         if *self.reached.get(src) == 0 {
             return false
         }
         if *self.reached.get(dst) == 0 {
             self.copy(dst, src)
+            if !drops && self.nl > 0 && self.dropBit.length() > 0 {
+                memset(self.dead.slot(dst * self.nl) as *void, 0, self.nl * 8)
+            }
             return true
         }
         local changed = false
@@ -160,6 +200,28 @@ class Marks {
             local t = dp[i]
             if t != 0 && t != sp[i] {
                 dp[i] = 0
+                changed = true
+            }
+        }
+        return self.dropBit.length() > 0 && self.joinDrops(dst * nl, src * nl, drops) || changed
+    }
+
+    /// The part of `join` for `into` and `dead`, after the masks: the unions, none for a value that
+    /// holds more than one address now.
+    fn joinDrops(self, dst: usize, src: usize, drops: bool) -> bool {
+        local changed = false
+        for i in 0..self.nl {
+            local a = *self.into.get(dst + i)
+            local d = *self.dead.get(dst + i)
+            local a2 = a | *self.into.get(src + i)
+            local d2 = drops ? d | *self.dead.get(src + i) : d
+            if !isOneAddress(*self.mask.get(dst + i)) {
+                a2 = 0
+                d2 = 0
+            }
+            if a2 != a || d2 != d {
+                self.into.set(dst + i, a2)
+                self.dead.set(dst + i, d2)
                 changed = true
             }
         }
@@ -282,6 +344,10 @@ class Walker {
     curAt: Span       ///< where the address of the value last judged marked was taken
     curObj: u32       ///< the local it was taken of
     curPt: u64        ///< the target of the value last read, 0 for none
+    curInto: u64      ///< the `into` and `dead` of the value last read, 0 when they are not known
+    curDead: u64
+    drops: bool       ///< `into` and `dead` are kept
+    result: u64       ///< the mask of the result of the call last walked; the `cur` fields are its other facts
     call: *Summary    ///< the summary of the callee of the block's terminator (summary.xl)
 
     fn init(self, b: *Body, m: *Marks, row: usize, findings: *Findings, globals: *Vec<u8>, call: *Summary) {
@@ -295,6 +361,10 @@ class Walker {
         self.curAt = none
         self.curObj = 0
         self.curPt = 0
+        self.curInto = 0
+        self.curDead = 0
+        self.result = 0
+        self.drops = m.dropBit.length() > 0
     }
 
     /// The cell of local `id` in the working row, -1 for a local that never holds a frame address.
@@ -360,6 +430,79 @@ class Walker {
         }
     }
 
+    /// The value last read has the `into` and `dead` of local `id`, if its mask `m` is that of one
+    /// address: of the whole local, or of the field step `at` of `p` reads.
+    fn takeDrops(self, id: u32, m: u64, p: *Place, at: usize, upto: usize) {
+        local c = self.cell(id)
+        if !self.drops || c < 0 || !isOneAddress(m) {
+            return
+        }
+        if upto > at {
+            local pr = p.projections.get(at)
+            if upto > at + 1 || pr.kind != PK_FIELD || pr.field >= 62 || m != fieldBit(pr.field) {
+                return
+            }
+        }
+        self.curInto = *self.m.into.get(c as usize)
+        self.curDead = *self.m.dead.get(c as usize)
+    }
+
+    /// Local `id` has the `into` and `dead` of the value last read, or none with `known` false.
+    fn giveDrops(self, id: u32, known: bool) {
+        local c = self.cell(id)
+        if self.drops && c >= 0 {
+            self.m.into.set(c as usize, known ? self.curInto : 0)
+            self.m.dead.set(c as usize, known ? self.curDead : 0)
+        }
+    }
+
+    /// Something not followed may have stored into any local whose address is taken: what these
+    /// point into is not known.
+    fn forgetDrops(self) {
+        if self.drops {
+            for id in self.m.taken { self.giveDrops(*id, false) }
+        }
+    }
+
+    /// The value in local `x` changes for every pointer into it: it is dropped, there is a new one, or
+    /// it moved away.
+    fn dropped(self, x: u32) {
+        local bit = self.bitOf(x)
+        if bit == 0 { return }
+        for i in self.row * self.m.nl..(self.row + 1) * self.m.nl {
+            local a = *self.m.into.get(i)
+            if (a & bit) != 0 {
+                self.m.into.set(i, a & ~bit)
+                self.m.dead.set(i, *self.m.dead.get(i) | bit)
+            }
+        }
+    }
+
+    fn renewed(self, x: u32) {
+        local bit = self.bitOf(x)
+        if bit == 0 { return }
+        for i in self.row * self.m.nl..(self.row + 1) * self.m.nl {
+            local d = *self.m.dead.get(i)
+            if (d & bit) != 0 {
+                self.m.dead.set(i, d & ~bit)
+                self.m.into.set(i, *self.m.into.get(i) | bit)
+            }
+        }
+    }
+
+    fn movedAway(self, x: u32) {
+        local bit = self.bitOf(x)
+        if bit == 0 { return }
+        for i in self.row * self.m.nl..(self.row + 1) * self.m.nl {
+            self.m.into.set(i, *self.m.into.get(i) & ~bit)
+        }
+    }
+
+    /// The bit of local `x` in `into` and `dead`, 0 for one that is not followed.
+    fn bitOf(self, x: u32) -> u64 {
+        return self.drops ? *self.m.dropBit.get(x as usize) : 0
+    }
+
     /// The part target `t` designates, read through step `pr`. A pointer at a whole local of
     /// another type than the step reaches (a conversion the pass does not see) points at a part
     /// not known.
@@ -374,6 +517,8 @@ class Walker {
     /// The mask of the value of the first `upto` steps of `p`; `curPt` becomes its target.
     fn readPlace(self, p: *Place, upto: usize) -> u64 {
         self.curPt = 0
+        self.curInto = 0
+        self.curDead = 0
         local root = p.localId
         local j = throughStep(self.b, p, 0)
         if j < 0 || j as usize >= upto {
@@ -383,6 +528,7 @@ class Walker {
             }
             if r != 0 {
                 self.takeOrigin(root)
+                self.takeDrops(root, self.maskOf(root), p, 0, upto)
             }
             return r
         }
@@ -408,6 +554,9 @@ class Walker {
                 if upto == 1 {
                     self.curPt = self.ptOf(k)
                 }
+                if r != 0 {
+                    self.takeDrops(k, km, p, 1, upto)
+                }
             }
             case sel == SEL_ELEM {
                 r = partRead(km, pr0.typeName.asStr(), p, 1, upto)
@@ -428,6 +577,8 @@ class Walker {
     /// The mask of the value `o` reads; `curPt` becomes its target. A scalar is never marked.
     fn operandValue(self, o: *Operand) -> u64 {
         self.curPt = 0
+        self.curInto = 0
+        self.curDead = 0
         if o.kind == OK_CONSTANT || isScalar(self.typeOf(&o.place)) {
             return 0
         }
@@ -461,6 +612,8 @@ class Walker {
             self.curAt = *at
             self.curObj = p.localId
             self.curPt = target(p.localId, selInside(p, 0))
+            self.curInto = self.bitOf(p.localId)
+            self.curDead = 0
         } else {
             local base = self.readPlace(p, last as usize)
             local t = self.curPt
@@ -500,6 +653,10 @@ class Walker {
             case v.kind == RK_TO_INTERFACE || v.kind == RK_REPEAT {
                 local r = self.operandValue(v.operands.get(0))
                 self.curPt = 0
+                if r != ANY || v.kind == RK_REPEAT {
+                    self.curInto = 0
+                    self.curDead = 0
+                }
                 if v.kind == RK_TO_INTERFACE && r != 0 {
                     return ANY
                 }
@@ -508,6 +665,8 @@ class Walker {
             case v.kind == RK_AGGREGATE {
                 local arr = isArray(self.typeOf(dest))
                 local out: u64 = 0
+                local into: u64 = 0
+                local dead: u64 = 0
                 local at0 = self.curAt
                 local obj0 = self.curObj
                 for i in 0..v.operands.length() {
@@ -519,6 +678,14 @@ class Walker {
                         at0 = self.curAt
                         obj0 = self.curObj
                     }
+                    // A field that holds an address as a part of its own is not followed.
+                    if out == 0 && r == ANY && !arr {
+                        into = self.curInto
+                        dead = self.curDead
+                    } else {
+                        into = 0
+                        dead = 0
+                    }
                     if arr {
                         out |= r
                     } else {
@@ -528,10 +695,14 @@ class Walker {
                 self.curAt = at0
                 self.curObj = obj0
                 self.curPt = 0
+                self.curInto = into
+                self.curDead = dead
                 return out
             }
             default {
                 self.curPt = 0
+                self.curInto = 0
+                self.curDead = 0
                 return 0
             }
         }
@@ -540,6 +711,7 @@ class Walker {
     /// Adds `bits` to the mask of local `k`, whose whole value is no longer known.
     fn addInto(self, k: u32, bits: u64) {
         self.putPt(k, 0)
+        self.giveDrops(k, false)
         if bits != 0 {
             self.putMask(k, self.maskOf(k) | bits)
             self.giveOrigin(k)
@@ -556,6 +728,7 @@ class Walker {
         if start == n {
             self.putMask(k, v)
             self.putPt(k, vp)
+            self.giveDrops(k, isOneAddress(v))
             if v != 0 {
                 self.giveOrigin(k)
             }
@@ -567,6 +740,9 @@ class Walker {
         if start + 1 == n && pr.kind == PK_FIELD && !isArray(t) && pr.field < 62 {
             local bit = fieldBit(pr.field)
             local m = self.maskOf(k) & ~bit
+            if v != 0 || m == 0 {
+                self.giveDrops(k, v == ANY && m == 0)
+            }
             if v != 0 {
                 m |= bit
                 self.giveOrigin(k)
@@ -574,6 +750,7 @@ class Walker {
             self.putMask(k, m)
             return
         }
+        self.giveDrops(k, false)
         if v != 0 {
             self.putMask(k, self.maskOf(k) | writeBits(v, t, p, start, n))
             self.giveOrigin(k)
@@ -608,10 +785,13 @@ class Walker {
         local at0 = self.curAt
         local obj0 = self.curObj
         local base = self.readPlace(q, j as usize)
+        self.curInto = 0
+        self.curDead = 0
         self.curAt = at0
         self.curObj = obj0
         if base != 0 {
             self.forget()
+            self.forgetDrops()
         } else if v != 0 {
             self.reportStore(root, at)
         }
@@ -635,6 +815,8 @@ class Walker {
         return true
     }
 
+    /// Walks the block but for what only its normal end does (`finish`): the row is then the state in
+    /// which a panic of its last call or drop leaves it.
     fn block(self, blk: *BasicBlock) {
         for i in 0..blk.statements.length() {
             self.statement(blk.statements.get(i))
@@ -645,6 +827,11 @@ class Walker {
     fn statement(self, s: *Statement) {
         local v: u64 = 0
         local vp: u64 = 0
+        if self.drops {
+            self.usesOf(s)
+        }
+        self.curInto = 0
+        self.curDead = 0
         if !self.cold(&s.value) {
             v = self.rvalueValue(&s.value, &s.span, &s.place)
             vp = self.curPt
@@ -652,43 +839,152 @@ class Walker {
                 v = 0
                 vp = 0
             }
-        } else if s.place.projections.length() == 0 && *self.m.col.get(s.place.localId as usize) < 0 {
+        }
+        if self.drops {
+            self.movesOf(&s.value.operands)
+            if s.place.isLocal() {
+                self.renewed(s.place.localId)
+            }
+            // An `init` gets the address of the local it gives a value.
+            if s.value.kind == RK_ADDRESS_OF && s.value.place.isLocal() {
+                self.renewed(s.value.place.localId)
+            }
+        }
+        if v == 0 && s.place.projections.length() == 0 && *self.m.col.get(s.place.localId as usize) < 0 {
             return
         }
         self.store(&s.place, v, vp, &s.span)
     }
 
+    /// The whole locals that `operands` move out of.
+    fn movesOf(self, operands: *Vec<Operand>) {
+        for o in operands {
+            if o.kind == OK_MOVE && o.place.isLocal() {
+                self.movedAway(o.place.localId)
+            }
+        }
+    }
+
+    // ---- Uses of a pointer to a dropped local ----
+
+    /// The uses of statement `s`: what it reads and writes through a pointer. An address made from a
+    /// pointer (`&p.f`, a slice) reads nothing there.
+    fn usesOf(self, s: *Statement) {
+        for o in s.value.operands {
+            if o.kind != OK_CONSTANT {
+                self.useThrough(&o.place, &s.span)
+            }
+        }
+        self.useThrough(&s.place, &s.span)
+    }
+
+    /// Reports a read or a write of `p` when the first pointer it goes through points into a dropped
+    /// local.
+    fn useThrough(self, p: *Place, at: *Span) {
+        if *self.m.col.get(p.localId as usize) < 0 {
+            return
+        }
+        local j = throughStep(self.b, p, 0)
+        if j >= 0 && self.readPlace(p, j as usize) != 0 {
+            self.useNow(at)
+        }
+    }
+
+    /// The uses of call `t`: what its arguments read through a pointer, and the pointers it gets.
+    fn usesOfCall(self, t: *Terminator) {
+        for o in t.args { self.useArg(o, &t.span) }
+        if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE {
+            self.useArg(&t.callee.value, &t.span)
+        }
+        if t.hasDestination {
+            self.useThrough(&t.destination, &t.span)
+        }
+    }
+
+    fn useArg(self, o: *Operand, at: *Span) {
+        if o.kind == OK_CONSTANT || *self.m.col.get(o.place.localId as usize) < 0 {
+            return
+        }
+        self.useThrough(&o.place, at)
+        if self.operandValue(o) == ANY {
+            self.useNow(at)
+        }
+    }
+
+    /// The value last read is used: reports each dropped local it may point into, the first time.
+    fn useNow(self, at: *Span) {
+        local dead = self.curDead & ~self.m.told
+        if dead == 0 || self.findings == nil {
+            return
+        }
+        self.m.told |= dead
+        for x in 0..self.b.locals.length() {
+            if (*self.m.dropBit.get(x) & dead) != 0 {
+                self.reportDropped(x as u32, at)
+            }
+        }
+    }
+
     fn terminator(self, t: *Terminator) {
         switch {
             case t.kind == TK_RETURN {
+                if self.drops && t.operand.kind != OK_CONSTANT {
+                    self.useThrough(&t.operand.place, &t.span)
+                }
                 if !isScalar(self.b.ret.asStr()) && self.operandValue(&t.operand) != 0 {
                     self.reportReturn(&t.span)
                 }
             }
             case t.kind == TK_CALL {
-                local res = self.callArgs(t)
+                if self.drops {
+                    self.usesOfCall(t)
+                }
+                self.result = self.callArgs(t)
+                if self.drops {
+                    self.movesOf(&t.args)
+                }
                 if self.call.mayWriteMemory() {
                     self.forget()
+                    self.forgetDrops()
                 }
-                if t.hasDestination {
-                    if res == 0 {
-                        self.curAt = t.span
-                    }
-                    if isScalar(self.typeOf(&t.destination)) {
-                        res = 0
-                    }
-                    self.store(&t.destination, res, 0, &t.span)
+            }
+            case t.kind == TK_DROP {
+                self.forgetDrops()
+                if t.place.isLocal() {
+                    self.dropped(t.place.localId)
                 }
             }
             default {}
         }
     }
 
+    /// Stores the result of the call that ends the block just walked. A call that panics gives none.
+    fn finish(self, t: *Terminator) {
+        if t.kind != TK_CALL || !t.hasDestination {
+            return
+        }
+        local res = self.result
+        if res == 0 {
+            self.curAt = t.span
+        }
+        if isScalar(self.typeOf(&t.destination)) {
+            res = 0
+        }
+        if self.drops && t.destination.isLocal() {
+            self.renewed(t.destination.localId)
+        }
+        self.store(&t.destination, res, 0, &t.span)
+    }
+
     /// The marked arguments of call `t` its callee keeps (summary.xl). One it stores into a
     /// global is reported. Returns the mask of the result: the mask of each marked argument the
     /// callee may return, or any part for one it may return an address inside; `curAt` and
-    /// `curObj` are then the origin of the first.
+    /// `curObj` are then the origin of the first, `curInto` and `curDead` the unions of all.
     fn callArgs(self, t: *Terminator) -> u64 {
+        local into: u64 = 0
+        local dead: u64 = 0
+        self.curInto = 0
+        self.curDead = 0
         local s = self.call
         local want = s.storesGlobal | s.retWhole | s.retInterior
         if !s.known || want == 0 {
@@ -717,15 +1013,22 @@ class Walker {
                     at0 = self.curAt
                     obj0 = self.curObj
                 }
-                if (s.retInterior & jb) != 0 {
-                    res |= ANY
-                } else {
+                if (s.retInterior & jb) == 0 {
                     res |= v
+                } else {
+                    res |= ANY
+                }
+                // What an aggregate points to is not followed into an address inside it.
+                if v == ANY || (s.retInterior & jb) == 0 {
+                    into |= self.curInto
+                    dead |= self.curDead
                 }
             }
         }
         self.curAt = at0
         self.curObj = obj0
+        self.curInto = into
+        self.curDead = dead
         return res
     }
 
@@ -754,6 +1057,20 @@ class Walker {
         f.detail = String("the returned value points into a local, a parameter or a temporary of this function")
         f.reason = String("the frame is gone when the function returns, so the pointer, interface value or slice would dangle")
         f.fix = String("return the value itself, or allocate the object with `new`")
+        self.findings.add(f)
+    }
+
+    /// A use of a pointer into local `x`, which was dropped.
+    fn reportDropped(self, x: u32, at: *Span) {
+        local name = self.describe(x)
+        local f = new Finding("E0767", format("the address of {} is used after {} was dropped", &name, &name))
+        f.label(*at, format("{} is gone here", &name).asStr())
+        if self.curObj == x {
+            self.origin(f)
+        }
+        f.detail = String("a value that needs drop is dropped at the end of its own block")
+        f.reason = String("the pointer outlives the value: what the value owned is freed, and its `drop` ran")
+        f.fix = String("declare the value beside the pointer, or use the pointer only inside the block of the value")
         self.findings.add(f)
     }
 
@@ -852,6 +1169,30 @@ fn findTaken(b: *Body, taken: *Vec<u32>) -> bool {
     return any
 }
 
+/// The bit of each local that needs drop and whose address is taken, for the first 64 of them; empty
+/// when there is none.
+fn findDropBits(b: *Body, taken: *Vec<u32>) -> Vec<u64> {
+    local dropping = filled<u8>(b.locals.length(), 0)
+    for blk in b.blocks {
+        if blk.terminator.kind == TK_DROP && blk.terminator.place.isLocal() {
+            dropping.set(blk.terminator.place.localId as usize, 1)
+        }
+    }
+    local bits = Vec<u64>()
+    local next: u64 = 1
+    for id in taken {
+        if *dropping.get(*id as usize) == 0 || next == 0 {
+            continue
+        }
+        if bits.length() == 0 {
+            bits = filled<u64>(b.locals.length(), 0)
+        }
+        bits.set(*id as usize, next)
+        next <<= 1
+    }
+    return bits
+}
+
 /// Whether statement `s` may store a marked value, when only the locals set in `may` can hold a
 /// frame address.
 fn mayMark(b: *Body, s: *Statement, may: *Vec<u8>) -> bool {
@@ -948,6 +1289,14 @@ fn findColumns(b: *Body, body: usize, sums: *Summaries, taken: *Vec<u32>, nl: *u
     return col
 }
 
+/// Merges row `row` into the entry of block `next`, which is walked again when that changed it.
+fn flowTo(next: u32, m: *Marks, row: usize, drops: bool, work: *Vec<u32>, queued: *Vec<u8>) {
+    if m.join(next as usize, row, drops) && *queued.get(next as usize) == 0 {
+        queued.set(next as usize, 1)
+        work.push(next)
+    }
+}
+
 /// Solves the marks (FIFO worklist from block 0, so the result depends only on the body), then
 /// walks each reached block once more from its entry state to report.
 export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findings) {
@@ -959,7 +1308,8 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
     local nl: usize = 0
     local col = findColumns(b, body, sums, &taken, &nl)
     local workRow = n
-    local m = Marks(n + 1, col, nl)
+    local dropBit = findDropBits(b, &taken)
+    local m = Marks(n + 1, col, nl, taken, dropBit)
     local globals = Vec<u8>()
     findGlobals(b, &globals)
     local work = Vec<u32>()
@@ -976,13 +1326,14 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
         local blk = b.blocks.get(id)
         local w = Walker(b, &m, workRow, nil, &globals, sums.atCall(body, id))
         w.block(blk)
-        local succ = blk.terminator.successors()
-        for k in 0..succ.length() {
-            local next = *succ.get(k) as usize
-            if m.join(next, workRow) && *queued.get(next) == 0 {
-                queued.set(next, 1)
-                work.push(next as u32)
-            }
+        local t = &blk.terminator
+        if t.hasUnwind {
+            // Nearly no `drop` panics: a use in the `catch` is not reported for that way alone.
+            flowTo(t.unwind, &m, workRow, t.kind != TK_DROP, &work, &queued)
+        }
+        w.finish(t)
+        for next in t.targets {
+            flowTo(*next, &m, workRow, true, &work, &queued)
         }
     }
     for id in 0..n {
@@ -990,6 +1341,7 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
             m.copy(workRow, id)
             local w = Walker(b, &m, workRow, findings, &globals, sums.atCall(body, id))
             w.block(b.blocks.get(id))
+            w.finish(&b.blocks.get(id).terminator)
         }
     }
 }
