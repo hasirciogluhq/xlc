@@ -1,0 +1,364 @@
+// Memory reached through a parameter: for each local of one body, the parameter (or a global) its
+// value leads back to, so that a store through it is known as a store into memory of the caller.
+//
+// A local has a root when every write of it agrees on where its address comes from: a parameter
+// that holds an address, or the address of a global. The root says how the value gets there:
+//   - DIRECT: it is the parameter itself, `p`;
+//   - INSIDE: an address inside what the parameter points to, `&p.f`;
+//   - VIA: an address read out of that, `p.f`, or anything further on, `p.f.next`, `p.data + i`.
+// and which field of `*p` the way goes through; WHOLE for `*p` itself, ANY_FIELD when it is not
+// known. Copies, casts, additions and differences (of the address as a number too) and the results
+// of calls whose callee says so (`Summary.reached`) keep a root. `nil` agrees with every root, as
+// nothing is stored through it. A local whose address is taken, a part of which is written, or
+// whose writes lead back to two parameters, has none, and nothing is claimed of a store through it.
+//
+// The roots are solved from "not written yet" down (a finite height of three), over the statements
+// in order, so they depend only on the body and the summaries of its callees.
+//
+// `clobbered` keeps a claim to what still holds when the function returns: a store after which the
+// same field may get another value (`list.push(p)` and later `list.pop()`) claims nothing. Only a
+// call that takes the memory as an argument counts, not one that gets there another way.
+from "std" import Vec
+from "std/testing" import assert
+from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Operand, Rvalue, PK_FIELD, PK_INDEX,
+    OK_CONSTANT, namesGlobal, RK_USE, RK_ADDRESS_OF, RK_CAST, RK_BINARY, RK_SLICE, TK_CALL, TK_DROP, TK_RETURN,
+    TK_TRY
+from "../util/collections/vecs" import refill
+from "../util/collections/bitset" import BitSet
+from "summary" import Summaries, Summary, SUMMARY_PARAMS, isArray, isScalar, placeType, throughStep, typeBefore
+
+// A root: `kind << 16 | base << 8 | field`, 0 for none.
+const NONE: u32 = 0
+const UNSET: u32 = 0xffffffff ///< no write seen yet
+const DIRECT: u32 = 1
+const INSIDE: u32 = 2
+const VIA: u32 = 3
+
+/// The base of a root that is a global.
+export const GLOBAL_BASE: u32 = 64
+/// The field of a root: all of what the parameter points to, or a field not known.
+export const WHOLE: u32 = 254
+export const ANY_FIELD: u32 = 255
+
+fn makeRoot(kind: u32, base: u32, field: u32) -> u32 {
+    return kind << 16 | base << 8 | field
+}
+
+fn kindOf(r: u32) -> u32 { return r >> 16 }
+
+export fn baseOf(r: u32) -> u32 { return (r >> 8) & 0xff }
+
+export fn fieldOf(r: u32) -> u32 { return r & 0xff }
+
+/// What a value is that may be of root `a` or of root `b`.
+fn meet(a: u32, b: u32) -> u32 {
+    if a == UNSET || a == b { return b }
+    if b == UNSET { return a }
+    if a == NONE || b == NONE || baseOf(a) != baseOf(b) { return NONE }
+    return makeRoot(VIA, baseOf(a), fieldOf(a) == fieldOf(b) ? fieldOf(a) : ANY_FIELD)
+}
+
+/// The root of a value that has root `inner` in a callee whose argument has root `arg` here.
+fn compose(inner: u32, arg: u32) -> u32 {
+    if baseOf(inner) == GLOBAL_BASE || arg == NONE || arg == UNSET || kindOf(inner) == DIRECT {
+        return baseOf(inner) == GLOBAL_BASE ? inner : arg
+    }
+    if kindOf(arg) == DIRECT { return makeRoot(kindOf(inner), baseOf(arg), fieldOf(inner)) }
+    return makeRoot(kindOf(inner) == VIA ? VIA : kindOf(arg), baseOf(arg), fieldOf(arg))
+}
+
+/// Whether memory `a` and memory `b` may be the same.
+fn touches(a: u32, b: u32) -> bool {
+    if a == NONE || b == NONE || baseOf(a) != baseOf(b) { return false }
+    return fieldOf(a) >= WHOLE || fieldOf(b) >= WHOLE || fieldOf(a) == fieldOf(b)
+}
+
+/// The roots of the locals of one body.
+export class Reach {
+    b: *Body
+    bi: usize
+    sums: *Summaries
+    root: Vec<u32>      ///< per local
+    opaque: Vec<bool>   ///< per local: written in ways that are not followed
+    solved: bool
+    changed: bool
+    seen: BitSet        ///< of `clobbered`: the blocks walked
+    stack: Vec<u32>
+
+    fn init(self) {
+        self.b = nil
+        self.bi = 0
+        self.sums = nil
+        self.solved = false
+        self.changed = false
+        self.seen = BitSet()
+    }
+
+    /// Turns to body `b`, number `bi` of `sums`; it is solved at the first question.
+    fn start(self, b: *Body, bi: usize, sums: *Summaries) {
+        self.b = b
+        self.bi = bi
+        self.sums = sums
+        self.solved = false
+    }
+
+    // ---- Questions ----
+
+    /// The root of the value of operand `o`, 0 for none.
+    fn ofOperand(self, o: *Operand) -> u32 {
+        self.solve()
+        local r = o.kind == OK_CONSTANT ? self.constantRoot(o) : self.valueRoot(&o.place)
+        return r == UNSET ? NONE : r
+    }
+
+    /// The root of the value every `return` gives back, 0 for none.
+    fn ofResult(self) -> u32 {
+        self.solve()
+        local r = UNSET
+        for blk in self.b.blocks {
+            local t = &blk.terminator
+            if t.kind != TK_RETURN { continue }
+            r = meet(r, t.operand.kind == OK_CONSTANT ? self.constantRoot(&t.operand) : self.valueRoot(&t.operand.place))
+        }
+        return r == UNSET ? NONE : r
+    }
+
+    /// The memory a store into place `q` changes, as the root of its address; 0 when it is not known.
+    fn ofStore(self, q: *Place) -> u32 {
+        self.solve()
+        if throughStep(self.b, q, 0) != 0 { return NONE }
+        local r = self.addressRoot(q)
+        if r == UNSET || r == NONE { return NONE }
+        // `*p` itself, or an element of the slice `p`.
+        return kindOf(r) == DIRECT ? makeRoot(INSIDE, baseOf(r), WHOLE) : r
+    }
+
+    /// The memory of this body that a callee changes when it stores into field `field` of what its argument `o`
+    /// points to.
+    fn ofStoreInside(self, o: *Operand, field: u32) -> u32 {
+        return compose(makeRoot(INSIDE, 0, field), self.ofOperand(o))
+    }
+
+    /// Whether memory `r`, stored into by statement `at` of block `block` (its terminator when `at` is the count of
+    /// its statements), may get another value on a way to the end of the function.
+    fn clobbered(self, block: usize, at: usize, r: u32) -> bool {
+        self.solve()
+        local first = self.b.blocks.get(block)
+        for i in at + 1..first.statements.length() {
+            if self.statementTouches(first.statements.get(i), r) { return true }
+        }
+        if at < first.statements.length() && self.endTouches(block, r) { return true }
+        self.seen.resize(self.b.blocks.length())
+        self.seen.clearAll()
+        self.stack.clear()
+        self.pushTargets(first)
+        while self.stack.length() > 0 {
+            local id = self.stack.pop() as usize
+            local blk = self.b.blocks.get(id)
+            for s, i in blk.statements {
+                if !(id == block && i == at) && self.statementTouches(s, r) { return true }
+            }
+            if !(id == block && at == blk.statements.length()) && self.endTouches(id, r) { return true }
+            self.pushTargets(blk)
+        }
+        return false
+    }
+
+    fn pushTargets(self, blk: *BasicBlock) {
+        for next in blk.terminator.targets {
+            if self.seen.insert(*next as usize) { self.stack.push(*next) }
+        }
+    }
+
+    fn statementTouches(self, s: *Statement, r: u32) -> bool {
+        return !s.place.isLocal() && !isScalar(placeType(self.b, &s.place)) && touches(self.ofStore(&s.place), r)
+    }
+
+    /// Whether the call or the drop that ends block `block` may change memory `r`. A callee that stores an argument
+    /// there adds to it.
+    fn endTouches(self, block: usize, r: u32) -> bool {
+        local t = &self.b.blocks.get(block).terminator
+        if t.kind == TK_DROP { return !t.place.isLocal() && touches(self.ofStore(&t.place), r) }
+        if t.kind != TK_CALL || t.targets.length() == 0 { return false }
+        if t.hasDestination && !t.destination.isLocal() && touches(self.ofStore(&t.destination), r) { return true }
+        local cs = self.sums.atCall(self.bi, block)
+        if !cs.open && !cs.mayWriteMemory() { return false }
+        for o, j in t.args {
+            if touches(self.ofStoreInside(o, ANY_FIELD), r) && !cs.storesInto(j) { return true }
+        }
+        return false
+    }
+
+    // ---- The solver ----
+
+    fn solve(self) {
+        if self.solved { return }
+        self.solved = true
+        local b = self.b
+        refill<u32>(&self.root, b.locals.length(), UNSET)
+        self.findOpaque()
+        for i in 0..b.paramCount as usize {
+            local known = i < SUMMARY_PARAMS && !*self.opaque.get(i) && holdsAddress(b.locals.get(i).typeName.asStr())
+            self.root.set(i, known ? makeRoot(DIRECT, i as u32, WHOLE) : NONE)
+        }
+        self.changed = true
+        while self.changed {
+            self.changed = false
+            for blk, bk in b.blocks {
+                for s in blk.statements {
+                    if s.place.isLocal() { self.write(s.place.localId as usize, self.judge(&s.value)) }
+                }
+                local t = &blk.terminator
+                if t.kind == TK_CALL && t.hasDestination && t.destination.isLocal() {
+                    self.write(t.destination.localId as usize, self.judgeCall(bk, t))
+                }
+            }
+        }
+    }
+
+    /// Local `l` gets a value of root `r`.
+    fn write(self, l: usize, r: u32) {
+        local old = *self.root.get(l)
+        if old == NONE || r == UNSET { return }
+        local now = *self.opaque.get(l) || isScalar(self.b.locals.get(l).typeName.asStr()) && !self.isWord(l) ? NONE : meet(old, r)
+        if now != old {
+            self.root.set(l, now)
+            self.changed = true
+        }
+    }
+
+    /// Whether local `l` is a number as wide as an address, which address arithmetic goes through.
+    fn isWord(self, l: usize) -> bool {
+        local t = self.b.locals.get(l).typeName.asStr()
+        return t == "usize" || t == "isize" || t == "u64" || t == "i64"
+    }
+
+    fn findOpaque(self) {
+        local b = self.b
+        refill<bool>(&self.opaque, b.locals.length(), false)
+        for blk in b.blocks {
+            for s in blk.statements {
+                local v = &s.value
+                if (v.kind == RK_ADDRESS_OF || v.kind == RK_SLICE) && throughStep(b, &v.place, 0) < 0 &&
+                    (v.kind == RK_ADDRESS_OF || isArray(placeType(b, &v.place))) {
+                    self.hide(v.place.localId)
+                }
+                if !s.place.isLocal() && throughStep(b, &s.place, 0) < 0 { self.hide(s.place.localId) }
+            }
+            local t = &blk.terminator
+            if t.kind == TK_CALL && t.hasDestination && !t.destination.isLocal() && throughStep(b, &t.destination, 0) < 0 {
+                self.hide(t.destination.localId)
+            }
+            if t.kind == TK_TRY {
+                self.hide(t.place.localId)
+                self.hide(t.message)
+            }
+        }
+    }
+
+    /// What local `l` holds is not followed.
+    fn hide(self, l: u32) {
+        self.opaque.set(l as usize, true)
+        self.root.set(l as usize, NONE)
+    }
+
+    fn constantRoot(self, o: *Operand) -> u32 {
+        return namesGlobal(o.constant.kind) ? makeRoot(DIRECT, GLOBAL_BASE, WHOLE) : UNSET
+    }
+
+    fn judge(self, v: *Rvalue) -> u32 {
+        if v.kind == RK_ADDRESS_OF { return self.addressRoot(&v.place) }
+        if v.kind == RK_SLICE {
+            return isArray(placeType(self.b, &v.place)) ? self.addressRoot(&v.place) : self.valueRoot(&v.place)
+        }
+        if v.kind == RK_USE || v.kind == RK_CAST {
+            local o = v.operands.get(0)
+            if o.kind == OK_CONSTANT { return self.constantRoot(o) }
+            local r = self.valueRoot(&o.place)
+            return v.kind == RK_CAST && v.typeName.asStr() != placeType(self.b, &o.place) ? unknownPart(r) : r
+        }
+        if v.kind == RK_BINARY && (v.op.asStr() == "+" || v.op.asStr() == "-") {
+            return self.sum(v.operands.get(0), v.operands.get(1))
+        }
+        return NONE
+    }
+
+    /// The root of an address and a distance.
+    fn sum(self, a: *Operand, c: *Operand) -> u32 {
+        local x = a.kind == OK_CONSTANT ? NONE : self.valueRoot(&a.place)
+        local y = c.kind == OK_CONSTANT ? NONE : self.valueRoot(&c.place)
+        if x == UNSET || y == UNSET { return UNSET }
+        if x != NONE && y != NONE { return NONE }
+        return unknownPart(x != NONE ? x : y)
+    }
+
+    fn judgeCall(self, block: usize, t: *Terminator) -> u32 {
+        local r = self.sums.atCall(self.bi, block).reached
+        if r == NONE || baseOf(r) == GLOBAL_BASE { return r }
+        local j = baseOf(r) as usize
+        if j >= t.args.length() { return NONE }
+        local o = t.args.get(j)
+        if o.kind == OK_CONSTANT { return compose(r, self.constantRoot(o)) }
+        return compose(r, self.valueRoot(&o.place))
+    }
+
+    /// The root of the value read from place `p`.
+    fn valueRoot(self, p: *Place) -> u32 {
+        if p.isLocal() { return *self.root.get(p.localId as usize) }
+        if throughStep(self.b, p, 0) != 0 || isScalar(placeType(self.b, p)) { return NONE }
+        local r = self.addressRoot(p)
+        if r == NONE || r == UNSET { return r }
+        return makeRoot(VIA, baseOf(r), fieldOf(r))
+    }
+
+    /// The root of the address of place `p`.
+    fn addressRoot(self, p: *Place) -> u32 {
+        if throughStep(self.b, p, 0) != 0 { return NONE }
+        local r = *self.root.get(p.localId as usize)
+        if r == NONE || r == UNSET { return r }
+        local loads = throughStep(self.b, p, 1) >= 0
+        if kindOf(r) != DIRECT { return loads ? makeRoot(VIA, baseOf(r), fieldOf(r)) : r }
+        if p.projections.length() == 1 { return r }
+        return makeRoot(loads ? VIA : INSIDE, baseOf(r), self.firstField(p))
+    }
+
+    /// The field the second step of `p`, whose first goes through a pointer, goes into.
+    fn firstField(self, p: *Place) -> u32 {
+        local pr = p.projections.get(1)
+        if pr.kind == PK_FIELD && !isArray(typeBefore(self.b, p, 1)) { return pr.field < 62 ? pr.field : ANY_FIELD }
+        return pr.kind == PK_INDEX && isArray(typeBefore(self.b, p, 1)) ? ANY_FIELD : WHOLE
+    }
+}
+
+/// The root `r` after a conversion or arithmetic: which part of the parameter's memory it is in is no longer known.
+/// What was read out of a field was still read out of that field.
+fn unknownPart(r: u32) -> u32 {
+    if r == NONE || r == UNSET || kindOf(r) == VIA { return r }
+    return makeRoot(VIA, baseOf(r), ANY_FIELD)
+}
+
+/// Whether a value of the type spelled `t` is one address: a pointer, a slice or a `str`.
+fn holdsAddress(t: str) -> bool {
+    return t.len > 1 && (t.ptr[0] == b'*' || t.ptr[0] == b'[' && t.ptr[1] == b']') || t == "str"
+}
+
+@test fn rootsThatDifferKeepOnlyWhatTheyShare() {
+    local a = makeRoot(INSIDE, 1, 3)
+    assert!(meet(UNSET, a) == a && meet(a, a) == a && meet(a, NONE) == NONE)
+    assert!(meet(a, makeRoot(DIRECT, 1, WHOLE)) == makeRoot(VIA, 1, ANY_FIELD))
+    assert!(meet(a, makeRoot(INSIDE, 2, 3)) == NONE)
+}
+
+@test fn aCalleeSeesWhatItsArgumentLeadsTo() {
+    local data = makeRoot(VIA, 0, 2)
+    assert!(compose(data, makeRoot(DIRECT, 5, WHOLE)) == makeRoot(VIA, 5, 2))
+    assert!(compose(data, makeRoot(INSIDE, 5, 7)) == makeRoot(VIA, 5, 7))
+    assert!(compose(data, NONE) == NONE)
+    assert!(compose(makeRoot(DIRECT, 0, WHOLE), makeRoot(INSIDE, 5, 7)) == makeRoot(INSIDE, 5, 7))
+}
+
+@test fn fieldsAreApartUntilOneIsNotKnown() {
+    local a = makeRoot(INSIDE, 0, 1)
+    assert!(!touches(a, makeRoot(VIA, 0, 2)) && !touches(a, makeRoot(VIA, 1, 1)))
+    assert!(touches(a, makeRoot(VIA, 0, ANY_FIELD)) && touches(a, makeRoot(INSIDE, 0, WHOLE)))
+}

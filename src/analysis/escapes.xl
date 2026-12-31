@@ -35,7 +35,8 @@
 //   - a store of a marked value into a global (a place behind the address of a global);
 //   - a store of a marked value through a pointer that is not marked, so into memory this
 //     function does not own;
-//   - a marked argument of a call whose callee stores it into a global (see below).
+//   - a marked argument of a call whose callee stores it into a global, or into memory that
+//     outlives this function (see below).
 //
 // A call reads the summary of its callee (summary.xl). A marked argument the callee stores into a
 // global is reported at the call; an argument from a hidden local of the lowering (`$snap` of a
@@ -43,11 +44,20 @@
 // the callee may return a marked argument: with that argument's mask when it returns the argument
 // itself, any part when it returns an address inside what the argument points to; it has no
 // target. The targets are dropped at a call unless the callee and every function it calls store
-// through no pointer but the address of a global, so no local of this frame can change. Nothing
-// else of a callee is followed: an argument it keeps in memory reached through another argument,
-// and every call of a function that is not known (no body in the module, through a pointer,
-// virtual, interface), whose result is never marked. The marks of the locals a call could write
-// through a pointer stay as they were. An address made by arithmetic is not followed.
+// through no pointer but the address of a global, so no local of this frame can change.
+//
+// A marked argument the callee stores into memory reached through another argument (`h.p = p`,
+// `list.push(p)`) goes where that other argument points: into a local of this frame, whose field
+// is then marked, so that the local must not leave the function either; or into memory reached
+// through a parameter or a global of this function (reach.xl), which is reported unless a later
+// statement may change that memory again (`list.pop()`). Where the other argument points to
+// something else, nothing is reported. A later call that may write into the local without storing
+// an argument there takes such a mark away (`given`), as `list.clear()` does.
+//
+// Nothing else of a callee is followed, nor is a call of a function that is not known (no body in
+// the module, through a pointer, virtual, interface), whose result is never marked. The marks of
+// the locals a call could write through a pointer stay as they were, but for those above. An
+// address made by arithmetic is not followed.
 //
 // The end of a block. Every code generator gives each local its own frame slot for the whole
 // function, so the address of a local of an ended block still points at that slot until the
@@ -75,7 +85,8 @@ from "../mir/model" import Body, BasicBlock, Statement, Terminator, Place, Opera
     LK_TEMP
 from "../util/collections/vecs" import withCapacity, filled, refill
 from "findings" import Finding, Findings
-from "summary" import Summaries, Summary, paramBit
+from "summary" import Summaries, Summary, paramBit, STORED_MOST, storedSource, storedTarget, storedField
+from "reach" import Reach, WHOLE, ANY_FIELD
 
 /// The mask bit of any part of a value.
 const ANY: u64 = 0x8000000000000000
@@ -134,10 +145,12 @@ class Marks {
     into: Vec<u64>
     dead: Vec<u64>
     dropBit: Vec<u64>
+    given: Vec<u64>     ///< the bits of the mask that only a callee stored there; empty when no call does
     taken: Vec<u32>     ///< the locals whose address is taken
     told: u64           ///< the dropped locals a use was reported of
 
-    fn init(self, rows: usize, col: Vec<i32>, nl: usize, taken: Vec<u32>, dropBit: Vec<u64>) {
+    fn init(self, rows: usize, col: Vec<i32>, nl: usize, taken: Vec<u32>, dropBit: Vec<u64>, gives: bool) {
+        if gives { self.given = filled<u64>(rows * nl, 0) }
         self.taken = taken
         self.dropBit = dropBit
         self.told = 0
@@ -165,6 +178,9 @@ class Marks {
         if self.dropBit.length() > 0 {
             memcpy(self.into.slot(dst * self.nl) as *void, self.into.slot(src * self.nl) as *void, self.nl * 8)
             memcpy(self.dead.slot(dst * self.nl) as *void, self.dead.slot(src * self.nl) as *void, self.nl * 8)
+        }
+        if self.given.length() > 0 {
+            memcpy(self.given.slot(dst * self.nl) as *void, self.given.slot(src * self.nl) as *void, self.nl * 8)
         }
     }
 
@@ -203,7 +219,21 @@ class Marks {
                 changed = true
             }
         }
+        if self.given.length() > 0 && self.joinGiven(dst * nl, src * nl) { changed = true }
         return self.dropBit.length() > 0 && self.joinDrops(dst * nl, src * nl, drops) || changed
+    }
+
+    /// The part of `join` for `given`: the unions.
+    fn joinGiven(self, dst: usize, src: usize) -> bool {
+        local changed = false
+        for i in 0..self.nl {
+            local a = *self.given.get(dst + i)
+            local both = a | *self.given.get(src + i)
+            if both == a { continue }
+            self.given.set(dst + i, both)
+            changed = true
+        }
+        return changed
     }
 
     /// The part of `join` for `into` and `dead`, after the masks: the unions, none for a value that
@@ -349,8 +379,15 @@ class Walker {
     drops: bool       ///< `into` and `dead` are kept
     result: u64       ///< the mask of the result of the call last walked; the `cur` fields are its other facts
     call: *Summary    ///< the summary of the callee of the block's terminator (summary.xl)
+    block: usize
+    reach: *Reach     ///< the memory the parameters of this body lead to
+    curGiven: u64     ///< the `given` of the value last read, when it is a whole local
 
-    fn init(self, b: *Body, m: *Marks, row: usize, findings: *Findings, globals: *Vec<u8>, call: *Summary) {
+    fn init(self, b: *Body, m: *Marks, row: usize, findings: *Findings, globals: *Vec<u8>, call: *Summary, block: usize,
+        reach: *Reach) {
+        self.block = block
+        self.reach = reach
+        self.curGiven = 0
         self.b = b
         self.m = m
         self.row = row
@@ -398,6 +435,17 @@ class Walker {
         if c >= 0 {
             self.m.pt.set(c as usize, v)
         }
+    }
+
+    /// The part of `given` of local `id`.
+    fn givenOf(self, id: u32) -> u64 {
+        local c = self.cell(id)
+        return c < 0 || self.m.given.length() == 0 ? 0 : *self.m.given.get(c as usize)
+    }
+
+    fn putGiven(self, id: u32, v: u64) {
+        local c = self.cell(id)
+        if c >= 0 && self.m.given.length() > 0 { self.m.given.set(c as usize, v) }
     }
 
     fn localType(self, id: u32) -> str {
@@ -519,12 +567,14 @@ class Walker {
         self.curPt = 0
         self.curInto = 0
         self.curDead = 0
+        self.curGiven = 0
         local root = p.localId
         local j = throughStep(self.b, p, 0)
         if j < 0 || j as usize >= upto {
             local r = partRead(self.maskOf(root), self.localType(root), p, 0, upto)
             if upto == 0 {
                 self.curPt = self.ptOf(root)
+                self.curGiven = self.givenOf(root)
             }
             if r != 0 {
                 self.takeOrigin(root)
@@ -579,6 +629,7 @@ class Walker {
         self.curPt = 0
         self.curInto = 0
         self.curDead = 0
+        self.curGiven = 0
         if o.kind == OK_CONSTANT || isScalar(self.typeOf(&o.place)) {
             return 0
         }
@@ -729,6 +780,7 @@ class Walker {
             self.putMask(k, v)
             self.putPt(k, vp)
             self.giveDrops(k, isOneAddress(v))
+            self.putGiven(k, self.curGiven)
             if v != 0 {
                 self.giveOrigin(k)
             }
@@ -748,6 +800,7 @@ class Walker {
                 self.giveOrigin(k)
             }
             self.putMask(k, m)
+            self.putGiven(k, self.givenOf(k) & ~bit | (self.curGiven != 0 ? bit : 0))
             return
         }
         self.giveDrops(k, false)
@@ -832,9 +885,11 @@ class Walker {
         }
         self.curInto = 0
         self.curDead = 0
+        self.curGiven = 0
         if !self.cold(&s.value) {
             v = self.rvalueValue(&s.value, &s.span, &s.place)
             vp = self.curPt
+            if s.value.kind != RK_USE { self.curGiven = 0 }
             if isScalar(self.typeOf(&s.place)) {
                 v = 0
                 vp = 0
@@ -943,6 +998,7 @@ class Walker {
                 if self.drops {
                     self.movesOf(&t.args)
                 }
+                self.storesOfCall(t)
                 if self.call.mayWriteMemory() {
                     self.forget()
                     self.forgetDrops()
@@ -973,6 +1029,7 @@ class Walker {
         if self.drops && t.destination.isLocal() {
             self.renewed(t.destination.localId)
         }
+        self.curGiven = 0
         self.store(&t.destination, res, 0, &t.span)
     }
 
@@ -1030,6 +1087,86 @@ class Walker {
         self.curInto = into
         self.curDead = dead
         return res
+    }
+
+    // ---- What a callee stores into the memory of an argument ----
+
+    /// The marked arguments of call `t` that its callee stores into memory reached through another one. The `cur`
+    /// fields stay those of the result.
+    fn storesOfCall(self, t: *Terminator) {
+        local at = self.curAt
+        local obj = self.curObj
+        local into = self.curInto
+        local dead = self.curDead
+        if self.m.given.length() > 0 && self.call.mayWriteMemory() { self.takeGiven(t) }
+        for k in 0..STORED_MOST {
+            local e = self.call.stored[k]
+            if e == 0 { break }
+            local v = self.operandValue(t.args.get(storedSource(e)))
+            if v != 0 && !self.hiddenOrigin() { self.storeInArgument(t, v, storedTarget(e), storedField(e)) }
+        }
+        self.curAt = at
+        self.curObj = obj
+        self.curInto = into
+        self.curDead = dead
+    }
+
+    /// Takes the marks a callee gave away from the locals that call `t` may write and stores no argument into.
+    fn takeGiven(self, t: *Terminator) {
+        for o, j in t.args {
+            if self.call.storesInto(j) || self.operandValue(o) == 0 { continue }
+            if self.curPt != 0 {
+                self.takeGivenOf(targetLocal(self.curPt))
+            } else {
+                for id in self.m.taken { self.takeGivenOf(*id) }
+            }
+        }
+    }
+
+    fn takeGivenOf(self, id: u32) {
+        self.putMask(id, self.maskOf(id) & ~self.givenOf(id))
+        self.putGiven(id, 0)
+    }
+
+    /// The callee of `t` stores the value last read, of mask `v`, into field `field` of what argument `j` points to,
+    /// or into memory that field leads to.
+    fn storeInArgument(self, t: *Terminator, v: u64, j: usize, field: u32) {
+        local at = self.curAt
+        local obj = self.curObj
+        local o = t.args.get(j)
+        local base = self.operandValue(o)
+        local to = self.curPt
+        self.curAt = at
+        self.curObj = obj
+        if base == 0 {
+            if self.findings == nil { return }
+            local r = self.reach.ofStoreInside(o, field)
+            if r != 0 && !self.reach.clobbered(self.block, self.b.blocks.get(self.block).statements.length(), r) {
+                self.reportPassStored(t)
+            }
+            return
+        }
+        if to == 0 { return }
+        local k = targetLocal(to)
+        local bits = self.storedBits(to, v, field)
+        if bits == 0 { return }
+        local old = self.maskOf(k)
+        self.putGiven(k, self.givenOf(k) | bits & ~old)
+        self.putMask(k, old | bits)
+        self.putPt(k, 0)
+        self.giveDrops(k, false)
+        self.giveOrigin(k)
+    }
+
+    /// The bits that mark a value of mask `v`, stored into field `field` of target `to`; 0 when the part is not known.
+    fn storedBits(self, to: u64, v: u64, field: u32) -> u64 {
+        local sel = targetSel(to)
+        if sel >= SEL_FIELD { return fieldBit(sel - SEL_FIELD) }
+        if sel == SEL_PART || field == ANY_FIELD { return 0 }
+        if field != WHOLE { return fieldBit(field) }
+        // The local is an address itself: the value is stored there, or behind it.
+        local t = self.localType(targetLocal(to))
+        return sel == SEL_WHOLE && !isArray(t) && (t.ptr[0] == b'*' || t.ptr[0] == b'[' || t == "str") ? ANY : v
     }
 
     /// The name of local `id` as the user wrote it, or "a temporary".
@@ -1096,6 +1233,19 @@ class Walker {
         local l = self.b.locals.get(self.curObj as usize)
         local n = l.name.asStr()
         return l.kind == LK_TEMP && n.len > 0 && n.ptr[0] == b'$'
+    }
+
+    /// A marked argument of call `t`, whose callee stores it into memory that outlives this function.
+    fn reportPassStored(self, t: *Terminator) {
+        local name = t.callee.name.asStr()
+        local f = new Finding("E0767", format("passing a value that holds the address of {} to `{}`, which stores it through another argument, lets it outlive the function",
+            self.describe(self.curObj), name))
+        f.label(t.span, format("passed here to `{}`, which stores it in memory of the caller or of a global", name).asStr())
+        self.origin(f)
+        f.detail = format("`{}`, or a function it calls, stores this argument or an address inside what it points to in memory that another argument leads to", name)
+        f.reason = String("the frame is gone when the function returns, but the memory written to is not")
+        f.fix = String("store the value itself, or allocate the object with `new`")
+        self.findings.add(f)
     }
 
     /// A marked argument of call `t`, whose callee stores it into a global.
@@ -1236,6 +1386,29 @@ fn callMayMark(b: *Body, t: *Terminator, s: *Summary, may: *Vec<u8>) -> bool {
     return false
 }
 
+/// Whether the callee of `t`, of summary `s`, may store an argument that may hold a frame address into a local of
+/// this frame or elsewhere.
+fn callMayStore(t: *Terminator, s: *Summary, may: *Vec<u8>) -> bool {
+    for k in 0..STORED_MOST {
+        local e = s.stored[k]
+        if e == 0 { return false }
+        local o = t.args.get(storedSource(e))
+        if o.kind != OK_CONSTANT && *may.get(o.place.localId as usize) != 0 { return true }
+    }
+    return false
+}
+
+/// Every local of `taken` may hold a frame address. True when `may` grew.
+fn markTaken(taken: *Vec<u32>, may: *Vec<u8>) -> bool {
+    local changed = false
+    for id in taken {
+        if *may.get(*id as usize) != 0 { continue }
+        may.set(*id as usize, 1)
+        changed = true
+    }
+    return changed
+}
+
 /// A value that may be marked is stored into `q`. True when `may` grew.
 fn markStore(b: *Body, q: *Place, taken: *Vec<u32>, may: *Vec<u8>) -> bool {
     local root = q.localId as usize
@@ -1246,18 +1419,12 @@ fn markStore(b: *Body, q: *Place, taken: *Vec<u32>, may: *Vec<u8>) -> bool {
             changed = true
         }
     } else if *may.get(root) != 0 {
-        for i in 0..taken.length() {
-            local k = *taken.get(i) as usize
-            if *may.get(k) == 0 {
-                may.set(k, 1)
-                changed = true
-            }
-        }
+        changed = markTaken(taken, may)
     }
     return changed
 }
 
-fn findColumns(b: *Body, body: usize, sums: *Summaries, taken: *Vec<u32>, nl: *usize) -> Vec<i32> {
+fn findColumns(b: *Body, body: usize, sums: *Summaries, taken: *Vec<u32>, nl: *usize, gives: *bool) -> Vec<i32> {
     local may = filled<u8>(b.locals.length(), 0)
     local changed = true
     while changed {
@@ -1272,6 +1439,10 @@ fn findColumns(b: *Body, body: usize, sums: *Summaries, taken: *Vec<u32>, nl: *u
             if t.kind == TK_CALL && callMayMark(b, t, sums.atCall(body, bi), &may) &&
                 markStore(b, &t.destination, taken, &may) {
                 changed = true
+            }
+            if t.kind == TK_CALL && callMayStore(t, sums.atCall(body, bi), &may) {
+                *gives = true
+                if markTaken(taken, &may) { changed = true }
             }
         }
     }
@@ -1306,10 +1477,13 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
         return
     }
     local nl: usize = 0
-    local col = findColumns(b, body, sums, &taken, &nl)
+    local gives = false
+    local col = findColumns(b, body, sums, &taken, &nl, &gives)
     local workRow = n
     local dropBit = findDropBits(b, &taken)
-    local m = Marks(n + 1, col, nl, taken, dropBit)
+    local m = Marks(n + 1, col, nl, taken, dropBit, gives)
+    local reach = Reach()
+    reach.start(b, body, sums)
     local globals = Vec<u8>()
     findGlobals(b, &globals)
     local work = Vec<u32>()
@@ -1324,7 +1498,7 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
         queued.set(id, 0)
         m.copy(workRow, id)
         local blk = b.blocks.get(id)
-        local w = Walker(b, &m, workRow, nil, &globals, sums.atCall(body, id))
+        local w = Walker(b, &m, workRow, nil, &globals, sums.atCall(body, id), id, &reach)
         w.block(blk)
         local t = &blk.terminator
         if t.hasUnwind {
@@ -1339,7 +1513,7 @@ export fn checkEscapes(b: *Body, body: usize, sums: *Summaries, findings: *Findi
     for id in 0..n {
         if *m.reached.get(id) != 0 {
             m.copy(workRow, id)
-            local w = Walker(b, &m, workRow, findings, &globals, sums.atCall(body, id))
+            local w = Walker(b, &m, workRow, findings, &globals, sums.atCall(body, id), id, &reach)
             w.block(b.blocks.get(id))
             w.finish(&b.blocks.get(id).terminator)
         }
