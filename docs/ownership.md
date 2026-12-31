@@ -50,8 +50,11 @@ struct User { name: String
   until the enclosing block ends, and is dropped there.
 - `for x in make()` keeps the array until the loop ends.
 - An operand of a call or a literal is owned until every operand is there. In `f(make(), g())` a panic of
-  `g` drops the value of `make()`, and a local that was moved in. The unfinished object of
-  a `new` leaks, with the fields of `new T { ... }` stored in it so far.
+  `g` drops the value of `make()`, and a local that was moved in.
+- When `init` panics, the fields it has stored are dropped, newest first, then the base part if the `init`
+  of the base is done, with the `drop` of the base. The `drop` of the class itself does not run. This
+  holds for a local, a field and a `new`. The memory of the unfinished object of a `new` leaks, with the
+  fields of `new T { ... }` stored in it so far.
 
 ## Lent views
 
@@ -79,10 +82,24 @@ size(&name)    &name == "x"    local s: str = &name    c ? &name : "none"
 - The operand is a pointer and the result `str`, `[]T` or `[]mut T` (E0768).
 - The view points into the operand, whatever the operator does, and MUST NOT outlive it (E0767): it is
   not returned from the function of a local or a temporary, not stored in a global, and not assigned
-  to a variable of an outer block. Not followed: a view that a called function stores in other memory
-  (`list.push(&name)`), a pointer kept in a variable first (`p := &name`, then `s = p` in an outer
-  block), and a view that a method returns (`asStr()`).
+  to a variable of an outer block. Not followed: a pointer kept in a variable first (`p := &name`, then
+  `s = p` in an outer block), and a view that a method returns (`asStr()`).
 
 `src/lower/lend.xl` rewrites the pointer into the call.
+
+## Addresses of locals
+
+The address of a local MUST NOT outlive the local (E0767, `src/analysis/escapes.xl`):
+
+- It is not returned and not stored in a global.
+- A pointer to a local that needs drop is not used after the local was dropped at the end of its block: not
+  read or written through, and not given to a call. A local whose type needs no drop stays readable until
+  the function returns. Not followed: a pointer in an array or in a value that holds two such addresses,
+  and one that memory changed by a call may have replaced.
+- A call that stores the address or the view of a local through another argument (`list.push(&name)`) is
+  refused when that memory belongs to the caller or to a global. When it belongs to a local, that local
+  MUST NOT leave the function. Not followed: a store that a later statement or call may undo, a callee
+  that is virtual, an interface method or not known, and a parameter that the callee first puts into a
+  local struct.
 
 The drop functions are built by `src/lower/own.xl` (`ensureGlue`).

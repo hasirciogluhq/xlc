@@ -150,8 +150,9 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - **`self`** is a pointer in a class body and in `impl I for T`. In an inherent `impl T` bare `self` is a copy: write `self: *T`.
 - **Ownership**: a type with `drop`, or one that holds such a type, moves when it is used as a value. A use after it is E0780. A part
   is not moved out of its owner (E0720): `clone()` it or take its address. A global never needs drop (E0721, E0758).
-- **Lending**: `*T`, `str`, `[]T` own nothing. A view of a local that leaves its frame is E0767; a view that a method returned
-  (`asStr()`) or that a callee stored is not followed, so its life is the author's duty.
+- **Lending**: `*T`, `str`, `[]T` own nothing. A view of a local that leaves its frame is E0767. So is a pointer to a droppable
+  local used after its block, and `list.push(&x)` when `list` outlives the function of `x`. A view that a method returned
+  (`asStr()`) and some stores of a callee are not followed (docs/ownership.md), so their life is the author's duty.
 - **`switch`** on `*p` or `x.f` lends the payload; on a local it moves it. A payload enum without `default` covers all (E0750).
 - **`e?`** gives the success value or returns the failure. A **panic** ends the program or the nearest `try`; errors that a caller
   can handle are `Result`, absence is `Option`.
