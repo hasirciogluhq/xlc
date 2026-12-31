@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0-rc.38](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.37...v1.0.0-rc.38) (2026-12-31)
+
+
+### Bug Fixes
+
+* **analysis:** refuse a pointer to a local that was dropped at the end of its block ([f9454e9](https://github.com/hasirciogluhq/xlc/commit/f9454e99955652be06946973ad007e95149e0aac)), refs [#87](https://github.com/hasirciogluhq/xlc/issues/87)
+* **analysis:** refuse the address of a local that a called function stores through another argument ([109e3f9](https://github.com/hasirciogluhq/xlc/commit/109e3f93ad836506d8952646d27290d1db0dd32a)), refs [#78](https://github.com/hasirciogluhq/xlc/issues/78)
+* **compiler:** ranges, slices, layouts and conversions of the open issues ([c60e979](https://github.com/hasirciogluhq/xlc/commit/c60e97917599787141fa6d8154cefdb447453450)), refs [#79](https://github.com/hasirciogluhq/xlc/issues/79) [#81](https://github.com/hasirciogluhq/xlc/issues/81) [#82](https://github.com/hasirciogluhq/xlc/issues/82) [#83](https://github.com/hasirciogluhq/xlc/issues/83) [#84](https://github.com/hasirciogluhq/xlc/issues/84) [#85](https://github.com/hasirciogluhq/xlc/issues/85) [#88](https://github.com/hasirciogluhq/xlc/issues/88) [#89](https://github.com/hasirciogluhq/xlc/issues/89) [#90](https://github.com/hasirciogluhq/xlc/issues/90) [#91](https://github.com/hasirciogluhq/xlc/issues/91) [#92](https://github.com/hasirciogluhq/xlc/issues/92)
+* **lower:** drop the stored fields when init panics ([8241a47](https://github.com/hasirciogluhq/xlc/commit/8241a47183d88bb237395932b5771c94740f7174)), refs [#86](https://github.com/hasirciogluhq/xlc/issues/86)
+
 ## [1.0.0-rc.37](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.36...v1.0.0-rc.37) (2026-12-30)
 
 
