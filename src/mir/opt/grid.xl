@@ -1,0 +1,453 @@
+// grid: a loop that changes an element under two conditions, each on a loaded value, becomes one without a jump, at -O3.
+// It is the inner loop of a table that is filled row by row, such as the longest common subsequence:
+//
+//   up = a[j]; if c { a[j] = x } else if a[j - 1] > up { a[j] = a[j - 1] }; j = j + 1
+//   ->
+//   up = a[j]; if v > up { w = v; t = &a[j] } else { w = up; t = &spare }
+//              if c { v = x; t = &a[j] } else { v = w }; *t = v; j = j + 1
+//
+// The local `v` is `a[j - 1]` at the start of every turn: what the turn before left in its element, stored or not. The
+// selectors make a choice of each diamond (common/select.xl). Both conditions compare what was loaded, which a CPU
+// cannot guess: a turn with the jumps costs about nine cycles, one without them three.
+//
+// The program writes nothing where neither condition holds, so another thread may use the element and the memory may be
+// read-only. There the store goes to `spare`, a local of the function that nothing reads.
+//
+// Before the loop `v` is `a[j - 1]` only when the first turn would load it: the block `c` is computed in runs there once
+// more, and when `c` holds `v` is 0, which no turn reads.
+//
+// The loop has the blocks `head` (up to `c`), `put` (the store of `x`), `test` (the second condition), `move` (the store
+// of `a[j - 1]`) and `last` (the step), and no other store.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/sym" import Sym
+from "../../util/collections/vecs" import takeAll
+from "../../codegen/common/layout" import K_INT
+from "../model" import Body, BasicBlock, Statement, Place, Operand, Terminator, Rvalue, PK_INDEX, OK_CONSTANT, CK_INT, RK_USE, RK_UNARY,
+    RK_BINARY, RK_CAST, RK_ADDRESS_OF, TK_GOTO, TK_BRANCH, OK_COPY, placeOf, placeOperand
+from "context" import OptContext
+from "cfg" import Cfg, Uses, buildCfg, blocksOfLoop, countUses, mayLoop
+from "simplify" import simplifyCfg
+from "loops" import headers, preheader, samePlace
+from "rewrite" import mapRvalue
+from "widen" import Writer, copyOf, deref, endType, use_
+
+/// The most statements of a block of such a loop.
+const MOST_STATEMENTS: usize = 12
+
+/// The loop, and the locals and statements the rewrite needs.
+class Grid {
+    b: *Body
+    cx: *OptContext
+    u: *Uses
+    inLoop: *Vec<bool>
+    head: u32
+    put: u32
+    test: u32
+    move_: u32
+    last: u32
+    first: bool         ///< `put` is where `c` holds
+    here: Place         ///< `a[j]`
+    up: u32             ///< the local `head` loads it into
+    greater: Statement  ///< the second condition
+    side: usize         ///< its operand that is `a[j - 1]`
+    hits: bool          ///< `move` is where it holds
+
+    fn init(self, b: *Body, cx: *OptContext, u: *Uses, head: u32, inLoop: *Vec<bool>) {
+        self.b = b
+        self.cx = cx
+        self.u = u
+        self.head = head
+        self.inLoop = inLoop
+    }
+
+    fn block(self, bi: u32) -> *BasicBlock { return self.b.blocks.get(bi as usize) }
+
+    /// The one successor of `bi`, -1 when it has more.
+    fn next(self, bi: u32) -> i64 {
+        local t = &self.block(bi).terminator
+        return t.kind == TK_GOTO ? *t.targets.get(0) as i64 : -1
+    }
+
+    fn inside(self, bi: u32) -> bool { return *self.inLoop.get(bi as usize) && bi != self.head }
+
+    /// Finds the five blocks.
+    fn shape(self) -> bool {
+        local count: usize = 0
+        for x in self.inLoop { if *x { count += 1 } }
+        local t = &self.block(self.head).terminator
+        if count != 5 || t.kind != TK_BRANCH { return false }
+        for i in 0..2 as usize {
+            local put = *t.targets.get(i)
+            local test = *t.targets.get(1 - i)
+            if !self.inside(put) || !self.inside(test) { continue }
+            local last = self.next(put)
+            local second = &self.block(test).terminator
+            if last < 0 || second.kind != TK_BRANCH || !self.inside(last as u32) { continue }
+            for k in 0..2 as usize {
+                local move_ = *second.targets.get(k)
+                if *second.targets.get(1 - k) as i64 != last || !self.inside(move_) || self.next(move_) != last { continue }
+                self.put = put
+                self.test = test
+                self.move_ = move_
+                self.last = last as u32
+                self.first = i == 0
+                self.hits = k == 0
+                return put != test && put != move_ && test != move_ && self.endsHere()
+            }
+        }
+        return false
+    }
+
+    /// Whether the last block jumps back, and nowhere else into the loop.
+    fn endsHere(self) -> bool {
+        local back = false
+        local t = &self.block(self.last).terminator
+        if t.kind != TK_GOTO && t.kind != TK_BRANCH { return false }
+        for to in t.targets {
+            if *to == self.head { back = true } else if *self.inLoop.get(*to as usize) { return false }
+        }
+        return back
+    }
+
+    /// Whether `s` computes a local from others, which cannot fail. Loads are for the caller to judge.
+    fn isPlain(self, s: *Statement) -> bool {
+        local k = s.value.kind
+        return s.place.isLocal() && !self.u.isTaken(s.place.localId) && !s.value.checked &&
+            (k == RK_USE || k == RK_UNARY || k == RK_BINARY || k == RK_CAST)
+    }
+
+    fn loads(self, s: *Statement) -> bool {
+        for o in s.value.operands {
+            if o.kind != OK_CONSTANT && (o.place.projections.length() > 0 || self.u.isTaken(o.place.localId)) { return true }
+        }
+        return false
+    }
+
+    /// Whether the loop writes local `id`.
+    fn writes(self, id: u32) -> bool {
+        for x, bi in self.inLoop {
+            if !*x { continue }
+            for s in self.block(bi as u32).statements { if s.place.isLocal() && s.place.localId == id { return true } }
+        }
+        return false
+    }
+
+    /// Whether `p` is `base[i]` of integers, without a check and with a base the loop keeps.
+    fn isElement(self, p: *Place) -> bool {
+        if p.projections.length() != 1 || self.u.isTaken(p.localId) || self.writes(p.localId) { return false }
+        local pr = p.projections.get(0)
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        return pr.kind == PK_INDEX && !pr.checked && !self.u.isTaken(pr.index) && ty.len > 1 && ty.ptr[0] == b'*' &&
+            self.cx.lay.kind(pr.typeName.asStr()) == K_INT
+    }
+
+    /// Whether block `bi` only computes locals of its own, which no other block reads, but for statement `but`.
+    fn isOwn(self, bi: u32, but: usize) -> bool {
+        local statements = &self.block(bi).statements
+        if statements.length() > MOST_STATEMENTS { return false }
+        for s, si in statements {
+            if si == but { continue }
+            if !self.isPlain(s) || self.loads(s) || !self.staysIn(bi, s.place.localId) { return false }
+        }
+        return true
+    }
+
+    /// Whether only block `bi` names local `id`, which it writes once.
+    fn staysIn(self, bi: u32, id: u32) -> bool {
+        local reads: u32 = 0
+        local written: u32 = 0
+        for s in self.block(bi).statements {
+            if s.place.isLocal() && s.place.localId == id { written += 1 }
+            reads += readsOf(s, id)
+        }
+        local t = &self.block(bi).terminator
+        if t.kind == TK_BRANCH && t.operand.kind != OK_CONSTANT && t.operand.place.localId == id { reads += 1 }
+        return written == 1 && reads == self.u.readCount(id)
+    }
+
+    /// Whether operand `o` of statement `at` of block `bi` is the element before `here`.
+    fn isBefore(self, bi: u32, at: usize, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT || o.place.projections.length() != 1 || o.place.localId != self.here.localId { return false }
+        local pr = o.place.projections.get(0)
+        local to = self.here.projections.get(0)
+        if pr.kind != PK_INDEX || pr.checked || !pr.typeName.equals(&to.typeName) { return false }
+        for k in 0..at {
+            local s = self.block(bi).statements.get(k)
+            if s.place.isLocal() && s.place.localId == pr.index { return isOneStep(s, "-", to.index) }
+        }
+        return false
+    }
+
+    /// Whether the last block adds 1 to the index, which nothing else writes, and stores nothing.
+    fn steps(self) -> bool {
+        local index = self.here.projections.get(0).index
+        local found = false
+        for x, bi in self.inLoop {
+            if !*x { continue }
+            for s in self.block(bi as u32).statements {
+                if !s.place.isLocal() || s.place.localId != index { continue }
+                if found || bi as u32 != self.last || !isOneStep(s, "+", index) { return false }
+                found = true
+            }
+        }
+        for s in self.block(self.last).statements { if !self.isPlain(s) { return false } }
+        return found
+    }
+
+    /// Reads the loop; false when it is none for this pass.
+    fn read(self) -> bool {
+        if !self.shape() { return false }
+        // `put` ends with the store of a value made of locals.
+        local stores = &self.block(self.put).statements
+        if stores.length() == 0 || stores.length() > MOST_STATEMENTS { return false }
+        local store = stores.get(stores.length() - 1)
+        self.here = store.place.clone()
+        if !self.isElement(&self.here) || self.loads(store) || store.value.checked || !self.isOwn(self.put, stores.length() - 1) { return false }
+        if !self.steps() { return false }
+
+        // `head` loads `a[j]` and then compares something it loaded.
+        local top = self.block(self.head)
+        local n = top.statements.length()
+        if n < 2 || n > MOST_STATEMENTS || top.terminator.operand.kind == OK_CONSTANT || !top.terminator.operand.place.isLocal() { return false }
+        local cond = top.terminator.operand.place.localId
+        local found = false
+        for s in top.statements {
+            if !self.isPlain(s) { return false }
+            for o in s.value.operands { if o.kind != OK_CONSTANT && self.hasCheck(&o.place) { return false } }
+            if !found && s.value.kind == RK_USE && s.value.operands.get(0).kind != OK_CONSTANT && samePlace(&s.value.operands.get(0).place, &self.here) {
+                self.up = s.place.localId
+                found = true
+            }
+        }
+        local c = top.statements.get(n - 1)
+        if !found || c.place.localId != cond || c.value.kind != RK_BINARY || !self.loads(c) || !self.staysIn(self.head, cond) ||
+            self.timesWritten(self.up) != 1 { return false }
+
+        // `test` compares `a[j - 1]` with it.
+        local tests = &self.block(self.test).statements
+        if tests.length() == 0 || !self.isOwn(self.test, tests.length() - 1) { return false }
+        self.greater = tests.get(tests.length() - 1).clone()
+        local t = &self.block(self.test).terminator
+        if !self.isPlain(&self.greater) || self.greater.value.kind != RK_BINARY || t.operand.kind == OK_CONSTANT ||
+            !t.operand.place.isLocal() || t.operand.place.localId != self.greater.place.localId ||
+            !self.staysIn(self.test, self.greater.place.localId) { return false }
+        self.side = self.isBefore(self.test, tests.length() - 1, self.greater.value.operands.get(0)) ? 0 : 1
+        local other = self.greater.value.operands.get(1 - self.side)
+        if !self.isBefore(self.test, tests.length() - 1, self.greater.value.operands.get(self.side)) || other.kind == OK_CONSTANT ||
+            !other.place.isLocal() || other.place.localId != self.up { return false }
+
+        // `move` stores it.
+        local moves = &self.block(self.move_).statements
+        if moves.length() == 0 || !self.isOwn(self.move_, moves.length() - 1) { return false }
+        local moved = moves.get(moves.length() - 1)
+        return samePlace(&moved.place, &self.here) && moved.value.kind == RK_USE &&
+            self.isBefore(self.move_, moves.length() - 1, moved.value.operands.get(0))
+    }
+
+    fn hasCheck(self, p: *Place) -> bool {
+        for pr in p.projections { if pr.checked { return true } }
+        return false
+    }
+
+    fn timesWritten(self, id: u32) -> u32 {
+        local out: u32 = 0
+        for blk in self.b.blocks {
+            for s in blk.statements { if s.place.isLocal() && s.place.localId == id { out += 1 } }
+        }
+        return out
+    }
+
+    /// Writes the new loop; false when nothing can stand before it.
+    fn write(self, g: *Cfg) -> bool {
+        local ph = preheader(self.b, g, self.head, self.inLoop)
+        if ph < 0 { return false }
+        local b = self.b
+        local elem = self.here.projections.get(0).typeName.clone()
+        local index = self.here.projections.get(0).index
+        local w = Writer(b, self.greater.clone())
+        w.at = ph as u32
+        local spare = w.temp(elem.asStr())
+        local v = w.temp(elem.asStr())
+        local nowhere = self.addressOf(&w, placeOf(spare), &elem)
+        // The first `c`, in locals of its own.
+        local names = Vec<u32>()
+        for i in 0..b.locals.length() { names.push(i as u32) }
+        local top = self.block(self.head).statements.clone()
+        for s in top {
+            local id = s.place.localId
+            local value = s.value.clone()
+            mapRvalue(&value, &names)
+            local to = w.temp(w.typeOf(id).asStr())
+            w.set(to, value)
+            names.set(id as usize, to)
+        }
+        local cond = self.block(self.head).terminator.operand.place.localId
+        local zero = b.blocks.length() as u32
+        w.block()
+        w.set(v, use_(elem.asStr(), w.constant(elem.asStr(), 0)))
+        jump(b, zero, self.head)
+        local load = w.block()
+        local ity = w.typeOf(index)
+        local before = self.here.clone()
+        before.projections.get(0).index = w.binary(ity.asStr(), index, "-", w.constant(ity.asStr(), 1))
+        w.set(v, use_(elem.asStr(), placeOperand(OK_COPY, before)))
+        jump(b, load, self.head)
+        branch(b, ph as u32, *names.get(cond as usize), self.first ? zero : load, self.first ? load : zero)
+
+        // `head` computes all values, then come the two choices and the store. What `c` compares is loaded here, and it
+        // is computed next to its choice.
+        local end = b.blocks.length() as u32
+        w.at = self.head
+        local first = self.block(self.head).statements.pop()
+        for o in first.value.operands {
+            if o.kind == OK_CONSTANT { continue }
+            local ty = endType(b, &o.place)
+            *o = copyOf(w.hold(ty.asStr(), o.clone()))
+        }
+        local puts = takeAll(&self.block(self.put).statements)
+        local store = puts.pop()
+        for s in puts { self.block(self.head).statements.push(s.clone()) }
+        local x = w.temp(elem.asStr())
+        w.set(x, store.value.take())
+        local there = self.addressOf(&w, self.here.clone(), &elem)
+        local hit = self.greater.clone()
+        *hit.value.operands.get(self.side) = copyOf(v)
+        self.block(self.head).statements.push(hit)
+        local value = w.temp(elem.asStr())
+        local pty = w.typeOf(there)
+        local target = w.temp(pty.asStr())
+        local second = end + 2
+        for i in 0..2 as usize {
+            w.block()
+            w.set(value, use_(elem.asStr(), copyOf(i == 0 ? v : self.up)))
+            w.set(target, use_(pty.asStr(), copyOf(i == 0 ? there : nowhere)))
+            jump(b, w.at, second)
+        }
+        w.block()
+        b.blocks.get(second as usize).statements.push(first)
+        for i in 0..2 as usize {
+            w.block()
+            if i == 0 {
+                w.set(value, use_(elem.asStr(), copyOf(x)))
+                w.set(target, use_(pty.asStr(), copyOf(there)))
+            }
+            jump(b, w.at, second + 3)
+        }
+        branch(b, second, cond, self.first ? second + 1 : second + 2, self.first ? second + 2 : second + 1)
+        w.block()
+        w.push(deref(target, elem.asStr()), use_(elem.asStr(), copyOf(value)))
+        w.set(v, use_(elem.asStr(), copyOf(value)))
+        jump(b, w.at, self.last)
+        branch(b, self.head, self.greater.place.localId, self.hits ? end : end + 1, self.hits ? end + 1 : end)
+        // Nothing reaches the old arms.
+        for bi in [self.put, self.test, self.move_] { *self.block(*bi) = BasicBlock() }
+        return true
+    }
+
+    /// A new local with the address of `p`, an element of type `elem`.
+    fn addressOf(self, w: *Writer, p: Place, elem: *Sym) -> u32 {
+        local word = w.address(p, elem.asStr())
+        // `address` makes a pointer and then a word of it: the pointer is the local before.
+        self.b.blocks.get(w.at as usize).statements.pop()
+        return word - 1
+    }
+}
+
+/// How often `s` reads local `id`, also as an index or the base of a place.
+fn readsOf(s: *Statement, id: u32) -> u32 {
+    local out = readsIn(&s.value.place, id)
+    if !s.place.isLocal() { out += readsIn(&s.place, id) }
+    for o in s.value.operands { if o.kind != OK_CONSTANT { out += readsIn(&o.place, id) } }
+    return out
+}
+
+fn readsIn(p: *Place, id: u32) -> u32 {
+    local out: u32 = p.localId == id ? 1 : 0
+    for pr in p.projections { if pr.kind == PK_INDEX && pr.index == id { out += 1 } }
+    return out
+}
+
+/// Whether `s` is `x = id op 1`.
+fn isOneStep(s: *Statement, op: str, id: u32) -> bool {
+    local v = &s.value
+    if v.kind != RK_BINARY || v.checked || v.op.asStr() != op { return false }
+    local x = v.operands.get(0)
+    local y = v.operands.get(1)
+    return x.kind != OK_CONSTANT && x.place.isLocal() && x.place.localId == id && y.kind == OK_CONSTANT && y.constant.kind == CK_INT &&
+        y.constant.intBits == 1
+}
+
+/// Ends block `at` with a jump to `to`.
+fn jump(b: *Body, at: u32, to: u32) {
+    local t = Terminator()
+    t.kind = TK_GOTO
+    t.targets.push(to)
+    b.blocks.get(at as usize).terminator = t
+}
+
+/// Ends block `at` with a branch on `c`.
+fn branch(b: *Body, at: u32, c: u32, yes: u32, no: u32) {
+    local t = Terminator()
+    t.kind = TK_BRANCH
+    t.operand = copyOf(c)
+    t.targets.push(yes)
+    t.targets.push(no)
+    b.blocks.get(at as usize).terminator = t
+}
+
+/// `grid`.
+export fn grid(b: *Body, cx: *OptContext) -> bool {
+    // The 32-bit targets have no registers to spare for the values of both ways.
+    if cx.opts.ptrBytes != 8 || b.blocks.length() < 6 || !mayLoop(b) { return false }
+    local g = buildCfg(b)
+    local changed = false
+    for h in headers(&g) {
+        local inLoop = blocksOfLoop(b, &g, *h)
+        local u = countUses(b)
+        local l = Grid(b, cx, &u, *h, &inLoop)
+        if !l.read() || !l.write(&g) { continue }
+        changed = true
+        g = buildCfg(b)
+    }
+    // layout takes only bodies without a block that nothing reaches.
+    if changed { simplifyCfg(b, cx) }
+    return changed
+}
+
+#if test
+/// The MIR of a table row with `turn` as the body of its loop, after the pass.
+fn after(turn: str) -> String {
+    return mirAfter(String("""
+export fn f(row: *u32, a: *u8, b: *u8, x: u8, n: usize) {
+    local diag: u32 = 0
+    for j in 1..n {
+        local up = row[j]
+        TURN
+        diag = up
+    }
+}
+@entry fn main() -> i32 { return 0 }
+""").replace("TURN", turn).asStr(), "grid")
+}
+
+@test fn aRowOfATableIsFilledWithoutJumps() {
+    // One store through the chosen pointer, and no other.
+    local row = after("if b[j - 1] == x { row[j] = diag + 1 } else if row[j - 1] > up { row[j] = row[j - 1] }")
+    assert!(row.contains("(*_") && !row.contains("\n    _0["))
+}
+
+@test fn anotherLoopKeepsItsJumps() {
+    for turn in [
+        // Another element, a store that always happens, a third one, and a condition that loads nothing.
+        "if b[j - 1] == x { row[j] = diag + 1 } else if row[j - 1] > up { row[j] = row[j - 2] }",
+        "if b[j - 1] == x { row[j + 1] = diag + 1 } else if row[j - 1] > up { row[j] = row[j - 1] }",
+        "if b[j - 1] == x { row[j] = diag + 1 } else if row[j - 1] > up { row[j] = row[j - 1] }\n a[j] = 1",
+        "if diag == 7 { row[j] = diag + 1 } else if row[j - 1] > up { row[j] = row[j - 1] }",
+    ] { assert!(after(*turn).contains("\n    _0[")) }
+}
+#endif
