@@ -184,6 +184,7 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - **No OS** (`x86_64-unknown-none`, `thumbv7em-none-eabi`): `@entry` is `_start`, usually `@naked`; no stack and no hooks are set up.
 - **WebAssembly**: `@library("MODULE") declare fn` imports from the host, `export(c) fn` is what a page calls. No threads,
   sockets or `syscall`; `os` is `wasi` or `none`, `arch` is `wasm32`.
+- **Windows protection**: `--guard=cf` is control flow guard, `--cet=on` the shadow stack (x64 only).
 - **Windows driver**: `--emit driver` writes a `.sys`. A panic is a bug check. What the kernel calls is `export(stdcall) fn`. `test/e2e/driver/kernel` is the package with
   devices, locks, timers, threads and pool memory. It has no network part. What it lacks, network interfaces of the kernel
   included, is declared with `@library("FILE") declare(stdcall) fn`; no example in this repository does that yet.
