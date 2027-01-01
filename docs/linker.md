@@ -331,9 +331,10 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/SAFESEH[:NO]` (i686): the table of handlers and NO_SEH in an image without any. By default they are left
     out when an object does not have the bit of `@feat.00`; with `/SAFESEH` that is an error.
   - `/GUARD:cf[,nolongjmp][,ehcont]`, `/GUARD:NO`: the tables of control flow guard and GUARD_CF in the header
-    (src/link/guard.xl), not for a driver. `--guard=cf` gives this option too.
+    (src/link/guard.xl). `--guard=cf` gives this option too.
 - The load configuration (`_load_config_used`) is taken from a library that has it, but not for a driver. When none
   has it and the image needs one, for `/GUARD:cf`, for handlers of `/SAFESEH`, for guarded code or for the stack cookie, the linker makes it (src/link/loadconfig.xl).
+  For a driver it names the cookie only when an object defines one, and defines none itself.
   Windows gives the word `__security_cookie` it names a value of its own in each process.
 - Resolution: one definition per external name; two strong ones are an error. A COMDAT section
   is kept once per leader name; an associative one (selection 5) is kept with its leader. A weak
@@ -377,7 +378,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   SECREL_LOW12A, SECREL_HIGH12A, SECREL_LOW12L. A SECREL is relative to its output section
   (`.tls` for a thread-local). Every absolute address gets a base relocation (DIR64, or HIGHLOW
   for i386), one block per page, except the address of an absolute symbol.
-- A driver (`--emit=driver`, x86-64 and arm64): the entry is `GsDriverEntry`, nothing is imported but what
+- A driver (`--emit=driver`): the entry is `GsDriverEntry` (`_GsDriverEntry@8` on i686), nothing is imported but what
   the program names, with the extension it gives (`@library("ntoskrnl.exe")`; `.dll` is added to a name
   without one), and a sysroot gives its `km` libraries only. Subsystem NATIVE, OS version 10.0, no
   TERMINAL_SERVER_AWARE, 1 MiB/4 KiB of stack, and the CheckSum, computed last (`imageCheckSum`). An import

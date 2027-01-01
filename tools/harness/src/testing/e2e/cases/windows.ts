@@ -622,6 +622,7 @@ const sysroot = single(`${X64}/sysroot`, async (env) => {
  * is refused.
  */
 function driver(target: string): E2eCase {
+  const i386 = target === X86;
   return single(`${target}/driver`, async (env) => {
     const dir = await env.dir(`driver-${target}`);
     const sys = join(dir, "win_driver.sys");
@@ -638,7 +639,7 @@ function driver(target: string): E2eCase {
     const want = sum + image.byteLength;
     if (image.getUint32(optional + 64, true) !== want) return bad(`CheckSum ${image.getUint32(optional + 64, true)}, want ${want}`);
     if (image.getUint16(optional + 68, true) !== 1) return bad("the subsystem is not NATIVE");
-    if (image.getUint16(optional + 70, true) !== 0x160) return bad("wrong DllCharacteristics");
+    if (image.getUint16(optional + 70, true) !== (i386 ? 0x540 : 0x160)) return bad("wrong DllCharacteristics");
     const sections = image.getUint16(optional - 18, true);
     const table = optional + image.getUint16(optional - 4, true);
     const code: { rva: number; size: number }[] = [];
@@ -656,9 +657,9 @@ function driver(target: string): E2eCase {
       paging[name] = (flags & 0x02000000) !== 0 ? "discardable" : (flags & 0x08000000) !== 0 ? "kept" : "pageable";
       if (name === ".pdata") functions = { at: file, count: size / (target === ARM64 ? 8 : 12) };
     }
-    const wanted = { ".text": "kept", ".rdata": "kept", ".data": "kept", ".pdata": "kept", PAGE: "pageable", INIT: "discardable", ".reloc": "discardable" };
+    const wanted = { ".text": "kept", ".rdata": "kept", ".data": "kept", ...(i386 ? {} : { ".pdata": "kept" }), PAGE: "pageable", INIT: "discardable", ".reloc": "discardable" };
     if (JSON.stringify(Object.entries(paging).sort()) !== JSON.stringify(Object.entries(wanted).sort())) return bad("wrong sections", JSON.stringify(paging));
-    // Every function of every section is in the function table, in the order of the addresses.
+    // Every function of every section is in the function table, in the order of the addresses; i686 has no such table.
     let last = 0;
     const seen = new Set<number>();
     for (let i = 0; i < functions.count; i++) {
@@ -668,7 +669,7 @@ function driver(target: string): E2eCase {
       last = start;
       seen.add(home);
     }
-    if (seen.size !== 3) return bad("a code section without unwind data");
+    if (seen.size !== (i386 ? 0 : 3)) return bad("a code section without unwind data");
     const imports = await readobj(["--coff-imports"], sys);
     if (!/Name: ntoskrnl\.exe/.test(imports) || /kernel32/i.test(imports)) return bad("wrong imports", head(imports, 20));
     // An export list: a function without a name goes by its ordinal, a name it does not hold is an error.
@@ -679,16 +680,16 @@ function driver(target: string): E2eCase {
     await Bun.write(list, "LIBRARY ntoskrnl.exe\nEXPORTS\n  RtlWriteRegistryValues\n  RtlCreateRegistryKey\n");
     const obj = join(dir, "kernel.obj");
     const k = await env.build([env.src("win_driver_part.xl"), "--emit=obj", "--kernel", "--target", target, "-o", obj]);
-    if (k.code !== 0 || !/@feat\.00\s+Value: 1073741824/.test(await readobj(["--symbols"], obj))) return bad("--kernel does not mark the object", k.output);
+    if (k.code !== 0 || !(await readobj(["--symbols"], obj)).includes(`Name: @feat.00\n    Value: ${i386 ? 0x40000001 : 0x40000000}\n`)) return bad("--kernel does not mark the object", k.output);
     // Without a `panic` role a failed check is a fast fail: `int 0x29`, `brk #0xf003`.
     const stop = await objdump(["-d", "-j", "PAGE"], obj);
     if (!/int\s+\$0x29|brk\s+#0xf003/.test(stop)) return bad("a failed check is no fast fail", stop);
     const refused: [string, string[], string][] = [
       ["exit.xl", ["--cpu", "haswell", "--target", X64], "cannot use AVX"],
-      ["win_syscall_args.xl", ["--target", target], "`syscall` in a driver"],
+      ["win_syscall_args.xl", ["--target", target], i386 ? "error[E0714]" : "`syscall` in a driver"],
       ["win_api.xl", ["--target", target], "a driver cannot import"],
       ["win_driver.xl", [list, "--target", target], "does not export `RtlWriteRegistryValue`; did you mean `RtlWriteRegistryValues`?"],
-      ["win_driver.xl", ["--target", X86], "builds for Windows on x86_64 and aarch64"],
+      ["win_driver.xl", ["--target", "x86_64-unknown-linux-gnu"], "builds for Windows, not for"],
       ["entry_args.xl", ["--target", target], "error[E0752]"],
     ];
     for (const [source, args, message] of refused) {
@@ -757,7 +758,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   cases.push(...all.map((t) => (env.has("clang-cl") ? winUcrt(t) : skipCase(`${t}/win_ucrt`, "no clang-cl"))));
   cases.push(...all.map(winManifest));
   cases.push(...all.map(winUcrtCpp), ...all.map((t) => crtDll("ucrt", t, "", "")));
-  cases.push(sysroot, driver(X64), driver(ARM64));
+  cases.push(sysroot, ...all.map(driver));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
     cases.push(crtDll(mode, X64, "x86_64", "x64"), crtDll(mode, ARM64, "aarch64", "arm64"), crtDll(mode, X86, "x86", "x86"));

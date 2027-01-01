@@ -105,7 +105,7 @@ extern "C" int cppSmash(int n) {
     return room[0] ? 43 : 44;
 }
 
-static volatile size_t huge = (size_t)-1 / 4;
+static volatile size_t huge = (size_t)-1 / 2;
 static volatile int many = 9;
 static char *volatile kept;
 

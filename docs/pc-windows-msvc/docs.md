@@ -225,7 +225,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 
 ## 10. Kernel-mode drivers
 
-- Contract: xlc builds a `.sys` that loads on Windows 10 and 11 (x86-64 and arm64; i686 last,
+- Contract: xlc builds a `.sys` that loads on Windows 10 and 11 (x86-64 and arm64; i686 on
   Windows 10 only), passes the checks of the loader and of HVCI (memory integrity), and can be
   test-signed or attestation-signed.
   - Options: `--emit=driver` (link.exe `/DRIVER`) and `--kernel` (cl.exe `/kernel`) for the
@@ -243,14 +243,15 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     on every host; `xl` MAY wrap a signing tool.
   - The kernel stdlib (allocation with ExAllocatePool2, panic as KeBugCheckEx or a status, no
     threads of its own) is xl-std's work; xlc only provides the target and the roles.
-- Today: `--emit=driver` for x86-64 and arm64 with the entry, the unload routine, the image fields, the
+- Today: `--emit=driver` for x86-64, arm64 and i686 with the entry, the unload routine, the image fields, the
   CheckSum, `--integrity-check`, `INIT` and `PAGE` sections (`@section`, also of C objects), `--kernel` for
   objects and the checks of the code (docs/codegen.md, "Windows arm64"). A driver built on
   Linux loads, runs and unloads under Wine, and `MapFileAndCheckSum` gives the CheckSum the image holds.
-  On Windows 11 x64 the drivers of test/e2e/driver load, run and unload (the harness command `vm`).
+  The drivers of test/e2e/driver load, run and unload on Windows 11 x64, Windows Server 2025 and Windows 11 arm64 (the
+  harness command `vm`), with and without `--guard=cf`; the i686 ones in a 32-bit prefix of Wine.
 - `/GS`: xlang code in the kernel has no cookies, so the entry sets none. The cookie of linked C objects is library code
   (docs/windows-driver.md, "C objects").
-- Missing: i686; a load on Windows on Arm; control flow guard for a driver.
+- Not tried: an i686 driver on a 32-bit Windows 10, and control flow guard in a kernel that enforces it (HVCI).
 
 ## 11. How "the same as MSVC" is checked
 

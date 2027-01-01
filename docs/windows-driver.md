@@ -1,6 +1,6 @@
 # Windows kernel-mode drivers
 
-How a driver is written, built, signed, loaded and debugged. xlc builds drivers for x86-64 and arm64 on
+How a driver is written, built, signed, loaded and debugged. xlc builds drivers for x86-64, arm64 and i686 on
 every host; the package below needs Windows 10 2004 or later. The target contract is section 10 of
 docs/pc-windows-msvc/docs.md. The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -9,7 +9,7 @@ docs/pc-windows-msvc/docs.md. The words MUST, MUST NOT, SHOULD and MAY are used 
 ```
 from "kernel" import DriverObject, UnicodeString, Status, STATUS_SUCCESS, log
 
-export(c) fn unload(driver: *DriverObject) {
+export(stdcall) fn unload(driver: *DriverObject) {
     log("goodbye")
 }
 
@@ -41,6 +41,10 @@ calling process. It is written to move to xl-std. test/e2e/driver holds a driver
 - Everything the driver started MUST have ended when `unload` returns: timers, deferred routines, threads,
   devices and links.
 
+- What the kernel calls is `export(stdcall)`, and a function of the kernel is declared with the convention it has on i686:
+  `stdcall` for nearly all, `fastcall` for a few (IofCompleteRequest), `c` for the ones with `...`. On x86-64 and arm64
+  each is the convention of C.
+
 ## Failure
 
 - A panic, a failed bounds check or an `assert` goes to the role `panic`. The package prints the message and calls
@@ -67,7 +71,13 @@ calling process. It is written to move to xl-std. test/e2e/driver holds a driver
 
 - A frame over 12288 bytes, AVX, `syscall`, a thread-local and an import from a user-mode library are errors.
 - SSE is used as on every x86-64 Windows. x87, MMX and AVX are not. Nothing is kept below the stack pointer.
-- Every function has unwind data, sorted over all sections, so that the kernel can walk the stack.
+- On i686 only code with `f32` and `f64` uses SSE and x87. The kernel does not save them there: such code MUST run between
+  KeSaveExtendedProcessorState and KeRestoreExtendedProcessorState.
+- Every function has unwind data, sorted over all sections, so that the kernel can walk the stack. On i686 the image lists
+  the handlers instead (/SAFESEH).
+- `--guard=cf` checks the target of each call through a pointer and lists the functions whose address is taken. Windows
+  puts its own check in when control flow guard runs in its kernel, which takes memory integrity (HVCI); else the
+  check passes everything.
 
 ## Memory of the calling process
 
@@ -127,11 +137,14 @@ sc delete hello
 
 ## Tests
 
-- `e2e driver` builds every driver of test/e2e/driver for both CPUs and reads the images back, on any host.
-- `vm` loads them in the Windows machine that `zwin` drives. No other command does (docs/harness.md).
+- `e2e driver` builds every driver of test/e2e/driver for every CPU and reads the images back, on any host.
+- `vm` loads them in the Windows machine that `zwin` drives, `vm --here` in the Windows it runs on (docs/harness.md). CI
+  does the second on Windows Server 2025 x86-64 and on Windows 11 arm64.
+- Nothing loads the i686 ones on its own: 32-bit Windows 10 is not among the runners. They run in a 32-bit prefix of Wine,
+  except that Wine has no ExAllocatePool2 and no memory of the calling process.
 
 ## Not there
 
-- i686 drivers, control flow guard (`--guard=cf` is refused), and `/GS` for xlang code (`--gs=on` is refused).
+- `/GS` for xlang code (`--gs=on` is refused).
 - KMDF: such a driver starts in the library WdfDriverEntry.lib of the WDK, which wants to be the entry itself.
 - A package for minifilters. The declarations of fltmgr.sys are all it needs.

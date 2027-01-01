@@ -226,7 +226,7 @@ relies on, each with its source. Keep it current with every codegen change.
   `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
   a drop glue. A `@naked` function gets none: its address is used as it is.
   test/unit/c_function_type.test.xl, test/e2e/bare/cortex_m.xl.
-- `--guard=cf` (Windows, not for the kernel) checks the target of each call through a function value, a vtable or an
+- `--guard=cf` (Windows) checks the target of each call through a function value, a vtable or an
   interface. x86-64 calls or jumps through the word `__guard_dispatch_icall_fptr` with the target in rax; arm64 (x15)
   and i686 (ecx) call through `__guard_check_icall_fptr` first (docs/pc-windows-msvc/layouts.md, section 8). The
   calls of the hook table in the boot code are not checked.
@@ -799,12 +799,13 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   - With a registered `personality` (common/seh.xl, arm64/isel/seh.xl) `try` and the landing pads work as on
     x86-64. The establisher frame is the sp at the entry of the function. The landing pad reads the frame
     through x28, which holds the sp of the body; an `asm` in it that changes x28 is refused.
-- `--emit=driver` (x86-64 and arm64; data.xl `emitWinDriver`): the object defines `GsDriverEntry`, which
+- `--emit=driver` (data.xl `emitWinDriver`, on i686 `emitDriver`): the object defines `GsDriverEntry`, which
   runs `_xl_initAll`, calls the `@entry` function with the DRIVER_OBJECT and the registry path and returns
   its NTSTATUS. After an error it runs `_xl_finiAll`, since the system calls no unload routine then.
   After a success it keeps the DriverUnload the program set and puts `xl$driverStop` in its place, which
   calls the kept routine, then `_xl_finiAll`. Without a DriverUnload it sets none: such a driver cannot be
-  unloaded. `@entry` and `@init` functions without a `@section` go into `INIT`.
+  unloaded. `@entry` and `@init` functions without a `@section` go into `INIT`. On i686 the entry and
+  `xl$driverStop` are `stdcall`, and so is the DriverUnload they call.
 - The rules of the kernel (`target.kernel`: a driver, and `--kernel` with `--emit=obj|static|unit`): a
   `syscall`, a `@threadLocal`, a `--cpu` with AVX and a frame over 12288 bytes (`KERNEL_STACK`) are errors.
   Where other targets trap (a failed check without a `panic` role, code that must not run) the code is a fast

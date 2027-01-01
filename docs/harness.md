@@ -119,10 +119,11 @@ release: VERSION", keys the toolchain cache with it and gives it to the later st
   `--target wasm32-wasip1` runs the programs of test/unit as WebAssembly in Node (docs/wasm.md).
 - `e2e [XLC] [-j N] [--slowest [N]] [patterns]`: the e2e tests (below). XLC defaults to $XLC,
   else build/xlc. A pattern keeps the cases whose name holds it.
-- `vm [XLC] [patterns]`: the Windows drivers of test/e2e/driver at `-O0` and `-O3`, signed and loaded in the
-  virtual machine that `zwin` drives, their kernel log compared. No other command runs it. It needs osslsigncode,
-  openssl, clang-cl and a machine that runs with test signing on, and starts none; a faulty driver stops that
-  Windows. Its files (C:/xlcdrv) and services (`xlcdrv_NAME`) are removed after each driver.
+- `vm [--here] [XLC] [patterns]`: the Windows drivers of test/e2e/driver at `-O0`, at `-O3` and with `--guard=cf`,
+  signed and loaded in the virtual machine that `zwin` drives, their kernel log compared. No other command runs it. It
+  needs osslsigncode, openssl, clang-cl and a machine that runs with test signing on, and starts none; a faulty driver
+  stops that Windows. With `--here` the Windows the command runs on loads them, x86-64 or arm64, and PowerShell signs
+  them: the runners of GitHub have test signing on, and CI does it there. Its files (C:/xlcdrv) and services (`xlcdrv_NAME`) are removed after each driver.
 - `test [XLC]`: `unit`, then `e2e`.
 - `exports read OUT`: what each system DLL of this Windows exports, one line per name. `exports write IN...` puts such
   files of an x64 and an arm64 system together into src/link/dlls, the own import tables of xlc.

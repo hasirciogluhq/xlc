@@ -8,7 +8,7 @@
 //      Rosetta, under WOW64, or in Docker containers (objects, windows, shared, linux-docker), and
 //      kernels in QEMU (bare), WebAssembly in Node (wasm); Windows drivers are read back (drivers);
 //   4. `-o -` streams every output to stdout; 5. `--dump-layout` prints the layouts (objects).
-// `VmSuite` is the other set of cases: the drivers loaded in a virtual machine, only when asked for.
+// `VmSuite` is the other set of cases: the drivers loaded in a Windows, only when asked for.
 // Each named check prints one line, `ok   [e2e/NAME]`, `FAIL [e2e/NAME] WHY` or
 // `skip [e2e/NAME] WHY`. Cases run in parallel; a sequence that must keep its order is one case.
 import type { Xlc } from "../../lib/cmd";
@@ -132,7 +132,15 @@ export class E2eSuite implements Suite {
 export class VmSuite extends E2eSuite {
   override readonly name = "vm";
 
+  constructor(
+    xlc: Xlc,
+    /** This machine loads them, not the virtual one. */
+    readonly here: boolean,
+  ) {
+    super(xlc, undefined);
+  }
+
   protected override plan(env: E2eEnv): Promise<E2eCase[]> {
-    return vmCases(env);
+    return vmCases(env, this.here);
   }
 }
