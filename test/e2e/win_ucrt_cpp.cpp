@@ -147,6 +147,14 @@ static __declspec(noinline) int alignedFrame(int how) {
     return 3;
 }
 
+// The same that an exception only passes.
+static __declspec(noinline) int alignedPassed(int how) {
+    Aligned a;
+    a.d[how] = how;
+    fails(how);
+    return (int)a.d[how];
+}
+
 // Numbers of 64 bits and floats: on i686 functions of the runtime change one into the other.
 static volatile double wide = 9223372036854777856.0;
 static volatile float narrow = -7.9f;
@@ -252,6 +260,13 @@ extern "C" int cppWork() {
     }
     steps = 0;
     if (alignedFrame(1) != 6 || steps != 3) return 21;
+    try {
+        if (alignedPassed(0) != 0 || steps != 15) return 24;
+        alignedPassed(1);
+        return 25;
+    } catch (int v) {
+        if (v != 5 || steps != 17) return 26;
+    }
     if (!numbers()) return 22;
     if (!threads()) return 23;
     puts("work");
