@@ -72,7 +72,7 @@ const LINKS: readonly Link[] = [
   // A DLL that exports functions and data.
   { name: "exports", source: "win_data_lib.xl", flags: ["-O2", "-g"], image: ["--emit=shared"], link: ["/dll", "/debug", ...NONE], entry: true, dll: true, only: ["x64", "arm64"] },
   // The flag of the shadow stack, in an image with debug information.
-  { name: "cet", source: "exit.xl", flags: ["-O2", "-g", "--crt=static"], image: ["--cet=on"], link: ["/debug", "/cetcompat", ...STATIC], exit: 42, only: ["x64"] },
+  { name: "cet", source: "debug_vars.xl", flags: ["-O2", "-g"], image: ["--cet=on"], link: ["/debug", "/cetcompat", ...NONE], entry: true, exit: 42, only: ["x64"] },
 ];
 
 async function compare(env: E2eEnv, target: Target, one: Link): Promise<string | undefined> {

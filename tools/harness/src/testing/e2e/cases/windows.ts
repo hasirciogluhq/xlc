@@ -456,7 +456,7 @@ async function msvcCompiler(env: E2eEnv, target: string): Promise<string> {
   const { vsLib } = env.os === "windows" ? await env.once("msvc", () => findMsvc(env)) : { vsLib: "" };
   if (!vsLib) return "";
   for (const from of ["Hostx64", "Hostarm64"]) {
-    const cl = `${vsLib}/../bin/${from}/${target === ARM64 ? "arm64" : "x64"}/cl.exe`;
+    const cl = `${vsLib}/../bin/${from}/${target === ARM64 ? "arm64" : target === X86 ? "x86" : "x64"}/cl.exe`;
     if (await exists(cl)) return cl;
   }
   return "";
