@@ -168,7 +168,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Differences to the PDB of link.exe: no modules for import libraries and for the `.exp` file, no public names for the
   import tables, no `/TMCache` and `/UDTSRCLINEUNDONE` stream, no environment block (S_ENVBLOCK, which holds the
   directory and the command line), another count of COFF groups in the module of the linker.
-- Missing: the frame data of i686 objects.
+- i686 has no unwind tables, so its objects carry frame data, and the linker gathers that of every object, those of cl.exe
+  included (layouts.md, section 14).
 
 ## 8. C runtime
 

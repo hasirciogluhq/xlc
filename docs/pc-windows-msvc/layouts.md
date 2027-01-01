@@ -239,3 +239,17 @@ of the windows-2025 runner read with dumpbin. An RVA is a u32; the fields are u3
   cookie at sp + 8; it and `__security_pop_cookie` change x16 and x17 only.
 - Static locals: the guard is 0 before, -1 during, and the epoch after the construction. `_Init_global_epoch` and the
   thread's `_Init_thread_epoch` start as 0x80000000.
+
+## 14. Frame data of i686
+
+Sources: LLVM, llvm/lib/Target/X86/MCTargetDesc/X86WinCOFFTargetStreamer.cpp, lld/COFF/PDB.cpp,
+llvm/include/llvm/DebugInfo/CodeView/CodeView.h (FrameData); the PDBs of link.exe read with `llvm-pdbutil dump --fpo`.
+
+- An object has a subsection 0xf5 of `.debug$S` for each function: the RVA of the function (relocation DIR32NB), then
+  records of 32 bytes: u32 offset in the function, u32 bytes to its end, u32 bytes of locals, u32 bytes of arguments,
+  u32 0, u32 offset of the program in the string table of the object, u16 bytes left of the prolog, u16 bytes of saved
+  registers, u32 flags (4: the first record of a function).
+- A program is postfix text over `$eip`, `$esp`, `$ebp` and `$T0`: `^` reads memory, `=` stores, `.raSearch` is where the
+  debugger finds the return address. The last record that covers an address counts.
+- The PDB has the records of the image in one stream, by address, with an RVA as the first word and the offset of the
+  program in `/names`. Its number is the tenth of the list of debug streams of DBI.

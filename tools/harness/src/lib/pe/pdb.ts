@@ -67,6 +67,19 @@ function* symbols(b: Bytes, from: number, end: number): Generator<{ kind: number
 
 const kindName = (kind: number): string => `0x${kind.toString(16)}`;
 
+/** The frame data of i686: what the unwinding of a debugger starts from. */
+function frames(dbi: Bytes, streams: Bytes[], names: Bytes): string[] {
+  const at = 64 + [24, 28, 32, 36, 40, 52].reduce((sum, field) => sum + dbi.u32(field), 0);
+  const stream = dbi.u32(48) > 18 ? dbi.u16(at + 18) : 0xffff;
+  if (stream === 0xffff) return [];
+  const b = streams[stream]!;
+  return Array.from({ length: b.data.length / 32 }, (_, i) => {
+    const f = i * 32;
+    const numbers = `code ${b.u32(f + 4)}, locals ${b.u32(f + 8)}, arguments ${b.u32(f + 12)}, prolog ${b.u16(f + 24)}, saved ${b.u16(f + 26)}, flags ${b.u32(f + 28)}`;
+    return `${numbers}: ${text(names.data, 12 + b.u32(f + 20)).trim()}`;
+  });
+}
+
 /** The file table and the lines of a module: the subsections after its symbols. */
 function lines(m: Bytes, from: number, names: Bytes, module: string, files: string[], out: string[]): void {
   const parts: { kind: number; at: number; size: number }[] = [];
@@ -124,5 +137,5 @@ export function describePdb(file: Uint8Array): Report {
     else globals.push(`${kindName(s.kind)} ${s.name}`);
   }
   return new Map([["PDB", info2], ["PDB modules", modules], ["PDB files", files], ["PDB symbols", kinds], ["PDB lines", rows],
-    ["PDB publics", publics], ["PDB globals", globals]]);
+    ["PDB publics", publics], ["PDB globals", globals], ["PDB frames", frames(dbi, streams, names)]]);
 }

@@ -64,7 +64,7 @@ const DYNAMIC = ["msvcrt.lib", "vcruntime.lib", "ucrt.lib", "kernel32.lib"];
 
 const LINKS: readonly Link[] = [
   // A program with debug information and without the C runtime.
-  { name: "debug", source: "debug_vars.xl", flags: ["-O2", "-g"], link: ["/debug", ...NONE], entry: true, exit: 42, not: "x86" },
+  { name: "debug", source: "debug_vars.xl", flags: ["-O2", "-g"], link: ["/debug", ...NONE], entry: true, exit: 42 },
   // The static C runtime with control flow guard: its load configuration, its exceptions, its thread-locals.
   { name: "guard", source: "exit.xl", flags: ["-O2", "--guard=cf", "--crt=static"], link: ["/guard:cf", ...STATIC], exit: 42, otherUnwind: 8 },
   // The C runtime in its DLLs. Without debug information both linkers drop what nothing reaches and fold what is equal.
