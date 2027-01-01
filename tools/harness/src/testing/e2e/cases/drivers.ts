@@ -3,7 +3,7 @@
 // the command `vm` runs these (docs/windows-driver.md, "Tests").
 import { copyFile } from "node:fs/promises";
 import { join } from "pathe";
-import { mkdirs, remove } from "../../../lib/fs";
+import { mkdirs, move, remove } from "../../../lib/fs";
 import type { CapturedResult } from "../../../lib/process";
 import { bad, type E2eCase, ok, single, skipCase, type Verdict } from "../check";
 import { type E2eEnv, exec } from "../env";
@@ -117,8 +117,8 @@ interface Machine {
   run(step: string, ...args: string[]): Promise<CapturedResult>;
   /** Copies a file into the folder `GUEST`. */
   push(file: string): Promise<Verdict | undefined>;
-  /** Writes `sys` with a test signature to `out`. */
-  sign(env: E2eEnv, sys: string, out: string): Promise<Verdict | undefined>;
+  /** Puts a test signature into each file. */
+  sign(env: E2eEnv, files: string[]): Promise<Verdict | undefined>;
 }
 
 const zwin = (step: string, ...args: string[]): Promise<CapturedResult> => exec(step, ["zwin", ...args], { timeoutMs: 120_000 });
@@ -131,17 +131,27 @@ const VIRTUAL: Machine = {
     const r = await zwin("push", "push", file, `${GUEST}/`);
     return r.code === 0 ? undefined : bad("zwin push", r.output);
   },
-  async sign(env, sys, out) {
+  async sign(env, files) {
     const { key, crt } = await signer(env);
-    const r = await exec("sign", ["osslsigncode", "sign", "-h", "sha256", "-certs", crt, "-key", key, "-in", sys, "-out", out]);
-    return r.code === 0 ? undefined : bad("osslsigncode", r.output);
+    for (const file of files) {
+      // osslsigncode writes no file over another.
+      const plain = `${file}.plain`;
+      await move(file, plain);
+      const r = await exec("sign", ["osslsigncode", "sign", "-h", "sha256", "-certs", crt, "-key", key, "-in", plain, "-out", file]);
+      if (r.code !== 0) return bad("osslsigncode", r.output);
+    }
+    return undefined;
   },
 };
 
-/** Signs `$env:FILE` with a certificate that exists only meanwhile. */
+/** Signs the files `$env:FILES`, separated by `;`, with a certificate that exists only meanwhile. */
 const SIGN_HERE = `$ErrorActionPreference = 'Stop'
 $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=xlc driver test' -CertStoreLocation Cert:\\CurrentUser\\My
-try { if (-not (Set-AuthenticodeSignature -FilePath $env:FILE -Certificate $c -HashAlgorithm SHA256).SignerCertificate) { throw 'not signed' } }
+try {
+  foreach ($file in $env:FILES.Split(';')) {
+    if (-not (Set-AuthenticodeSignature -FilePath $file -Certificate $c -HashAlgorithm SHA256).SignerCertificate) { throw "$file is not signed" }
+  }
+}
 finally { Remove-Item $c.PSPath }`;
 
 /** This machine: a Windows with test signing on, such as a runner of GitHub. */
@@ -153,9 +163,9 @@ const here = (env: E2eEnv): Machine => ({
     await copyFile(file, `${GUEST}/${file.slice(file.lastIndexOf("/") + 1)}`);
     return undefined;
   },
-  async sign(_, sys, out) {
-    await copyFile(sys, out);
-    const r = await exec("sign", ["powershell", "-NoProfile", "-Command", SIGN_HERE], { env: { FILE: out }, timeoutMs: 120_000 });
+  // All of them in one PowerShell: on an arm64 runner its start and the key take half a minute.
+  async sign(_, files) {
+    const r = await exec("sign", ["powershell", "-NoProfile", "-Command", SIGN_HERE], { env: { FILES: files.join(";") }, timeoutMs: 240_000 });
     return r.code === 0 ? undefined : bad("Set-AuthenticodeSignature", r.output);
   },
 });
@@ -176,21 +186,28 @@ const signer = (env: E2eEnv): Promise<{ key: string; crt: string }> =>
     return pair;
   });
 
-/** Builds, signs and copies a driver and registers its service: what went wrong, or nothing. */
-async function install(env: E2eEnv, machine: Machine, d: DriverImage, mode: string, dir: string): Promise<Verdict | undefined> {
-  const sys = await buildDriver(env, d, machine.cpu, mode, dir);
+/** The drivers of every mode, built and signed once for the run: the file by `name/mode`, or what went wrong. */
+const signedDrivers = (env: E2eEnv, machine: Machine): Promise<Map<string, string | Verdict>> =>
+  env.once("signed drivers", async () => {
+    const made = new Map<string, string | Verdict>();
+    for (const mode of Object.keys(MODES)) {
+      const dir = await env.dir(`vm-drivers-${mode}`);
+      for (const d of IMAGES) made.set(`${d.name}/${mode}`, await buildDriver(env, d, machine.cpu, mode, dir));
+    }
+    const fault = await machine.sign(env, [...made.values()].filter((file) => typeof file === "string"));
+    if (fault) for (const name of made.keys()) made.set(name, fault);
+    return made;
+  });
+
+/** Copies a driver to the machine and registers its service: what went wrong, or nothing. */
+async function install(env: E2eEnv, machine: Machine, name: string, mode: string): Promise<Verdict | undefined> {
+  const sys = (await signedDrivers(env, machine)).get(`${name}/${mode}`)!;
   if (typeof sys !== "string") return sys;
-  // Its own folder: osslsigncode writes no file over another, and the name goes to the guest.
-  const out = join(dir, "signed");
-  await mkdirs(out);
-  const signed = join(out, `${d.name}.sys`);
-  const fault = (await machine.sign(env, sys, signed)) ?? (await machine.push(signed));
+  const fault = await machine.push(sys);
   if (fault) return fault;
-  const made = await machine.run("sc create", "sc", "create", service(d.name), "type=", "kernel", "start=", "demand", "binPath=", `${GUEST}/${d.name}.sys`);
+  const made = await machine.run("sc create", "sc", "create", service(name), "type=", "kernel", "start=", "demand", "binPath=", `${GUEST}/${name}.sys`);
   return made.code === 0 ? undefined : bad("sc create", made.output);
 }
-
-const image = (name: string): DriverImage => IMAGES.find((d) => d.name === name)!;
 
 /** A driver in the virtual machine: what runs in Windows while it is loaded, and the lines it has to print. */
 interface VmRun {
@@ -250,7 +267,7 @@ const vmRun = (machine: Machine, run: VmRun, mode: string): E2eCase =>
       await removeServices(machine, services);
       try {
         for (const name of services) {
-          const fault = await install(env, machine, image(name), mode, dir);
+          const fault = await install(env, machine, name, mode);
           if (fault) return fault;
         }
         const logger = await machine.run("sc start", "sc", "start", service("logger"));
