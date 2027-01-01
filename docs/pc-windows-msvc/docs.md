@@ -145,7 +145,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - `--cet=on|off` (default `off`, as in link.exe) for programs, DLLs and drivers of x86-64, the one CPU of Windows with
   shadow stacks: it links with `/CETCOMPAT`, and Windows then ends the program at a return to another address than the
   call left. A `try` with a `personality` is unwound by Windows, which moves the shadow stack back. One without it
-  does that itself (docs/codegen.md, "try"), in every x86-64 image, so link.exe MAY set the flag too.
+  does that itself (docs/codegen.md, "try"), in every x86-64 image, so link.exe MAY set the flag too. Windows Server
+  2025 lets a return go on whose address lies deeper in the shadow stack, so it would forgive a `try` that does not.
   The windows-2025 and windows-2022 runners run such programs with a shadow stack: panics, C and C++ exceptions through
   xlang frames, and xl-std with threads are checked there.
 - A template of `__builtin_asm` that changes stacks or leaves frames has to keep the shadow stack right itself:
