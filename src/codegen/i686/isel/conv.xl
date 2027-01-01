@@ -1,4 +1,4 @@
-// The calling conventions of the i686 backend. Both use the stack for every argument, in the
+// The calling conventions of the i686 backend (util/convention.xl). The stack arguments are in the
 // outgoing area at [esp] of the caller (the callee sees it at [ebp + 8]); the caller cleans up
 // nothing, because esp is fixed per function. Every argument starts at a 4-byte boundary.
 //   - the xlang convention (internal): a scalar of up to 32 bits, f32 and a pointer take 4 bytes,
@@ -6,20 +6,29 @@
 //     (4 bytes); a memory result goes through a hidden first argument (the address to store to,
 //     4 bytes); the result is eax, edx:eax, or the address of the result in eax for a memory type.
 //     The callee returns with a plain `ret`.
-//   - the C convention (`export(c)`, `declare`; i386 System V and MSVC cdecl): the same stack slots,
+//   - `c` (`export(c)`, `declare`; i386 System V and MSVC cdecl): the same stack slots,
 //     but a composite is copied onto the stack by value (its size rounded up to 4); an f32 or f64
 //     result is in st(0); a memory result: a hidden first argument that the callee returns in eax
 //     and pops on Linux (`ret 4`), and on Windows the caller pops it (the callee plain `ret`); on
 //     Windows a composite of 1, 2, 4 or 8 bytes is returned in eax or edx:eax.
+//   - `stdcall`: as `c`, and the callee pops every argument, the hidden one too.
+//   - `fastcall`: as `stdcall`, with the first two integers or pointers of 32 bits or fewer in ecx and edx. The
+//     hidden argument is the first of them.
+//   - `thiscall`: as `stdcall`, with the first such argument (`this`) in ecx. The hidden argument is on the stack, and
+//     every composite is returned through it, as by a member function of C++.
 // Callers reset esp after every call (gen call.xl), so a callee that pops its arguments is fine.
+// https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions
 from "std" import Vec
+from "../../../util/convention" import CONV_XL, CONV_C, CONV_FASTCALL, CONV_THISCALL
 from "../../common/types" import Scalar, KIND_OTHER, KIND_FLOAT
+from "../../x86/encode" import ECX, EDX
 from "gen" import Gen
 
 export const AC_SLOT: u32 = 0     // 4 bytes at `off`
 export const AC_WIDE: u32 = 1     // 8 bytes at `off` (i64, u64, f64)
 export const AC_PTR: u32 = 2      // the address of a copy, 4 bytes at `off` (xlang memory argument)
 export const AC_COPY: u32 = 3     // a C composite: `size` bytes at `off` (a multiple of 4)
+export const AC_REG: u32 = 4      // the register `off`
 
 export struct ArgLoc {
     cls: u32
@@ -27,9 +36,12 @@ export struct ArgLoc {
     size: u32
 }
 
-/// The stack offset of the next argument.
+/// Where the next argument goes.
 export struct Conv {
-    nsaa: u32
+    convention: u32
+    nsaa: u32        ///< the bytes of the stack arguments so far
+    regs: u32        ///< the registers taken so far
+    sretReg: bool    ///< the hidden first argument is in ecx
 }
 
 /// Where a result of a function comes back.
@@ -38,34 +50,45 @@ export const RC_MEM: u32 = 1      // through the hidden first argument; eax hold
 export const RC_CORE: u32 = 2     // C, Windows: a composite of 1, 2, 4 or 8 bytes in eax or edx:eax
 export const RC_FST: u32 = 3      // C: a float in st(0)
 
-/// The conversation state for a list of arguments; `sret` reserves the hidden first argument.
-export fn newConv(sret: bool) -> Conv {
-    return Conv { nsaa: sret ? 4 : 0 }
+/// The state for a list of arguments of a function of `convention`; `sret` reserves the hidden first argument.
+export fn newConv(convention: u32, sret: bool) -> Conv {
+    local inReg = sret && convention == CONV_FASTCALL
+    return Conv { convention: convention, nsaa: sret && !inReg ? 4 : 0, regs: inReg ? 1 : 0, sretReg: inReg }
 }
 
-/// The result class of `ty`; `cabi` for the C convention.
-export fn resultClass(g: *Gen, ty: str, cabi: bool) -> u32 {
-    if !cabi {
+/// The result class of `ty` for a function of `convention`.
+export fn resultClass(g: *Gen, ty: str, convention: u32) -> u32 {
+    if convention == CONV_XL {
         return g.isMem(ty) ? RC_MEM : RC_REGS
     }
     if g.isMem(ty) {
         local size: u64 = g.sizeOf(ty)
-        if g.windows && (size == 1 || size == 2 || size == 4 || size == 8) { return RC_CORE }
+        if g.windows && convention != CONV_THISCALL && (size == 1 || size == 2 || size == 4 || size == 8) { return RC_CORE }
         return RC_MEM
     }
     if g.scalar(ty).kind == KIND_FLOAT { return RC_FST }
     return RC_REGS
 }
 
-/// True when a memory result takes the hidden first argument and the callee pops it (Linux C).
-export fn calleePopsSret(g: *Gen, ty: str, cabi: bool) -> bool {
-    return cabi && !g.windows && resultClass(g, ty, cabi) == RC_MEM
+/// The bytes of its arguments that a function pops, whose stack arguments `c` has counted.
+export fn poppedBytes(g: *Gen, c: *Conv, sret: bool) -> u32 {
+    if c.convention > CONV_C { return c.nsaa }
+    // Linux: a C function pops the hidden argument and nothing else.
+    return c.convention == CONV_C && sret && !g.windows ? 4 : 0
 }
 
-/// The location of the next argument of type `ty`; `cabi` for the C convention.
-export fn classify(g: *Gen, ty: str, cabi: bool, c: *Conv) -> ArgLoc {
+/// The register for the next argument of 32 bits or fewer, or -1.
+fn nextRegister(c: *Conv) -> i32 {
+    local most: u32 = c.convention == CONV_FASTCALL ? 2 : c.convention == CONV_THISCALL ? 1 : 0
+    if c.regs >= most { return -1 }
+    c.regs += 1
+    return (c.regs == 1 ? ECX : EDX) as i32
+}
+
+/// The location of the next argument of type `ty`.
+export fn classify(g: *Gen, ty: str, c: *Conv) -> ArgLoc {
     if g.isMem(ty) {
-        if cabi {
+        if c.convention != CONV_XL {
             local size: u32 = ((g.sizeOf(ty) as u32) + 3) & ~(3 as u32)
             local at: u32 = c.nsaa
             c.nsaa += size
@@ -81,6 +104,8 @@ export fn classify(g: *Gen, ty: str, cabi: bool, c: *Conv) -> ArgLoc {
         c.nsaa += 8
         return ArgLoc { cls: AC_WIDE, off: at2, size: 8 }
     }
+    local reg = s.kind == KIND_FLOAT ? -1 : nextRegister(c)
+    if reg >= 0 { return ArgLoc { cls: AC_REG, off: reg as u32, size: 4 } }
     c.nsaa += 4
     return ArgLoc { cls: AC_SLOT, off: at2, size: 4 }
 }

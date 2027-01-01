@@ -179,7 +179,8 @@ fn work(arg: *void) { *(arg as *i32) = 7 }
 - `__builtin_asm` knows the carry, vector, AES, SHA and carry-less multiply instructions; the flags do not live from one
   template to the next. Whether the CPU has them is for the program to ask.
 - C: `@library("name") declare fn f(...)`, `export(c) fn`, the function type `fn(c)(...)`. `--emit header` writes the header
-  for C and C++: what the program itself exports; a type without `@repr(c)` behind a pointer is only named.
+  for C and C++: what the program itself exports; a type without `@repr(c)` behind a pointer is only named. `stdcall`,
+  `fastcall` and `thiscall` stand where that `c` does (`declare(stdcall) fn`): Windows on i686, the same as `c` elsewhere.
 - **No OS** (`x86_64-unknown-none`, `thumbv7em-none-eabi`): `@entry` is `_start`, usually `@naked`; no stack and no hooks are set up.
 - **WebAssembly**: `@library("MODULE") declare fn` imports from the host, `export(c) fn` is what a page calls. No threads,
   sockets or `syscall`; `os` is `wasi` or `none`, `arch` is `wasm32`.

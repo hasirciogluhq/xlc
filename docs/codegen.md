@@ -217,9 +217,12 @@ relies on, each with its source. Keep it current with every codegen change.
 ## Calls through a function value
 
 - A `fn(...)` value is called with the xlang convention and a `fn(c)(...)` value with the C
-  convention, on every target (`Callee.index` is `CALL_C`). A function follows C when it is
-  `export(c)`, `declare` or an adapter (`usesC`, hir/abi.xl).
-- An adapter (lower/convention.xl) gives the name of a function the other convention: `f$toC` and
+  convention, on every target (`Callee.index` is the number of the convention, util/convention.xl). A
+  function follows C when it is `export(c)`, `declare` or an adapter (`usesC`, hir/abi.xl).
+- `stdcall`, `fastcall` and `thiscall` stand where the `c` of `export(c)` and `fn(c)(...)` does, and after
+  `declare`: `declare(stdcall) fn f(...)`. They differ from `c` on i686 only; elsewhere they are the C
+  convention, but still types of their own, so that one source is checked alike for every CPU.
+- An adapter (lower/convention.xl) gives the name of a function another convention: `f$toC`, `f$tostdcall` and
   `f$fromC` call `f`. It is made where a value of the other type is wanted, once per program, like
   a drop glue. A `@naked` function gets none: its address is used as it is.
   test/unit/c_function_type.test.xl, test/e2e/bare/cortex_m.xl.
@@ -937,10 +940,15 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   the sret pointer takes rcx and comes back in rax; rdi and rsi are saved by the C functions and
   by the DLL entry, xmm6-15 by every function whose float locals use them. i686: stack arguments, cdecl; ebx, esi
   and edi are saved wherever the selector writes them. esp is reset from ebp after every C call,
-  so a stdcall callee (the Windows API, which pops its arguments) is harmless
-  (test/e2e/win_api.xl); the DLL entry is itself stdcall (`ret 12`). The language has no form for
-  a stdcall callback, so an `export(c)` function is cdecl. The entry and the hooks use the names
-  of Windows below.
+  so a stdcall callee that was declared without its convention is harmless (test/e2e/win_api.xl); the DLL
+  entry is itself stdcall (`ret 12`).
+- **Conventions of Windows on i686** (i686/isel/conv.xl, i686/names.xl, test/e2e/win_conventions.xl):
+  - `stdcall`: stack arguments, the callee pops them (`ret N`). `fastcall`: the first two arguments that are
+    integers or pointers of at most 32 bits in ecx and edx, the rest as stdcall. `thiscall`: the first such
+    argument in ecx, the rest as stdcall. A composite is never in a register.
+  - The address of a result that is returned in memory is the first stack argument, popped with the others.
+  - The symbol in the object is `_f@N` for stdcall and `@f@N` for fastcall, N the bytes of all arguments, those
+    in registers included; thiscall adds nothing to the `_`. The linker imports `f` for both, and a DLL exports `f`.
 - **try:** the stdlib unwinder (std/runtime/unwind.xl) reads a snapshot of 0 = catch address,
   1 = sp, 2 = fp, 3..7 = rbx, r12..r15 (x86-64); 0 catch, 1 sp, 2 ebp, 3 ebx, 4 esi, 5 edi
   (i686). A landing pad is entered with rsp = callee fp + 16 and rbp = the frame's fp, so the
@@ -969,11 +977,9 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   boot"), `xl$entry`. i686 `_start` reads argc and
   argv from the stack and exits with `exit_group` (int 0x80 exit_group is 252).
 - **Entry and boot (Windows):** x86-64 defines `mainCRTStartup` and `_DllMainCRTStartup`, as
-  arm64 does. The i686 selector names them `mainCRTStartup` and `DllMainCRTStartup`, and the COFF
-  I386 writer adds the `_` of every symbol, so the object holds `_mainCRTStartup` and
-  `_DllMainCRTStartup` (no @N: the writer adds no decoration). ExitProcess is called by plain name
-  (`_ExitProcess` on i386): the kernel32 import library names kernel32 exports undecorated
-  (llvm-dlltool -m i386 gives `_ExitProcess` and `__imp__ExitProcess`). `_xl_initAll` and
+  arm64 does. On i686 the COFF writer adds the `_` of every symbol, so the object holds `_mainCRTStartup` and, as
+  cl.exe names it, `__DllMainCRTStartup@12`. ExitProcess is called as `_ExitProcess@4`, the name in the
+  kernel32.lib of the SDK. `_xl_initAll` and
   `_xl_finiAll` walk the hook table as on arm64 ("Windows arm64", Hook table), with 4-byte words
   on i686. Under `--crt` both define the C `main` instead of `mainCRTStartup` ("Windows arm64",
   `--crt`).
@@ -993,8 +999,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   go to [rsp + 0x28] and up, stored in an area reserved around the instruction. Linux and macOS
   use the kernel's register sequence (macOS adds the BSD class and negates an errno).
 - **Linking:** the own linkers on every OS (see "Linking"). The i386 PE entry is
-  `_mainCRTStartup` (the object spells C names with `_`); a DLL's is `_DllMainCRTStartup`, the
-  same C name, as the object adds no `_` to it.
+  `_mainCRTStartup` (the object spells C names with `_`); a DLL's is `__DllMainCRTStartup@12`.
 - **Status:** every test/e2e program passes on Linux x86-64 and i686 (docker linux/amd64,
   linux/386), on macOS x86-64 (Rosetta) and, run under Wine (CrossOver), on Windows x86-64 and
   i686, c_abi included; the shared libraries run their hooks on all of them. Open: i686 Windows

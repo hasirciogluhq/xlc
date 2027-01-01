@@ -41,12 +41,9 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     on i686, unlike SysV i386), `long` is 32 bits (LLP64) for bindings, `long double` is f64.
 - Today: x86-64 Win64 C and arm64 are done for calls into and out of C. An x86-64
   function saves the xmm6-15 its float locals use as 16 bytes each, and one with a `try` saves all
-  of them; the i686 selector writes only xmm0 and xmm1. i686 has cdecl only; a stdcall callee works
-  because esp is reset after the call, but the language has no form for a stdcall, fastcall or
-  thiscall function of its own (callbacks such as a WndProc).
-- Missing:
-  - The language forms for the i686 conventions (xlang repository first).
-  - `vectorcall`, if a library needs it.
+  of them; the i686 selector writes only xmm0 and xmm1. i686 has cdecl, stdcall, fastcall and thiscall, in both
+  directions and through pointers (docs/codegen.md, "Conventions of Windows on i686"; test/e2e/win_conventions.xl).
+- Missing: `vectorcall`, if a library needs it.
 
 ## 3. Objects (COFF)
 

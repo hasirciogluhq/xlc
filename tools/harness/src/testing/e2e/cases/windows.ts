@@ -80,10 +80,11 @@ const winSeh = single(`${X64}/win_seh`, async (env) => {
 });
 
 /**
- * `try`, `defer` and panics through `register(personality)`: win_seh_try between C frames, win_cxx_exception
- * with C++ exceptions both ways. `NAME.xl` returns 0, or the number of the check that failed.
+ * A program linked with an object of clang-cl, at -O0 and -O3: `NAME.xl` returns 0, or the number of the check that
+ * failed. win_conventions has the calling conventions. `try`, `defer` and panics go through
+ * `register(personality)`: win_seh_try between C frames, win_cxx_exception with C++ exceptions both ways.
  */
-const winPersonality = (target: string, name: string, peer: string, flags: string[]): E2eCase => single(`${target}/${name}`, async (env) => {
+const winPeer = (target: string, name: string, peer: string, flags: string[]): E2eCase => single(`${target}/${name}`, async (env) => {
   const dir = await env.dir(`${name}-${target}`);
   const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", ...flags, "-c", "-Fopeer.obj", "--", env.src(peer)], { cwd: dir });
   if (c.code !== 0) return bad("peer", c.output);
@@ -735,8 +736,11 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   }
   cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
   for (const t of [X64, ARM64]) {
-    const both = [winPersonality(t, "win_seh_try", "win_seh_try.c", []), winPersonality(t, "win_cxx_exception", "win_cxx_exception.cpp", ["-EHs"])];
+    const both = [winPeer(t, "win_seh_try", "win_seh_try.c", []), winPeer(t, "win_cxx_exception", "win_cxx_exception.cpp", ["-EHs"])];
     cases.push(...(env.has("clang-cl") ? both : [skipCase(`${t}/win_seh_try`, "no clang-cl"), skipCase(`${t}/win_cxx_exception`, "no clang-cl")]));
+  }
+  for (const t of [X64, X86, ARM64]) {
+    cases.push(env.has("clang-cl") ? winPeer(t, "win_conventions", "win_conventions.c", []) : skipCase(`${t}/win_conventions`, "no clang-cl"));
   }
   // The host's own C convention is section 2b; i686 runs through WOW64.
   if (env.os === "windows" && env.has("clang-cl")) cases.push(winCabi(X86));

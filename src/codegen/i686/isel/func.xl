@@ -9,7 +9,7 @@
 // epilog:
 //   mov esp, ebp
 //   pop ebp
-//   ret                        (ret 4 on Linux for a C composite result: the callee pops the hidden pointer)
+//   ret                        (ret N when the convention has the callee pop its arguments, conv.xl)
 //   cold blocks: `panic(message)` out of line
 //   landing pad (when the body has one): entered by the unwinder with ebp = the frame
 //     lea esp, [ebp - F]       the pad's blocks, unwind(2) at `resume`
@@ -20,12 +20,13 @@
 // from the entry are laid out in block order; a jump to the block laid out next is left out.
 from "../../common/slots" import frameUnderEbp
 from "std" import Vec, String
-from "../../../hir/abi" import XlcHirFunction, usesC, view
+from "../../../hir/abi" import XlcHirFunction, view
 from "../../../mir/model" import Body, Terminator, TK_GOTO, TK_BRANCH, TK_CALL, TK_DROP, TK_TRY,
     TK_RETURN, TK_UNREACHABLE, TK_RESUME
 from "../../x86/encode" import EAX, ECX, EDX, EBP, ESP, mem, memIdx, movRM, movMR, movRR, push, pop, ret, retN, patch32,
     movRI, imm32, aluRI, aluRM, aluRR, callRel, jmpR, intN, ALU_XOR, ALU_SUB, ALU_ADD, ALU_CMP, CC_E, CC_NE, CC_A, CC_B, CC_L
-from "conv" import AC_SLOT, AC_WIDE, AC_PTR, AC_COPY, RC_MEM, ArgLoc, newConv, classify, resultClass, calleePopsSret
+from "../../../util/convention" import CONV_XL
+from "conv" import AC_SLOT, AC_WIDE, AC_PTR, AC_COPY, AC_REG, RC_MEM, ArgLoc, Conv, newConv, classify, resultClass, poppedBytes
 from "gen" import Gen, Cold, PadRec, ud2Trap
 from "../../common/mirinfo" import analyzeBody
 from "../../common/overalign" import alignLocals
@@ -39,13 +40,23 @@ from "probe" import probeFrame
 from "../../target" import PROBED_FRAME, FAST_FAIL_INT
 from "../../common/cookie" import needsCookie, slotOrder, COOKIE, COOKIE_FAILED
 
-/// Moves the incoming parameters to their slots (through ecx).
-fn genParams(g: *Gen) {
-    local conv = newConv(g.sretSlot != 0)
+/// Where the parameters arrive; `conv` counts them.
+fn paramLocs(g: *Gen, conv: *Conv) -> Vec<ArgLoc> {
     local locs = Vec<ArgLoc>()
-    for i in 0..g.body.paramCount {
-        locs.push(classify(g, localType(g, i), g.cabi, &conv))
+    for i in 0..g.body.paramCount { locs.push(classify(g, localType(g, i), conv)) }
+    return locs
+}
+
+/// Stores what arrives in registers, before any code uses them.
+fn genRegParams(g: *Gen, locs: *Vec<ArgLoc>, conv: *Conv) {
+    if conv.sretReg { movMR(&g.code, 4, mem(EBP, g.sretSlot), ECX) }
+    for l, i in locs {
+        if l.cls == AC_REG { movMR(&g.code, 4, mem(EBP, *g.slot.get(i)), l.off) }
     }
+}
+
+/// Moves the stack parameters to their slots (through ecx).
+fn genParams(g: *Gen, locs: *Vec<ArgLoc>) {
     for l, i in locs {
         local off: i32 = *g.slot.get(i)
         local inAt: i32 = (8 + l.off) as i32
@@ -217,7 +228,7 @@ fn genBlocks(g: *Gen, seen: *Vec<u8>, mark: u8) {
     }
 }
 
-/// Stores the cookie of the image, mixed with ebp. The parameters are on the stack, so every register is free.
+/// Stores the cookie of the image, mixed with ebp. Every parameter is in memory by now, so every register is free.
 fn storeCookie(g: *Gen) {
     g.impAddr(ECX, g.syms.id(COOKIE))
     aluRR(&g.code, 4, ALU_XOR, ECX, EBP)
@@ -262,14 +273,14 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.frameRefs = Vec<u32>()
     g.epilog = g.newLabel()
     g.padLabel = g.body.hasPad ? g.newLabel() : 0
-    g.cabi = usesC(f)
+    g.convention = f.convention
     // Above every local, so a write past the end of one meets it first.
     g.cookieAt = needsCookie(g.target, g.body, &g.lay) ? g.tempSlot(4, 4) : 0
     for i in 0..g.body.locals.length() {
         local ty: str = localType(g, i as u32)
         // A memory parameter is the address of the caller's copy, except in the C convention,
         // where its words arrive by value into a slot of whole words.
-        local ref: bool = i < g.body.paramCount as usize && g.isMem(ty) && !g.cabi
+        local ref: bool = i < g.body.paramCount as usize && g.isMem(ty) && f.convention == CONV_XL
         g.byRef.push(ref)
         g.slot.push(0)
     }
@@ -282,7 +293,9 @@ export fn genFunction(g: *Gen, fi: u32) {
         g.slot.set(i, g.tempSlot(size, mem_ ? g.alignOf(ty) : 8))
     }
     local retTy: str = g.body.ret.asStr()
-    g.sretSlot = resultClass(g, retTy, g.cabi) == RC_MEM ? g.tempSlot(4, 4) : 0
+    g.sretSlot = resultClass(g, retTy, f.convention) == RC_MEM ? g.tempSlot(4, 4) : 0
+    local conv = newConv(f.convention, g.sretSlot != 0)
+    local params = paramLocs(g, &conv)
     local base: u32 = g.tempTop              // the end of the fixed slots: the pad's temporaries start here
     g.blockLabel = Vec<u32>()
     for i in 0..g.body.blocks.length() {
@@ -310,12 +323,13 @@ export fn genFunction(g: *Gen, fi: u32) {
     g.code.push(0xec)
     g.prologAt = g.code.length() as u32
     imm32(&g.code, 0)
+    genRegParams(g, &params, &conv)
     if g.cookieAt != 0 { storeCookie(g) }
-    if g.sretSlot != 0 {
+    if g.sretSlot != 0 && !conv.sretReg {
         movRM(&g.code, 4, EAX, mem(EBP, 8))
         movMR(&g.code, 4, mem(EBP, g.sretSlot), EAX)
     }
-    genParams(g)
+    genParams(g, &params)
     genBlocks(g, &seen, 1)
 
     g.bind(g.epilog)
@@ -326,11 +340,8 @@ export fn genFunction(g: *Gen, fi: u32) {
     movRR(&g.code, 4, ESP, EBP)
     pop(&g.code, EBP)
     g.pos.marks().popped = g.here()
-    if calleePopsSret(g, retTy, g.cabi) {
-        retN(&g.code, 4)
-    } else {
-        ret(&g.code)
-    }
+    local popped = poppedBytes(g, &conv, g.sretSlot != 0)
+    if popped != 0 { retN(&g.code, popped) } else { ret(&g.code) }
     g.pos.marks().returned = g.here()
     if g.cookieAt != 0 { endAtCookie(g, failed) }
     g.emitCold(0)

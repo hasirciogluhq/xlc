@@ -81,7 +81,7 @@ The loops of `bench_langs` are done in the compiler (docs/codegen.md). What stil
 What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
 - 2.1 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, C++ on the
-  Universal CRT, the conventions. It waits for 8.1.
+  Universal CRT.
 - 2.2 Drivers: i686, control flow guard, a load on Windows on Arm.
 - 2.3 `/CETCOMPAT`: `try` has to move the shadow stack back. It needs an x64 Windows with shadow stacks to test on.
 - 2.4 `thread_local` variables of C++ with a constructor or destructor on the Universal CRT.
@@ -185,8 +185,9 @@ a pass that returns bad MIR stop the build with a clear error. The examples live
 
 8.1 to 8.3 wait for nothing and MAY be done earlier.
 
-- 8.1 Windows on i686: every program with std exits 255 under `kr`, also an empty `main`. The cause is not
-  known.
+- 8.1 Windows on i686: every program with std exits 255, also an empty `main`. The cause is in xl-std:
+  `sys/windows.xl` and `sys/entry/windows.xl` declare each HANDLE of ntdll as `i64` and IO_STATUS_BLOCK, UNICODE_STRING
+  and OBJECT_ATTRIBUTES as arrays of 64-bit words, so on i686 the arguments are shifted. They have to be `usize`.
 - 8.2 arm32 and i686: the register allocator of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
   calls as jumps (src/codegen/common/tail.xl).
 - 8.3 arm32 copies several words at once.
