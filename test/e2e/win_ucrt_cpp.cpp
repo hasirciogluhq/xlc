@@ -155,15 +155,21 @@ static __declspec(noinline) int alignedPassed(int how) {
     return (int)a.d[how];
 }
 
-// Numbers of 64 bits and floats: on i686 functions of the runtime change one into the other.
+// Numbers of 64 bits and floats: on i686 functions of the runtime change one into the other. `most`, `odd` and `half` are
+// a little above the middle of two floats or doubles: rounded twice, they come out one too low. clang-cl calls no function
+// but uses the x87, which rounds twice in the emulation of Windows on Arm.
 static volatile double wide = 9223372036854777856.0;
 static volatile float narrow = -7.9f;
-static volatile long long below = -3000000000LL;
-static volatile unsigned long long above = 0xfffffffffffff800ULL, odd = 0x8000008000000001ULL;
+static volatile long long below = -3000000000LL, most = 0x4000004000000001LL;
+static volatile unsigned long long above = 0xfffffffffffff800ULL, odd = 0x8000008000000001ULL, half = 0x8000000000000401ULL;
 static __declspec(noinline) bool numbers() {
+#ifndef __clang__
+    if ((float)odd != 9223373136366403584.0f || (float)most != 4611686568183201792.0f) return false;
+    if ((double)half != 9223372036854777856.0) return false;
+#endif
     return (unsigned long long)wide == 0x8000000000000800ULL && (long long)narrow == -7 && (double)below == -3e9 &&
-           (float)below == -3e9f && (double)above == 18446744073709549568.0 && (float)odd == 9223373136366403584.0f &&
-           (unsigned long long)above / 3 % 1000 == 522 && (below >> 3) == -375000000LL;
+           (float)below == -3e9f && (double)above == 18446744073709549568.0 && (below >> 3) == -375000000LL &&
+           (unsigned long long)above / 3 % 1000 == 522;
 }
 
 // A variable of each thread with a constructor and a destructor. `ended` counts what threads gave back.
