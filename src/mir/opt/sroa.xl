@@ -13,6 +13,9 @@
 //                           becomes `_d = T { .. }`, any other whole read (a call argument, a
 //                           returned value, an operand of an aggregate) reads a new temporary
 //                           built that way just before it.
+// An aggregate of scalars that goes to memory without bytes between its fields is stored field by field
+// (`storeFields`): built beside its place and copied over in wide pieces, it would be read before its narrow stores
+// have landed. So a local built only to be stored (`v.push(Item { .. })`) is split too.
 // A `str` or a slice is a struct of a pointer and a length here: `_x[i]` of a split one is an element of the pointer
 // local. One with a checked index stays whole, because the check reads the length beside the pointer. So does one that
 // is only a copy of another local: copy-prop takes it away, and a parameter handed on keeps its place in the caller.
@@ -34,7 +37,7 @@ from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STR, K_SLICE, K_STRU
 from "../../codegen/common/mirinfo" import padLocals
 from "../../util/collections/vecs" import withCapacity, filled, takeAll
 from "context" import OptContext
-from "cfg" import countUses
+from "cfg" import Uses, countUses
 from "variables" import variableOf
 #if test
 from "std/testing" import assert
@@ -43,6 +46,8 @@ from "../../session/session" import mirAfter, bodyIn
 
 /// The most fields a split aggregate may have.
 const MAX_FIELDS: usize = 8
+/// The most fields an aggregate that is stored field by field may have.
+const PACKED_FIELDS: usize = 4
 /// The most rounds of one run: each round splits one more level of nested aggregates. An option of a tuple
 /// is four deep: the enum, the payload union, the variant, the tuple.
 const MAX_ROUNDS: u32 = 5
@@ -139,6 +144,23 @@ export fn fieldTypesOf(cx: *OptContext, ty: str, out: *Vec<Sym>) -> bool {
     return true
 }
 
+/// Whether `ty` is a struct or tuple of at most `PACKED_FIELDS` scalars with no bytes between them.
+fn packed(cx: *OptContext, ty: str) -> bool {
+    local types = Vec<Sym>()
+    if !maybeAggregate(ty) || !fieldTypesOf(cx, ty, &types) || types.length() > PACKED_FIELDS { return false }
+    local size: u64 = 0
+    local align: u64 = 1
+    local sum: u64 = 0
+    for f in types {
+        local k = cx.lay.kind(f.asStr())
+        if k != K_INT && k != K_FLOAT { return false }
+        cx.lay.sizeAlign(f.asStr(), &size, &align)
+        sum += size
+    }
+    cx.lay.sizeAlign(ty, &size, &align)
+    return sum == size
+}
+
 /// Whether a zero value of `ty` can be written without `zeroed`, which the code generators build
 /// only in memory: a plain integer, `bool`, a float, a pointer, or any type held in memory.
 fn zeroable(cx: *OptContext, ty: str) -> bool {
@@ -231,11 +253,19 @@ fn splitOnce(b: *Body, cx: *OptContext, deeper: *bool) -> bool {
     // a field of it is named (`useful`), or when it is copied whole to or from one that gains.
     local useful = filled(n, false)
     local mark = FieldUses(&split, &useful)
+    local built = filled(n, false)
+    local stored = filled(n, false)
     for blk in b.blocks {
         for s in blk.statements {
             local id = s.place.localId as usize
             if s.place.projections.length() == 0 && *split.get(id) && !wholeDefShape(&s.value) {
                 split.set(id, false)
+            }
+            if s.place.projections.length() == 0 {
+                if s.value.kind == RK_AGGREGATE { built.set(id, true) }
+            } else if s.value.kind == RK_USE {
+                local o = s.value.operands.get(0)
+                if o.kind != OK_CONSTANT && o.place.projections.length() == 0 { stored.set(o.place.localId as usize, true) }
             }
             mark.place(&s.place)
             mark.place(&s.value.place)
@@ -259,6 +289,9 @@ fn splitOnce(b: *Body, cx: *OptContext, deeper: *bool) -> bool {
         }
     }
     stayWhole(b, &split)
+    for i in 0..n {
+        if *split.get(i) && *built.get(i) && *stored.get(i) && packed(cx, b.locals.get(i).typeName.asStr()) { useful.set(i, true) }
+    }
     // Spread `useful` over the whole copies between candidates until nothing changes.
     local again = true
     while again {
@@ -356,7 +389,7 @@ fn splitOnce(b: *Body, cx: *OptContext, deeper: *bool) -> bool {
     if !any {
         return false
     }
-    local rw = Rewriter(b, cx, &split, &first, &fields)
+    local rw = Rewriter(b, cx, &split, &first, &fields, &u)
     for bi in 0..b.blocks.length() {
         rw.block(bi)
     }
@@ -413,11 +446,13 @@ class Rewriter {
     split: *Vec<bool>
     first: *Vec<u32>
     fields: *Vec<Vec<Sym>>
+    uses: *Uses
     out: Vec<Statement>
     span: Span
     scope: u32
 
-    fn init(self, b: *Body, cx: *OptContext, split: *Vec<bool>, first: *Vec<u32>, fields: *Vec<Vec<Sym>>) {
+    fn init(self, b: *Body, cx: *OptContext, split: *Vec<bool>, first: *Vec<u32>, fields: *Vec<Vec<Sym>>, uses: *Uses) {
+        self.uses = uses
         self.b = b
         self.cx = cx
         self.split = split
@@ -451,12 +486,47 @@ class Rewriter {
     }
 
     fn emit(self, p: Place, r: Rvalue) {
+        if self.storeFields(&p, &r) { return }
         local s = Statement()
         s.place = p
         s.value = r
         s.span = self.span
         s.scope = self.scope
         self.out.push(s)
+    }
+
+    /// Writes `p = r` as one store per field when `r` is an aggregate of scalar locals and constants, its type is
+    /// `packed`, and no store can change where `p` is.
+    fn storeFields(self, p: *Place, r: *Rvalue) -> bool {
+        if r.kind != RK_AGGREGATE || p.projections.length() == 0 || !self.staysPut(p) { return false }
+        for o in r.operands {
+            if o.kind != OK_CONSTANT && o.place.projections.length() > 0 { return false }
+        }
+        local types = Vec<Sym>()
+        local given = Vec<bool>()
+        if !packed(self.cx, r.typeName.asStr()) || !fieldTypesOf(self.cx, r.typeName.asStr(), &types) ||
+            r.operands.length() != types.length() || !fieldsGiven(r, types.length(), &given) { return false }
+        for o, i in r.operands {
+            local field = Projection()
+            field.kind = PK_FIELD
+            field.field = r.fields.length() > 0 ? *r.fields.get(i) : i as u32
+            field.typeName = *types.get(field.field as usize)
+            self.emit(p.project(field), useRvalue(o.clone()))
+        }
+        return true
+    }
+
+    /// Whether `p` is one step through memory from locals no store reaches, without a check.
+    fn staysPut(self, p: *Place) -> bool {
+        if self.reached(p.localId) { return false }
+        for pr, i in p.projections {
+            if pr.checked || (pr.kind != PK_FIELD && i > 0) || (pr.kind == PK_INDEX && self.reached(pr.index)) { return false }
+        }
+        return true
+    }
+
+    fn reached(self, id: u32) -> bool {
+        return (id as usize) < self.split.length() && self.uses.isTaken(id)
     }
 
     fn newTemp(self, ty: Sym) -> u32 {
@@ -644,6 +714,21 @@ class Rewriter {
 }
 
 #if test
+@test fn anAggregateIsStoredFieldByField() {
+    local text = """
+        from "std" import Vec
+        struct Item { a: u64, b: u32, c: u32 }
+        struct Loose { a: u64, b: u32 }
+        export fn f(v: *Vec<Item>, x: u64) { v.push(Item { a: x, b: 1, c: x as u32 }) }
+        export fn g(v: *Vec<Loose>, x: u64) { v.push(Loose { a: x, b: 1 }) }
+        @entry fn main() -> i32 { return 0 }
+        """
+    local stores = bodyIn(mirAfter(text, "opt"), "f")
+    assert!(stores.length() > 0 && !stores.contains("Item {"))
+    // The bytes behind `b` are zero in every copy.
+    assert!(bodyIn(mirAfter(text, "opt"), "g").contains("Loose {"))
+}
+
 /// An option of a pair of pointers in a loop, as an iterator gives it.
 const ITERATED: str = """
     enum Opt<T> { None, Some(T) }
