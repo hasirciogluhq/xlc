@@ -58,31 +58,21 @@ macOS arm64, 2026-12-23, the least of 10 runs beside other work.
 
 ### 1. Speed of generated code
 
-The items follow each other. Times are ms on macOS arm64: xl, then the fastest other language, from one run of
-`bench_langs` with 3 runs a case. A difference below 10 percent is measured again before work on it.
+The loops of `bench_langs` are done in the compiler (docs/codegen.md). What still misses the rule:
 
-- 1.1 Loops the others run in vectors or with fewer instructions: hash/splitmix64 17.5 to 19 (15.4); numeric/mandelbrot
-  35 to 37 (33); strings/naive 20.6 (18.4); memory/sum-rows 19 (16.1).
-- 1.2 `Vec` and `String`: vec/struct-vec 10.7 (C 8.7) and vec/push-grow 16.6 (14.1), more page faults than C
-  (`LARGE_SIZE` of the xl-std allocator at 1 MB may give 1 ms of struct-vec, nothing of push-grow); vec/string-build 34.1 with the next std (30), no cause
-  proved; vec/insert-front 54.3 (51.4); vec/reverse 20.9 (18.6).
-- 1.3 Sorting: sort10/std-sort 21.2 (Rust 13.4), about 12 instructions an element in the partition
-  against 7; merge 66 to 68 (47.5), its branch on the comparison: the form with selects takes 54 by hand, which needs a
-  branch with loads, a store and two counters made into selects; comb 79 to 80 (63.8), heap 54.3 (46.9) and shell 84
-  (79), no cause proved; radix 4.2 (3.8).
-- 1.4 `HashMap`: lookup-hit 80 (Rust 60, C 30), string-keys 78 (48), lookup-miss 27 (21), remove 15.5 (13.4), insert 33
-  (29.5). The table does not fit the caches, so the fewer instructions a lookup takes, the more of them run at once. Left in
-  the loop: two wide constants, the key that goes over the stack for `find`, the test of a slot number just set to `NO_SLOT`.
-- 1.5 The rest over 1 percent: dp/lcs 46.9 (39.8), graph/dijkstra 18.5 (16.3), graph/union-find 22 (19.6),
-  search/binary-search 117 (105), memory/pointer-chase 333 (299), strings/kmp 26.8
-  (23.7), memory/memcpy 34.2 (33.1), primes/miller-rabin 49.5 (46.2),
-  search/open-addressing 43.7 (41.3), fileio/lines 53.7 (50.7), fileio/small-writes 272 (257).
+- 1.1 In xl-std, found by the same runs: the SipHash and the group search of `HashMap` (hashmap/lookup-hit, string-keys,
+  remove: C uses a weaker hash; Rust, with the same one, is up to 1.3 times faster in lookup-hit), the partition of `sort`
+  (sort10/std-sort), the buffer of `fileio` (write-seq) and the large blocks of the allocator (vec/push-grow).
+- 1.2 strings/naive (1.19x Rust): the inner loop has the constant count of the pattern after inlining, and the others unroll
+  it with its exits. strings/kmp and primes/miller-rabin are 6 to 9 percent behind, no cause proved.
+- 1.3 One run of every case on a quiet Mac. The runners of GitHub differ by 15 percent between runs, so a miss below
+  that is not proved: binary-search, pointer-chase, memcpy and sum-rows have the instructions of clang or one more.
 - Tried without gain: unswitching (no hot loop of bench/cmp or of the compiler has the form), a
   comparison chain as a bit mask (25 to 46), a swap without a branch in comb sort, float constants before the
-  loop (numeric/mandelbrot stays at 43 on arm64), 64-byte padding of every innermost loop before the blocks have
-  their last place (code 9 to 15 percent larger, comb still off the line), the removal of loops with no effect (xlc and bench/cmp have
-  none), variables of the source folded into their one use as temporaries are, more than four wide constants
-  before a loop (hashmap).
+  loop of numeric/mandelbrot, 64-byte padding of every innermost loop before the blocks have
+  their last place (code 9 to 15 percent larger, comb still off the line), the removal of loops with no effect (xlc and
+  bench/cmp have none), variables of the source folded into their one use as temporaries are, more than four wide
+  constants before a loop (hashmap), other copy loops for memcpy and memset (`stnp`, 64 bytes a pair: equal at 64 MiB).
 - std/crypto/hash/sha256 takes 14.6 or 20.3 ms for 4 MB with the same instructions, by the place of its frame on the
   stack: no measure of a change.
 
