@@ -83,7 +83,8 @@ export async function fetchReleasedXlc(): Promise<string> {
   const dir = repo.cache("xlc", version);
   const bin = join(dir, `xlc${host.exe}`);
   if (await exists(bin)) return bin;
-  const os = host.os(), arch = host.arch();
+  // No release has a Windows arm64 archive; that Windows runs the x64 one under its emulation.
+  const os = host.os(), arch = os === "windows" ? "amd64" : host.arch();
   const archive = `xlc_${version}_${os}_${arch}.${os === "windows" ? "zip" : "tar.gz"}`;
   const base = `${pin.xlc.releases}/v${version}`;
   log.note(`fetching ${archive}`);

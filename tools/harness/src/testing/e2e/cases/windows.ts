@@ -88,7 +88,7 @@ const winPeer = (target: string, name: string, peer: string, flags: string[]): E
   const dir = await env.dir(`${name}-${target}`);
   const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", ...flags, "-c", "-Fopeer.obj", "--", env.src(peer)], { cwd: dir });
   if (c.code !== 0) return bad("peer", c.output);
-  for (const level of ["-O0", "-O3", "-O3 --guard=cf"]) {
+  for (const level of ["-O0", "-O3", "-O3 --guard=cf", ...(target === X64 ? ["-O0 --cet=on", "-O3 --cet=on"] : [])]) {
     const bin = join(dir, `${name}${level.replace(" ", "")}.exe`);
     const b = await env.build([env.src(`${name}.xl`), join(dir, "peer.obj"), ...level.split(" "), "--allow", "W0301", "--target", target, "-o", bin]);
     if (b.code !== 0) return bad(`build ${level}`, b.output);
@@ -402,6 +402,32 @@ function winGuard(target: string): E2eCase {
     return runsHere(env, target) ? ok() : ok(" (linked; run skipped: needs Windows)");
   });
 }
+
+/**
+ * `--cet=on`: the image says that it keeps the shadow stack right, and Windows then ends it at a wrong return.
+ * try_panic.xl leaves frames without returning from them. win_cet.xl tells whether there is a shadow stack at all: it
+ * takes a CPU and a Windows that have one.
+ */
+const winCet: E2eCase = single(`${X64}/win_cet`, async (env) => {
+  const dir = await env.dir("win-cet");
+  let shadow = false;
+  for (const level of ["-O0", "-O3"]) {
+    for (const name of ["win_cet", "try_panic", "try_leave"]) {
+      const bin = join(dir, `${name}${level}.exe`);
+      const b = await env.build([env.src(`${name}.xl`), level, "--target", X64, "--cet=on", "-o", bin]);
+      if (b.code !== 0) return bad(`build ${name} ${level}`, b.output);
+      if (env.has("llvm-readobj")) {
+        const image = await readobj(["--coff-debug-directory"], bin);
+        if (!/Type: ExtendedDLLCharacteristics \(0x14\)[^}]*CET_COMPAT/.test(image)) return bad(`${name} ${level}: no CET_COMPAT`, image);
+      }
+      if (!runsHere(env, X64)) continue;
+      const r = await runProgram([bin]);
+      if (name === "win_cet") shadow = r.code === 42;
+      if (r.code !== 0 && !(name === "win_cet" && (r.code === 42 || r.code === 43))) return bad(`${name} ${level}: exit ${r.code}`, r.output);
+    }
+  }
+  return ok(runsHere(env, X64) ? (shadow ? " (with a shadow stack)" : " (no shadow stack here)") : " (linked; run skipped: needs Windows)");
+});
 
 /**
  * win_ucrt.xl: `--crt=ucrt`, a program and its C on ucrtbase.dll, linked through xlc's own import tables: no sysroot
@@ -756,7 +782,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   const all = [X64, X86, ARM64];
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard), ...all.map(winCookie));
   cases.push(...all.map((t) => (env.has("clang-cl") ? winUcrt(t) : skipCase(`${t}/win_ucrt`, "no clang-cl"))));
-  cases.push(...all.map(winManifest));
+  cases.push(winCet, ...all.map(winManifest));
   cases.push(...all.map(winUcrtCpp), ...all.map((t) => crtDll("ucrt", t, "", "")));
   cases.push(sysroot, ...all.map(driver));
   for (const mode of ["static", "dynamic"] as const) {

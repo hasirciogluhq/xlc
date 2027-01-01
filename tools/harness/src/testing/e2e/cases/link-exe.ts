@@ -25,7 +25,7 @@ const ACCEPTED: readonly RegExp[] = [
   /^PDB symbols: - ((Import:)?KERNEL32\.dll|program\.exp) /,
   /^PDB symbols: - program\.obj 1 of 0x1101$/,
   /^PDB symbols: (- \* Linker \* 1 of 0x113d|[-+] \* Linker \* \d+ of 0x1137)$/,
-  /^PDB publics: - (__imp_\w+|__NULL_IMPORT_DESCRIPTOR|__IMPORT_DESCRIPTOR_KERNEL32|.?KERNEL32_NULL_THUNK_DATA) flags 0$/,
+  /^PDB publics: - (__imp_[\w@]+|__NULL_IMPORT_DESCRIPTOR|__IMPORT_DESCRIPTOR_KERNEL32|.?KERNEL32_NULL_THUNK_DATA) flags 0$/,
 ];
 
 interface Target {
@@ -54,8 +54,8 @@ interface Link {
   exit?: number;
   /** How many unwind records may differ: a function that two libraries define, taken from another one. */
   otherUnwind?: number;
-  /** The machine it is not for: an object for i686 names the functions of Windows without the `at 4` of stdcall. */
-  not?: string;
+  /** The machines it is for, without it all: an object for i686 names the functions of Windows without the `at 4` of stdcall. */
+  only?: readonly string[];
 }
 
 const NONE = ["/nodefaultlib", "kernel32.lib"];
@@ -70,7 +70,9 @@ const LINKS: readonly Link[] = [
   // The C runtime in its DLLs. Without debug information both linkers drop what nothing reaches and fold what is equal.
   { name: "dynamic", source: "exit.xl", flags: ["-O2", "--crt=dynamic"], link: DYNAMIC, exit: 42 },
   // A DLL that exports functions and data.
-  { name: "exports", source: "win_data_lib.xl", flags: ["-O2", "-g"], image: ["--emit=shared"], link: ["/dll", "/debug", ...NONE], entry: true, dll: true, not: "x86" },
+  { name: "exports", source: "win_data_lib.xl", flags: ["-O2", "-g"], image: ["--emit=shared"], link: ["/dll", "/debug", ...NONE], entry: true, dll: true, only: ["x64", "arm64"] },
+  // The flag of the shadow stack, in an image with debug information.
+  { name: "cet", source: "exit.xl", flags: ["-O2", "-g", "--crt=static"], image: ["--cet=on"], link: ["/debug", "/cetcompat", ...STATIC], exit: 42, only: ["x64"] },
 ];
 
 async function compare(env: E2eEnv, target: Target, one: Link): Promise<string | undefined> {
@@ -119,7 +121,7 @@ export function linkExeCases(env: E2eEnv): E2eCase[] {
   return TARGETS.map((target) => single(`${target.triple}/link_exe`, async (env) => {
     const { vsLib } = await env.once("msvc", () => findMsvc(env));
     if (!vsLib || !(await exists(`${vsLib}/../bin/Hostx64/x64/link.exe`))) return { kind: "skip", why: "needs link.exe" };
-    const found = await Promise.all(LINKS.filter((l) => l.not !== target.dirs[1]).map((l) => compare(env, target, l)));
+    const found = await Promise.all(LINKS.filter((l) => l.only?.includes(target.dirs[1]) ?? true).map((l) => compare(env, target, l)));
     const wrong = found.filter((f) => f !== undefined);
     return wrong.length === 0 ? ok() : bad("the images differ", wrong.join("\n\n"));
   }));
