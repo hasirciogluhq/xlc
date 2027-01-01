@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.0.0-rc.40](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.39...v1.0.0-rc.40) (2027-01-01)
+
+
+### Features
+
+* **codegen:** stdcall, fastcall and thiscall functions ([a102d3c](https://github.com/hasirciogluhq/xlc/commit/a102d3ce819a268ae41423e487a1ee09256951d4))
+* **codegen:** the frame data of i686 in the PDB ([060cbe6](https://github.com/hasirciogluhq/xlc/commit/060cbe6052e410698dc6543b5f56b587bd698e7c))
+* **codegen:** try and panics on the exception handling of Windows on i686 ([c49f144](https://github.com/hasirciogluhq/xlc/commit/c49f144f4f6a28de052a7c031042dded5c597c6c))
+* **codegen:** Windows drivers for i686, and control flow guard for drivers ([73e139d](https://github.com/hasirciogluhq/xlc/commit/73e139dfa6239ae2ebc57ba6d1d13ab1c2dc83cd))
+* **link:** C++ objects on the Universal CRT for i686, and thread_local variables with constructors ([d4e81ab](https://github.com/hasirciogluhq/xlc/commit/d4e81ab5be4ba34bb85eb9245485d5e1d0c793de))
+* **link:** the shadow stack of Windows x64, --cet=on and /CETCOMPAT ([8cfdae3](https://github.com/hasirciogluhq/xlc/commit/8cfdae37d47dd2d7c46e191d69702c38895454bd))
+
+
+### Bug Fixes
+
+* **link:** a function reached through its own import slot is a target of control flow guard ([402abe6](https://github.com/hasirciogluhq/xlc/commit/402abe6dca4561501695aa7e4784b8527cec66a8))
+* **link:** integers of 64 bits become floats with one rounding on i686, also under Windows on Arm ([34c84d0](https://github.com/hasirciogluhq/xlc/commit/34c84d0267b5c9cf381a90a336fd15d03e9eb1a1))
+* **link:** one word more in the aligned frames of cl.exe on i686 ([01b6c71](https://github.com/hasirciogluhq/xlc/commit/01b6c7186614557f90a524b99b256197c6dd3fa4))
+* **link:** the aligned frame of cl.exe on i686 has the word more only with a catch ([7dcdad3](https://github.com/hasirciogluhq/xlc/commit/7dcdad39b22d78ba6baa4812b67dd16f7e16f869))
+* **link:** the conversion of a signed integer to a float keeps ecx ([49d7f2f](https://github.com/hasirciogluhq/xlc/commit/49d7f2f8952cb6441f48f1fc39ba72733dda9b8d))
+
 ## [1.0.0-rc.39](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.38...v1.0.0-rc.39) (2027-01-01)
 
 
