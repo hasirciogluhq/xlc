@@ -1,0 +1,166 @@
+// arms: a branch that stores one of the two values it compared, as the merge of two runs does, becomes a choice of the
+// value, at -O3.
+//
+//   c = x < y; if c { p[k] = x; j = j + 1 } else { p[k] = y; i = i + 1 }
+//   ->
+//   c = x < y; if c { v = x } else { v = y }; p[k] = v; j = j + (c as usize); i = i + ((x >= y) as usize)
+//
+// The selectors make one instruction of the choice and no jump (common/select.xl). Which of two elements comes first is
+// what a CPU cannot guess: half of such jumps go wrong, and each costs more than the loop around it. Another branch may
+// go the same way every time, so only a branch on the two values themselves is taken.
+//
+// Both arms store to one place first, which neither changes before, and then only count, by one each.
+from "std" import Vec
+#if test
+from "std/testing" import assert
+from "../../session/session" import mirAfter, bodyIn
+#endif
+from "../../util/sym" import sym
+from "../../codegen/common/layout" import K_INT
+from "../../codegen/common/types" import KIND_INT
+from "../model" import Body, Statement, Operand, Rvalue, OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, TK_BRANCH, TK_GOTO
+from "context" import OptContext
+from "cfg" import Uses, buildCfg, countUses, mayLoop
+from "loops" import samePlace
+from "widen" import Writer, copyOf, use_
+
+/// The most counters of an arm.
+const COUNTERS: usize = 3
+
+/// The comparison that holds when `op` of the same two integers does not; empty for another operator.
+fn opposite(op: str) -> str {
+    switch op {
+        case "<" { return ">=" }
+        case ">=" { return "<" }
+        case ">" { return "<=" }
+        case "<=" { return ">" }
+        default { return "" }
+    }
+}
+
+/// Whether `s` is `x = x + 1` or `x = x - 1` of an integer no pointer names.
+fn countsOne(s: *Statement, cx: *OptContext, b: *Body, u: *Uses) -> bool {
+    local v = &s.value
+    if !s.place.isLocal() || u.isTaken(s.place.localId) || v.kind != RK_BINARY || v.checked { return false }
+    if v.op.asStr() != "+" && v.op.asStr() != "-" { return false }
+    local ty: str = b.locals.get(s.place.localId as usize).typeName.asStr()
+    if cx.lay.kind(ty) != K_INT || cx.lay.scalar(ty).kind != KIND_INT { return false }
+    local x = v.operands.get(0)
+    local k = v.operands.get(1)
+    return x.kind != OK_CONSTANT && x.place.isLocal() && x.place.localId == s.place.localId &&
+        k.kind == OK_CONSTANT && k.constant.kind == CK_INT && k.constant.intBits == 1
+}
+
+/// The local that arm `at` of a branch stores before it counts; -1 when it is no such arm.
+fn storedBy(b: *Body, cx: *OptContext, u: *Uses, preds: usize, at: u32) -> i64 {
+    local blk = b.blocks.get(at as usize)
+    if preds != 1 || blk.terminator.kind != TK_GOTO || blk.statements.length() == 0 || blk.statements.length() > COUNTERS + 1 {
+        return -1
+    }
+    local s = blk.statements.get(0)
+    local o = s.value.operands.length() == 1 ? s.value.operands.get(0) : nil
+    if s.place.projections.length() == 0 || s.value.kind != RK_USE || o == nil || o.kind == OK_CONSTANT || !o.place.isLocal() { return -1 }
+    for i in 1..blk.statements.length() { if !countsOne(blk.statements.get(i), cx, b, u) { return -1 } }
+    return o.place.localId as i64
+}
+
+/// Whether `o` is local `id`.
+fn names(o: *Operand, id: i64) -> bool { return o.kind != OK_CONSTANT && o.place.isLocal() && o.place.localId as i64 == id }
+
+/// Counts with the truth of `test` what `arm` counts. Each counter compares again: a selector knows an equal compare, and
+/// a `bool` kept for two readers takes a register.
+fn counted(w: *Writer, arm: *Vec<Statement>, test: *Rvalue) {
+    for i in 1..arm.length() {
+        local s = arm.get(i)
+        local c = w.temp("bool")
+        w.set(c, test.clone())
+        local ty = w.typeOf(s.place.localId)
+        local one = w.cast(c, ty.asStr())
+        w.binaryInto(s.place.localId, ty.asStr(), s.place.localId, s.value.op.asStr(), copyOf(one))
+    }
+}
+
+/// Whether `s` gives local `c` a comparison.
+fn compares(s: *Statement, c: u32) -> bool { return s.place.isLocal() && s.place.localId == c && s.value.kind == RK_BINARY }
+
+/// Makes a choice of the branch that ends block `bi`, when it is one.
+fn choose(b: *Body, cx: *OptContext, u: *Uses, bi: usize, onlyFrom: *Vec<usize>) -> bool {
+    local t = &b.blocks.get(bi).terminator
+    if t.kind != TK_BRANCH || t.operand.kind == OK_CONSTANT || !t.operand.place.isLocal() { return false }
+    local yes = *t.targets.get(0)
+    local no = *t.targets.get(1)
+    local c = t.operand.place.localId
+    local n = b.blocks.get(bi).statements.length()
+    if yes == no || n == 0 || !u.singleDef(c) { return false }
+    local test = b.blocks.get(bi).statements.get(n - 1)
+    if !compares(test, c) || opposite(test.value.op.asStr()).len == 0 { return false }
+    local x = storedBy(b, cx, u, *onlyFrom.get(yes as usize), yes)
+    local y = storedBy(b, cx, u, *onlyFrom.get(no as usize), no)
+    if x < 0 || y < 0 || x == y || u.isTaken(x as u32) || u.isTaken(y as u32) { return false }
+    local left = test.value.operands.get(0)
+    local right = test.value.operands.get(1)
+    if !(names(left, x) && names(right, y)) && !(names(left, y) && names(right, x)) { return false }
+    local ty = b.locals.get(x as usize).typeName.clone()
+    if ty != b.locals.get(y as usize).typeName || cx.lay.kind(ty.asStr()) != K_INT || cx.lay.scalar(ty.asStr()).kind != KIND_INT { return false }
+    local one: Vec<Statement> = b.blocks.get(yes as usize).statements.clone()
+    local other: Vec<Statement> = b.blocks.get(no as usize).statements.clone()
+    local join = *b.blocks.get(yes as usize).terminator.targets.get(0)
+    if join != *b.blocks.get(no as usize).terminator.targets.get(0) || !samePlace(&one.get(0).place, &other.get(0).place) { return false }
+
+    for o in test.value.operands { if o.kind != OK_CONSTANT { o.kind = OK_COPY } }
+    local holds: Rvalue = test.value.clone()
+    local not: Rvalue = test.value.clone()
+    not.op = sym(opposite(test.value.op.asStr()))
+    local w = Writer(b, one.get(0).clone())
+    local v = w.temp(ty.asStr())
+    for arm in [yes, no] {
+        b.blocks.get(*arm as usize).statements.clear()
+        w.at = *arm
+        w.set(v, use_(ty.asStr(), copyOf(*arm == yes ? x as u32 : y as u32)))
+    }
+    local behind = w.block()
+    w.goto_(behind, join)
+    b.blocks.get(yes as usize).terminator.targets.set(0, behind)
+    b.blocks.get(no as usize).terminator.targets.set(0, behind)
+    w.push(one.get(0).place.clone(), use_(ty.asStr(), copyOf(v)))
+    counted(&w, &one, &holds)
+    counted(&w, &other, &not)
+    return true
+}
+
+/// `arms`.
+export fn arms(b: *Body, cx: *OptContext) -> bool {
+    if !mayLoop(b) { return false }
+    local u = countUses(b)
+    local g = buildCfg(b)
+    local from_ = Vec<usize>()
+    for i in 0..g.n { from_.push(g.preds.get(i).length()) }
+    local changed = false
+    for bi in 0..g.n { if choose(b, cx, &u, bi, &from_) { changed = true } }
+    return changed
+}
+
+#if test
+@test fn theMergeOfTwoRunsHasNoBranchOnItsElements() {
+    local mir = mirAfter("""
+        export fn g(a: *u64, t: *u64, n: usize, end: usize) {
+            local i: usize = 0
+            local j = n
+            local k: usize = 0
+            while i < n && j < end {
+                if a[j] < a[i] {
+                    t[k] = a[j]
+                    j += 1
+                } else {
+                    t[k] = a[i]
+                    i += 1
+                }
+                k += 1
+            }
+        }
+        @entry fn main() -> i32 { return 0 }
+        """, "arms")
+    local g = bodyIn(mir, "g")
+    assert!(g.contains(" as usize") && g.contains(" >= "))
+}
+#endif
