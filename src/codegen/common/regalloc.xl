@@ -1,5 +1,5 @@
-// Register allocation for the native code generators: live intervals over the MIR and linear scan
-// (Poletto and Sarkar, "Linear Scan Register Allocation", TOPLAS 21(5), 1999).
+// Register allocation for the native code generators: the spans in which each local is live, and registers given
+// away by weight.
 //
 // Positions. The blocks reached from the entry are numbered in block order, the order func.xl lays
 // them out. Every statement and terminator `k` gets two positions: `2k`, where it reads its
@@ -8,30 +8,34 @@
 // where it is read, so the locals it reads are read at the position of its use.
 //
 // Liveness. A backward data-flow pass over the blocks gives the locals live into and out of each
-// block. The interval of a local is the smallest range of positions that holds every position where
-// it is live, read or written. A range is a superset of the true lifetime (it has no holes), so two
-// locals whose ranges do not overlap are never live at once: on every path from a write of a local
-// to a read of it, the local is live, so a write of another local in between would lie in both
-// ranges.
+// block. The spans of a local are the positions where it is live, read or written; between them, and in
+// blocks it does not live through, its register may hold another local. Two locals share a register when no span
+// of one meets a span of the other: on every path from a write of a local to a read of it, the local is live, so
+// a write of another local in between would meet its span.
+//
+// Selects. A branch that only picks a value (select.xl) writes at its own position what its arms write in theirs,
+// while the values of both arms still wait to be read. So what such an arm writes takes that position too.
 //
 // Calls. A call terminator at `k` clobbers the caller-saved registers between `2k` and `2k + 1`:
-// its arguments are read before, its result is written after. A range that holds both crosses the
-// call and takes a callee-saved register; any other range may take a caller-saved register the
-// selector leaves free (`RegSet.scratch`), so a leaf function or a call-free stretch of code keeps
+// its arguments are read before, its result is written after. A span that holds both crosses the
+// call, and its local takes a callee-saved register; any other local may take a caller-saved register the
+// selector leaves free (`RegSet.scratch`), so a leaf function or a local of call-free code keeps
 // its values in registers it need not save. A destination read through (`*p = f()`) is read after
 // the call, at `2k + 1`. A call that is a jump (tail.xl) clobbers nothing: no block follows it.
 //
-// Scan. Ranges are visited by start. A range takes the register of the local it is copied from or
-// to (`x = y`) when that register is free, so the copy costs nothing (coalescing); else, when it
-// crosses no call, the free scratch register it wants (a parameter's or an argument's), then any other; else a free callee-saved register. When none is free,
-// the lightest of the range and the active ranges whose register it could take is spilled to a stack
-// slot (the weights of mirinfo.xl: uses counted by loop depth). A local keeps one home for its
-// whole life: a spilled range is never split.
-// See https://doi.org/10.1145/330249.330250
+// Order. The local that costs most in memory for the positions it holds goes first (the weights of mirinfo.xl: reads
+// and writes counted by loop depth). It takes the register of a local it is copied from or to, so the copy costs
+// nothing; else the one it wants (a parameter's or an argument's), a free caller-saved one, a free callee-saved one.
+// When none is free it takes the register whose holders in the way cost less together than it does, and those try
+// again. A local keeps one home for its whole life.
 from "std" import Vec
 from "../../mir/model" import Body, Statement, Terminator, Place, Operand, Rvalue, PK_INDEX, OK_CONSTANT,
-    RK_USE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+    RK_USE, TK_GOTO, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
 from "../../util/collections/vecs" import withCapacity, filled
+from "../../util/algo/sort" import argsortU64
+#if test
+from "std/testing" import assert
+#endif
 from "mirinfo" import BodyInfo, rvalueRefs, statementRefs
 
 /// The register class of a local: none (it lives in memory), integer or float.
@@ -314,11 +318,12 @@ export class Flow {
                 k -= 1
                 local bi = *self.order.get(k) as usize
                 local base = bi * w
-                if *tails.get(bi) { continue }
                 local succ = b.blocks.get(bi).terminator.successors()
+                // Nothing is live out of a block whose call is a jump.
+                local ways = *tails.get(bi) ? 0 : succ.length()
                 for q in 0..w {
                     local o: u64 = 0
-                    for s in 0..succ.length() {
+                    for s in 0..ways {
                         o |= *liveIn.get(*succ.get(s) as usize * w + q)
                     }
                     self.liveOut.set(base + q, o)
@@ -333,55 +338,316 @@ export class Flow {
     }
 }
 
-/// One interval per candidate, and the scan over them.
-class Ranges {
+/// The positions at which each candidate holds its value, as spans `[start, end]`. Two candidates whose spans do not
+/// meet are never live at once.
+class Spans {
     start: Vec<u32>
     end: Vec<u32>
+    next: Vec<i32>     ///< the span of the same candidate added before, -1 = none
+    last: Vec<i32>     ///< per candidate: the span added last, -1 = none
+    size: Vec<u32>     ///< per candidate: how many positions its spans hold
+    tail: Vec<i32>     ///< per candidate: the span that reaches the end of the block before the one at hand
+    open: Vec<u32>     ///< per candidate: where the span at hand ends, 0 = it is not live
 
     fn init(self, n: usize) {
-        self.start = filled<u32>(n, 0xffffffff)
-        self.end = filled<u32>(n, 0)
+        self.last = filled<i32>(n, -1)
+        self.size = filled<u32>(n, 0)
+        self.tail = filled<i32>(n, -1)
+        self.open = filled<u32>(n, 0)
     }
 
-    fn extend(self, c: u32, pos: u32) {
-        if pos < *self.start.get(c as usize) {
-            self.start.set(c as usize, pos)
+    fn add(self, c: u32, s: u32, e: u32) -> i32 {
+        local id = self.start.length() as i32
+        self.start.push(s)
+        self.end.push(e)
+        self.next.push(*self.last.get(c as usize))
+        self.last.set(c as usize, id)
+        self.size.set(c as usize, *self.size.get(c as usize) + e - s + 1)
+        return id
+    }
+
+    /// Candidate `c` is read at `pos`; the walk goes backwards.
+    fn read(self, c: u32, pos: u32) {
+        if *self.open.get(c as usize) == 0 { self.open.set(c as usize, pos) }
+    }
+
+    /// Candidate `c` is written at `pos`. A write nothing reads still takes the register for a moment.
+    fn write(self, c: u32, pos: u32) {
+        local e = *self.open.get(c as usize)
+        self.add(c, pos, e == 0 ? pos : e)
+        self.open.set(c as usize, 0)
+    }
+
+    /// Candidate `c` is live at the start `s` of a block, whose last position is `blockEnd`.
+    fn enter(self, c: u32, s: u32, blockEnd: u32) {
+        local e = *self.open.get(c as usize)
+        self.open.set(c as usize, 0)
+        local t = *self.tail.get(c as usize)
+        if t >= 0 && *self.end.get(t as usize) + 1 == s {
+            self.end.set(t as usize, e)
+            self.size.set(c as usize, *self.size.get(c as usize) + e - s + 1)
+        } else {
+            t = self.add(c, s, e)
         }
-        if pos > *self.end.get(c as usize) {
-            self.end.set(c as usize, pos)
+        if e == blockEnd { self.tail.set(c as usize, t) }
+    }
+}
+
+/// Calls `f` with the number of every bit set in the `w` words of `set` from `base` on.
+@inline fn eachBit<F: fn(u32)>(set: *Vec<u64>, base: usize, w: usize, f: F) {
+    for q in 0..w {
+        local bits: u64 = *set.get(base + q)
+        while bits != 0 {
+            f((q * 64) as u32 + __builtin_trailingZeros(bits))
+            bits &= bits - 1
         }
     }
 }
 
-/// Whether a call's first position lies in [s, e - 1]: the range holds a value across it.
-fn crosses(calls: *Vec<u32>, s: u32, e: u32) -> bool {
+/// The spans of every candidate: a backward walk of every block from what is live out of it.
+fn spansOf(sc: *Scan, flow: *Flow) -> Spans {
+    local b = sc.b
+    local w = sc.words
+    local r = Spans(sc.cand.length())
+    local live = filled<u64>(w, 0)
+    local arms = armsOf(b, flow)
+    for reached in &flow.order {
+        local bi = *reached as usize
+        local blk = b.blocks.get(bi)
+        local n = blk.statements.length() + 1
+        local f0 = *flow.first.get(bi)
+        local startPos: u32 = f0 * 2
+        local endPos: u32 = (f0 + n as u32 - 1) * 2 + 1
+        for q in 0..w { live.set(q, *flow.liveOut.get(bi * w + q)) }
+        eachBit(&live, 0, w, |c| r.read(c, endPos))
+        // A select (select.xl) writes at the end of this block what its arms write in theirs.
+        for k in 0..blk.terminator.targets.length() {
+            local arm = *blk.terminator.targets.get(k) as usize
+            if !*arms.get(arm) { continue }
+            for s in b.blocks.get(arm).statements {
+                local d: i32 = *sc.dense.get(s.place.localId as usize)
+                if d >= 0 && s.place.isLocal() && !setHas(&live, 0, d as u32) && !*sc.via.get(s.place.localId as usize) {
+                    r.add(d as u32, endPos, endPos)
+                }
+            }
+        }
+        local j = n
+        while j > 0 {
+            j -= 1
+            local a = flow.acc.get((f0 - 1) as usize + j)
+            local up: u32 = (f0 + j as u32) * 2
+            for q in 0..a.defs {
+                local c = flow.def(a, q)
+                r.write(c, up + 1)
+                setDel(&live, 0, c)
+            }
+            for q in 0..a.late {
+                local c = flow.lateUse(a, q)
+                r.read(c, up + 1)
+                setAdd(&live, 0, c)
+            }
+            for q in 0..a.uses {
+                local c = flow.use(a, q)
+                r.read(c, up)
+                setAdd(&live, 0, c)
+            }
+        }
+        eachBit(&live, 0, w, |c| r.enter(c, startPos, endPos))
+    }
+    // The prolog writes every parameter, those nothing reads too.
+    for p in 0..(b.paramCount as usize) {
+        local d: i32 = *sc.dense.get(p)
+        if d >= 0 { r.add(d as u32, 1, 1) }
+    }
+    return r
+}
+
+/// Per block: whether it may be the arm of a select (select.xl `armOf`), which runs at the end of the block before it.
+fn armsOf(b: *Body, flow: *Flow) -> Vec<bool> {
+    local preds = filled<u32>(b.blocks.length(), 0)
+    for reached in &flow.order {
+        local succ = b.blocks.get(*reached as usize).terminator.successors()
+        for k in 0..succ.length() {
+            local to = *succ.get(k) as usize
+            preds.set(to, *preds.get(to) + 1)
+        }
+    }
+    local out = filled(b.blocks.length(), false)
+    for reached in &flow.order {
+        local bi = *reached as usize
+        out.set(bi, *preds.get(bi) == 1 && b.blocks.get(bi).terminator.kind == TK_GOTO)
+    }
+    return out
+}
+
+/// The index in `v`, a sorted list, of the first number from `x` on.
+fn firstFrom(v: *Vec<u32>, x: u32) -> usize {
     local lo: usize = 0
-    local hi: usize = calls.length()
+    local hi: usize = v.length()
     while lo < hi {
         local mid = lo + (hi - lo) / 2
-        if *calls.get(mid) < s {
+        if *v.get(mid) < x {
             lo = mid + 1
         } else {
             hi = mid
         }
     }
-    return lo < calls.length() && *calls.get(lo) < e
+    return lo
 }
 
-/// The registers a range may take, by what lies in it.
+/// Whether a call's first position lies in [s, e - 1]: the span holds a value across it.
+fn crosses(calls: *Vec<u32>, s: u32, e: u32) -> bool {
+    local at = firstFrom(calls, s)
+    return at < calls.length() && *calls.get(at) < e
+}
+
+/// A copy between two candidates, and how often it runs.
+struct Copy {
+    other: u32
+    weight: u64
+    next: i32   ///< the next copy of the same candidate, -1 = none
+}
+
+/// The registers while they are given away. A register is a number below 64, plus 64 for a float one.
+class Colors {
+    flow: *Flow
+    spans: *Spans
+    reg: Vec<i32>           ///< per candidate, -1 = memory
+    weight: Vec<u64>        ///< per candidate: what it costs to keep it in memory
+    words: usize            ///< of the set of positions of one register
+    taken: Vec<u64>         ///< per register: the positions at which it holds a value
+    holders: Vec<Vec<u32>>  ///< per register: the candidates it holds
+    mine: Vec<u64>          ///< the positions of the candidate at hand, when `conflicts` is asked
+
+    fn init(self, flow: *Flow, spans: *Spans, n: usize, positions: usize) {
+        self.flow = flow
+        self.spans = spans
+        self.reg = filled<i32>(n, -1)
+        self.words = positions / 64 + 1
+        self.taken = filled<u64>(self.words * REGS, 0)
+        for r in 0..REGS { self.holders.push(Vec<u32>()) }
+        self.mine = filled<u64>(self.words, 0)
+    }
+
+    /// Whether a span of `c` has a position in the set at `base` of `set`.
+    fn meets(self, c: u32, set: *Vec<u64>, base: usize) -> bool {
+        local i = *self.spans.last.get(c as usize)
+        while i >= 0 {
+            if anyIn(set, base, *self.spans.start.get(i as usize), *self.spans.end.get(i as usize)) { return true }
+            i = *self.spans.next.get(i as usize)
+        }
+        return false
+    }
+
+    fn mark(self, c: u32, set: *Vec<u64>, base: usize, on: bool) {
+        local i = *self.spans.last.get(c as usize)
+        while i >= 0 {
+            fill(set, base, *self.spans.start.get(i as usize), *self.spans.end.get(i as usize), on)
+            i = *self.spans.next.get(i as usize)
+        }
+    }
+
+    fn isFree(self, r: u32, c: u32) -> bool {
+        return !self.meets(c, &self.taken, r as usize * self.words)
+    }
+
+    fn give(self, c: u32, r: u32) {
+        self.reg.set(c as usize, (r % 64) as i32)
+        self.mark(c, &self.taken, r as usize * self.words, true)
+        self.holders.get(r as usize).push(c)
+    }
+
+    /// What the holders of `r` that meet the candidate in `mine` cost in memory together, `limit` when not less.
+    fn costOf(self, r: u32, limit: u64) -> u64 {
+        local sum: u64 = 0
+        for x in self.holders.get(r as usize) {
+            if !self.meets(*x, &self.mine, 0) { continue }
+            sum += *self.weight.get(*x as usize)
+            if sum >= limit { return limit }
+        }
+        return sum
+    }
+
+    /// Takes `r` from every holder that meets the candidate in `mine`, and adds those to `out`.
+    fn evict(self, r: u32, out: *Vec<u32>) {
+        local held = self.holders.get(r as usize)
+        local kept: usize = 0
+        for i in 0..held.length() {
+            local x = *held.get(i)
+            if self.meets(x, &self.mine, 0) {
+                self.reg.set(x as usize, -1)
+                self.mark(x, &self.taken, r as usize * self.words, false)
+                out.push(x)
+            } else {
+                held.set(kept, x)
+                kept += 1
+            }
+        }
+        held.len = kept
+    }
+
+    /// What candidate `c` is allowed. An instruction that passes values at `k` holds the positions `k` and `k + 1`.
+    fn allowed(self, c: u32) -> Allowed {
+        local a = Allowed { scratch: true, passing: true }
+        local i = *self.spans.last.get(c as usize)
+        while i >= 0 && a.scratch {
+            local s = *self.spans.start.get(i as usize)
+            local e = *self.spans.end.get(i as usize)
+            if crosses(&self.flow.calls, s, e) { a.scratch = false }
+            if s <= 1 || crosses(&self.flow.passes, s - 1, e + 1) { a.passing = false }
+            i = *self.spans.next.get(i as usize)
+        }
+        a.passing = a.passing && a.scratch
+        return a
+    }
+}
+
+/// The registers of both classes, 64 each.
+const REGS: usize = 128
+
+/// The bits `from_` to `to` of a word.
+fn bitsBetween(from_: u32, to: u32) -> u64 {
+    return (~(0 as u64) >> (63 - (to - from_)) as u64) << from_ as u64
+}
+
+/// Whether one of the positions `s` to `e` is in the set at `base` of `set`.
+fn anyIn(set: *Vec<u64>, base: usize, s: u32, e: u32) -> bool {
+    local first = s / 64
+    local last = e / 64
+    for q in first..last + 1 {
+        local mask = bitsBetween(q == first ? s % 64 : 0, q == last ? e % 64 : 63)
+        if (*set.get(base + q as usize) & mask) != 0 { return true }
+    }
+    return false
+}
+
+/// Puts the positions `s` to `e` into the set at `base` of `set`, or takes them out.
+fn fill(set: *Vec<u64>, base: usize, s: u32, e: u32, on: bool) {
+    local first = s / 64
+    local last = e / 64
+    for q in first..last + 1 {
+        local mask = bitsBetween(q == first ? s % 64 : 0, q == last ? e % 64 : 63)
+        local at = base + q as usize
+        set.set(at, on ? *set.get(at) | mask : *set.get(at) & ~mask)
+    }
+}
+
+#if test
+@test fn aSetOfPositionsKeepsItsEdges() {
+    local set = filled<u64>(4, 0)
+    fill(&set, 1, 63, 64, true)
+    assert!(anyIn(&set, 1, 0, 63) && anyIn(&set, 1, 64, 191) && !anyIn(&set, 1, 0, 62) && !anyIn(&set, 1, 65, 191))
+    fill(&set, 1, 0, 191, true)
+    assert!(*set.get(0) == 0 && *set.get(3) == ~(0 as u64))
+    fill(&set, 1, 5, 130, false)
+    assert!(!anyIn(&set, 1, 5, 130) && anyIn(&set, 1, 4, 5) && anyIn(&set, 1, 130, 131))
+}
+#endif
+
+/// The registers a candidate may take, by what lies in its spans.
 struct Allowed {
     scratch: bool
     passing: bool
-}
-
-/// Whether a range that is allowed `a` may take register `r` of `set`.
-fn mayTake(set: *RegSet, a: Allowed, r: u32) -> bool {
-    return inSet(&set.saved, r) || (a.scratch && inSet(&set.scratch, r)) || (a.passing && inSet(&set.passing, r))
-}
-
-/// What the range `[s, e]` is allowed. An instruction that passes values at `k` holds the positions `k` and `k + 1`.
-fn allowedIn(flow: *Flow, s: u32, e: u32) -> Allowed {
-    return Allowed { scratch: !crosses(&flow.calls, s, e), passing: s > 1 && !crosses(&flow.passes, s - 1, e + 1) }
 }
 
 /// The register of every local of `b` (-1: memory). `cls` gives each local's class (RA_NONE for
@@ -390,83 +656,97 @@ fn allowedIn(flow: *Flow, s: u32, e: u32) -> Allowed {
 /// and RA_FLOAT (index 1). `want` names per local the register it arrives in or leaves in, -1 = none
 /// (empty: no local wants one). The caller saves the callee-saved registers the result names.
 export fn allocate(b: *Body, info: *BodyInfo, cls: *Vec<u8>, via: *Vec<bool>, sets: *Vec<RegSet>, want: *Vec<i32>) -> Vec<i32> {
-    local nl = b.locals.length()
-    local out = filled<i32>(nl, -1)
+    local out = filled<i32>(b.locals.length(), -1)
     local sc = Scan(b, info, cls, via)
     local nc = sc.cand.length()
     if nc == 0 {
         return out
     }
-    local w = sc.words
     local flow = Flow(&sc)
-    local order = &flow.order
-    local first = &flow.first
-    local acc = &flow.acc
-    local liveOut = &flow.liveOut
-    // The ranges: a backward walk of every block from its live-out set.
-    local r = Ranges(nc)
-    local hint = filled<i32>(nc, -1)    // per candidate: the candidate it is copied from or to, -1 = none
-    for p in 0..(b.paramCount as usize) {
-        local d: i32 = *sc.dense.get(p)
-        if d >= 0 {
-            r.extend(d as u32, 1)
-        }
+    local spans = spansOf(&sc, &flow)
+    local copies = Vec<Copy>()
+    local copyOf = filled<i32>(nc, -1)
+    findCopies(&sc, &flow, &copies, &copyOf)
+    local colors = Colors(&flow, &spans, nc, (flow.acc.length() + 1) * 2 + 2)
+    // The order: what costs most in memory for each position it holds a register. The queue is a stack.
+    local keys = Vec<u64>()
+    for c in 0..nc {
+        local weight = *info.weight.get(*sc.cand.get(c) as usize)
+        colors.weight.push(weight)
+        local size = *spans.size.get(c)
+        keys.push(size == 0 ? 0 : (weight << 16) / size as u64)
     }
-    local live = filled<u64>(w, 0)
-    for reached in order {
-        local bi = *reached as usize
-        local base = bi * w
-        local blk = b.blocks.get(bi)
-        local n = blk.statements.length() + 1
-        local f0 = *first.get(bi)
-        local startPos: u32 = f0 * 2
-        local endPos: u32 = (f0 + n as u32 - 1) * 2 + 1
-        for q in 0..w {
-            local bits: u64 = *liveOut.get(base + q)
-            live.set(q, bits)
-            while bits != 0 {
-                local t: u32 = 0
-                while ((bits >> t as u64) & 1) == 0 {
-                    t += 1
+    local queue = argsortU64(&keys)
+    while queue.length() > 0 {
+        local c = queue.pop()
+        if *spans.size.get(c as usize) == 0 { continue }
+        local lid = *sc.cand.get(c as usize)
+        local k = (*cls.get(lid as usize) - 1) as usize
+        local may = colors.allowed(c)
+        local lists: [*Vec<u32>; 3] = [&sets.get(k).scratch, &sets.get(k).passing, &sets.get(k).saved]
+        local on: [bool; 3] = [may.scratch, may.passing, true]
+        local base = (k * 64) as u32
+        // The register of a local it is copied from or to, so that the copy costs nothing; then the one it wants.
+        local pick: i32 = -1
+        local best: u64 = 0
+        local i = *copyOf.get(c as usize)
+        while i >= 0 {
+            local x = *copies.get(i as usize)
+            i = x.next
+            local r = *colors.reg.get(x.other as usize)
+            if r < 0 || x.weight <= best { continue }
+            local ok = false
+            for q in 0..3 { if on[q] && inSet(lists[q], r as u32) { ok = true } }
+            if ok && colors.isFree(base + r as u32, c) {
+                pick = r
+                best = x.weight
+            }
+        }
+        if pick < 0 && may.scratch && want.length() > 0 {
+            local r: i32 = *want.get(lid as usize)
+            if r >= 0 && inSet(lists[0], r as u32) && colors.isFree(base + r as u32, c) { pick = r }
+        }
+        for q in 0..3 {
+            if pick >= 0 || !on[q] { continue }
+            for r in lists[q] {
+                if colors.isFree(base + *r, c) {
+                    pick = *r as i32
+                    break
                 }
-                bits &= ~((1 as u64) << t as u64)
-                r.extend((q * 64) as u32 + t, endPos)
             }
         }
-        local j = n
-        while j > 0 {
-            j -= 1
-            local a = acc.get((f0 - 1) as usize + j)
-            local up: u32 = (f0 + j as u32) * 2
-            for q in 0..a.defs {
-                local c = flow.def(a, q)
-                r.extend(c, up + 1)
-                setDel(&live, 0, c)
-            }
-            for q in 0..a.late {
-                local c = flow.lateUse(a, q)
-                r.extend(c, up + 1)
-                setAdd(&live, 0, c)
-            }
-            for q in 0..a.uses {
-                local c = flow.use(a, q)
-                r.extend(c, up)
-                setAdd(&live, 0, c)
-            }
-        }
-        for q in 0..w {
-            local bits: u64 = *live.get(q)
-            while bits != 0 {
-                local t: u32 = 0
-                while ((bits >> t as u64) & 1) == 0 {
-                    t += 1
+        if pick < 0 {
+            // The register whose holders in the way cost least, when they cost less than this one.
+            colors.mark(c, &colors.mine, 0, true)
+            local least = *colors.weight.get(c as usize)
+            for q in 0..3 {
+                if !on[q] { continue }
+                for r in lists[q] {
+                    local cost = colors.costOf(base + *r, least)
+                    if cost < least {
+                        least = cost
+                        pick = *r as i32
+                    }
                 }
-                bits &= ~((1 as u64) << t as u64)
-                r.extend((q * 64) as u32 + t, startPos)
             }
+            // The ones that leave try again, and may take the register of lighter ones. The weight of all that have a
+            // register grows with every round, so this ends.
+            if pick >= 0 { colors.evict(base + pick as u32, &queue) }
+            colors.mark(c, &colors.mine, 0, false)
         }
-        // Copy hints: `x = y` between two candidates of one class.
-        for s in blk.statements {
+        if pick >= 0 { colors.give(c, base + pick as u32) }
+    }
+    for c in 0..nc {
+        out.set(*sc.cand.get(c) as usize, *colors.reg.get(c))
+    }
+    return out
+}
+
+/// The copies `x = y` between two candidates of one class, listed for both.
+fn findCopies(sc: *Scan, flow: *Flow, copies: *Vec<Copy>, copyOf: *Vec<i32>) {
+    for reached in &flow.order {
+        local weight = sc.info.runsOf(*reached)
+        for s in sc.b.blocks.get(*reached as usize).statements {
             if s.place.projections.length() != 0 || s.value.kind != RK_USE {
                 continue
             }
@@ -474,124 +754,17 @@ export fn allocate(b: *Body, info: *BodyInfo, cls: *Vec<u8>, via: *Vec<bool>, se
             if o.kind == OK_CONSTANT || o.place.projections.length() != 0 {
                 continue
             }
-            local dx: i32 = *sc.dense.get(s.place.localId as usize)
-            local dy: i32 = *sc.dense.get(o.place.localId as usize)
-            if dx >= 0 && dy >= 0 && dx != dy && *cls.get(s.place.localId as usize) == *cls.get(o.place.localId as usize) &&
-                    !*via.get(s.place.localId as usize) && !*via.get(o.place.localId as usize) {
-                hint.set(dx as usize, dy)
-                hint.set(dy as usize, dx)
-            }
+            local x = s.place.localId as usize
+            local y = o.place.localId as usize
+            local dx: i32 = *sc.dense.get(x)
+            local dy: i32 = *sc.dense.get(y)
+            if dx < 0 || dy < 0 || dx == dy || *sc.cls.get(x) != *sc.cls.get(y) || *sc.via.get(x) || *sc.via.get(y) { continue }
+            copies.push(Copy { other: dy as u32, weight: weight, next: *copyOf.get(dx as usize) })
+            copyOf.set(dx as usize, copies.length() as i32 - 1)
+            copies.push(Copy { other: dx as u32, weight: weight, next: *copyOf.get(dy as usize) })
+            copyOf.set(dy as usize, copies.length() as i32 - 1)
         }
     }
-    // The candidates in order of their range's start: one list per start position.
-    local maxPos: usize = (acc.length() + 1) * 2 + 2
-    local head = filled<i32>(maxPos, -1)
-    local next = filled<i32>(nc, -1)
-    local cc = nc
-    while cc > 0 {
-        cc -= 1
-        local s = *r.start.get(cc)
-        if s == 0xffffffff {
-            continue
-        }
-        next.set(cc, *head.get(s as usize))
-        head.set(s as usize, cc as i32)
-    }
-    // The scan. `owner[k * 64 + reg]` is the candidate holding register `reg` of class `k`
-    // (0 integer, 1 float), -1 = free.
-    local owner = filled<i32>(128, -1)
-    local reg = filled<i32>(nc, -1)        // per candidate
-    local kind = withCapacity<u32>(nc)     // per candidate: 0 integer, 1 float
-    for c in 0..nc {
-        kind.push((*cls.get(*sc.cand.get(c) as usize) - 1) as u32)
-    }
-    local active = Vec<u32>()
-    for p in 0..maxPos {
-        local c0: i32 = *head.get(p)
-        while c0 >= 0 {
-            local c = c0 as u32
-            c0 = *next.get(c as usize)
-            local s = *r.start.get(c as usize)
-            local e = *r.end.get(c as usize)
-            // Expire the ranges that ended before this one starts.
-            local kept: usize = 0
-            for x in active {
-                local a = *x
-                if *r.end.get(a as usize) < s {
-                    owner.set((*kind.get(a as usize) * 64) as usize + *reg.get(a as usize) as usize, -1)
-                } else {
-                    active.set(kept, a)
-                    kept++
-                }
-            }
-            active.len = kept
-            local lid = *sc.cand.get(c as usize)
-            local k: u32 = *kind.get(c as usize)
-            local ob: usize = (k * 64) as usize
-            local set: *RegSet = sets.get(k as usize)
-            local may = allowedIn(&flow, s, e)
-            local pick: i32 = -1
-            local h: i32 = *hint.get(c as usize)
-            if h >= 0 && *reg.get(h as usize) >= 0 && *kind.get(h as usize) == k {
-                local hr: i32 = *reg.get(h as usize)
-                if *owner.get(ob + hr as usize) < 0 && mayTake(set, may, hr as u32) {
-                    pick = hr
-                }
-            }
-            if pick < 0 && may.scratch && want.length() > 0 {
-                local wr: i32 = *want.get(lid as usize)
-                if wr >= 0 && *owner.get(ob + wr as usize) < 0 && inSet(&set.scratch, wr as u32) {
-                    pick = wr
-                }
-            }
-            if pick < 0 && may.scratch {
-                pick = freeIn(&set.scratch, &owner, ob)
-            }
-            if pick < 0 && may.passing {
-                pick = freeIn(&set.passing, &owner, ob)
-            }
-            if pick < 0 {
-                pick = freeIn(&set.saved, &owner, ob)
-            }
-            if pick < 0 {
-                // Spill the lightest of this range and the active ones whose register it may take.
-                local victim: i32 = -1
-                local vw: u64 = *info.weight.get(lid as usize)
-                for x in active {
-                    local a = *x
-                    local ar = *reg.get(a as usize) as u32
-                    local ok = *kind.get(a as usize) == k && mayTake(set, may, ar)
-                    local aw: u64 = *info.weight.get(*sc.cand.get(a as usize) as usize)
-                    if ok && aw < vw {
-                        victim = a as i32
-                        vw = aw
-                    }
-                }
-                if victim >= 0 {
-                    pick = *reg.get(victim as usize)
-                    reg.set(victim as usize, -1)
-                    local rest: usize = 0
-                    for x in active {
-                        local a = *x
-                        if a != victim as u32 {
-                            active.set(rest, a)
-                            rest++
-                        }
-                    }
-                    active.len = rest
-                }
-            }
-            if pick >= 0 {
-                reg.set(c as usize, pick)
-                owner.set(ob + pick as usize, c as i32)
-                active.push(c)
-            }
-        }
-    }
-    for c in 0..nc {
-        out.set(*sc.cand.get(c) as usize, *reg.get(c))
-    }
-    return out
 }
 
 fn inSet(v: *Vec<u32>, r: u32) -> bool {
@@ -601,14 +774,4 @@ fn inSet(v: *Vec<u32>, r: u32) -> bool {
         }
     }
     return false
-}
-
-/// The first register of `v` no range holds, -1 when all are taken.
-fn freeIn(v: *Vec<u32>, owner: *Vec<i32>, base: usize) -> i32 {
-    for x in v {
-        if *owner.get(base + *x as usize) < 0 {
-            return *x as i32
-        }
-    }
-    return -1
 }
