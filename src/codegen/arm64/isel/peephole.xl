@@ -9,6 +9,8 @@
 //   add t, b, #i ... ldr [t, #j] -> ldr [b, #(i + j)]
 //                                   (the low bits of the address of a global too)
 //   lsl t, a, #k; add d, b, t   -> add d, b, a, lsl #k  (lsr and asr too; `feedsNextTurn`)
+//   add t, b, a, lsl #k; ldr [t] -> ldr [b, a, lsl #k]   (when the load or store has a unit of 1 << k bytes)
+//   cset t, c ... add d, a, t    -> cinc d, a, c         (when the flags of `c` are still there)
 //   ror d, a, #k; eor d, d, b   -> eor d, b, a, ror #k  (and, orr too; `d` may be a local's home:
 //                                   it is written once, with the result of both; `feedsNextTurn`)
 //   str a, [m]; ldr b, [m]       -> str a, [m]; mov b, a
@@ -17,7 +19,7 @@
 //   and t, a, b; cmp t, #0       -> tst a, b
 //   two loads or two stores of neighbours -> ldp, stp
 // and a value no one reads. `t` is a temporary: never the home of a local, as the debug information
-// says the local is there.
+// says the local is there; at -O3 a local may be one too.
 //
 // Words are only removed or changed in place, never added, so a branch never gets longer: a
 // `tbz`, which reaches 32 KiB, is chosen by the distance before the pass, and past that the compare
@@ -84,7 +86,7 @@ const SLOTS: u32 = 1021
 export class Peephole {
     start: usize       ///< the function's first word in `Gen.code`
     n: usize
-    temps: u64         ///< the registers that are the home of no local
+    temps: u64         ///< the registers whose writes may go when nothing reads them
     ins: Vec<Ins>
     live: Vec<u64>     ///< what is read after the word before it is written again
     entry: Vec<u64>    ///< the same before the word, for a block start
@@ -281,6 +283,8 @@ fn decodeBranch(w: u32, d: u32, n: u32) -> Ins {
     if (w & 0xfc000000) == 0x94000000 { return Ins { uses: 0x1ff, defs: 0, form: 0, flow: F_STOP } }
     if (w & 0xfffffc1f) == 0xd63f0000 { return Ins { uses: 0x1ff | z(n) | (n == 17 ? bit(15) : 0), defs: 0, form: 0, flow: F_STOP } }
     if (w & 0xfffffc1f) == 0xd61f0000 { return Ins { uses: ALL, defs: 0, form: 0, flow: F_ANY } }
+    // brk: nothing follows.
+    if (w & 0xffe0001f) == 0xd4200000 { return Ins { uses: 0, defs: 0, form: 0, flow: F_EXIT } }
     if w == 0xd65f03c0 { return Ins { uses: RET_LIVE, defs: 0, form: 0, flow: F_EXIT } }
     return unknown()
 }
@@ -452,7 +456,8 @@ fn liveness(p: *Peephole) {
             i--
             local d = p.ins.get(i)
             if d.flow == F_JUMP {
-                now = *p.to.get(i) >= 0 ? *p.entry.get(*p.to.get(i) as usize) : ALL
+                // A jump to a function (a relocation) reads what a call and a return read.
+                now = *p.to.get(i) >= 0 ? *p.entry.get(*p.to.get(i) as usize) : *p.rel.get(i) >= 0 ? RET_LIVE | 0x78000 : ALL
             } else if d.flow == F_COND {
                 now = *p.to.get(i) >= 0 ? now | *p.entry.get(*p.to.get(i) as usize) : ALL
             } else if d.flow == F_EXIT || d.flow == F_ANY {
@@ -808,6 +813,18 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
             }
         }
     }
+    // `add t, b, a, lsl #k` and a load or store at `t`; a load may put its value in `t`.
+    if (w & 0xffe00000) == 0x8b000000 && !moved && *p.rel.get(j) < 0 && fieldN(v) == out &&
+        ((*p.live.get(j) & bit(out)) == 0 || (after.defs & bit(out)) != 0) {
+        local made = indexedAccess(w, v)
+        if made != 0 {
+            p.live.set(i, *p.live.get(i) | d.uses)
+            setWord(g, p, j, made)
+            p.gone.set(i, true)
+            return true
+        }
+    }
+    if temp && (w & 0x7fff0fe0) == 0x1a9f07e0 && countsSet(g, p, i, out, w >> 12 & 15) { return true }
     // `and t, a, b` (64 bits, a register or an immediate), then `cmp t, #0`.
     if dies && ((w & 0xff800000) == 0x92000000 || (w & 0xff200000) == 0x8a000000) &&
        v == (0xf100001f | (out << 5)) && carryUnread(g, p, j) {
@@ -830,6 +847,57 @@ fn rewrite(g: *Gen, p: *Peephole, i: usize) -> bool {
                 return testBit(g, p, i, j, fieldN(w), (w >> 31) != 0 ? 63 : 31, c == 11 || c == 4)
             }
         }
+    }
+    return false
+}
+
+/// The load or store `v` at `t` with the sum `w`, `add t, b, a, lsl #k`, as its address; 0 when it has no such form.
+fn indexedAccess(w: u32, v: u32) -> u32 {
+    local m = memOf(v)
+    local k = w >> 10 & 63
+    if m.kind != 1 || m.off != 0 || (k != 0 && k != m.scale) || fieldN(w) == 31 || fieldM(w) == 31 { return 0 }
+    // A store of `t` itself reads the sum.
+    local load = (v >> 22 & 3) != 0 && !((v >> 26 & 1) != 0 && (v >> 30) == 0 && (v >> 22 & 3) == 2)
+    if !load && (v >> 26 & 1) == 0 && fieldD(v) == fieldD(w) { return 0 }
+    return (v & 0xfec0001f) | 0x00206800 | (fieldM(w) << 16) | (k != 0 ? 1 << 12 : 0 as u32) | (fieldN(w) << 5)
+}
+
+@test fn anAccessTakesTheSumOfItsAddress() {
+    // add x9, x8, x12, lsl #3 and ldr x14, [x9], str x14, [x9], ldr w14, [x9], ldr x9, [x9], str x9, [x9]
+    local sum: u32 = 0x8b0c0d09
+    assert!(indexedAccess(sum, 0xf940012e) == 0xf86c790e)
+    assert!(indexedAccess(sum, 0xf900012e) == 0xf82c790e)
+    assert!(indexedAccess(sum, 0xb940012e) == 0)
+    assert!(indexedAccess(sum, 0xf9400129) == 0xf86c7909)
+    assert!(indexedAccess(sum, 0xf9000129) == 0)
+    // ldr x14, [x9, #8]; add x9, x8, x12 and ldrb w14, [x9]
+    assert!(indexedAccess(sum, 0xf940052e) == 0)
+    assert!(indexedAccess(0x8b0c0109, 0x3940012e) == 0x386c690e)
+}
+
+/// Word `i` is `cset t, c` with the opposite of `c` in `not`, and the one reader of `t` is a later sum in the block
+/// that the flags still reach: it counts by them.
+fn countsSet(g: *Gen, p: *Peephole, i: usize, t: u32, not: u32) -> bool {
+    local k = i
+    for step in 0..WINDOW {
+        local j = next(p, k)
+        if j < 0 { return false }
+        k = j as usize
+        local d: Ins = *p.ins.get(k)
+        if (d.uses & bit(t)) != 0 {
+            local w = wordAt(g, p, k)
+            // add d, a, t in 64 bits, either order, without a shift
+            if (w & 0xffe0fc00) != 0x8b000000 || fieldN(w) == fieldM(w) { return false }
+            if (*p.live.get(k) & bit(t)) != 0 && (d.defs & bit(t)) == 0 { return false }
+            local a = fieldM(w) == t ? fieldN(w) : fieldM(w)
+            if a == 31 { return false }
+            // csinc d, a, a, not c
+            setWord(g, p, k, 0x9a800400 | (a << 16) | (not << 12) | (a << 5) | fieldD(w))
+            for u in i..k { p.live.set(u, *p.live.get(u) | FLAGS) }
+            p.gone.set(i, true)
+            return true
+        }
+        if d.flow != F_NEXT || (d.defs & (bit(t) | FLAGS)) != 0 { return false }
     }
     return false
 }
@@ -999,9 +1067,10 @@ export fn peephole(g: *Gen, from0: *FnStart, drop: *Vec<u32>, prolog: u32, fixed
     local p = &g.peep
     p.start = *g.labelPos.get(g.fi as usize) as usize
     p.n = g.code.length() - p.start
-    p.temps = 0x3ffff
+    // At -O3 a debugger shows a variable no longer than something reads it.
+    p.temps = g.target.optLevel >= 3 ? 0x1ffbffff : 0x3ffff
     for i in 0..g.fr.home.length() {
-        if *g.fr.kind.get(i) == LK_REG && (*g.fr.via.get(i) || !g.localIsFloat(i as u32)) {
+        if g.target.optLevel < 3 && *g.fr.kind.get(i) == LK_REG && (*g.fr.via.get(i) || !g.localIsFloat(i as u32)) {
             p.temps = p.temps & ~bit(*g.fr.home.get(i) as u32)
         }
     }
@@ -1025,6 +1094,11 @@ export fn peephole(g: *Gen, from0: *FnStart, drop: *Vec<u32>, prolog: u32, fixed
             continue
         }
         i = back(p, i)
+    }
+    // A `cset` is read far below it, where the walk changed words after it had passed here.
+    for k in 0..p.n {
+        if *p.gone.get(k) || *p.fixed.get(k) { continue }
+        if (wordAt(g, p, k) & 0x7fff0fe0) == 0x1a9f07e0 { rewrite(g, p, k) }
     }
     refill<bool>(&p.stored, SLOTS as usize, false)
     for k in 0..p.n {

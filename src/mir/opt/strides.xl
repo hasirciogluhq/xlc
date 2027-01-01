@@ -1,0 +1,461 @@
+// strides: elements at fixed distances from a counter share one pointer that moves with the loop, at -O3.
+//
+//   a = p + (i << 3); b = p + ((i + 1) << 3); ...; i = i + 2
+//   ->
+//   before the loop: q = p + i * 8      a = q; b = q + 8; ...; i = i + 2; q = q + 16
+//
+// A selector folds the constant into the load, so each element costs its load alone. All sums are modulo 2^64, so
+// q = p + i * 8 holds at every place of the loop. One element alone is left to strength-reduce: `p[x]` is as short.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter, bodyIn
+#endif
+from "../../codegen/common/layout" import K_INT
+from "../../codegen/common/types" import KIND_INT, KIND_PTR
+from "../../util/collections/vecs" import withCapacity
+from "../../util/sym" import Sym, sym
+from "../../util/source" import Span
+from "../model" import Body, BasicBlock, Statement, Local, Operand, Place, Projection, Rvalue, PK_INDEX, LK_TEMP, OK_COPY, OK_CONSTANT, CK_INT, RK_USE, RK_BINARY, RK_CAST, RK_ADDRESS_OF,
+    placeOf, placeOperand
+from "context" import OptContext
+from "copyprop" import deadStores
+from "cfg" import Uses, buildCfg, countUses, blocksOfLoop, mayLoop
+from "widen" import Writer, use_
+from "loops" import LoopFacts, loopFacts, headers, preheader, stepOf, intConst
+
+/// How many statements a sum and what it adds may be apart, and the most pointers of a loop.
+const WINDOW: usize = 32
+const POINTERS: usize = 4
+
+/// The sum at statement `at` of a block is `base + (iv + off) * mul`.
+struct Element {
+    block: usize
+    at: usize
+    iv: u32
+    base: u32
+    mul: u64
+    off: u64
+    site: *Place   ///< nil for a sum: the place of the statement that is `base[iv + off]`
+}
+
+/// The address of element `off` by the pointer that is at `base + iv * mul`.
+fn element(pointer: u64, mul: u64, off: u64) -> u64 { return pointer + off * mul }
+
+/// The pointer a step of the counter by `by` later.
+fn stepped(pointer: u64, mul: u64, by: u64) -> u64 { return pointer + by * mul }
+
+/// In 16 bits, where the solver knows products.
+@proof fn thePointerNamesTheElement() {
+    local base = __builtin_any<u16>()
+    local iv = __builtin_any<u16>()
+    local off = __builtin_any<u16>()
+    local by = __builtin_any<u16>()
+    local k = __builtin_any<u8>() & 7
+    local mul: u64 = (1 as u64) << (k as u64)
+    local q = base as u64 + iv as u64 * mul
+    assert!(element(q, mul, off as u64) as u16 == (base as u64 + (iv as u64 + off as u64) * mul) as u16)
+    assert!(stepped(q, mul, by as u64) as u16 == (base as u64 + (iv as u64 + by as u64) * mul) as u16)
+}
+
+/// The statement of `blk` before `si` that writes local `id`, close by; -1 for none.
+fn defOf(blk: *BasicBlock, si: usize, id: u32) -> i64 {
+    local k = si
+    while k > 0 && si - k < WINDOW {
+        k -= 1
+        if blk.statements.get(k).place.localId == id { return blk.statements.get(k).place.isLocal() ? k as i64 : -1 }
+    }
+    return -1
+}
+
+/// One innermost loop.
+class Strides {
+    b: *Body
+    cx: *OptContext
+    u: *Uses
+    lf: *LoopFacts
+    copied: *Vec<u32>   ///< `copies`
+
+    fn init(self, b: *Body, cx: *OptContext, u: *Uses, lf: *LoopFacts, copied: *Vec<u32>) {
+        self.copied = copied
+        self.b = b
+        self.cx = cx
+        self.u = u
+        self.lf = lf
+    }
+
+    /// Whether `o` is a local that holds 64 bits of an integer and no pointer names.
+    fn isWord(self, o: *Operand) -> bool {
+        if o.kind == OK_CONSTANT || !o.place.isLocal() || self.u.isTaken(o.place.localId) { return false }
+        local ty: str = self.b.locals.get(o.place.localId as usize).typeName.asStr()
+        if self.cx.lay.kind(ty) != K_INT { return false }
+        local s = self.cx.lay.scalar(ty)
+        return s.kind == KIND_INT && s.bits == 64
+    }
+
+    /// Reads the product `o` that statement `si` adds into `e`; false when it is no `(iv + off) * mul`.
+    fn product(self, blk: *BasicBlock, si: usize, o: *Operand, e: *Element) -> bool {
+        if !self.isWord(o) || !self.u.singleDef(o.place.localId) { return false }
+        local at = defOf(blk, si, o.place.localId)
+        if at < 0 { return false }
+        local v = &blk.statements.get(at as usize).value
+        if v.kind != RK_BINARY || v.operands.length() != 2 { return false }
+        local k = v.operands.get(1)
+        if k.kind != OK_CONSTANT || k.constant.kind != CK_INT { return false }
+        switch v.op.asStr() {
+            case "*" { e.mul = k.constant.intBits }
+            case "<<" {
+                if k.constant.intBits >= 32 { return false }
+                e.mul = (1 as u64) << k.constant.intBits
+            }
+            default { return false }
+        }
+        return self.counter(blk, si, v.operands.get(0), at as usize, e)
+    }
+
+    /// Reads `from_`, as statement `start` names it, into `iv` and `off` of `e`, an element of statement `si`; false when
+    /// it is no counter with a constant added.
+    fn counter(self, blk: *BasicBlock, si: usize, from_: *Operand, start: usize, e: *Element) -> bool {
+        e.off = 0
+        local pos = start
+        while true {
+            if !self.isWord(from_) { return false }
+            local id = from_.place.localId
+            local d = self.u.singleDef(id) ? defOf(blk, pos, id) : -1
+            local next: *Operand = nil
+            if d >= 0 {
+                local w = &blk.statements.get(d as usize).value
+                if w.kind == RK_USE { next = w.operands.get(0) }
+                if w.kind == RK_BINARY && w.op.asStr() == "+" && !w.checked && w.operands.get(1).kind == OK_CONSTANT && !self.steps(id) {
+                    e.off += w.operands.get(1).constant.intBits
+                    next = w.operands.get(0)
+                }
+            }
+            if next == nil {
+                e.iv = id
+                // The counter still has the value that was read.
+                for m in pos..si { if blk.statements.get(m).place.localId == id { return false } }
+                return self.steps(id)
+            }
+            from_ = next
+            pos = d as usize
+        }
+    }
+
+    /// The local no turn changes whose value operand `o` of statement `si` has: itself, or what it was cast from in the
+    /// block; -1 for none.
+    fn fixed(self, blk: *BasicBlock, si: usize, o: *Operand) -> i64 {
+        if !self.isWord(o) { return -1 }
+        local id = o.place.localId
+        if !*self.lf.defined.get(id as usize) { return self.origin(id) as i64 }
+        local at = self.u.singleDef(id) ? defOf(blk, si, id) : -1
+        if at < 0 { return -1 }
+        local v = &blk.statements.get(at as usize).value
+        if v.kind != RK_CAST && v.kind != RK_USE { return -1 }
+        local from_ = v.operands.get(0)
+        if from_.kind == OK_CONSTANT || !from_.place.isLocal() || self.u.isTaken(from_.place.localId) ||
+            *self.lf.defined.get(from_.place.localId as usize) { return -1 }
+        local ty: str = self.b.locals.get(from_.place.localId as usize).typeName.asStr()
+        if self.cx.lay.kind(ty) != K_INT { return -1 }
+        local s = self.cx.lay.scalar(ty)
+        return s.kind == KIND_PTR || (s.kind == KIND_INT && s.bits == 64) ? self.origin(from_.place.localId) as i64 : -1
+    }
+
+    /// The first local that held the value of `id`, by copies of locals written once.
+    fn origin(self, id: u32) -> u32 {
+        local at = id
+        for _ in 0..WINDOW {
+            local to = *self.copied.get(at as usize)
+            if to == at || *self.lf.defined.get(to as usize) { return at }
+            at = to
+        }
+        return at
+    }
+
+    fn steps(self, id: u32) -> bool {
+        local sb: u32 = 0
+        local ss: usize = 0
+        local c: u64 = 0
+        return stepOf(self.b, self.lf, id, &sb, &ss, &c)
+    }
+
+    /// The places `root[iv + off]` of the loop behind a pointer no turn changes: `mul` is the size of what it points to.
+    fn places(self) -> Vec<Element> {
+        local out = Vec<Element>()
+        for in_, bi in self.lf.inLoop {
+            if !*in_ { continue }
+            local blk = self.b.blocks.get(bi)
+            for s, si in blk.statements {
+                self.place(blk, bi, si, &s.place, &out)
+                if s.value.kind == RK_ADDRESS_OF { self.place(blk, bi, si, &s.value.place, &out) }
+                for o in s.value.operands { if o.kind != OK_CONSTANT { self.place(blk, bi, si, &o.place, &out) } }
+            }
+        }
+        return out
+    }
+
+    fn place(self, blk: *BasicBlock, bi: usize, si: usize, p: *Place, out: *Vec<Element>) {
+        if p.projections.length() == 0 || self.u.isTaken(p.localId) || *self.lf.defined.get(p.localId as usize) { return }
+        local pr = p.projections.get(0)
+        local ty: str = self.b.locals.get(p.localId as usize).typeName.asStr()
+        if pr.kind != PK_INDEX || pr.checked || ty.len == 0 || ty[0] != b'*' { return }
+        local e = Element { block: bi, at: si, iv: 0, base: p.localId, mul: 0, off: 0, site: p }
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(pr.typeName.asStr(), &e.mul, &align)
+        local index = word(pr.index)
+        if e.mul > 0 && self.counter(blk, si, &index, si, &e) { out.push(e) }
+    }
+
+    /// `share` for places: `q = &root[iv]` moves with the loop, and the places become `q[off]`.
+    fn sharePlaces(self, all: *Vec<Element>, first: *Element, ph: u32) {
+        local w = Writer(self.b, self.b.blocks.get(first.block).statements.get(first.at).clone())
+        w.at = ph
+        local ty = self.b.locals.get(first.base as usize).typeName.clone()
+        local q = w.temp(ty.asStr())
+        w.set(q, addressOf(first.base, first.iv, first.site.projections.get(0), &ty))
+        local of = first.site.projections.get(0).clone()
+        local held = Vec<u32>()
+        for e in all {
+            if !moveAlike(e, first) { continue }
+            e.site.localId = q
+            e.site.projections.get(0).index = w.temp("usize")
+            held.push(e.site.projections.get(0).index)
+        }
+        // A selector folds a constant that is set right before its one reader. From the end, as each moves what follows.
+        local k = all.length()
+        while k > 0 {
+            k -= 1
+            local e = all.get(k)
+            if !moveAlike(e, first) { continue }
+            self.b.blocks.get(e.block).statements.insert(e.at, w.statement(held.pop(), e.off))
+        }
+        local sb: u32 = 0
+        local ss: usize = 0
+        local c: u64 = 0
+        if !stepOf(self.b, self.lf, first.iv, &sb, &ss, &c) { return }
+        local by = w.temp("usize")
+        local step = Statement()
+        step.place = placeOf(q)
+        step.value = addressOf(q, by, &of, &ty)
+        step.span = w.like.span
+        step.scope = w.like.scope
+        self.b.blocks.get(sb as usize).statements.insert(ss + 1, step)
+        self.b.blocks.get(sb as usize).statements.insert(ss + 1, w.statement(by, c))
+        while self.lf.defined.length() < self.b.locals.length() {
+            self.lf.defined.push(true)
+            self.copied.push(self.copied.length() as u32)
+        }
+    }
+
+    /// The sums of the loop that are elements.
+    fn elements(self) -> Vec<Element> {
+        local out = Vec<Element>()
+        for in_, bi in self.lf.inLoop {
+            if !*in_ { continue }
+            local blk = self.b.blocks.get(bi)
+            for s, si in blk.statements {
+                local v = &s.value
+                if v.kind != RK_BINARY || v.checked || v.op.asStr() != "+" || !s.place.isLocal() { continue }
+                for side in 0..2 as usize {
+                    local base = self.fixed(blk, si, v.operands.get(side))
+                    if base < 0 { continue }
+                    local e = Element { block: bi, at: si, iv: 0, base: base as u32, mul: 0, off: 0, site: nil }
+                    if self.product(blk, si, v.operands.get(1 - side), &e) {
+                        out.push(e)
+                        break
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The local that holds element `i` already, computed earlier in its block in the same turn; -1 for none.
+    fn before(self, all: *Vec<Element>, i: usize) -> i64 {
+        local e = all.get(i)
+        local blk = self.b.blocks.get(e.block)
+        for k in 0..i {
+            local x = all.get(k)
+            if x.block != e.block || x.off != e.off || !moveAlike(x, e) { continue }
+            local id = blk.statements.get(x.at).place.localId
+            if !self.u.singleDef(id) || self.u.isTaken(id) { continue }
+            local stepped = false
+            for m in x.at..e.at { if blk.statements.get(m).place.localId == e.iv { stepped = true } }
+            if !stepped { return id as i64 }
+        }
+        return -1
+    }
+
+    /// Gives the elements of `all` that move with `first` a pointer of their own, stepped behind the counter.
+    fn share(self, all: *Vec<Element>, first: *Element, ph: u32) {
+        local of = self.b.blocks.get(first.block).statements.get(first.at)
+        local span = of.span
+        local scope = of.scope
+        local ty = self.b.locals.get(of.place.localId as usize).typeName.clone()
+        local q = self.b.locals.length() as u32
+        for _ in 0..3 {
+            local l = Local()
+            l.kind = LK_TEMP
+            l.typeName = ty.clone()
+            self.b.locals.push(l)
+            self.lf.defined.push(true)
+            self.copied.push(self.copied.length() as u32)
+        }
+        for e, i in all {
+            if !moveAlike(e, first) { continue }
+            local s = self.b.blocks.get(e.block).statements.get(e.at)
+            local same = self.before(all, i)
+            if same >= 0 {
+                s.value = use_(ty.asStr(), word(same as u32))
+                continue
+            }
+            s.value.op = sym("+")
+            s.value.operands.set(0, word(q))
+            s.value.operands.set(1, intConst(ty.asStr(), element(0, e.mul, e.off)))
+        }
+        local into = &self.b.blocks.get(ph as usize).statements
+        into.push(made(q + 1, "*", word(first.iv), intConst(ty.asStr(), first.mul), ty.asStr(), span, scope))
+        local base = Statement()
+        base.place = placeOf(q + 2)
+        base.value.kind = RK_CAST
+        base.value.typeName = ty.clone()
+        base.value.operands.push(word(first.base))
+        base.span = span
+        base.scope = scope
+        into.push(base)
+        into.push(made(q, "+", word(q + 2), word(q + 1), ty.asStr(), span, scope))
+        local sb: u32 = 0
+        local ss: usize = 0
+        local c: u64 = 0
+        if !stepOf(self.b, self.lf, first.iv, &sb, &ss, &c) { return }
+        self.b.blocks.get(sb as usize).statements.insert(ss + 1,
+            made(q, "+", word(q), intConst(ty.asStr(), stepped(0, first.mul, c)), ty.asStr(), span, scope))
+    }
+}
+
+/// `&root[index]`, where `step` names the element type.
+fn addressOf(root: u32, index: u32, step: *Projection, ty: *Sym) -> Rvalue {
+    local v = Rvalue()
+    v.kind = RK_ADDRESS_OF
+    v.typeName = ty.clone()
+    v.place = placeOf(root)
+    local pr: Projection = step.clone()
+    pr.index = index
+    v.place.projections.push(pr)
+    return v
+}
+
+fn word(id: u32) -> Operand { return placeOperand(OK_COPY, placeOf(id)) }
+
+/// The statement `id = x op y`.
+fn made(id: u32, op: str, x: Operand, y: Operand, ty: str, span: Span, scope: u32) -> Statement {
+    local s = Statement()
+    s.place = placeOf(id)
+    s.value.kind = RK_BINARY
+    s.value.op = sym(op)
+    s.value.typeName = sym(ty)
+    s.value.operands.push(x)
+    s.value.operands.push(y)
+    s.span = span
+    s.scope = scope
+    return s
+}
+
+/// Per local: the one it is the only copy of, both written once and of one type; else itself.
+fn copies(b: *Body, u: *Uses) -> Vec<u32> {
+    local out = withCapacity<u32>(b.locals.length())
+    for i in 0..b.locals.length() { out.push(i as u32) }
+    for blk in b.blocks {
+        for s in blk.statements {
+            if s.value.kind != RK_USE || !s.place.isLocal() || !u.singleDef(s.place.localId) { continue }
+            local o = s.value.operands.get(0)
+            if o.kind == OK_CONSTANT || !o.place.isLocal() || !u.singleDef(o.place.localId) { continue }
+            if b.locals.get(o.place.localId as usize).typeName != b.locals.get(s.place.localId as usize).typeName { continue }
+            out.set(s.place.localId as usize, o.place.localId)
+        }
+    }
+    return out
+}
+
+/// Whether two elements are a fixed distance apart in every turn.
+fn moveAlike(x: *Element, y: *Element) -> bool { return x.iv == y.iv && x.base == y.base && x.mul == y.mul }
+
+/// `strides`: the sums, before the passes that read loops, which take a pointer that moves as well as an index.
+export fn strides(b: *Body, cx: *OptContext) -> bool { return overLoops(b, cx, false) }
+
+/// `offsets`: the same for places, `p[i]` and `p[i + 1]`, behind those passes: some of them know an element by its index.
+export fn offsets(b: *Body, cx: *OptContext) -> bool { return overLoops(b, cx, true) }
+
+fn overLoops(b: *Body, cx: *OptContext, places: bool) -> bool {
+    if !mayLoop(b) || cx.opts.ptrBytes != 8 { return false }
+    local u = countUses(b)
+    local g = buildCfg(b)
+    local changed = false
+    local copied = copies(b, &u)
+    local hs = headers(&g)
+    for h in hs {
+        if b.blocks.length() != g.n { g = buildCfg(b) }
+        local lf = loopFacts(b, blocksOfLoop(b, &g, *h), nil)
+        local inner = true
+        for other in hs { if *other != *h && *lf.inLoop.get(*other as usize) { inner = false } }
+        if !inner { continue }
+        local given: usize = 0
+        while given < POINTERS {
+            // The places of the sums move with each step that is put in.
+            local one = Strides(b, cx, &u, &lf, &copied)
+            local all = places ? one.places() : one.elements()
+            local first: i64 = -1
+            for x, i in all {
+                for y in all { if first < 0 && moveAlike(x, y) && x.off != y.off { first = i as i64 } }
+            }
+            if first < 0 { break }
+            local ph = preheader(b, &g, *h, &lf.inLoop)
+            if ph < 0 { break }
+            if places {
+                one.sharePlaces(&all, all.get(first as usize), ph as u32)
+            } else {
+                one.share(&all, all.get(first as usize), ph as u32)
+            }
+            u = countUses(b)
+            changed = true
+            given += 1
+        }
+    }
+    // What the sums added has no reader now; strength-reduce would keep it up to date.
+    if changed { deadStores(b, cx) }
+    return changed
+}
+
+#if test
+/// The elements of `f` by `access`, which takes a distance from `i`.
+fn turns(access: str) -> String {
+    local each = String(access)
+    return format("""
+        fn at(p: *u64, i: usize) -> u64 {{ return *((p as usize + i * 8) as *u64) }}
+        export fn f(p: *u64, q: *u64, n: usize, k: u64) -> u64 {{
+            local s: u64 = 0
+            local i: usize = 0
+            while i + 3 < n {{
+                if {} < k {{ s += q[{}] }} else {{ s ^= {} }}
+                i += 3
+            }}
+            return s
+        }}
+        @entry fn main() -> i32 {{ return 0 }}
+        """, each.replace("#", "0"), each.replace("#", "1"),
+        each.replace("#", "2"))
+}
+
+@test fn neighboursShareOnePointer() {
+    local f = bodyIn(mirAfter(turns("at(p, i + #)").asStr(), "strides"), "f")
+    assert!(f.contains("+ const 8\n") && f.contains("+ const 16\n") && f.contains("+ const 24\n"))
+    assert!(!f.contains("<< const 3"))
+}
+
+@test fn placesShareOnePointer() {
+    local f = bodyIn(mirAfter(turns("p[i + #]").asStr(), "offsets"), "f")
+    // The address before the loop, and the step of three elements.
+    assert!(f.split("&_").length() == 3 && f.contains("= const 3\n"))
+}
+#endif

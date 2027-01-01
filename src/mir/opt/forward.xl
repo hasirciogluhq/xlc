@@ -1,0 +1,312 @@
+// forward: a read of a copy reads the local it was copied from.
+//
+//   t = x; if c { y = p } else { y = t }; x = x + 1      ->      if c { y = p } else { y = x }; x = x + 1
+//
+// copy-prop follows locals written once, and others only inside one block. Here both locals may be written many
+// times: a walk over the blocks keeps the pairs `t = x` of which neither has been written since. A block starts with
+// the pairs every way into it ends with, one behind a back edge with none. Then each write goes whose value no path
+// reads; what it was computed from goes with dead-stores.
+//
+// Only scalars of one type whose address is not taken take part, and no body with a `try`, where each local lives in
+// memory. The pass runs late: a copy in the middle of a loop is what other passes know a counter by.
+from "std" import Vec
+#if test
+from "std" import String
+from "std/testing" import assert
+from "../../session/session" import mirAfter, bodyIn
+#endif
+from "../../codegen/common/layout" import K_INT, K_FLOAT
+from "../../util/collections/vecs" import filled, refill, withCapacity
+from "../../codegen/common/mirinfo" import padLocals
+from "../model" import Body, Statement, Place, Operand, Terminator, PK_INDEX, OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_SLICE,
+    TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT, CL_INTERFACE
+from "context" import OptContext
+from "copyprop" import Renamer, removeStatements
+from "cfg" import buildCfg, countUses
+
+/// Local `to` holds what `from_` holds.
+struct Pair {
+    to: u32
+    from_: u32
+}
+
+/// The pairs that hold at one place of the walk: `map` sends a local to the one it is a copy of, or to itself.
+class Pairs {
+    map: Vec<u32>
+    live: Vec<Pair>
+
+    fn init(self, n: usize) {
+        self.map = withCapacity<u32>(n)
+        for i in 0..n { self.map.push(i as u32) }
+    }
+
+    fn start(self, with: *Vec<Pair>) {
+        for p in &self.live { self.map.set(p.to as usize, p.to) }
+        self.live.len = 0
+        for p in with {
+            self.live.push(*p)
+            self.map.set(p.to as usize, p.from_)
+        }
+    }
+
+    /// Local `id` is written: no pair with it holds any more.
+    fn written(self, id: u32) {
+        local kept: usize = 0
+        for i in 0..self.live.length() {
+            local p: Pair = *self.live.get(i)
+            if p.to == id || p.from_ == id {
+                self.map.set(p.to as usize, p.to)
+            } else {
+                self.live.set(kept, p)
+                kept += 1
+            }
+        }
+        self.live.len = kept
+    }
+
+    fn add(self, p: Pair) {
+        self.live.push(p)
+        self.map.set(p.to as usize, p.from_)
+    }
+}
+
+/// The pairs in both lists.
+fn common(a: *Vec<Pair>, b: *Vec<Pair>) -> Vec<Pair> {
+    local out = Vec<Pair>()
+    for x in a {
+        for y in b { if x.to == y.to && x.from_ == y.from_ { out.push(*x) } }
+    }
+    return out
+}
+
+/// `forward`.
+export fn forward(b: *Body, cx: *OptContext) -> bool {
+    local u = countUses(b)
+    local free = withCapacity<bool>(b.locals.length())
+    for l, i in b.locals {
+        local k = cx.lay.kind(l.typeName.asStr())
+        free.push(!u.isTaken(i as u32) && (k == K_INT || k == K_FLOAT))
+    }
+    local any = false
+    for blk in b.blocks {
+        if blk.terminator.kind == TK_TRY { return false }
+        for s in blk.statements { if isPair(b, s, &free) { any = true } }
+    }
+    if !any { return false }
+    local g = buildCfg(b)
+    local ends = withCapacity<Vec<Pair>>(b.blocks.length())
+    for _ in 0..b.blocks.length() { ends.push(Vec<Pair>()) }
+    local done = filled(b.blocks.length(), false)
+    local now = Pairs(b.locals.length())
+    local names = Renamer(&now.map)
+    for r in g.rpo {
+        local bi = *r as usize
+        local first = Vec<Pair>()
+        local ps = g.preds.get(bi)
+        for k in 0..ps.length() {
+            local p = *ps.get(k) as usize
+            if !*g.reachable.get(p) { continue }
+            if !*done.get(p) {
+                first = Vec<Pair>()
+                break
+            }
+            first = k == 0 ? ends.get(p).clone() : common(&first, ends.get(p))
+        }
+        // The caller and the unwinder come from nowhere.
+        if bi == 0 || (b.hasPad && bi == b.padBlock as usize) { first = Vec<Pair>() }
+        now.start(&first)
+        local blk = b.blocks.get(bi)
+        for s in blk.statements {
+            names.rvalue(&s.value)
+            names.target(&s.place)
+            if !s.place.isLocal() { continue }
+            now.written(s.place.localId)
+            if isPair(b, s, &free) {
+                now.add(Pair { to: s.place.localId, from_: s.value.operands.get(0).place.localId })
+            }
+        }
+        local t = &blk.terminator
+        names.terminator(t)
+        if t.kind == TK_CALL && t.hasDestination && t.destination.isLocal() { now.written(t.destination.localId) }
+        ends.set(bi, now.live.clone())
+        done.set(bi, true)
+    }
+    return dropUnread(b, cx, &free) || names.changed
+}
+
+/// What is read later on some path: a set of the locals `place` numbers, as bits of `now`.
+class Later {
+    at: Vec<i32>      ///< per local: its number, -1 when it does not take part
+    now: Vec<u64>
+
+    fn init(self, at: Vec<i32>, words: usize) {
+        self.at = at
+        self.now = filled<u64>(words, 0)
+    }
+
+    fn has(self, id: u32) -> bool {
+        local n = *self.at.get(id as usize)
+        return n < 0 || (*self.now.get(n as usize / 64) >> (n as u64 % 64) & 1) != 0
+    }
+
+    fn need(self, id: u32) {
+        local n = *self.at.get(id as usize)
+        if n >= 0 { self.now.set(n as usize / 64, *self.now.get(n as usize / 64) | (1 as u64) << (n as u64 % 64)) }
+    }
+
+    fn written(self, id: u32) {
+        local n = *self.at.get(id as usize)
+        if n >= 0 { self.now.set(n as usize / 64, *self.now.get(n as usize / 64) & ~((1 as u64) << (n as u64 % 64))) }
+    }
+
+    fn place(self, p: *Place) {
+        self.need(p.localId)
+        for pr in p.projections { if pr.kind == PK_INDEX { self.need(pr.index) } }
+    }
+
+    fn operand(self, o: *Operand) { if o.kind != OK_CONSTANT { self.place(&o.place) } }
+
+    /// From behind `s` to before it.
+    fn statement(self, s: *Statement) {
+        if s.place.isLocal() { self.written(s.place.localId) } else { self.place(&s.place) }
+        if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE { self.place(&s.value.place) }
+        for o in s.value.operands { self.operand(o) }
+    }
+
+    /// The same for the end of a block.
+    fn terminator(self, t: *Terminator) {
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN {
+            self.operand(&t.operand)
+        } else if t.kind == TK_CALL {
+            if t.hasDestination {
+                if t.destination.isLocal() { self.written(t.destination.localId) } else { self.place(&t.destination) }
+            }
+            if t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE { self.operand(&t.callee.value) }
+            for o in t.args { self.operand(o) }
+        } else if t.kind == TK_DROP {
+            self.place(&t.place)
+        }
+    }
+}
+
+/// Removes the copies into a local of `free` that no path reads again. A local of the landing pad stays as it is.
+fn dropUnread(b: *Body, cx: *OptContext, free: *Vec<bool>) -> bool {
+    local pad = padLocals(b)
+    local at = filled<i32>(b.locals.length(), -1)
+    local count: usize = 0
+    for blk in b.blocks {
+        for s in blk.statements {
+            if !isPair(b, s, free) || *pad.get(s.place.localId as usize) || *at.get(s.place.localId as usize) >= 0 { continue }
+            at.set(s.place.localId as usize, count as i32)
+            count += 1
+        }
+    }
+    if count == 0 { return false }
+    local w = (count + 63) / 64
+    local n = b.blocks.length()
+    local before = filled<u64>(n * w, 0)   // per block: what is read from its start on
+    local later = Later(at, w)
+    local again = true
+    while again {
+        again = false
+        local bi = n
+        while bi > 0 {
+            bi -= 1
+            behind(b, bi, &before, &later)
+            local blk = b.blocks.get(bi)
+            later.terminator(&blk.terminator)
+            local k = blk.statements.length()
+            while k > 0 {
+                k -= 1
+                later.statement(blk.statements.get(k))
+            }
+            for q in 0..w {
+                if *before.get(bi * w + q) != *later.now.get(q) {
+                    before.set(bi * w + q, *later.now.get(q))
+                    again = true
+                }
+            }
+        }
+    }
+    local changed = false
+    local dead = Vec<bool>()
+    for blk, bi in b.blocks {
+        behind(b, bi, &before, &later)
+        later.terminator(&blk.terminator)
+        refill(&dead, blk.statements.length(), false)
+        local any = false
+        local k = blk.statements.length()
+        while k > 0 {
+            k -= 1
+            local s = blk.statements.get(k)
+            if isPair(b, s, free) && !later.has(s.place.localId) {
+                b.locals.get(s.place.localId as usize).lost = true
+                dead.set(k, true)
+                any = true
+            } else {
+                later.statement(s)
+            }
+        }
+        if any {
+            removeStatements(blk, &dead)
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// `later` is what is read behind block `bi`.
+fn behind(b: *Body, bi: usize, before: *Vec<u64>, later: *Later) {
+    local w = later.now.length()
+    for q in 0..w { later.now.set(q, 0) }
+    local ways = b.blocks.get(bi).terminator.successors()
+    for k in 0..ways.length() {
+        local at = *ways.get(k) as usize * w
+        for q in 0..w { later.now.set(q, *later.now.get(q) | *before.get(at + q)) }
+    }
+}
+
+/// Whether `s` copies one local that `free` allows to another of the same type.
+fn isPair(b: *Body, s: *Statement, free: *Vec<bool>) -> bool {
+    if !s.place.isLocal() || s.value.kind != RK_USE { return false }
+    local o = s.value.operands.get(0)
+    if o.kind == OK_CONSTANT || !o.place.isLocal() { return false }
+    local to = s.place.localId as usize
+    local x = o.place.localId as usize
+    return to != x && *free.get(to) && *free.get(x) && b.locals.get(to).typeName == b.locals.get(x).typeName
+}
+
+#if test
+/// `place` is inlined, which leaves a copy of `back` for the arm of its choice.
+const SPLIT: str = """
+    fn place(front: *u64, back: *u64, count: usize, x: u64, first: bool) -> usize {
+        local to = first ? front : back
+        to[count] = x
+        return count + first as usize
+    }
+    export fn f(p: *u64, front: *u64, back: *u64, n: usize, v: u64) -> usize {
+        local count: usize = 0
+        for i in 0..n {
+            back = (back as usize - 8) as *u64
+            count = place(front, back, count, p[i], p[i] < v)
+        }
+        return count
+    }
+    @entry fn main() -> i32 { return 0 }
+    """
+
+/// How many statements of `mir` only copy a local.
+fn copiesIn(mir: String) -> usize {
+    local n: usize = 0
+    for line in mir.split("\n") {
+        if line.contains(" = copy _") && line.trim().split(" ").length() == 4 { n += 1 }
+    }
+    return n
+}
+
+@test fn aCopyForAnArmGoes() {
+    local before = copiesIn(bodyIn(mirAfter(SPLIT, "carry"), "f"))
+    local after = copiesIn(bodyIn(mirAfter(SPLIT, "layout"), "f"))
+    assert!(after > 0 && after < before)
+}
+#endif
