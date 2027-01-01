@@ -102,10 +102,10 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - `try` keeps a snapshot of the callee-saved registers and a (function, pad) table; the
     stdlib's own unwinder walks the frame-pointer chain (docs/codegen.md, "try"). It does not
     see C++ or system frames and the system does not see it.
-  - x86-64 and arm64, in a program that registers a `personality`: `try`, `defer` and panics run on SEH
-    (docs/codegen.md, "Unwind data"). A foreign exception runs the cleanups of xlang frames
-    and is caught by `catch` only when the personality takes it. xl-std registers none, so its programs
-    keep the snapshot.
+  - In a program that registers a `personality`, `try`, `defer` and panics run on SEH (docs/codegen.md, "Unwind data"):
+    through the unwind data on x86-64 and arm64, through the chain at FS:[0] on i686. A foreign exception runs the cleanups of xlang frames
+    and is caught by `catch` only when the personality takes it. xl-std registers one on x86-64 and
+    arm64, where a panic is a C++ exception; its programs for i686 keep the snapshot.
   - C++ exceptions both ways, with no part in the compiler: a C++ exception is an SEH exception (code
     0xE06D7363) whose parameters name the object and a ThrowInfo with its types. The personality of the
     program finds the type by name, and destroys the object when the target frame is unwound; a raise with
@@ -115,9 +115,8 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   - Every target probes a large frame with code of its own: x86-64 in `xl$chkstk`, arm64 and i686 behind the
     function (docs/codegen.md, "Stack probes").
 - Missing:
-  - The `personality` of xl-std and its raise as a C++ exception (xl-std repository), and the role
-    in the language docs (xlang-docs repository).
-  - i686 SEH: the FS:[0] registration chain and the SAFESEH handler table.
+  - The `personality` of xl-std for i686 (xl-std repository); test/e2e/win_cxx_exception.xl has one.
+  - The role in the language docs (xlang-docs repository).
 
 ## 6. Security features
 
@@ -126,7 +125,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   `/guard:cf` (function table, check calls), `/CETCOMPAT` (shadow stack flag), `/SAFESEH` on
   i686.
 - Today: DYNAMIC_BASE, NX_COMPAT, HIGH_ENTROPY_VA; `/SAFESEH` on i686, on by default, with NO_SEH for an
-  image without handlers. `--guard=cf` (default `off`, as in cl.exe) checks the target of each call of xlang code
+  image without handlers; the personality of a program is in the table. `--guard=cf` (default `off`, as in cl.exe) checks the target of each call of xlang code
   through a pointer, a vtable or an interface (docs/codegen.md, "Calls through a function value") and links with
   `/guard:cf`: the tables, so that the checked calls of C objects and of Windows accept the functions of xlang.
   `--link-arg /guard:cf` gives the tables alone. Without `--crt` the linker makes the load configuration

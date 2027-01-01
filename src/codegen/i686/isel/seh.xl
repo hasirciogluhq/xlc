@@ -1,0 +1,223 @@
+// The code of the frames with a `try` or a landing pad in a Windows i686 program with a `personality`;
+// common/seh.xl has the mechanism and what the handler finds. i686 has no unwind records: such a frame links a
+// registration record into the chain at fs:[0] and takes it out before it returns.
+//
+// The registration record, which is the establisher frame the handler gets:
+//   +0  the next record
+//   +4  the personality function; the linker lists it in the table of /SAFESEH
+//   +8  the address of the data of common/seh.xl, its addresses absolute
+//   +12 body: the ebx, esi and edi of the caller. Pad: the frame pointer
+// Nothing but a landing reads the three registers: a function of xlang never writes them, but one of C that the
+// unwinding left may have.
+//
+// The handler unwinds to its `try` with RtlUnwind, sets ebp to the frame pointer and jumps to `land`.
+//
+// The landing pad, `fn(establisher: usize)`, an argument on the stack:
+//   push ebp; push ebx; push esi; push edi
+//   mov eax, [esp + 20]; lea ebp, [eax + frame]
+//   the record of the pad, when it has a `try`: push ebp; push data; push handler; push fs:[0]; mov fs:[0], esp
+//   mov [ebp + top], esp         where `endPad` finds the stack
+//   sub esp, outgoing; and esp, -16
+//   mov [ebp + stack], esp       what esp is between the calls
+//   ... the cleanups ...
+//   mov esp, [ebp + top]; pop fs:[0]; add esp, 12; pop edi; pop esi; pop ebx; pop ebp; ret
+//
+// See https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers and the
+// structure EXCEPTION_REGISTRATION_RECORD of winnt.h.
+from "std" import Vec, format
+from "../../../hir/abi" import view
+from "../../../mir/model" import Terminator
+from "../../common/seh" import SehFrame
+from "../../obj" import R_ABS32
+from "../../obj/place" import PAD
+from "../../x86/encode" import EAX, ECX, EBX, ESI, EDI, ESP, EBP, ALU_ADD, ALU_AND, mem, movRR, movRM, movMR, movMI,
+    lea, push, pop, ret, imm32, patch32, aluRI
+from "gen" import Gen
+
+/// The bytes of the record of a body.
+export const SEH_RECORD: u64 = 24
+
+/// The record of the function being generated, with the `try`s of its body (marked 1) and its pad (2); nil
+/// when it has neither a `try` nor a pad.
+export fn sehFrame(g: *Gen, fi: u32, body: *Vec<u8>, pad: *Vec<u8>) -> *SehFrame {
+    local seh = SehFrame(fi, g.padLabel)
+    seh.record = g.sehAt
+    seh.collect(g.body, body, pad)
+    if seh.tries.length() == 0 && seh.pad == 0 { return nil }
+    for t in seh.tries {
+        t.message = *g.slot.get(t.message as usize)
+        t.state = *g.slot.get(t.word as usize)
+        t.land = g.newLabel()
+    }
+    if g.findFunction(view(g.m.personality)) < 0 {
+        g.fail("the registered `personality` function is not in the program")
+        return nil
+    }
+    g.sehFrames.push(seh)
+    return g.sehFrames.get(g.sehFrames.length() - 1)
+}
+
+/// The symbol of the personality function.
+export fn handlerSymbol(g: *Gen) -> u32 {
+    return g.syms.id(g.fnSymbol(g.findFunction(view(g.m.personality)) as u32))
+}
+
+/// The symbol of the data of function `fi`: of its body or its pad.
+fn dataSymbol(g: *Gen, fi: u32, pad: bool) -> u32 {
+    local id = g.syms.id(format("{}{}", pad ? "xl$sehpad$" : "xl$seh$", fi).asStr())
+    g.syms.fileLocal.set(id as usize, true)
+    return id
+}
+
+/// The 4 bytes written last are the address of `sym`.
+fn addressHere(g: *Gen, sym: u32) {
+    g.relocAt(g.code.length() as u32 - 4, sym, R_ABS32)
+}
+
+/// An instruction with the segment prefix of fs and the address 0: `64 op modrm 0`.
+fn atChain(g: *Gen, op: u8, modrm: u8) {
+    g.code.push(0x64)
+    g.code.push(op)
+    g.code.push(modrm)
+    imm32(&g.code, 0)
+}
+
+/// `mov ecx, fs:[0]` or `mov fs:[0], ecx`.
+fn loadChain(g: *Gen) { atChain(g, 0x8b, 0x0d) }
+fn storeChain(g: *Gen) { atChain(g, 0x89, 0x0d) }
+
+/// The end of the prolog: no `try` runs yet, and the record of the frame joins the chain. Uses ecx.
+export fn linkFrame(g: *Gen, seh: *SehFrame) {
+    for t in seh.tries { movMI(&g.code, 4, mem(EBP, t.state), 0) }
+    local at = g.sehAt
+    if seh.inBody > 0 {
+        movMR(&g.code, 4, mem(EBP, at + 12), EBX)
+        movMR(&g.code, 4, mem(EBP, at + 16), ESI)
+        movMR(&g.code, 4, mem(EBP, at + 20), EDI)
+    }
+    movMI(&g.code, 4, mem(EBP, at + 4), 0)
+    addressHere(g, handlerSymbol(g))
+    movMI(&g.code, 4, mem(EBP, at + 8), 0)
+    addressHere(g, dataSymbol(g, seh.fnIndex, false))
+    loadChain(g)
+    movMR(&g.code, 4, mem(EBP, at), ECX)
+    lea(&g.code, 4, ECX, mem(EBP, at))
+    storeChain(g)
+}
+
+/// The epilog: the record leaves the chain. Uses ecx; eax and edx keep the result.
+export fn unlinkFrame(g: *Gen) {
+    movRM(&g.code, 4, ECX, mem(EBP, g.sehAt))
+    storeChain(g)
+}
+
+/// `try`: from here on it runs.
+export fn enterTry(g: *Gen, t: *Terminator) {
+    local e = g.sehFrames.get(g.sehFrames.length() - 1).find(g.body, t, g.inPad)
+    if e == nil {
+        g.fail("internal error: a `try` without a record")
+        return
+    }
+    movMI(&g.code, 4, mem(EBP, e.state), e.id as i32)
+}
+
+/// Where the handler jumps to for each `try` of the body or, in the pad, of the pad: esp back to where the
+/// statements have it, the registers of the caller, the state word cleared, then the catch block.
+export fn genLandings(g: *Gen, seh: *SehFrame) {
+    for i in seh.from0(g.inPad)..seh.to(g.inPad) {
+        local e = seh.tries.get(i)
+        g.bind(e.land)
+        g.pos.stepNone(g.here())
+        g.resetSp()
+        if !g.inPad {
+            movRM(&g.code, 4, EBX, mem(EBP, g.sehAt + 12))
+            movRM(&g.code, 4, ESI, mem(EBP, g.sehAt + 16))
+            movRM(&g.code, 4, EDI, mem(EBP, g.sehAt + 20))
+        }
+        movMI(&g.code, 4, mem(EBP, e.state), 0)
+        g.jump(*g.blockLabel.get(*g.body.blocks.get(e.block as usize).terminator.targets.get(1) as usize))
+    }
+}
+
+/// The start of the landing pad. Returns where the size of its outgoing arguments goes (`patchPad`).
+export fn beginPad(g: *Gen, seh: *SehFrame) -> u32 {
+    g.bind(g.padLabel)
+    for r in [EBP, EBX, ESI, EDI] { push(&g.code, *r) }
+    movRM(&g.code, 4, EAX, mem(ESP, 20))
+    lea(&g.code, 4, EBP, mem(EAX, -g.sehAt))
+    if seh.to(true) > seh.from0(true) {
+        push(&g.code, EBP)
+        g.code.push(0x68)
+        imm32(&g.code, 0)
+        addressHere(g, dataSymbol(g, seh.fnIndex, true))
+        g.code.push(0x68)
+        imm32(&g.code, 0)
+        addressHere(g, handlerSymbol(g))
+        atChain(g, 0xff, 0x35)
+        movRR(&g.code, 4, ECX, ESP)
+        storeChain(g)
+    }
+    movMR(&g.code, 4, mem(EBP, g.padTop), ESP)
+    // sub esp, imm32 (81 /5, modrm EC)
+    g.code.push(0x81)
+    g.code.push(0xec)
+    local size = g.code.length() as u32
+    imm32(&g.code, 0)
+    aluRI(&g.code, 4, ALU_AND, ESP, -16)
+    movMR(&g.code, 4, mem(EBP, g.padStack), ESP)
+    return size
+}
+
+/// The outgoing arguments of the pad are known once the function is done.
+export fn patchPad(g: *Gen, at: u32) {
+    patch32(&g.code, at, g.outgoing)
+}
+
+/// The end of the landing pad.
+export fn endPad(g: *Gen) {
+    local seh = g.sehFrames.get(g.sehFrames.length() - 1)
+    movRM(&g.code, 4, ESP, mem(EBP, g.padTop))
+    if seh.to(true) > seh.from0(true) {
+        atChain(g, 0x8f, 0x05)
+        aluRI(&g.code, 4, ALU_ADD, ESP, 12)
+    }
+    for r in [EDI, ESI, EBX, EBP] { pop(&g.code, *r) }
+    ret(&g.code)
+}
+
+/// Writes the data of common/seh.xl for the body of a function or for its pad.
+fn emitData(g: *Gen, seh: *SehFrame, ofPad: bool) {
+    local sec = g.dconst
+    g.o.padTo(sec, 4)
+    g.syms.define(dataSymbol(g, seh.fnIndex, ofPad), sec, g.o.size(sec))
+    local code = g.syms.id(g.fnSymbol(seh.fnIndex))
+    local start = g.labelAddr(seh.fnIndex)
+    // The frame pointer of a pad is the word at its record + 12.
+    g.o.addWord(sec, ofPad ? 11 : (-seh.record) as u32)
+    if !ofPad && seh.pad != 0 {
+        // A symbol of its own: /guard:cf lists the functions that a relocation names.
+        local name = g.syms.id(format("{}seh${}", PAD, seh.fnIndex).asStr())
+        g.syms.fileLocal.set(name as usize, true)
+        g.syms.define(name, g.text, g.labelAddr(seh.pad) as u64)
+        g.dataPointer(sec, g.o.size(sec), name)
+    }
+    g.o.addWord(sec, 0)
+    g.o.addWord(sec, (seh.to(ofPad) - seh.from0(ofPad)) as u32)
+    for i in seh.from0(ofPad)..seh.to(ofPad) {
+        local t = seh.tries.get(i)
+        g.o.addWord(sec, t.state as u32)
+        g.o.addWord(sec, t.id)
+        g.o.addWord(sec, t.message as u32)
+        g.dataPointer(sec, g.o.size(sec), code)
+        g.o.addWord(sec, g.labelAddr(t.land) - start)
+    }
+}
+
+/// The data of every frame that names the personality function. True when there is one.
+export fn emitSehData(g: *Gen) -> bool {
+    for seh in g.sehFrames {
+        emitData(g, seh, false)
+        if seh.inBody < seh.tries.length() { emitData(g, seh, true) }
+    }
+    return g.sehFrames.length() > 0
+}

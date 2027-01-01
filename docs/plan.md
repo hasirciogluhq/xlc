@@ -80,7 +80,7 @@ The loops of `bench_langs` are done in the compiler (docs/codegen.md). What stil
 
 What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
 
-- 2.1 i686: SEH with the SAFESEH handler table, the frame data of the PDB, the C runtime in a DLL, C++ on the
+- 2.1 i686: the frame data of the PDB, the C runtime in a DLL, C++ on the
   Universal CRT.
 - 2.2 Drivers: i686, control flow guard, a load on Windows on Arm.
 - 2.3 `/CETCOMPAT`: `try` has to move the shadow stack back. It needs an x64 Windows with shadow stacks to test on.

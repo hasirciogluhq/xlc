@@ -5,7 +5,11 @@ typedef void (*Callback)(int);
 // The vtable of std::type_info, which every type descriptor names and nothing here calls: it comes from the
 // static C runtime, and this program has none.
 extern "C" const void *const typeInfoTable[1] = {nullptr};
+#ifdef _M_IX86
+#pragma comment(linker, "/alternatename:??_7type_info@@6B@=_typeInfoTable")
+#else
 #pragma comment(linker, "/alternatename:??_7type_info@@6B@=typeInfoTable")
+#endif
 
 // What the xlang program raises: the layout and the name are its own (win_cxx_exception.xl).
 struct XlangPanic {

@@ -782,6 +782,11 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
       establisher frame, in the xlang convention. It shares no block with the body.
     - RtlUnwindEx gives the callee-saved registers back, so a `try` saves no xmm register for it.
     - Without a registration the mechanism of the other targets is used ("try" below).
+    - i686 (i686/isel/seh.xl) has no records to name a handler in: the prolog links a registration record `{ next,
+      handler, data, ebx, esi, edi }` of the frame into the chain at fs:[0], and the epilog takes it out. `data` is the
+      address of the same words, with absolute addresses. The handler unwinds with RtlUnwind, sets ebp and jumps to
+      the landing address. The object lists the handler in `.sxdata` (obj Sym.handler).
+    - A landing pad has a symbol, `xl$pad$seh$N`, so that `/guard:cf` takes it for a target of a call.
   - test/unit/win_unwind_info.test.xl, test/e2e/win_unwind.xl, test/e2e/win_seh.xl,
     test/e2e/win_seh_try.xl.
 - Unwind data, arm64 (arm64/isel/winunwind.xl): every generated function and boot stub gets an `.xdata`

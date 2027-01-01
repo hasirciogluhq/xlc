@@ -80,7 +80,7 @@ const winSeh = single(`${X64}/win_seh`, async (env) => {
 });
 
 /**
- * A program linked with an object of clang-cl, at -O0 and -O3: `NAME.xl` returns 0, or the number of the check that
+ * A program linked with an object of clang-cl, at -O0 and -O3, and with its calls checked: `NAME.xl` returns 0, or the number of the check that
  * failed. win_conventions has the calling conventions. `try`, `defer` and panics go through
  * `register(personality)`: win_seh_try between C frames, win_cxx_exception with C++ exceptions both ways.
  */
@@ -88,9 +88,9 @@ const winPeer = (target: string, name: string, peer: string, flags: string[]): E
   const dir = await env.dir(`${name}-${target}`);
   const c = await exec("peer", ["clang-cl", `--target=${target}`, "-nologo", "-O2", "-GS-", "-Zl", ...flags, "-c", "-Fopeer.obj", "--", env.src(peer)], { cwd: dir });
   if (c.code !== 0) return bad("peer", c.output);
-  for (const level of ["-O0", "-O3"]) {
-    const bin = join(dir, `${name}${level}.exe`);
-    const b = await env.build([env.src(`${name}.xl`), join(dir, "peer.obj"), level, "--allow", "W0301", "--target", target, "-o", bin]);
+  for (const level of ["-O0", "-O3", "-O3 --guard=cf"]) {
+    const bin = join(dir, `${name}${level.replace(" ", "")}.exe`);
+    const b = await env.build([env.src(`${name}.xl`), join(dir, "peer.obj"), ...level.split(" "), "--allow", "W0301", "--target", target, "-o", bin]);
     if (b.code !== 0) return bad(`build ${level}`, b.output);
     if (!runsHere(env, target)) continue;
     const r = await runProgram([bin]);
@@ -735,7 +735,7 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
     for (const row of [...WIN_PROGRAMS, ["asm_widths", 0] as [string, number]]) cases.push(x86Program(target, machine, row));
   }
   cases.push(winUnwind, env.has("clang-cl") ? winSeh : skipCase(`${X64}/win_seh`, "no clang-cl"));
-  for (const t of [X64, ARM64]) {
+  for (const t of [X64, X86, ARM64]) {
     const both = [winPeer(t, "win_seh_try", "win_seh_try.c", []), winPeer(t, "win_cxx_exception", "win_cxx_exception.cpp", ["-EHs"])];
     cases.push(...(env.has("clang-cl") ? both : [skipCase(`${t}/win_seh_try`, "no clang-cl"), skipCase(`${t}/win_cxx_exception`, "no clang-cl")]));
   }
