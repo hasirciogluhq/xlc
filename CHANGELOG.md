@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.0.0-rc.39](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.38...v1.0.0-rc.39) (2027-01-01)
+
+
+### Bug Fixes
+
+* **opt:** two pointers before one loop both get their value ([39ed4eb](https://github.com/hasirciogluhq/xlc/commit/39ed4eb7c71c5329fada1bdada7c241e0d718da1))
+
+
+### Performance
+
+* **codegen:** a local without a register gets one for an innermost loop ([9187e39](https://github.com/hasirciogluhq/xlc/commit/9187e39c4d558640622ed0124821701aa4cbabe0))
+* **codegen:** an element behind the counter needs no sum and a choice of a sum adds itself ([1f68f87](https://github.com/hasirciogluhq/xlc/commit/1f68f871b3a1f786deea74ff1dccfa6c7e54d4fb))
+* **codegen:** registers go to locals by weight and by the spans in which they live ([c1b44c3](https://github.com/hasirciogluhq/xlc/commit/c1b44c343ae218ab65f1ff7d4497c706b9cede0c))
+* **opt:** a branch that stores one of the two values it compared is a choice ([3b704be](https://github.com/hasirciogluhq/xlc/commit/3b704becc62e374013c37fdc50377ac4d48032d6))
+* **opt:** a load at the start of a loop reads what the turn before had at hand ([1f7b77b](https://github.com/hasirciogluhq/xlc/commit/1f7b77badb835ef032dc3ed3b64cd0aaea7b39a6))
+* **opt:** a small aggregate is stored field by field ([aff3c87](https://github.com/hasirciogluhq/xlc/commit/aff3c879f7f015956963f157afcb784bedb6aca0))
+* **opt:** a table row whose elements change under two conditions is filled without jumps ([246d652](https://github.com/hasirciogluhq/xlc/commit/246d65272fd5b17031b37409d20615ad283304c0))
+* **opt:** a test is passed by from every way that knows its outcome ([3ccf53a](https://github.com/hasirciogluhq/xlc/commit/3ccf53a1a14ce8469e892e973c0c4f4a3b2215ac))
+* **opt:** copies are read through, neighbours share a moving pointer and counters stand still in unrolled turns ([b75a38a](https://github.com/hasirciogluhq/xlc/commit/b75a38adecc7a40ad8cc1efae6dff4529696f67c))
+* **opt:** pointers through a cast go away and a view is two locals ([c5724ed](https://github.com/hasirciogluhq/xlc/commit/c5724ede4dcf5f902c0e3f1d678d87fb97a49497))
+* **opt:** simplify-cfg and grid cost less ([af27922](https://github.com/hasirciogluhq/xlc/commit/af2792220ab9c1870a1173bab3b4cf94114c72f1))
+* **opt:** the address of a local that is only lent keeps it out of no register ([1ec27b5](https://github.com/hasirciogluhq/xlc/commit/1ec27b599accc347dd7d2dbc49d1b98bf648266c))
+* **opt:** the least of a few sums computes each sum once ([b4c1c5f](https://github.com/hasirciogluhq/xlc/commit/b4c1c5fd03c4effa9eddde4ed5bf36b74d231bff))
+
 ## [1.0.0-rc.38](https://github.com/hasirciogluhq/xlc/compare/v1.0.0-rc.37...v1.0.0-rc.38) (2026-12-31)
 
 
