@@ -810,8 +810,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `syscall`, a `@threadLocal`, a `--cpu` with AVX and a frame over 12288 bytes (`KERNEL_STACK`) are errors.
   Where other targets trap (a failed check without a `panic` role, code that must not run) the code is a fast
   fail: `int 0x29` with 7 in ecx, `brk 0xF003` with 7 in w0, bug check 0x139. The absolute
-  symbol `@feat.00`, which every COFF object holds, has the bit 0x40000000 here (and the bit 1 on i686: the
-  code has no SEH handler). A driver is built without `--import std`: the roles of xl-std
+  symbol `@feat.00`, which every COFF object holds, has the bit 0x40000000 here (and on i686 the bit 1: the
+  handlers of the object are in its `.sxdata`). A driver is built without `--import std`: the roles of xl-std
   allocate and print through user mode, and its vtables keep such code in every program.
 - `--crt` (all Windows targets, programs only): the object defines no `mainCRTStartup`, only
   the C `main(argc, argv)` (x86-64: Win64 `main`, data.xl `emitWinMain`, which saves rdi and
@@ -823,8 +823,8 @@ ARM64 exception handling, https://learn.microsoft.com/en-us/cpp/build/arm64-exce
   `mainCRTStartup` of ours would not do: a linker loads no archive member for a weak external,
   so ours would stay. With `--emit=shared` the entry is the CRT's
   `_DllMainCRTStartup`, and the linker gives it our weak function of that name as the `DllMain` it calls, so the
-  hooks run in a started CRT (`runtimeStartsDll` in link/pe/input.xl). An object with a `DllMain` of its own is refused,
-  and so is i686, whose `DllMain` is stdcall. test/e2e/win_crt_dll.xl has it. The e2e suite 3c-x86 links exit.xl with `--crt` for
+  hooks run in a started CRT (`runtimeStartsDll` in link/pe/input.xl). An object with a `DllMain` of its own is refused.
+  test/e2e/win_crt_dll.xl has it. The e2e suite 3c-x86 links exit.xl with `--crt` for
   x64, arm64 and i686, checks that the image imports what the CRT needs, and runs it: x64 and
   i686 on Windows, arm64
   on Windows on Arm. The libraries come from XLC_WIN_CRT (an xwin splat), else on Windows from
@@ -956,7 +956,8 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   - The symbol in the object is `_f@N` for stdcall and `@f@N` for fastcall, N the bytes of all arguments, those
     in registers included; thiscall adds nothing to the `_`. The linker imports `f` for both, and a DLL exports `f`.
 - **try:** the stdlib unwinder (std/runtime/unwind.xl) reads a snapshot of 0 = catch address,
-  1 = sp, 2 = fp, 3..7 = rbx, r12..r15 (x86-64); 0 catch, 1 sp, 2 ebp, 3 ebx, 4 esi, 5 edi
+  1 = sp, 2 = fp, 3..7 = rbx, r12..r15 (x86-64), on Windows x86-64 also 29 = the top of the shadow stack,
+  which the landing in front of the catch block pops back to (x86_64/isel/shadow.xl; the unwinder does not read it); 0 catch, 1 sp, 2 ebp, 3 ebx, 4 esi, 5 edi
   (i686). A landing pad is entered with rsp = callee fp + 16 and rbp = the frame's fp, so the
   pad addresses the frame through rbp only. The i686 selector writes that snapshot in 4-byte
   words, calls unwind(1) on entry, and gives every function a pad: `lea esp, [ebp - F]`, the

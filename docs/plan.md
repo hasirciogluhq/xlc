@@ -11,14 +11,13 @@ first; a step that waits for nothing MAY run beside every other one.
 | Step | What | Waits for |
 |---|---|---|
 | 1 | Speed of generated code | nothing |
-| 2 | The Windows MSVC targets | nothing |
-| 3 | Metaprogramming | nothing |
-| 4 | Verification | nothing |
-| 5 | `--serve` and the editor tools | nothing |
-| 6 | Incremental builds at `-O2` and `-O3` | 1 |
-| 7 | Plugins | 6 |
-| 8 | The other systems and CPUs | 1 to 7 |
-| 9 | CI | 8 |
+| 2 | Metaprogramming | nothing |
+| 3 | Verification | nothing |
+| 4 | `--serve` and the editor tools | nothing |
+| 5 | Incremental builds at `-O2` and `-O3` | 1 |
+| 6 | Plugins | 5 |
+| 7 | The other systems and CPUs | 1 to 6 |
+| 8 | CI | 7 |
 
 - When a step is finished or moved, the steps are numbered again, here and below.
 - In one checkout only one agent changes src/ at a time. Steps that run side by side need a worktree
@@ -35,7 +34,7 @@ first; a step that waits for nothing MAY run beside every other one.
 - macOS and Windows x86-64 are built and tested locally in every step: macOS arm64, macOS x86-64 under
   Rosetta, Windows x86-64 with `kr`. Linux MAY be checked in the local container (CLAUDE.md, "Tests").
   Windows arm64 is written with them and runs only in CI. i686, arm32 and the full check of Linux
-  follow in step 8. CI is the last check.
+  follow in step 7. CI is the last check.
 
 ## Measurements
 
@@ -76,38 +75,28 @@ The loops of `bench_langs` are done in the compiler (docs/codegen.md). What stil
 - std/crypto/hash/sha256 takes 14.6 or 20.3 ms for 4 MB with the same instructions, by the place of its frame on the
   stack: no measure of a change.
 
-### 2. The Windows MSVC targets
+### 2. Metaprogramming (docs/metaprogramming.md)
 
-What docs/pc-windows-msvc/docs.md calls "Missing", in this order:
-
-- 2.1 i686: the frame data of the PDB, the C runtime in a DLL, C++ on the
-  Universal CRT.
-- 2.2 Drivers: i686, control flow guard, a load on Windows on Arm.
-- 2.3 `/CETCOMPAT`: `try` has to move the shadow stack back. It needs an x64 Windows with shadow stacks to test on.
-- 2.4 `thread_local` variables of C++ with a constructor or destructor on the Universal CRT.
-
-### 3. Metaprogramming (docs/metaprogramming.md)
-
-- 3.1 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
+- 2.1 The language docs of attribute functions, compile-time calls and macros (xlang repository), with the
   first release that has them.
 
-### 4. Verification (docs/verification.md)
+### 3. Verification (docs/verification.md)
 
-- 4.1 The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
+- 3.1 The language docs of `@proof`, `@unwind`, `__builtin_any`, `assume` and the wrapping builtins (xlang
   repository), with the first release that has them.
-- 4.2 `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
-- 4.3 Refinement types (`type Index = usize where it < N`), if at all.
+- 3.2 `--verify`: a `declare fn` with clauses that takes a pointer (what it may write through it).
+- 3.3 Refinement types (`type Index = usize where it < N`), if at all.
 
-### 5. `--serve` and the editor tools
+### 4. `--serve` and the editor tools
 
 What an item names in `xl` or xl-lsp is done in their repositories and needs a release of xlc.
 
-- 5.1 The first check of a server sums up all functions of a program with a lent `switch`, for the checks after it
+- 4.1 The first check of a server sums up all functions of a program with a lent `switch`, for the checks after it
   (src/lower/lent.xl `checkLentWhole`): on xlc itself about 13 percent more instructions than `--check`. A small
   program shows none. Making the sums when the server is idle would hide it.
-- 5.2 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
+- 4.2 `xl env --json` names the roots that are the program's own and whether the cache is off, so that xl-lsp
   and `xl build` give xlc the same options (xlang repository).
-- 5.3 This item goes first, before step 1: the release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.33. The server
+- 4.3 This item goes first, before step 1: the release of xl-lsp for `--serve`. It needs xlc 1.0.0-rc.33. The server
   has hover, definition, completion, inlay hints, diagnostics, formatting and progress. It lacks, each a request that
   docs/serve.md describes:
   - references, highlights, rename, type definition, implementations, names of the program, calls;
@@ -115,20 +104,20 @@ What an item names in `xl` or xl-lsp is done in their repositories and needs a r
   - code actions: the fixes of a diagnostic, the actions of a selection, the order of imports;
   - rows of `complete` with `edits` and with snippets; hints of drops and moves;
   - `runs` as a code lens, `expand` and `remarks` as commands. xl-vscode has to implement the command that runs a test.
-- 5.4 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
+- 4.4 xl-vscode and xlang-docs follow the package store of `xl` (`$XLANG_HOME/pkg`), with the `xl` release
   that has it.
-- 5.5 `--serve`, what is left:
+- 4.5 `--serve`, what is left:
   - put the body of a function in the place of a call;
   - the machine code of a function; xlc has no disassembler;
   - a file of the program that nothing imports yet is not offered as an import;
   - `rename` misses a name an attribute builds without `_` (`getTaken`).
 
-### 6. Incremental builds at `-O2` and `-O3`
+### 5. Incremental builds at `-O2` and `-O3`
 
 - The key of a module holds the bodies inlined into it, and code nothing reaches is left out at link time.
   The program is not slower or larger than without the cache.
 
-### 7. Plugins
+### 6. Plugins
 
 xlc gives the support only: no pass is built in and xlc knows no pass by name. The plugin's author
 chooses the names, the options and what the pass does, such as `flatten`, `virtualize`, `obfuscate` or
@@ -166,35 +155,36 @@ fn check() -> bool { ... }
 
 The items follow each other. Each works from end to end and lands with its tests and documents:
 
-- 7.1 `@pass` on the MIR of one function, both optimization stages: definition, use, `ctx`, cache key, the
+- 6.1 `@pass` on the MIR of one function, both optimization stages: definition, use, `ctx`, cache key, the
   MIR verifier after each pass, an option that turns passes off, a step limit that fits passes, and the
   names in `--serve`. The example is `flatten`, and its time is measured.
-- 7.2 Passes that add functions and data to a module. The examples are `encryptStrings` and `virtualize`.
-- 7.3 The `link` stage: symbols and sections of the program. The example hides names.
-- 7.4 External tool: `xl build` runs a tool on the linked file (xlang repository; xlc runs no program).
+- 6.2 Passes that add functions and data to a module. The examples are `encryptStrings` and `virtualize`.
+- 6.3 The `link` stage: symbols and sections of the program. The example hides names.
+- 6.4 External tool: `xl build` runs a tool on the linked file (xlang repository; xlc runs no program).
   Only the project's own manifest can name a tool, never a dependency. On macOS the file is signed again.
-- 7.5 `--plugin` with a shared library: macOS, then Windows. Linux last: the released xlc must be able to
+- 6.5 `--plugin` with a shared library: macOS, then Windows. Linux last: the released xlc must be able to
   load one there. The hash of the file goes into the cache key.
-- 7.6 The whole of steps 5 to 7 on Windows x64 with `kr`, on Linux in the container, then in CI.
+- 6.6 The whole of steps 4 to 6 on Windows x64 with `kr`, on Linux in the container, then in CI.
 
-E2e tests of 7.1 to 7.5: the changed program gives the same result as the plain one, also with
+E2e tests of 6.1 to 6.5: the changed program gives the same result as the plain one, also with
 unwinding, `-O0` and `-O3`, a cold and a warm cache; an unmarked function is unchanged; a failing tool and
 a pass that returns bad MIR stop the build with a clear error. The examples live in test/.
 
-### 8. The other systems and CPUs
+### 7. The other systems and CPUs
 
-8.1 to 8.3 wait for nothing and MAY be done earlier.
+7.1 to 7.3 wait for nothing and MAY be done earlier.
 
-- 8.1 Windows on i686: every program with std exits 255, also an empty `main`. The cause is in xl-std:
+- 7.1 Windows on i686: every program with std exits 255, also an empty `main`. The cause is in xl-std:
   `sys/windows.xl` and `sys/entry/windows.xl` declare each HANDLE of ntdll as `i64` and IO_STATUS_BLOCK, UNICODE_STRING
   and OBJECT_ATTRIBUTES as arrays of 64-bit words, so on i686 the arguments are shifted. They have to be `usize`.
-- 8.2 arm32 and i686: the register allocator of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
+  Its runtime has no `personality` for i686 either (docs/pc-windows-msvc/docs.md, section 5).
+- 7.2 arm32 and i686: the register allocator of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
   calls as jumps (src/codegen/common/tail.xl).
-- 8.3 arm32 copies several words at once.
-- 8.4 Windows on arm64 and i686: what the steps before changed still has to be run; what fails is fixed.
-- 8.5 Linux on x86-64, arm64, i686 and arm32: what the steps before changed is checked and fixed.
+- 7.3 arm32 copies several words at once.
+- 7.4 Windows on arm64 and i686: what the steps before changed still has to be run; what fails is fixed.
+- 7.5 Linux on x86-64, arm64, i686 and arm32: what the steps before changed is checked and fixed.
 
-### 9. CI
+### 8. CI
 
 - One full CI run on every host; what fails is fixed until it is green.
 

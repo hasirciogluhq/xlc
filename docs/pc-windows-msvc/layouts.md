@@ -167,8 +167,9 @@ llvm/lib/Object/WindowsResource.cpp, lld/COFF/DriverUtils.cpp (`createDefaultXml
 - A data entry is u32 RVA, u32 size, u32 code page (0), u32 0. The data starts at multiples of 8.
 - Order: the directories by level, the data entries, the texts, padding to 4 (`.rsrc$01`); the data (`.rsrc$02`).
 - A manifest has type 24. The one the linker makes has language 1033.
-- Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO. The REPRO entry has the size and both
-  addresses 0 and comes after CODEVIEW.
+- Debug directory entry: 28 bytes; type 2 is CODEVIEW, 16 is REPRO, 20 the further DLL characteristics. The REPRO entry has
+  the size and both addresses 0 and comes after CODEVIEW. That of type 20 comes last and points at a u32, in which bit 0
+  is CET_COMPAT.
 
 ## 10. Source files and the build record
 

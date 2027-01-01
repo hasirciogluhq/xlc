@@ -64,7 +64,7 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
 - Today: programs and DLLs for the three machines; imports written without import libraries;
   exports; `/OPT:REF` and `/OPT:ICF`, on by default without -g; base relocations; TLS; load configuration; `.pdata` and `.xdata` copied; the import
   library of a DLL; resources from `.res` files; manifests, embedded with `/MANIFESTINPUT` merged in, or next to the image; the CODEVIEW (with -g) and REPRO entries
-  of the debug directory.
+  of the debug directory, and with `/CETCOMPAT` the one of the further DLL characteristics (type 20).
 - The entry of a program with the C runtime is `mainCRTStartup` under every subsystem, because `@entry`
   defines the C `main`. `--link-arg /entry:WinMainCRTStartup` starts a `WinMain` of a C object.
 - Missing: the subsystem EFI_APPLICATION.
@@ -142,11 +142,15 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
   every function that a relocation of it names, as for an object of a compiler without `/guard:cf`.
   The functions of an object are one section, so they do not start at a multiple of 16 bytes as those of cl.exe
   do. Windows takes calls to them.
-- Missing, each an option with the default of MSVC (section 12):
-  - `/CETCOMPAT`: `try` restores a snapshot of the registers and leaves the shadow stack as it is, so the flag
-    would be wrong. The snapshot would have to keep the shadow stack pointer (`rdsspq`), and the landing of `try` to
-    move it back (`incsspq`). No machine of the tests can check that: on the windows-2025 runner a program linked with
-    `/CETCOMPAT` reads 0 as its shadow stack pointer, also with the mitigation switched on.
+- `--cet=on|off` (default `off`, as in link.exe) for programs, DLLs and drivers of x86-64, the one CPU of Windows with
+  shadow stacks: it links with `/CETCOMPAT`, and Windows then ends the program at a return to another address than the
+  call left. A `try` with a `personality` is unwound by Windows, which moves the shadow stack back. One without it
+  does that itself (docs/codegen.md, "try"), in every x86-64 image, so link.exe MAY set the flag too.
+  The windows-2025 and windows-2022 runners run such programs with a shadow stack: panics, C and C++ exceptions through
+  xlang frames, and xl-std with threads are checked there.
+- A template of `__builtin_asm` that changes stacks or leaves frames has to keep the shadow stack right itself:
+  `rdsspq` and `incsspq` are instructions of the assembler.
+- Not tried: `--cet=on` for a driver in a kernel with shadow stacks.
 
 ## 7. Debug information
 
@@ -181,17 +185,14 @@ these sources and recorded in layouts.md, docs/codegen.md or docs/linker.md. Not
     vcruntime140.dll and the api-ms-win-crt-* sets. Needs a sysroot.
   - `ucrt`: the Universal CRT of the OS (ucrtbase.dll, part of Windows 10 and later) through
     xlc's own import tables, with xlc's own start code. No sysroot needed.
-- Today: `none`, `static` and `dynamic`, for programs and, on x86-64 and arm64, for DLLs. Only the x86-64 DLL has
-  been run with `static` and `dynamic`. `ucrt` for programs and, on x86-64 and arm64, for DLLs.
-- C++ with `ucrt`, on x86-64 and arm64: ucrtbase.dll exports the exceptions and the run-time types. What Microsoft ships
+- Today: all four, for programs and DLLs of every CPU.
+- C++ with `ucrt`: ucrtbase.dll exports the exceptions and the run-time types. What Microsoft ships
   as static code only, xlc has written anew (src/link/crt), and a part gets into the image when an object needs it:
   `operator new` and `delete` with `std::bad_alloc`, `type_info`, static locals (`_Init_thread_*`), the constructors and
-  destructors of arrays, `atexit` of a DLL, and the cookie of `/GS` with its handlers. So cl.exe and clang-cl objects
-  link with their default options.
-- Missing in `ucrt`: `thread_local` variables of C++ with a constructor or destructor (`__dyn_tls_on_demand_init`,
-  `__tlregdtor`), the nothrow forms of `new` with an alignment, the copy constructor of an array, and all C++ on i686,
-  where C is compiled with `/GS-`. The C++ standard library (msvcp140.dll, libcpmt) comes from a sysroot.
-- Missing: the CRT in an i686 DLL, whose `DllMain` is stdcall.
+  destructors of arrays, `thread_local` variables with a constructor or destructor, `atexit` of a DLL, and the cookie
+  of `/GS` with its handlers; on i686 also the starts and ends of functions that exceptions pass, and the conversions
+  between floats and 64-bit integers. So cl.exe and clang-cl objects link with their default options.
+- The C++ standard library (msvcp140.dll, libcpmt) comes from a sysroot.
 - The Microsoft CRT libraries MUST NOT be shipped with xlc (license). They come from the
   sysroot only.
 

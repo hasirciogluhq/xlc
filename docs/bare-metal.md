@@ -68,6 +68,8 @@ These forms also work on an OS target of the same CPU.
 - `.code32` and `.code64` switch the mode for the rest of one template. Each `__builtin_asm` starts
   in the mode of the target, so a 32-bit boot stub writes `.code32` in each one.
 - `rdseed` and `rdrand` take a 16, 32 or 64-bit register and set CF when it holds a number.
+- `rdsspd`, `rdsspq`, `incsspd` and `incsspq` read and pop the shadow stack. Without one `rdssp` leaves its register as
+  it was, and `incssp` is not allowed.
 - `.byte 0x0f, 0xc7, 0xf8` puts bytes as they are: an instruction the assembler does not know.
 
 ## The arm64 assembler

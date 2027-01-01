@@ -322,6 +322,7 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   - `/SECTION:name,[!]{DEKPRSW}[,ALIGN=N]`: the flags of the section; the alignment is read and not used.
   - `/STACK:reserve[,commit]` (programs only), `/HEAP:reserve[,commit]`, `/ENTRY:name`. A `/STACK` without a
     commit commits 4 KiB.
+  - `/CETCOMPAT[:NO]`, x86-64 only: the image keeps the shadow stack right. `--cet=on` is the same.
   - `/RELEASE`: the header CheckSum; a program of the native subsystem has it anyway.
   - `/OPT:REF`, `NOREF`, `ICF[=N]`, `NOICF` (`dropSections`; src/link/fold.xl holds the graph). REF drops the
     COMDAT sections that nothing reaches from the entry, the exports, the `/INCLUDE` names, the TLS and load
@@ -409,7 +410,8 @@ import library and no `llvm-dlltool` is needed, and it writes a DLL's own import
   an element that a manifest has once takes the children of both, another one stays once for each content, and two
   values of one attribute are an error. `/MANIFEST`, or `/MANIFESTDEPENDENCY` without `/MANIFEST:EMBED`, writes the
   manifest to OUTPUT.manifest or to the file of `/MANIFESTFILE:FILE`.
-- The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash.
+- The debug directory in `.rdata` always has a REPRO entry with no data: the time stamps are a hash. `/CETCOMPAT` adds
+  the entry of the further DLL characteristics with the bit CET_COMPAT.
 - `--link-arg /NATVIS:FILE` and `/SOURCELINK:FILE` put a file into the PDB as a named stream; without `-g` they do
   nothing. Both may be given more than once.
 - `-g`: the CodeView sections of the objects go into `<output stem>.pdb` (link/pdb.xl), which the
