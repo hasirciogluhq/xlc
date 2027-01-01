@@ -8,20 +8,26 @@
 // it points to, the statement that filled `_p` goes, and `x` may live in a register. A `switch` on `*self`
 // leaves such pointers to the payload, also ones nothing reads.
 //
+// A cast of such a pointer to another pointer type points to the same place, so a pointer that went over `*void`
+// goes like a copy. It may be read only as the type of the place it points to, with one exception: a struct of a
+// pointer and a length read as the view of the same two words (`*(&parts as *str)`) becomes a local of the type of
+// the view. Nothing but its fields and a whole new value may be named then.
+//
 // A body with a `try` is left alone, as by sroa. A debugger (`-g2`) shows a pointer that went as the value it
 // pointed to (variables.xl `showTarget`): keeping it would make `-g` change the code.
 from "std" import Vec
-from "std/str/str" import endsWith
+from "std/str/str" import endsWith, startsWith, fromParts
 #if test
 from "std" import String, format
 from "std/testing" import assert
 from "../../session/session" import mirAfter, bodyIn
 #endif
 from "../model" import Body, Statement, Terminator, Place, Projection, Operand, PK_FIELD, PK_DEREF, PK_INDEX,
-    OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_SLICE, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT,
+    OK_CONSTANT, RK_USE, RK_ADDRESS_OF, RK_SLICE, RK_CAST, RK_AGGREGATE, RK_ZERO, TK_BRANCH, TK_RETURN, TK_CALL, TK_DROP, TK_TRY, CL_INDIRECT,
     CL_INTERFACE
 from "../../util/collections/vecs" import filled, takeAll
-from "../../codegen/common/layout" import Layouts
+from "../../codegen/common/layout" import Layouts, K_STR, K_SLICE, K_STRUCT
+from "../../util/sym" import Sym, sym, noSym
 from "../../codegen/common/mirinfo" import padLocals
 from "cfg" import Uses, countUses
 from "variables" import showTarget, showPart
@@ -41,6 +47,7 @@ export fn unborrow(b: *Body, variables: bool, lay: *Layouts) -> bool {
         return false
     }
     local p = Pointers(b)
+    p.lay = lay
     p.find()
     p.refuse()
     // Most addresses are passed on, so their pointers stay and there is nothing to rewrite.
@@ -136,6 +143,8 @@ class Pointers {
     paths: Vec<Vec<Projection>>  ///< the field paths pointers have; 0 is the empty one, the whole local
     path: Vec<u32>               ///< per local with a target: which of `paths`
     marked: u32                  ///< how many locals have a target
+    view: Vec<Sym>               ///< per local: the view type a cast pointer reads it as, empty for none
+    lay: *Layouts                ///< nil when only the parameters are asked about
 
     fn init(self, b: *Body) {
         self.b = b
@@ -143,6 +152,8 @@ class Pointers {
         self.paths.push(Vec<Projection>())
         self.path = filled<u32>(b.locals.length(), 0)
         self.marked = 0
+        self.lay = nil
+        self.view = filled(b.locals.length(), noSym())
     }
 
     /// Marks `id`, not marked yet, as a pointer to the field path `path` of `t`.
@@ -170,14 +181,44 @@ class Pointers {
         if r.kind == RK_ADDRESS_OF {
             return self.addressed(&r.place, path)
         }
-        if r.kind == RK_USE {
+        if r.kind == RK_USE || (r.kind == RK_CAST && startsWith(r.typeName.asStr(), "*")) {
             local o = r.operands.get(0)
+            if r.kind == RK_CAST && o.kind != OK_CONSTANT && o.place.projections.length() == 0 { self.noteView(o.place.localId, r.typeName.asStr()) }
             if o.kind != OK_CONSTANT && o.place.projections.length() == 0 && self.targetOf(o.place.localId) != NONE {
                 self.copyPath(o.place.localId, path)
                 return self.targetOf(o.place.localId)
             }
         }
         return NONE
+    }
+
+    /// Notes that the local marked pointer `id` points to is read as the view `ty` points to, when it has that form.
+    fn noteView(self, id: u32, ty: str) {
+        local t = self.targetOf(id)
+        if self.lay == nil || t == NONE || t < self.b.paramCount || self.pathOf(id).length() > 0 { return }
+        local to = fromParts(&ty.ptr[1], ty.len - 1)
+        local own = self.b.locals.get(t as usize).typeName.asStr()
+        if !isView(self.lay, to) || !hasViewForm(self.lay, own) || self.isNamedWhole(t) { return }
+        self.view.set(t as usize, sym(to))
+    }
+
+    /// Whether the body names local `id` as a whole, but to fill it or to take its address.
+    fn isNamedWhole(self, id: u32) -> bool {
+        for blk in self.b.blocks {
+            for s in blk.statements {
+                local r = &s.value
+                if isWhole(&s.place, id) && r.kind != RK_AGGREGATE && r.kind != RK_ZERO { return true }
+                for o in r.operands { if o.kind != OK_CONSTANT && isWhole(&o.place, id) { return true } }
+            }
+            local t = &blk.terminator
+            if t.operand.kind != OK_CONSTANT && isWhole(&t.operand.place, id) && (t.kind == TK_BRANCH || t.kind == TK_RETURN) {
+                return true
+            }
+            for o in t.args { if o.kind != OK_CONSTANT && isWhole(&o.place, id) { return true } }
+            if t.hasDestination && isWhole(&t.destination, id) { return true }
+            if t.kind == TK_DROP && isWhole(&t.place, id) { return true }
+        }
+        return false
     }
 
     /// `pointee` for `&p`: `p` is a local or `*q` of a marked pointer `q`, followed by fields only.
@@ -267,7 +308,10 @@ class Pointers {
             return found
         }
         if p.projections.length() > 0 && p.projections.get(0).kind == PK_DEREF &&
-            self.reaches(p.projections.get(0).typeName.asStr(), p.localId) {
+            self.reaches(p.projections.get(0).typeName.asStr(), p.localId) &&
+            // What becomes a view is not read as the struct it was.
+            (p.projections.length() > 1 || !self.isViewed(p.localId) ||
+                self.view.get(t as usize).asStr() == p.projections.get(0).typeName.asStr()) {
             return found
         }
         return self.keep(p.localId) || found
@@ -285,7 +329,11 @@ class Pointers {
             // A parameter of `borrowedParams`: `own` is the pointer type.
             return own.len == ty.len + 1 && endsWith(own, ty)
         }
-        return ty == own
+        return ty == own || (self.isViewed(holder) && ty == self.view.get(t as usize).asStr())
+    }
+
+    fn isViewed(self, holder: u32) -> bool {
+        return self.view.get(self.targetOf(holder) as usize).length() > 0
     }
 
     fn operand(self, o: *Operand) -> bool {
@@ -369,8 +417,33 @@ class Pointers {
         return true
     }
 
+    /// Gives the locals that are read as a view the type of the view.
+    fn retype(self) {
+        local read = filled(self.view.length(), false)
+        local any = false
+        for l, i in self.b.locals {
+            if self.targetOf(i as u32) == NONE || !self.isViewed(i as u32) || !startsWith(l.typeName.asStr(), "*") { continue }
+            local t = self.targetOf(i as u32) as usize
+            if endsWith(l.typeName.asStr(), self.view.get(t).asStr()) && l.typeName.length() == self.view.get(t).length() + 1 {
+                read.set(t, true)
+                any = true
+            }
+        }
+        if !any { return }
+        for x, i in read { if *x { self.b.locals.get(i).typeName = *self.view.get(i) } }
+        for blk in self.b.blocks {
+            for s in blk.statements {
+                if s.place.projections.length() == 0 && (s.value.kind == RK_AGGREGATE || s.value.kind == RK_ZERO) &&
+                    *read.get(s.place.localId as usize) {
+                    s.value.typeName = *self.view.get(s.place.localId as usize)
+                }
+            }
+        }
+    }
+
     fn rewrite(self) -> bool {
         local changed = false
+        self.retype()
         for blk in self.b.blocks {
             if self.dropFills(&blk.statements) { changed = true }
             for s in blk.statements {
@@ -392,6 +465,24 @@ class Pointers {
         }
         return changed
     }
+}
+
+fn isWhole(p: *Place, id: u32) -> bool { return p.localId == id && p.projections.length() == 0 }
+
+fn isView(lay: *Layouts, ty: str) -> bool {
+    local k = lay.kind(ty)
+    return k == K_STR || k == K_SLICE
+}
+
+/// Whether `ty` is a struct of a pointer and a length, laid out as a view is.
+fn hasViewForm(lay: *Layouts, ty: str) -> bool {
+    if lay.kind(ty) != K_STRUCT { return false }
+    local l = lay.of(ty)
+    if l == nil || l.hasVptr || l.fields.length() != 2 { return false }
+    local first = l.fields.get(0)
+    local second = l.fields.get(1)
+    return startsWith(first.typeName.asStr(), "*") && first.offset == 0 && second.typeName.asStr() == "usize" &&
+        second.offset == lay.fieldOff("str", 1)
 }
 
 #if test
@@ -498,6 +589,36 @@ const VIEWED: str = """
         @entry fn main() -> i32 { return 0 }
         """
     assert!(mirAfter(text, "layout").contains("&"))
+}
+
+@test fn pointersThroughACastGo() {
+    local text = """
+        struct Key { v: u64 }
+        struct Parts { ptr: *u8, len: usize }
+        fn same(a: *Key, b: *void) -> bool {
+            local other = b as *Key
+            return a.v == other.v
+        }
+        fn view(p: *u8, n: usize) -> str {
+            local parts = Parts { ptr: p, len: n }
+            return *(&parts as *str)
+        }
+        export fn f(k: Key, n: u64, p: *u8) -> u64 {
+            local mine = k
+            local out: u64 = 0
+            for i in 0..n {
+                local key = Key { v: i }
+                if same(&key, &mine as *void) { out += 1 }
+            }
+            return out + view(p, n as usize).len as u64
+        }
+        export fn g(p: *u8, n: usize) -> u8 { return view(p, n)[3] }
+        @entry fn main() -> i32 { return 0 }
+        """
+    local f = bodyIn(mirAfter(text, "layout"), "f")
+    assert!(f.length() > 0 && !f.contains("= &"))
+    local g = bodyIn(mirAfter(text, "layout"), "g")
+    assert!(g.length() > 0 && !g.contains("= &") && !g.contains("Parts"))
 }
 
 /// The blocks of the MIR `mir`: the lines of the locals name the variables, which `-g` may move.
