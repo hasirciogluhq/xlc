@@ -405,8 +405,8 @@ function winGuard(target: string): E2eCase {
 
 /**
  * `--cet=on`: the image says that it keeps the shadow stack right, and Windows then ends it at a wrong return.
- * try_panic.xl leaves frames without returning from them. win_cet.xl tells whether there is a shadow stack at all: it
- * takes a CPU and a Windows that have one.
+ * try_panic.xl leaves frames without returning from them. win_cet.xl returns wrongly and tells whether there is a shadow
+ * stack at all: it takes a CPU and a Windows that have one.
  */
 const winCet: E2eCase = single(`${X64}/win_cet`, async (env) => {
   const dir = await env.dir("win-cet");
