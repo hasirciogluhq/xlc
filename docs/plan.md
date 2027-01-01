@@ -197,7 +197,7 @@ a pass that returns bad MIR stop the build with a clear error. The examples live
 
 - 8.1 Windows on i686: every program with std exits 255 under `kr`, also an empty `main`. The cause is not
   known.
-- 8.2 arm32 and i686: the linear scan of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
+- 8.2 arm32 and i686: the register allocator of arm64 and x86-64 (src/codegen/common/regalloc.xl), and their tail
   calls as jumps (src/codegen/common/tail.xl).
 - 8.3 arm32 copies several words at once.
 - 8.4 Windows on arm64 and i686: what the steps before changed still has to be run; what fails is fixed.

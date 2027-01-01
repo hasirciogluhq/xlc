@@ -31,8 +31,8 @@ relies on, each with its source. Keep it current with every codegen change.
   field offsets at the target's pointer width), types.xl (`scalarOfW(m, ty, ptrBits)`),
   syms.xl (the `Syms` table and `flushSyms` into the object), mirinfo.xl (`analyzeBody`: use
   counts, the folded temporaries that get no slot and are evaluated where they are read,
-  address-taken locals, the type of a place or operand), regalloc.xl (live intervals and linear
-  scan, arm64 and x86-64), select.xl (the branches that only pick a local's value, for
+  address-taken locals, the type of a place or operand), regalloc.xl (registers by weight and
+  spans, arm64 and x86-64), loopregs.xl (a copy for a loop of a local without a register), select.xl (the branches that only pick a local's value, for
   `csel`/`cmov`), split.xl (the functions cut into parts for several threads), positions.xl
   (`Positions`: the source place of each byte range of a function's code, and the rules by which
   a selector sets it; inlined code has a scope that names the call, from `Body.inlined`, and a
@@ -89,6 +89,29 @@ relies on, each with its source. Keep it current with every codegen change.
 - **Fields in locals** (src/mir/opt/promote.xl, `-O3`, not with `-g2`): a loop that writes scalar fields of a local
   whose address is not taken in it, or on any way to it, holds them in locals. They are stored back on every exit,
   and before a call, a drop or a checked statement. A loop with an unwind edge or a `catch` stays.
+  An address that a call only borrows (`lends.xl`) is no reason to stop: no other pointer leads to the local, so the
+  fields are stored before the call and loaded behind it. This pays when some turns go around the call, as around the
+  growth of a list.
+- **Lent addresses** (src/mir/opt/lends.xl, from `-O2`): `findLends` finds, for every parameter of every function,
+  whether the function keeps the pointer. A local whose address goes only to such parameters is changed by no store
+  through another pointer and by no call that does not get it (memory.xl, gvn.xl, promote.xl).
+- **Pointers that go** (src/mir/opt/unborrow.xl): a pointer to a local is followed through casts that keep the bytes.
+  Where it has to stay, a place behind it still names the local (`nameTargets`), so one value has one name.
+- **Views and small aggregates** (src/mir/opt/sroa.xl): a `str` or a slice whose indexes need no check is a pointer and a
+  length (the run `views`, behind bce). An aggregate of up to four scalars without bytes between them is stored field by
+  field: built on the stack and copied in wide pieces, it is read before its narrow stores have landed (vec/struct-vec
+  took twice the time).
+- **Elements** (src/mir/opt/elements.xl, `-O3`): `(p as usize + (i << k)) as *T`, as the stdlib spells an element, becomes
+  `p[i]`, which has one address form on every CPU.
+- **Shared pointers** (src/mir/opt/strides.xl, `-O3`): elements at fixed distances from a counter share one pointer that
+  moves with the loop (`strides` for sums, `offsets` for places). A lone `p[i + 5]` gets a pointer `&p[5]` before the
+  loop, two a loop at most, where the instructions have one width.
+- **Loops without jumps on data** (`-O3`). arms.xl: a branch that stores one of the two values it compared and then
+  counts, as the merge of two runs does, is a choice. grid.xl: a table row whose element changes under two conditions on
+  loaded values keeps the element before it in a local and stores through a chosen pointer, to a spare local when the
+  program stores nothing; dp/lcs takes less than half the time. test/unit/opt_loop_memory.test.xl.
+- **Tests decided on the way** (src/mir/opt/decide.xl): a way into a block that knows the outcome of its test goes past
+  it, also when other ways do not know it. At `-O3` a test behind another one of the same two values is settled.
 - **Down loops** (src/mir/opt/upward.xl, called by vectorize): a loop of one block that counts down to zero and only
   folds into integers with `+ ^ | & *` counts up, so it gets vectors. test/unit/opt_promote.test.xl.
 - **Copies that go down** (src/mir/opt/widen.xl): elements are copied one by one until the store address is a
@@ -223,19 +246,19 @@ relies on, each with its source. Keep it current with every codegen change.
   https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 - Linux: x18 is a temporary; no red zone. The selector never uses x18 and always keeps x29, so
   one register plan serves both OSes.
-- Register allocation (common/regalloc.xl, arm64/isel/regs.xl): live intervals over the MIR and
-  linear scan (Poletto and Sarkar, TOPLAS 1999, https://doi.org/10.1145/330249.330250). The
+- Register allocation (common/regalloc.xl, arm64/isel/regs.xl): registers go to locals by weight. The
   blocks reached from the entry are numbered in layout order, two positions per statement or
-  terminator (reads, then the write); a backward data-flow pass gives live-in and live-out sets,
-  and the interval of a local is the hull of every position where it is live, read or written (a
-  folded temporary's reads count at its use). Locals whose intervals do not overlap share a
-  register. An interval that holds a value across a call terminator takes x19-x28 or d8-d15
-  (saved by the prolog); any other may also take x12-x15 or d24-d31, which leave the expression
-  pool for that function only, so a leaf function saves nothing. One that also meets no call, return or
+  terminator (reads, then the write); a backward data-flow pass gives live-in and live-out sets. The spans of a
+  local are the positions where it is live, read or written (a folded temporary's reads count at its use), and
+  two locals share a register when no span of one meets one of the other. A local with a span across a call
+  terminator takes x19-x28 or d8-d15 (saved by the prolog); any other may also take x12-x15 or d24-d31, which
+  leave the expression pool for that function only, so a leaf function saves nothing. One that also meets no call, return or
   prolog may take x8 and the last of x0-x7 (`RegSet.passing`). The pool keeps as many of those as the largest
-  expression of the function takes (`bodyNeed`, an upper bound, and `HELD` for what the generators hold beside it). `x = y` copies prefer one
-  register (coalescing); when registers run out the lightest interval (uses weighted by loop
-  depth) is spilled to a stack slot for its whole life. A statement whose value reads no local
+  expression of the function takes (`bodyNeed`, an upper bound, and `HELD` for what the generators hold beside it).
+  The local that costs most in memory for the positions it holds (uses weighted by loop depth) goes first. It prefers the
+  register of a local it is copied from or to; when none is free it takes the one whose holders in the way cost less than it
+  does, and those try again. A local without a register gets a copy with one for each innermost loop that names it
+  (common/loopregs.xl), then the rest stays in a slot. A statement whose value reads no local
   held in the destination's register is computed straight into it. A local the landing pad
   names (common/mirinfo.xl `padLocals`) stays in memory, and a function with a `try` keeps every
   local there: the unwinder does not restore the callee-saved registers. A register local declared without a value
@@ -298,8 +321,10 @@ relies on, each with its source. Keep it current with every codegen change.
 - A load just made (mir/opt/reload.xl, from `-O2`): gvn forwards a load only when the locals of its place are written
   once, and the index of a loop that walks is not. A later load of the same place takes the value, over a chain of
   blocks with one way in each, with no store into memory and no call between, and with no check the first load did not
-  make. Comb sort is unchanged; shell and heap sort gained 4%; test/unit/reload.test.xl.
+  make. A store is known like a load. A load at the start of a loop that every way into the loop has at hand is carried
+  in a local, as the parent of a union-find is from one turn to the next. Comb sort is unchanged; shell and heap sort gained 4%; test/unit/reload.test.xl.
   A product, a quotient or a sum of floats is not computed again either, as `x * x` of a loop's test and body.
+- Copies (mir/opt/forward.xl, `-O3`): behind all of these, a read of a copy reads what was copied, across blocks too.
 - A name for each value (mir/opt/rename.xl, from `-O2`): a local written several times in one block gets a new local for
   each value but the last, so the passes that follow locals written once see through code that updates in place. The
   rounds of an inlined SipHash lost their copies.
@@ -849,7 +874,7 @@ calling conventions of Microsoft; llvm-mc checks for every encoding (test/native
   rvalue in rax (x86-64) or eax (edx:eax for 64-bit values on i686); floats in xmm registers (i686: xmm0; it
   returns a float result in st0 at the C boundary only). Frames keep `push rbp; mov rbp, rsp`.
   Calls keep the stack 16-byte aligned (x86-64 all OSes, i686 Linux); the pushed depth is tracked
-  statically. x86-64 register locals: the linear scan of arm64 (common/regalloc.xl, see "arm64
+  statically. x86-64 register locals: the allocator of arm64 (common/regalloc.xl, see "arm64
   calling convention and registers") gives rbx and r12-r15 to integer locals and to the address of
   an aggregate parameter; the prolog saves the ones used in frame slots
   (x86_64/isel/func.xl `assignRegs`). A local whose range crosses no call may take r8, rsi or rdi,
