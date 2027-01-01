@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "pathe";
 import { repo } from "../../lib/paths";
-import { fill, findAssembler, type Machine } from "./listing";
+import { fill, findAssembler, LISTINGS } from "./listing";
 
-for (const machine of ["x64", "arm64"] satisfies Machine[]) {
-  test.skipIf(!findAssembler())(`the bytes of ${machine} are those of its instructions`, async () => {
-    const text = await readFile(join(repo.root, `src/link/crt/${machine}.xl`), "utf8");
+for (const [machine, file] of LISTINGS) {
+  test.skipIf(!findAssembler())(`the bytes of ${file} are those of its instructions`, async () => {
+    const text = await readFile(join(repo.root, `src/link/crt/${file}`), "utf8");
     expect(await fill(text, machine)).toBe(text);
   });
 }

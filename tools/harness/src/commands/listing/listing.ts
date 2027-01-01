@@ -5,16 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "pathe";
 import { HarnessError } from "../../lib/errors";
 
-export type Machine = "x64" | "arm64";
+export const MACHINES = ["x64", "arm64", "x86"] as const;
+export type Machine = (typeof MACHINES)[number];
+/** The files of src/link/crt with the code of each machine. */
+export const LISTINGS: [Machine, string][] = [...MACHINES.map((m): [Machine, string] => [m, `${m}.xl`]), ["x86", "x86_helpers.xl"]];
 type Assemble = (source: string, machine: Machine) => Promise<Uint8Array>;
 
-const TRIPLES = { x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc" };
+const TRIPLES = { x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc", x86: "i686-pc-windows-msvc" };
 
-/** The names of the relocations, by their number in the object. An x64 one stands for 4 zero bytes. */
+/** The names of the relocations, by their number in the object. One of x64 or x86 stands for 4 zero bytes. */
 const KINDS: Record<Machine, Record<number, string>> = {
   x64: { 4: "rel", 11: "sec" },
   arm64: { 3: "rel", 4: "page", 6: "add", 7: "load", 9: "seclow", 10: "sechigh" },
+  x86: { 6: "abs", 11: "sec", 20: "rel" },
 };
+
+const isIntel = (machine: Machine): boolean => machine !== "arm64";
 
 /** Assembles with the llvm-mc of `$PATH` or of Homebrew. */
 export async function llvmMc(source: string, machine: Machine): Promise<Uint8Array> {
@@ -23,7 +29,7 @@ export async function llvmMc(source: string, machine: Machine): Promise<Uint8Arr
   const dir = await mkdtemp(join(tmpdir(), "listing-"));
   try {
     await writeFile(join(dir, "in.s"), source);
-    const syntax = machine === "x64" ? ["--x86-asm-syntax=intel"] : [];
+    const syntax = isIntel(machine) ? ["--x86-asm-syntax=intel"] : [];
     const run = Bun.spawnSync([tool, `--triple=${TRIPLES[machine]}`, ...syntax, "--filetype=obj", "-o", "out.obj", "in.s"], { cwd: dir });
     if (run.exitCode !== 0) throw new HarnessError(run.stderr.toString());
     return await readFile(join(dir, "out.obj"));
@@ -47,7 +53,7 @@ export async function fill(text: string, machine: Machine, assemble: Assemble = 
 }
 
 async function fillMember(lines: string[], from: number, end: number, machine: Machine, assemble: Assemble): Promise<void> {
-  const source = [...(machine === "x64" ? [".intel_syntax noprefix"] : []), ".text"];
+  const source = [...(isIntel(machine) ? [".intel_syntax noprefix"] : []), ".text"];
   const code: number[] = [];
   let inText = false;
   for (let i = from; i < end; i++) {
@@ -60,14 +66,14 @@ async function fillMember(lines: string[], from: number, end: number, machine: M
       const instruction = line.slice(line.indexOf(";") + 1).trim();
       if (/^\d+:$/.test(instruction)) source.push(instruction);
       else {
-        source.push(`line${i}:`, instruction);
+        source.push(`line${i}:`, machine === "x86" ? pushed(instruction) : instruction);
         code.push(i);
       }
     }
   }
   if (code.length === 0) return;
   const object = readText(await assemble(`${source.join("\n")}\n`, machine));
-  const width = machine === "x64" ? 32 : 12;
+  const width = isIntel(machine) ? 32 : 12;
   code.forEach((i, k) => {
     const start = object.symbols.get(`line${i}`)!;
     const stop = k + 1 < code.length ? object.symbols.get(`line${code[k + 1]}`)! : object.bytes.length;
@@ -78,6 +84,9 @@ async function fillMember(lines: string[], from: number, end: number, machine: M
   });
 }
 
+/** LLVM takes the address in `push offset f` for a byte; the AT&T form says that it has 4. */
+const pushed = (instruction: string): string => instruction.replace(/^push offset (\S+)$/, ".att_syntax\npushl $$$1\n.intel_syntax noprefix");
+
 /** The bytes from `start` to `stop`, with a relocation as `KIND:SYMBOL`. */
 function tokens(object: Text, start: number, stop: number, machine: Machine): string[] {
   const out: string[] = [];
@@ -87,7 +96,7 @@ function tokens(object: Text, start: number, stop: number, machine: Machine): st
       const kind = KINDS[machine][reloc.type];
       if (!kind) throw new HarnessError(`relocation ${reloc.type} of ${reloc.symbol} has no name`);
       out.push(`${kind}:${reloc.symbol}`);
-      if (machine === "x64") {
+      if (isIntel(machine)) {
         if (object.bytes.slice(at, at + 4).some((b) => b !== 0)) throw new HarnessError(`${reloc.symbol} has an addend`);
         at += 3;
         continue;

@@ -1,6 +1,6 @@
 // The C++ side of win_ucrt_cpp.xl, built with the defaults of cl.exe: /GS, exceptions, run-time types. No header of the
 // runtime is needed: what it calls is declared here.
-typedef unsigned __int64 size_t;
+typedef decltype(sizeof 0) size_t;
 extern "C" __declspec(dllimport) int puts(const char *);
 
 namespace std {
@@ -15,9 +15,12 @@ private:
 };
 class bad_alloc : public exception {};
 struct nothrow_t {};
+enum class align_val_t : size_t {};
 } // namespace std
 
 void *operator new[](size_t, const std::nothrow_t &) noexcept;
+void *operator new(size_t, std::align_val_t, const std::nothrow_t &) noexcept;
+void operator delete(void *, std::align_val_t, const std::nothrow_t &) noexcept;
 static const std::nothrow_t nothing;
 
 static int steps;
@@ -115,6 +118,75 @@ static Part *volatile manyParts;
 
 struct alignas(64) Wide { char room[64]; };
 
+// An array that is copied with its elements, of which the third copy throws.
+static int copies;
+struct Copied {
+    int v;
+    Copied() : v(1) {}
+    Copied(const Copied &o) : v(o.v + 1) { if (++copies == 3) throw 8; }
+    ~Copied() { steps++; }
+};
+struct Several { Copied all[5]; };
+
+struct alignas(32) Aligned {
+    double d[4];
+    ~Aligned() { steps += (size_t)this % 32 ? 1000 : 1; }
+};
+
+// A function with an aligned variable and a `catch`.
+static __declspec(noinline) int alignedFrame(int how) {
+    Aligned a;
+    a.d[how] = how;
+    try {
+        Aligned b;
+        b.d[how] = a.d[how];
+        fails(how);
+    } catch (int v) {
+        return v + (int)a.d[1];
+    }
+    return 3;
+}
+
+// Numbers of 64 bits and floats: on i686 functions of the runtime change one into the other.
+static volatile double wide = 9223372036854777856.0;
+static volatile float narrow = -7.9f;
+static volatile long long below = -3000000000LL;
+static volatile unsigned long long above = 0xfffffffffffff800ULL, odd = 0x8000008000000001ULL;
+static __declspec(noinline) bool numbers() {
+    return (unsigned long long)wide == 0x8000000000000800ULL && (long long)narrow == -7 && (double)below == -3e9 &&
+           (float)below == -3e9f && (double)above == 18446744073709549568.0 && (float)odd == 9223373136366403584.0f &&
+           (unsigned long long)above / 3 % 1000 == 522 && (below >> 3) == -375000000LL;
+}
+
+// A variable of each thread with a constructor and a destructor. `ended` counts what threads gave back.
+extern "C" __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, void *);
+extern "C" __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+static volatile int ended;
+struct Own {
+    int v;
+    bool first;
+    Own() : v(5), first(false) {}
+    ~Own() {
+        ended += v;
+        if (first) puts("thread is gone");
+    }
+};
+thread_local Own own;
+thread_local Own *self = &own;
+static unsigned long __stdcall other(void *p) {
+    if (self != &own || own.v != 5 || p == &own) return 1;
+    own.v = 30;
+    return 0;
+}
+
+static int threads() {
+    own.v = 7;
+    own.first = true;
+    void *t = CreateThread(nullptr, 0, other, &own, 0, nullptr);
+    WaitForSingleObject(t, (unsigned long)-1);
+    return own.v == 7 && ended == 30;
+}
+
 // 42, or the number of the check that failed.
 extern "C" int cppWork() {
     if (global.v != 21) return 1;
@@ -166,6 +238,22 @@ extern "C" int cppWork() {
     kept = (char *)w;
     if ((size_t)kept % 64) return 17;
     delete w;
+    w = new (std::align_val_t(64), nothing) Wide;
+    if (!w || (size_t)w % 64) return 19;
+    delete w;
+    steps = 0;
+    try {
+        Several from;
+        Several *to = new Several(from);
+        return to->all[0].v;
+    } catch (int v) {
+        // The two copies and the five of `from`.
+        if (v != 8 || steps != 7) return 20;
+    }
+    steps = 0;
+    if (alignedFrame(1) != 6 || steps != 3) return 21;
+    if (!numbers()) return 22;
+    if (!threads()) return 23;
     puts("work");
     return 42;
 }

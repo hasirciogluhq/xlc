@@ -450,11 +450,17 @@ function winUcrtCpp(target: string): E2eCase {
     for (const [i, compiler] of compilers.entries()) {
       const dir = await env.dir(`win-ucrt-cpp-${i}-${target}`);
       const at = (name: string) => join(dir, name);
-      const c = await exec("peer", [...compiler, "-nologo", "-O1", "-std:c++17", "-EHsc", "-GR", "-c", "-Fopeer.obj", ...(i === 0 && env.has("clang-cl") ? ["--"] : []), env.src("win_ucrt_cpp.cpp")], { cwd: dir });
-      if (c.code !== 0) return bad(`peer by ${compiler[0]}`, c.output);
+      // Each calls other functions of the runtime to start and end its own.
+      for (const [obj, ...options] of [["peer.obj", "-O1"], ["plain.obj", "-O1", "-GS-"], ["slow.obj", "-Od"]]) {
+        const last = i === 0 && env.has("clang-cl") ? ["--"] : [];
+        const c = await exec("peer", [...compiler, "-nologo", ...options, "-std:c++17", "-EHsc", "-GR", "-c", `-Fo${obj}`, ...last, env.src("win_ucrt_cpp.cpp")], { cwd: dir });
+        if (c.code !== 0) return bad(`${obj} by ${compiler[0]}`, c.output);
+      }
       const crt = [at("peer.obj"), "--crt=ucrt", ...allow];
       const builds = [
         [src, ...crt, "-o", at("program.exe")],
+        [src, at("plain.obj"), "--crt=ucrt", ...allow, "-o", at("plain.exe")],
+        [src, at("slow.obj"), "--crt=ucrt", ...allow, "-o", at("slow.exe")],
         [src, "-Dsmash", ...crt, "-o", at("smash.exe")],
         [src, "-Ddll", "--emit=shared", ...crt, "-o", at("ucrt_cpp.dll")],
         [src, "-Dhost", at("ucrt_cpp.lib"), ...allow, "-o", at("host.exe")],
@@ -464,9 +470,9 @@ function winUcrtCpp(target: string): E2eCase {
         if (b.code !== 0) return bad(`build ${args.at(-1)}`, b.output);
       }
       if (!runsHere(env, target)) continue;
-      for (const name of ["program.exe", "host.exe"]) {
+      for (const name of ["program.exe", "plain.exe", "slow.exe", "host.exe"]) {
         const r = await runProgram([at(name)], { cwd: dir });
-        if (r.code !== 42 || !/work\s+once is gone\s+global is gone/.test(r.output)) return bad(`${compiler[0]}, ${name}: exit ${r.code}, want 42`, r.output);
+        if (r.code !== 42 || !/work\s+thread is gone\s+once is gone\s+global is gone/.test(r.output)) return bad(`${compiler[0]}, ${name}: exit ${r.code}, want 42`, r.output);
       }
       const smashed = await runProgram([at("smash.exe")], { cwd: dir });
       if ([0, 42, 43, 44].includes(smashed.code)) return bad(`${compiler[0]}: the cookie check let a write past the array go (exit ${smashed.code})`, smashed.output);
@@ -750,11 +756,11 @@ export function windowsCases(env: E2eEnv): E2eCase[] {
   cases.push(...all.map(twoObjects), ...all.map(twoLibs), ...all.map(winData), ...all.map(winStack), ...all.map(winGuard), ...all.map(winCookie));
   cases.push(...all.map((t) => (env.has("clang-cl") ? winUcrt(t) : skipCase(`${t}/win_ucrt`, "no clang-cl"))));
   cases.push(...all.map(winManifest));
-  cases.push(winUcrtCpp(X64), winUcrtCpp(ARM64), crtDll("ucrt", X64, "", ""), crtDll("ucrt", ARM64, "", ""));
+  cases.push(...all.map(winUcrtCpp), ...all.map((t) => crtDll("ucrt", t, "", "")));
   cases.push(sysroot, driver(X64), driver(ARM64));
   for (const mode of ["static", "dynamic"] as const) {
     cases.push(crt(mode, X64, "x86_64", "x64"), crt(mode, ARM64, "aarch64", "arm64"), crt(mode, X86, "x86", "x86"));
-    cases.push(crtDll(mode, X64, "x86_64", "x64"), crtDll(mode, ARM64, "aarch64", "arm64"));
+    cases.push(crtDll(mode, X64, "x86_64", "x64"), crtDll(mode, ARM64, "aarch64", "arm64"), crtDll(mode, X86, "x86", "x86"));
   }
   return cases;
 }

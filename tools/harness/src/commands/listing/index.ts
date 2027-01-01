@@ -3,7 +3,7 @@ import { join } from "pathe";
 import { defineCommand, groups } from "../../cli";
 import { log } from "../../lib/output";
 import { repo } from "../../lib/paths";
-import { fill, type Machine } from "./listing";
+import { fill, LISTINGS } from "./listing";
 
 export const listingCommand = defineCommand({
   name: "listing",
@@ -14,8 +14,8 @@ export const listingCommand = defineCommand({
     "This writes the left side from the right one. `bun test tools` fails when they differ.",
   examples: [{ command: "listing", what: "after an instruction was changed" }],
   action: async () => {
-    for (const machine of ["x64", "arm64"] satisfies Machine[]) {
-      const path = join(repo.root, `src/link/crt/${machine}.xl`);
+    for (const [machine, file] of LISTINGS) {
+      const path = join(repo.root, `src/link/crt/${file}`);
       const before = await readFile(path, "utf8");
       const after = await fill(before, machine);
       if (after !== before) await writeFile(path, after);
