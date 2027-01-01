@@ -8,6 +8,10 @@
 // This is right only when nothing but the places rewritten here can reach the local while the loop
 // runs: no address of it is taken, and it is not dropped, in the loop or on any way to it. An address
 // taken behind the loop sees the fields stored back.
+//
+// An address that is only lent (lends.xl) may be out as well: no other pointer leads to the local then. A call in the
+// loop that gets it finds the fields stored, and the block behind it loads them again. That pays when some turns go
+// around the call, as around the growth of a list that `push` was copied from.
 from "std" import String, Vec, format
 #if test
 from "std/testing" import assert
@@ -20,6 +24,7 @@ from "../../codegen/common/layout" import K_INT, K_FLOAT, K_STRUCT, K_TUPLE, K_S
 from "../../util/collections/vecs" import filled
 from "context" import OptContext
 from "cfg" import Cfg, buildCfg, mayLoop, blocksOfLoop, noUses, countStatement, countTerminator
+from "lends" import Lent
 from "loops" import headers, preheader, mayPanic, samePlace
 
 /// Whether the `an` bytes at `a` and the `bn` bytes at `b`, both at least one, have no byte in common.
@@ -60,6 +65,8 @@ class Field {
 class Promotion {
     fields: Vec<Field>
     refused: Vec<bool>   ///< per local: some use of it in the loop is not one of a scalar field, or it is reachable
+    lent: *Lent          ///< nil when nothing is known of the callees
+    calls: Vec<u32>      ///< the blocks of the loop whose call gets the address of a local held here
 
     /// The number of the steps of `p` that lead to a scalar field, 0 when `p` uses its local otherwise.
     fn scalarSteps(self, cx: *OptContext, b: *Body, p: *Place) -> usize {
@@ -142,7 +149,7 @@ class Promotion {
         self.see(cx, b, &s.place, true)
         if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE {
             // The address of what a field points at is fine; that of the local itself is found apart.
-            self.see(cx, b, &s.value.place, false)
+            if self.lent == nil || s.value.place.projections.length() > 0 { self.see(cx, b, &s.value.place, false) }
         }
         for o in s.value.operands {
             if o.kind != OK_CONSTANT { self.see(cx, b, &o.place, false) }
@@ -193,6 +200,46 @@ class Promotion {
         }
     }
 
+    /// Gives back the locals that `refuseReachable` refused although their address is only lent, and notes in
+    /// `calls` who gets one in the loop.
+    fn allowLent(self, cx: *OptContext, b: *Body, g: *Cfg, h: u32, inLoop: *Vec<bool>, before: *Vec<bool>) {
+        if self.lent == nil { return }
+        for f in self.fields {
+            local id = f.place.localId
+            if *before.get(id as usize) || !*self.refused.get(id as usize) || !self.lent.isLent(id, cx.lends) { continue }
+            local calls = Vec<u32>()
+            local ok = true
+            for bi in 0..inLoop.length() {
+                if !ok || !*inLoop.get(bi) { continue }
+                local blk = b.blocks.get(bi)
+                for s in blk.statements { if self.lent.goesThrough(s, id) { ok = false } }
+                local t = &blk.terminator
+                if (t.kind != TK_CALL && t.kind != TK_DROP) || self.lent.sparedBy(t, id) { continue }
+                if t.kind == TK_DROP || t.targets.length() != 1 || !goesAround(g, h, inLoop, bi as u32) { ok = false }
+                calls.push(bi as u32)
+            }
+            if !ok { continue }
+            self.refused.set(id as usize, false)
+            for c in calls { if !self.calls.contains(c) { self.calls.push(*c) } }
+        }
+    }
+
+    /// Loads the fields again behind the calls that got the address of their local.
+    fn loadBehindCalls(self, b: *Body) {
+        for c in self.calls {
+            local at = b.blocks.length() as u32
+            local t = &b.blocks.get(*c as usize).terminator
+            local blk = BasicBlock()
+            blk.terminator.kind = TK_GOTO
+            blk.terminator.targets.push(*t.targets.get(0))
+            blk.terminator.span = t.span
+            blk.terminator.scope = t.scope
+            t.targets.set(0, at)
+            b.blocks.push(blk)
+            self.fill(b, at)
+        }
+    }
+
     /// Drops the fields of the refused locals.
     fn prune(self) {
         local i: usize = 0
@@ -207,22 +254,29 @@ class Promotion {
 
     /// Makes the local of each field and loads it at the end of block `ph`.
     fn load(self, b: *Body, ph: u32) {
-        local end = &b.blocks.get(ph as usize).terminator
-        local span = end.span
-        local scope = end.scope
         for f in self.fields {
             f.holder = b.locals.length() as u32
             local l = Local()
             l.kind = LK_TEMP
             l.typeName = f.place.projections.get(f.place.projections.length() - 1).typeName.clone()
+            b.locals.push(l)
+        }
+        self.fill(b, ph)
+    }
+
+    /// Loads every field into its local at the end of block `ph`.
+    fn fill(self, b: *Body, ph: u32) {
+        local end = &b.blocks.get(ph as usize).terminator
+        local span = end.span
+        local scope = end.scope
+        for f in self.fields {
             local s = Statement()
             s.place = placeOf(f.holder)
             s.value.kind = RK_USE
-            s.value.typeName = l.typeName.clone()
+            s.value.typeName = b.locals.get(f.holder as usize).typeName.clone()
             s.value.operands.push(placeOperand(OK_COPY, f.place.clone()))
             s.span = span
             s.scope = scope
-            b.locals.push(l)
             b.blocks.get(ph as usize).statements.push(s)
         }
     }
@@ -280,7 +334,7 @@ class Promotion {
             if panics { i += self.storeBack(blk, i, blk.statements.get(i).scope) }
             local s = blk.statements.get(i)
             self.rename(&s.place)
-            self.rename(&s.value.place)
+            if s.value.place.projections.length() > 0 { self.rename(&s.value.place) }
             for o in s.value.operands { self.renameOperand(o) }
             i++
         }
@@ -337,13 +391,34 @@ fn unwindsInside(b: *Body, inLoop: *Vec<bool>) -> bool {
     return false
 }
 
-fn promoteLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
+/// Whether a turn of the loop headed by `h` may miss block `around`.
+fn goesAround(g: *Cfg, h: u32, inLoop: *Vec<bool>, around: u32) -> bool {
+    if around == h { return false }
+    local seen = filled(inLoop.length(), false)
+    local work = Vec<u32>()
+    work.push(h)
+    while work.length() > 0 {
+        local bi = work.pop() as usize
+        local ps = g.preds.get(bi)
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if p == h { return true }
+            if p == around || !*inLoop.get(p as usize) || *seen.get(p as usize) { continue }
+            seen.set(p as usize, true)
+            work.push(p)
+        }
+    }
+    return false
+}
+
+fn promoteLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32, lent: *Lent) -> bool {
     local inLoop = blocksOfLoop(b, g, h)
     if unwindsInside(b, &inLoop) {
         return false
     }
     local p = Promotion()
     p.refused = filled(b.locals.length(), false)
+    p.lent = lent
     for bi in 0..inLoop.length() {
         if !*inLoop.get(bi) { continue }
         local blk = b.blocks.get(bi)
@@ -357,7 +432,9 @@ fn promoteLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
     if !written {
         return false
     }
+    local before = p.refused.clone()
     p.refuseReachable(b, g, h)
+    p.allowLent(cx, b, g, h, &inLoop, &before)
     p.prune()
     written = false
     for f in p.fields { if f.written { written = true } }
@@ -373,6 +450,7 @@ fn promoteLoop(cx: *OptContext, b: *Body, g: *Cfg, h: u32) -> bool {
         if *inLoop.get(bi) { p.rewrite(b, bi) }
     }
     p.storeOnExits(b, &inLoop)
+    p.loadBehindCalls(b)
     return true
 }
 
@@ -385,11 +463,13 @@ export fn promote(b: *Body, cx: *OptContext) -> bool {
     local g = buildCfg(b)
     local hs = headers(&g)
     local changed = false
+    local lent: *Lent = cx.lends == nil || hs.length() == 0 ? nil : new Lent(cx, b)
+    defer if lent != nil { delete lent }
     for i in 0..hs.length() {
         if b.blocks.length() != g.n {
             g = buildCfg(b)
         }
-        if promoteLoop(cx, b, &g, *hs.get(i)) {
+        if promoteLoop(cx, b, &g, *hs.get(i), lent) {
             changed = true
         }
     }
@@ -402,6 +482,7 @@ fn fillLoop(before: str, more: str, after: str) -> String {
     local mir = mirAfter(format("""
 struct List {{ at: *u64, len: u64 }}
 @noinline fn lend(s: *List) {{ s.len += 0 }}
+@noinline fn hold(s: *List) -> *u64 {{ return &s.len }}
 @noinline fn outside() {{ }}
 export fn fill(p: *u64, n: u64) -> u64 {{
     local s = List {{ at: p, len: 0 }}
@@ -438,12 +519,21 @@ fn lengthStores(mir: *String) -> usize {
 @test fn aLocalWhoseAddressIsOutStaysInMemory() {
     // Each turn adds to the field itself, also after the loop is unrolled.
     local step = "_2.1 = copy _2.1 + const 1"
-    local before = fillLoop("lend(&s)", "", "")
+    local before = fillLoop("local q = hold(&s)", "", "")
     assert!(before.contains(step))
+    assert!(!fillLoop("lend(&s)", "", "").contains(step))
     local inside = fillLoop("", "lend(&s)", "")
     assert!(inside.contains(step))
     local free = fillLoop("", "", "lend(&s)")
     assert!(!free.contains(step))
+}
+
+@test fn aRareCallThatIsLentTheLocalGetsItStoredAndLoadedAgain() {
+    local step = "_2.1 = copy _2.1 + const 1"
+    local lent = fillLoop("", "if s.len == 9 { lend(&s) }", "")
+    // Stored before the call and behind the loop; loaded before the loop, behind the call and by the return.
+    assert!(!lent.contains(step) && lengthStores(&lent) == 2 && lent.split("copy _2.1").length() == 4)
+    assert!(fillLoop("", "if s.len == 9 { p[0] = *hold(&s) }", "").contains(step))
 }
 
 @test fn aLoopInABodyWithoutLocalsIsLeftAlone() {

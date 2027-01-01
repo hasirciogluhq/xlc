@@ -14,6 +14,8 @@
 //
 // `skipTests`: when `a < b` holds, `b < a` does not, so bb1 may as well ask bb3 alone: its two ways then
 // end in the same block. One comparison is left.
+//
+// `settleTests`: a test behind one of the same two values, with one way in between, often has one way out left.
 from "std" import Vec
 #if test
 from "std" import String, format
@@ -137,6 +139,9 @@ fn threadTests(b: *Body, cx: *OptContext, uses: *LazyUses) -> bool {
     return changed
 }
 
+/// How many blocks `settleTests` looks back.
+const MOST_BACK: usize = 4
+
 /// What two values may be to each other, a bit each. Floats that are not ordered are neither less, equal nor greater.
 const LESS: u32 = 1
 const EQUAL: u32 = 2
@@ -216,11 +221,92 @@ fn skipTests(b: *Body, uses: *LazyUses) -> bool {
     return changed
 }
 
-/// Both parts; true when a jump changed.
+/// The comparison that the branch at the end of `blk` takes, its last statement; else nil.
+fn lastTest(blk: *BasicBlock) -> *Statement {
+    local t = &blk.terminator
+    if t.kind != TK_BRANCH || t.targets.length() != 2 || blk.statements.length() == 0 || t.operand.kind == OK_CONSTANT ||
+        !t.operand.place.isLocal() { return nil }
+    local s = blk.statements.last()
+    return s.place.isLocal() && s.place.localId == t.operand.place.localId && s.value.kind == RK_BINARY && !s.value.checked &&
+        relations(s.value.op.asStr()) != 0 ? s : nil
+}
+
+/// Takes the comparison `s` back over the first `n` statements of `blk`: it then reads what its operands were copied
+/// from. False when one is computed there.
+fn takeBack(blk: *BasicBlock, n: usize, s: *Statement, uses: *LazyUses) -> bool {
+    local i = n
+    while i > 0 {
+        i -= 1
+        local w = blk.statements.get(i)
+        for o in s.value.operands {
+            if o.kind == OK_CONSTANT || o.place.localId != w.place.localId { continue }
+            local from_ = w.value.kind == RK_USE && w.place.isLocal() ? w.value.operands.get(0) : nil
+            if from_ == nil || (from_.kind != OK_CONSTANT && (!from_.place.isLocal() || uses.all().isTaken(from_.place.localId))) { return false }
+            *o = from_.clone()
+        }
+    }
+    return true
+}
+
+/// Takes the side of a test that the test before it leaves: behind `i < j` the values are not equal.
+fn settleTests(b: *Body, uses: *LazyUses) -> bool {
+    local found = Vec<usize>()
+    for blk, bi in b.blocks {
+        local s = bi == 0 || (b.hasPad && b.padBlock as usize == bi) ? nil : lastTest(blk)
+        if s == nil || (s.value.operands.get(0).kind != OK_CONSTANT && !s.value.operands.get(0).place.isLocal()) ||
+            (s.value.operands.get(1).kind != OK_CONSTANT && !s.value.operands.get(1).place.isLocal()) { continue }
+        found.push(bi)
+    }
+    if found.length() < 2 { return false }
+    local preds = predsOf(b)
+    local changed = false
+    for x in found {
+        local s = lastTest(b.blocks.get(*x)).clone()
+        if !fixedOperands(&s, uses) { continue }
+        local at = *x
+        local n = b.blocks.get(at).statements.length() - 1
+        for step in 0..MOST_BACK {
+            if !takeBack(b.blocks.get(at), n, &s, uses) { break }
+            local ways = preds.get(at)
+            if ways.length() != 1 || *ways.get(0) as usize == *x { break }
+            local from_ = *ways.get(0) as usize
+            local before = b.blocks.get(from_)
+            local t = &before.terminator
+            if t.kind != TK_GOTO && t.kind != TK_BRANCH { break }
+            local known = lastTest(before)
+            local asked = known != nil && *t.targets.get(0) != *t.targets.get(1) ? relationsLike(&s, known) : 0
+            if asked != 0 {
+                local holds = relations(known.value.op.asStr())
+                local side = sideFor(asked, *t.targets.get(0) as usize == at ? holds : ANY & ~holds)
+                if side < 0 { break }
+                local end = &b.blocks.get(*x).terminator
+                local to = *end.targets.get(side as usize)
+                end.kind = TK_GOTO
+                end.operand = Operand()
+                end.targets.clear()
+                end.targets.push(to)
+                changed = true
+                break
+            }
+            at = from_
+            n = before.statements.length()
+        }
+    }
+    return changed
+}
+
+/// Whether only statements change what `s` reads.
+fn fixedOperands(s: *Statement, uses: *LazyUses) -> bool {
+    for o in s.value.operands { if o.kind != OK_CONSTANT && uses.all().isTaken(o.place.localId) { return false } }
+    return true
+}
+
+/// The three parts; true when a jump changed.
 export fn decideTests(b: *Body, cx: *OptContext) -> bool {
     local uses = LazyUses(b)
     local threaded = threadTests(b, cx, &uses)
-    return skipTests(b, &uses) || threaded
+    local settled = settleTests(b, &uses)
+    return skipTests(b, &uses) || threaded || settled
 }
 
 #if test
@@ -255,6 +341,33 @@ fn branches(mir: *String) -> usize { return mir.split("branch").length() - 1 }
 @test fn aTestOfEqualityKeepsBothComparisons() {
     local mir = compared("u64", "== 0")
     assert!(branches(&mir) == 2)
+}
+
+/// The branches of a function that asks `first` and, when that holds, `second` after `between`.
+fn askedTwice(first: str, between: str, second: str) -> usize {
+    local mir = mirAfter(format("""
+export fn f(a: u64, b: u64, p: *u64) {{
+    local x = a
+    local y = b
+    while {} {{
+        {}
+        if {} {{ *p = 5 }}
+        x += *p
+        y -= 1
+    }}
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", first, between, second).asStr(), "opt")
+    local own = String(mir.split("fn f ").get(1).split("fn main").get(0).asStr())
+    return branches(&own)
+}
+
+@test fn aTestBehindOneOfTheSameValuesIsSettled() {
+    // Turned around, the loop has a test before it and one at its end.
+    assert!(askedTwice("x < y", "", "x == y") == 2)
+    assert!(askedTwice("x < y", "local i = x", "i >= y") == 2)
+    assert!(askedTwice("x <= y", "", "x == y") > 2)
+    assert!(askedTwice("x < y", "x += 1", "x == y") > 2)
 }
 
 @test fn aLoopKeepsItsTest() {

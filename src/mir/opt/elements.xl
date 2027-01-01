@@ -1,0 +1,190 @@
+// elements: a place behind `(p as usize + (i << k)) as *T`, the form in which the stdlib names element `i` of `p`, becomes
+// `p[i]`, which every selector has one address for.
+//
+//   a = p as usize; s = i << 3; x = a + s; q = x as *u64; v = *q   ->   v = p[i]
+//
+// Every step is a local written once, whose definition stands before the place on all ways to it. So `p` and `i`, also
+// written once, still have the values the address was made of: a way from a new value of `i` to the place leads
+// through a new address. What this leaves without a reader goes with dead-stores.
+//
+// It stands behind strides and strength-reduce, which share and move the sums of a loop, and before the passes that
+// look for elements.
+from "std" import Vec
+#if test
+from "std" import String, format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../model" import Body, Operand, Place, Rvalue, PK_DEREF, PK_INDEX, RK_ADDRESS_OF, RK_SLICE, RK_USE, RK_CAST, RK_BINARY, TK_BRANCH,
+    TK_CALL, TK_RETURN, OK_CONSTANT, CK_INT
+from "context" import OptContext
+from "facts" import Facts, computeFacts
+
+/// How many copies and casts are followed.
+const DEPTH: u32 = 6
+
+class Elements {
+    cx: *OptContext
+    b: *Body
+    f: Facts
+    changed: bool
+
+    fn init(self, cx: *OptContext, b: *Body) {
+        self.cx = cx
+        self.b = b
+        self.f = computeFacts(b)
+        self.changed = false
+    }
+
+    fn typeOf(self, id: u32) -> str { return self.b.locals.get(id as usize).typeName.asStr() }
+
+    /// The one value of local `id`; nil when it has more or comes from elsewhere.
+    fn valueOf(self, id: u32) -> *Rvalue {
+        if !self.f.isStable(id) { return nil }
+        local bi = *self.f.defBlock.get(id as usize)
+        local si = *self.f.defPos.get(id as usize)
+        if bi < 0 || si < 0 { return nil }
+        local s = self.b.blocks.get(bi as usize).statements.get(si as usize)
+        return s.value.checked ? nil : &s.value
+    }
+
+    fn stableOf(self, o: *Operand) -> i64 {
+        return o.kind != OK_CONSTANT && o.place.isLocal() && self.f.isStable(o.place.localId) ? o.place.localId as i64 : -1
+    }
+
+    /// Whether `ty` is an integer as wide as an address, or a pointer.
+    fn isWord(self, ty: str) -> bool { return ty == "usize" || (ty.len > 0 && ty[0] == b'*') }
+
+    /// The pointer of type `*elem` whose address local `id` holds; -1 for none.
+    fn baseOf(self, id: u32, elem: str) -> i64 {
+        local at = id
+        for step in 0..DEPTH {
+            local ty = self.typeOf(at)
+            if ty.len == elem.len + 1 && ty[0] == b'*' && ty[1..] == elem { return at as i64 }
+            local v = self.valueOf(at)
+            if v == nil || (v.kind != RK_USE && v.kind != RK_CAST) || !self.isWord(ty) { return -1 }
+            local from_ = self.stableOf(v.operands.get(0))
+            if from_ < 0 || !self.isWord(self.typeOf(from_ as u32)) { return -1 }
+            at = from_ as u32
+        }
+        return -1
+    }
+
+    /// The local `i` of which `id` holds `i * size`; -1 for none.
+    fn indexOf(self, id: u32, size: u64) -> i64 {
+        if self.typeOf(id) != "usize" { return -1 }
+        if size == 1 { return id as i64 }
+        local v = self.valueOf(id)
+        if v == nil || v.kind != RK_BINARY { return -1 }
+        local by = v.operands.get(1)
+        if by.kind != OK_CONSTANT || by.constant.kind != CK_INT { return -1 }
+        local n = by.constant.intBits
+        if (v.op.asStr() != "<<" || n > 4 || (1 as u64) << n != size) && (v.op.asStr() != "*" || n != size) { return -1 }
+        local i = self.stableOf(v.operands.get(0))
+        return i >= 0 && self.typeOf(i as u32) == "usize" ? i : -1
+    }
+
+    fn place(self, p: *Place) {
+        if p.projections.length() == 0 || p.projections.get(0).kind != PK_DEREF { return }
+        local pr = p.projections.get(0)
+        local elem = pr.typeName.asStr()
+        local size: u64 = 0
+        local align: u64 = 1
+        self.cx.lay.sizeAlign(elem, &size, &align)
+        if size != 1 && size != 2 && size != 4 && size != 8 && size != 16 { return }
+        // Down the casts to the sum.
+        local at = p.localId
+        for step in 0..DEPTH {
+            local v = self.valueOf(at)
+            if v == nil || !self.isWord(self.typeOf(at)) { return }
+            if v.kind == RK_USE || v.kind == RK_CAST {
+                local from_ = self.stableOf(v.operands.get(0))
+                if from_ < 0 { return }
+                at = from_ as u32
+                continue
+            }
+            if v.kind != RK_BINARY || v.op.asStr() != "+" || self.typeOf(at) != "usize" { return }
+            local x = self.stableOf(v.operands.get(0))
+            local y = self.stableOf(v.operands.get(1))
+            if x < 0 || y < 0 { return }
+            if self.named(p, x as u32, y as u32, elem, size) || self.named(p, y as u32, x as u32, elem, size) { self.changed = true }
+            return
+        }
+    }
+
+    /// Names `p` as the element `index / size` of the pointer in `base`, when they are those.
+    fn named(self, p: *Place, base: u32, index: u32, elem: str, size: u64) -> bool {
+        local to = self.baseOf(base, elem)
+        if to < 0 { return false }
+        local i = self.indexOf(index, size)
+        if i < 0 { return false }
+        p.localId = to as u32
+        p.projections.get(0).kind = PK_INDEX
+        p.projections.get(0).index = i as u32
+        return true
+    }
+
+    fn operand(self, o: *Operand) { if o.kind != OK_CONSTANT { self.place(&o.place) } }
+}
+
+/// `elements`: true when a place changed.
+export fn elements(b: *Body, cx: *OptContext) -> bool {
+    if !hasSum(b) { return false }
+    local e = Elements(cx, b)
+    for blk in b.blocks {
+        for s in blk.statements {
+            e.place(&s.place)
+            if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE { e.place(&s.value.place) }
+            for o in s.value.operands { e.operand(o) }
+        }
+        local t = &blk.terminator
+        if t.kind == TK_BRANCH || t.kind == TK_RETURN { e.operand(&t.operand) }
+        if t.kind == TK_CALL {
+            for a in t.args { e.operand(a) }
+            if t.hasDestination { e.place(&t.destination) }
+        }
+    }
+    return e.changed
+}
+
+/// Whether `b` casts a number to a pointer: most bodies do not.
+fn hasSum(b: *Body) -> bool {
+    for blk in b.blocks {
+        for s in blk.statements {
+            if s.value.kind != RK_CAST || !s.place.isLocal() { continue }
+            local ty = s.value.typeName.asStr()
+            local o = s.value.operands.get(0)
+            if ty.len > 0 && ty[0] == b'*' && o.kind != OK_CONSTANT && o.place.isLocal() &&
+                b.locals.get(o.place.localId as usize).typeName.asStr() == "usize" { return true }
+        }
+    }
+    return false
+}
+
+#if test
+fn named(ty: str, by: str) -> String {
+    local mir = mirAfter(format("""
+export fn swap(p: *{}, i: usize, j: usize) {{
+    local a = (p as usize + i * {}) as *{}
+    local b = (p as usize + j * {}) as *{}
+    local t = *a
+    *a = *b
+    *b = t
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", ty, by, ty, by, ty).asStr(), "opt")
+    return String(mir.split("fn swap").get(1).split("fn main").get(0).asStr())
+}
+
+@test fn anAddressBecomesAnElement() {
+    for ty in ["u64", "u8", "f32"] {
+        local mir = named(*ty, *ty == "u64" ? "8" : *ty == "u8" ? "1" : "4")
+        assert!(mir.contains("_0[_1]") && mir.contains("_0[_2]") && !mir.contains("as usize"))
+    }
+}
+
+@test fn anotherStepIsNoElement() {
+    assert!(!named("u64", "4").contains("_0["))
+    assert!(!named("u32", "8").contains("_0["))
+}
+#endif

@@ -1,0 +1,294 @@
+// Which addresses are only lent: nothing keeps a pointer to the local, or to what a parameter points to, once the
+// calls that got one have returned.
+//
+// `Lent` follows, in one body, each value that may be made from the address of a local or from a parameter: copies,
+// casts, sums, `&(*p).f`. Such a value is kept when it is stored in memory or in a part of a local, returned, put
+// in an interface, or given to a call that may keep it. A comparison keeps nothing, and a load through the pointer
+// gives another value, as no memory holds the address.
+//
+// `findLends` does this for every body, so a call lends when the parameter of its callee does. Functions that call
+// each other lend until one of them keeps. A callee without a body keeps what it gets.
+//
+// What is stored through any other pointer cannot reach a local that is only lent, and a call that does not get its
+// address leaves it alone (memory.xl).
+from "std" import Vec
+#if test
+from "std" import format
+from "std/testing" import assert
+from "../../session/session" import mirAfter
+#endif
+from "../../util/collections/vecs" import filled
+from "../model" import Body, Operand, Place, Rvalue, Statement, Terminator, OK_CONSTANT, PK_INDEX, PK_DEREF, RK_ADDRESS_OF, RK_SLICE,
+    RK_BINARY, RK_TO_INTERFACE, TK_BRANCH, TK_CALL, TK_DROP, TK_RETURN, TK_TRY, CL_DIRECT, CL_INDIRECT, CL_INTERFACE
+from "../../codegen/common/layout" import K_ARRAY
+from "context" import OptContext
+from "cfg" import Uses, countUses
+
+/// No origin, and no body.
+const NONE: u32 = 0xffffffff
+
+/// An address of origin `from_` that argument `arg` of a call of body `callee` holds.
+struct Lending {
+    from_: u32
+    callee: u32
+    arg: u32
+}
+
+export class Lent {
+    cx: *OptContext
+    b: *Body
+    origin: Vec<u32>      ///< per local: the local or parameter its value may be an address of, NONE for none
+    kept: Vec<bool>       ///< per local: an address of it, or the parameter, is kept
+    lendings: Vec<Lending>
+
+    fn init(self, cx: *OptContext, b: *Body) {
+        self.cx = cx
+        self.b = b
+        self.origin = filled(b.locals.length(), NONE)
+        self.kept = filled(b.locals.length(), false)
+        for i in 0..b.paramCount { self.origin.set(i as usize, i) }
+        self.follow()
+    }
+
+    /// Whether local `id` is only lent, by what `lends` says of the callees.
+    fn isLent(self, id: u32, lends: *Vec<Vec<bool>>) -> bool {
+        if id as usize >= self.kept.length() || *self.kept.get(id as usize) { return false }
+        for l in self.lendings {
+            if l.from_ == id && !lendsArg(lends, l) { return false }
+        }
+        return true
+    }
+
+    /// Whether the value of local `id` is surely no address of local `of`, which is only lent.
+    fn isForeign(self, id: u32, of: u32) -> bool {
+        return id == NONE || (id as usize < self.origin.length() && *self.origin.get(id as usize) != of)
+    }
+
+    /// Whether the call or the drop `t` gets no address of local `of`, which is only lent.
+    fn sparedBy(self, t: *Terminator, of: u32) -> bool {
+        if t.kind == TK_DROP { return self.addressOf(&t.place) != of }
+        if t.kind != TK_CALL || self.calleeValue(t) == of { return false }
+        for a in t.args { if self.valueOf(a) == of { return false } }
+        return !t.hasDestination || t.destination.localId != of
+    }
+
+    /// Whether statement `s` reads or writes through an address of local `of`, which is only lent.
+    fn goesThrough(self, s: *Statement, of: u32) -> bool {
+        if self.reaches(&s.place, of) { return true }
+        for o in s.value.operands { if o.kind != OK_CONSTANT && self.reaches(&o.place, of) { return true } }
+        return false
+    }
+
+    fn reaches(self, p: *Place, of: u32) -> bool {
+        return p.localId as usize < self.origin.length() && *self.origin.get(p.localId as usize) == of && self.pointersIn(p) > 0
+    }
+
+    fn keep(self, origin: u32) {
+        if origin != NONE { self.kept.set(origin as usize, true) }
+    }
+
+    /// The origin of the value at `p`. A local a pass made since holds what it loaded, which is no such address.
+    fn valueAt(self, p: *Place) -> u32 {
+        if p.localId as usize >= self.origin.length() { return NONE }
+        return self.pointersIn(p) == 0 ? *self.origin.get(p.localId as usize) : NONE
+    }
+
+    fn valueOf(self, o: *Operand) -> u32 {
+        return o.kind == OK_CONSTANT ? NONE : self.valueAt(&o.place)
+    }
+
+    /// The origin of the function value or the interface that `t` calls.
+    fn calleeValue(self, t: *Terminator) -> u32 {
+        return t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE ? self.valueOf(&t.callee.value) : NONE
+    }
+
+    /// The origin of `&p`.
+    fn addressOf(self, p: *Place) -> u32 {
+        if p.localId as usize >= self.origin.length() { return NONE }
+        local n = self.pointersIn(p)
+        return n == 0 ? p.localId : n == 1 ? *self.origin.get(p.localId as usize) : NONE
+    }
+
+    /// How many pointers and slices the steps of `p` go through.
+    fn pointersIn(self, p: *Place) -> u32 {
+        local n: u32 = 0
+        local ty = self.b.locals.get(p.localId as usize).typeName.asStr()
+        for pr in p.projections {
+            if pr.kind == PK_DEREF || (pr.kind == PK_INDEX && self.cx.lay.kind(ty) != K_ARRAY) { n += 1 }
+            ty = pr.typeName.asStr()
+        }
+        return n
+    }
+
+    /// An index made from an address leads to places that `addressOf` does not see.
+    fn indexes(self, p: *Place) {
+        for pr in p.projections { if pr.kind == PK_INDEX { self.keep(*self.origin.get(pr.index as usize)) } }
+    }
+
+    fn follow(self) {
+        local u = countUses(self.b)
+        // The address of a parameter's own slot leads to the pointer in it.
+        for i in 0..self.b.paramCount { if u.isTaken(i) { self.keep(i) } }
+        local again = true
+        while again {
+            again = false
+            for blk in self.b.blocks {
+                for s in blk.statements { if self.statement(s, &u) { again = true } }
+            }
+        }
+        for blk in self.b.blocks { self.terminator(&blk.terminator) }
+    }
+
+    /// Hands the origins of what `s` reads to its destination; true when that is new.
+    fn statement(self, s: *Statement, u: *Uses) -> bool {
+        local r = &s.value
+        self.indexes(&s.place)
+        local compares = r.kind == RK_BINARY && isComparison(r.op.asStr())
+        local changed = false
+        if r.kind == RK_ADDRESS_OF || r.kind == RK_SLICE {
+            self.indexes(&r.place)
+            // The slot of a local that holds an address: what reads it there is not followed.
+            if self.pointersIn(&r.place) == 0 { self.keep(*self.origin.get(r.place.localId as usize)) }
+            changed = self.give(s, self.addressOf(&r.place), u)
+        }
+        for o in r.operands {
+            if o.kind != OK_CONSTANT { self.indexes(&o.place) }
+            local from_ = self.valueOf(o)
+            if r.kind == RK_TO_INTERFACE { self.keep(from_) }
+            if !compares && self.give(s, from_, u) { changed = true }
+        }
+        return changed
+    }
+
+    fn give(self, s: *Statement, from_: u32, u: *Uses) -> bool {
+        if from_ == NONE { return false }
+        local id = s.place.localId
+        // A parameter that takes its own value again, as in a call of itself that became a jump.
+        if s.place.isLocal() && from_ == *self.origin.get(id as usize) { return false }
+        if !s.place.isLocal() || u.isTaken(id) || id < self.b.paramCount {
+            self.keep(from_)
+            return false
+        }
+        local now = *self.origin.get(id as usize)
+        if now != NONE {
+            // One local for the addresses of two: neither is followed any more.
+            self.keep(now)
+            self.keep(from_)
+            return false
+        }
+        self.origin.set(id as usize, from_)
+        return true
+    }
+
+    fn terminator(self, t: *Terminator) {
+        if t.kind == TK_RETURN || t.kind == TK_BRANCH {
+            if t.kind == TK_RETURN { self.keep(self.valueOf(&t.operand)) }
+            return
+        }
+        if t.kind == TK_TRY {
+            for i in 0..self.kept.length() { self.kept.set(i, true) }
+            return
+        }
+        if t.kind == TK_DROP {
+            self.indexes(&t.place)
+            self.lend(self.addressOf(&t.place), self.cx.indexOf(t.glue.asStr()), 0)
+            return
+        }
+        if t.kind != TK_CALL { return }
+        local j = t.callee.kind == CL_DIRECT ? self.cx.indexOf(t.callee.name.asStr()) : -1
+        self.keep(self.calleeValue(t))
+        if t.hasDestination { self.indexes(&t.destination) }
+        for a, k in t.args {
+            if a.kind != OK_CONSTANT { self.indexes(&a.place) }
+            self.lend(self.valueOf(a), j, k as u32)
+        }
+    }
+
+    fn lend(self, from_: u32, callee: i64, arg: u32) {
+        if from_ == NONE || *self.kept.get(from_ as usize) { return }
+        if callee < 0 {
+            self.keep(from_)
+            return
+        }
+        self.lendings.push(Lending { from_: from_, callee: callee as u32, arg: arg })
+    }
+}
+
+fn isComparison(op: str) -> bool {
+    return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+}
+
+fn lendsArg(lends: *Vec<Vec<bool>>, l: *Lending) -> bool {
+    if l.callee as usize >= lends.length() { return false }
+    local to = lends.get(l.callee as usize)
+    return l.arg as usize < to.length() && *to.get(l.arg as usize)
+}
+
+/// Per body of the module, per parameter: whether the body keeps no address that the parameter holds.
+export fn findLends(cx: *OptContext) -> Vec<Vec<bool>> {
+    local out = Vec<Vec<bool>>()
+    local all = Vec<Vec<Lending>>()
+    for b in cx.module.bodies {
+        local params = Vec<bool>()
+        if b.blocks.length() == 0 {
+            out.push(params)
+            all.push(Vec<Lending>())
+            continue
+        }
+        local l = Lent(cx, b)
+        for i in 0..b.paramCount { params.push(!*l.kept.get(i as usize)) }
+        out.push(params)
+        local own = Vec<Lending>()
+        for x in l.lendings { if x.from_ < b.paramCount { own.push(*x) } }
+        all.push(own)
+    }
+    local again = true
+    while again {
+        again = false
+        for list, i in all {
+            for x in list {
+                if !*out.get(i).get(x.from_ as usize) || lendsArg(&out, x) { continue }
+                out.get(i).set(x.from_ as usize, false)
+                again = true
+            }
+        }
+    }
+    return out
+}
+
+#if test
+/// How often `f` reads the field of its local `s`, whose address `take` gets, around a store
+/// through a pointer that lies in memory.
+fn readsOf(helpers: str, take: str) -> usize {
+    local mir = mirAfter(format("""
+struct Span {{ n: u64, next: *Span }}
+struct Box {{ of: *Span }}
+{}
+export fn f(way: **u64, n: u64) -> u64 {{
+    local s = Span {{ n: n, next: nil }}
+    {}
+    local p = *way
+    local a = s.n
+    *p = 9
+    return (a ^ 5) * s.n
+}}
+@entry fn main() -> i32 {{ return 0 }}
+""", helpers, take).asStr(), "gvn")
+    return mir.split("fn f ").get(1).split("copy _2.0").length() - 1
+}
+
+@test fn aLentLocalIsOutOfReachOfOtherPointers() {
+    assert!(readsOf("@noinline fn bump(s: *Span) { s.n += 1 }", "bump(&s)") == 1)
+    // Through a second function, and one that calls itself.
+    assert!(readsOf("@noinline fn bump(s: *Span) { s.n += 1 }\n@noinline fn twice(s: *Span) { bump(s)\nbump(s) }", "twice(&s)") == 1)
+    assert!(readsOf("@noinline fn down(s: *Span, k: u64) { s.n += k\nif k > 0 { down(s, k - 1) } }", "down(&s, n)") == 1)
+}
+
+@test fn aKeptLocalIsNot() {
+    assert!(readsOf("@noinline fn keep(s: *Span, at: *Box) { at.of = s }", "local box = Box { of: nil }\n    keep(&s, &box)") == 2)
+    assert!(readsOf("@noinline fn give(s: *Span) -> *u64 { return &s.n }", "local q = give(&s)") == 2)
+    assert!(readsOf("@noinline fn tie(s: *Span) { s.next = s }", "tie(&s)") == 2)
+    assert!(readsOf("@noinline fn number(s: *Span) -> usize { return s as usize + 8 }", "local q = number(&s)") == 2)
+    assert!(readsOf("@library(\"c\") declare fn away(s: *Span)", "away(&s)") == 2)
+}
+#endif
