@@ -1,0 +1,267 @@
+// A local that got no register for its whole life gets one for a loop. The allocator (regalloc.xl) gives a local one
+// home, so a value that lives through a long function and is read in a short inner loop may stay in memory where it
+// costs most. Here every such local of an innermost loop becomes two: the loop works on a copy, which lives only
+// there and is allocated on its own.
+//
+//   before the loop:  y = x
+//   in the loop:      every x is y
+//   after the loop:   x = y, when the loop writes it and something outside names it
+//
+// The copies are in the block that leads into the header and in the blocks the loop is left to, when those belong to
+// the loop alone; else in new blocks on the edges. The value of `y` at the header is that of `x` there, so nothing of
+// the body changes its meaning. Only locals the allocator may hold in registers take part: nothing takes their address.
+from "std" import Vec
+#if test
+from "std/testing" import assert
+#endif
+from "../../mir/model" import Body, BasicBlock, Place, Operand, Statement, OK_COPY, OK_CONSTANT, PK_INDEX, RK_ADDRESS_OF, RK_SLICE,
+    TK_GOTO, TK_BRANCH, TK_RETURN, TK_DROP, TK_TRY, TK_CALL, CL_INDIRECT, CL_INTERFACE, placeOf,
+    placeOperand, useRvalue
+from "../../mir/opt/cfg" import buildCfg, mayLoop, Cfg, blocksOfLoop
+from "../../mir/opt/rewrite" import reorderBlocks
+from "../../util/collections/vecs" import filled
+
+/// The body while it is split, one loop after the other.
+class Splitter {
+    b: *Body
+    homeless: *Vec<bool>     ///< per local of the body as it came: it may live in a register and has none
+    copyOf: Vec<u32>         ///< per local: 1 + its copy in the loop at hand, or 0
+    written: Vec<bool>       ///< per local: the loop at hand writes it
+    inside: Vec<u32>         ///< the locals with a copy in the loop at hand
+    before: Vec<Vec<u32>>    ///< per block: the new blocks to lay out before it
+    after: Vec<Vec<u32>>     ///< the same: those after it
+    cameWith: usize          ///< the blocks the body came with
+    changed: bool
+
+    fn init(self, b: *Body, homeless: *Vec<bool>) {
+        self.b = b
+        self.homeless = homeless
+        self.changed = false
+        self.cameWith = b.blocks.length()
+        self.copyOf = filled<u32>(homeless.length(), 0)
+        self.written = filled(homeless.length(), false)
+        for _ in 0..b.blocks.length() {
+            self.before.push(Vec<u32>())
+            self.after.push(Vec<u32>())
+        }
+    }
+
+    /// Calls `f` with every mention of a local in block `bi`, to read or to change.
+    @inline fn each<F: fn(*u32)>(self, bi: u32, f: F) {
+        local blk = self.b.blocks.get(bi as usize)
+        for s in blk.statements {
+            eachOf(&s.place, f)
+            if s.value.kind == RK_ADDRESS_OF || s.value.kind == RK_SLICE { eachOf(&s.value.place, f) }
+            for o in s.value.operands { if o.kind != OK_CONSTANT { eachOf(&o.place, f) } }
+        }
+        local t = &blk.terminator
+        if (t.kind == TK_BRANCH || t.kind == TK_RETURN) && t.operand.kind != OK_CONSTANT { eachOf(&t.operand.place, f) }
+        if t.kind == TK_DROP || t.kind == TK_TRY { eachOf(&t.place, f) }
+        if t.kind != TK_CALL { return }
+        if (t.callee.kind == CL_INDIRECT || t.callee.kind == CL_INTERFACE) && t.callee.value.kind != OK_CONSTANT {
+            eachOf(&t.callee.value.place, f)
+        }
+        for o in t.args { if o.kind != OK_CONSTANT { eachOf(&o.place, f) } }
+        if t.hasDestination { eachOf(&t.destination, f) }
+    }
+
+    /// Gives local `id`, which the loop at hand names, its copy.
+    fn take(self, id: *u32) {
+        local i = *id as usize
+        if i >= self.homeless.length() || !*self.homeless.get(i) { return }
+        if *self.copyOf.get(i) == 0 {
+            self.copyOf.set(i, self.b.locals.length() as u32 + 1)
+            self.b.locals.push(self.b.locals.get(i).clone())
+            self.inside.push(i as u32)
+        }
+        *id = *self.copyOf.get(i) - 1
+    }
+
+    fn noteWrite(self, p: *Place) {
+        if p.projections.length() == 0 && p.localId as usize < self.written.length() { self.written.set(p.localId as usize, true) }
+    }
+
+    /// `to = x` for block `at`.
+    fn copy(self, to: u32, x: u32, at: u32) -> Statement {
+        local t = &self.b.blocks.get(at as usize).terminator
+        local s = Statement()
+        s.place = placeOf(to)
+        s.value = useRvalue(placeOperand(OK_COPY, placeOf(x)))
+        s.span = t.span
+        s.scope = t.scope
+        return s
+    }
+
+    /// A new block on the way to `to`.
+    fn blockTo(self, to: u32) -> u32 {
+        local blk = BasicBlock()
+        local t = &self.b.blocks.get(to as usize).terminator
+        blk.terminator.kind = TK_GOTO
+        blk.terminator.targets.push(to)
+        blk.terminator.span = t.span
+        blk.terminator.scope = t.scope
+        self.b.blocks.push(blk)
+        self.before.push(Vec<u32>())
+        self.after.push(Vec<u32>())
+        return self.b.blocks.length() as u32 - 1
+    }
+
+    /// Moves the edges from `p` to `to` to block `by`.
+    fn lead(self, p: u32, to: u32, by: u32) {
+        local t = &self.b.blocks.get(p as usize).terminator
+        for x in t.targets { if *x == to { *x = by } }
+    }
+
+    /// Splits at the loop with header `h` and the blocks `loop_`.
+    fn loopAt(self, g: *Cfg, h: u32, loop_: *Vec<bool>) -> bool {
+        local n = loop_.length()
+        for i in 0..n {
+            if !*loop_.get(i) { continue }
+            local t = &self.b.blocks.get(i).terminator
+            if t.hasUnwind { return false }
+            // Another way in than the header.
+            local ps = g.preds.get(i)
+            for k in 0..ps.length() { if i as u32 != h && !*loop_.get(*ps.get(k) as usize) { return false } }
+        }
+        self.inside.len = 0
+        for i in 0..n {
+            if !*loop_.get(i) { continue }
+            for s in self.b.blocks.get(i).statements { self.noteWrite(&s.place) }
+            if self.b.blocks.get(i).terminator.hasDestination { self.noteWrite(&self.b.blocks.get(i).terminator.destination) }
+        }
+        for i in 0..n {
+            if *loop_.get(i) { self.each(i as u32, |id| self.take(id)) }
+        }
+        local split = self.inside.length() > 0
+        if split {
+            self.changed = true
+            self.enter(g, h, loop_)
+            self.leave(g, loop_)
+        }
+        for x in self.inside { self.copyOf.set(*x as usize, 0) }
+        for x in &self.written { *x = false }
+        return split
+    }
+
+    /// The copies on the way in.
+    fn enter(self, g: *Cfg, h: u32, loop_: *Vec<bool>) {
+        local ps = g.preds.get(h as usize)
+        local made: i64 = -1
+        for k in 0..ps.length() {
+            local p = *ps.get(k)
+            if *loop_.get(p as usize) || !*g.reachable.get(p as usize) { continue }
+            if self.b.blocks.get(p as usize).terminator.kind == TK_GOTO {
+                for x in self.inside {
+                    self.b.blocks.get(p as usize).statements.push(self.copy(*self.copyOf.get(*x as usize) - 1, *x, p))
+                }
+                continue
+            }
+            if made < 0 {
+                made = self.blockTo(h) as i64
+                self.before.get(h as usize).push(made as u32)
+                for x in self.inside {
+                    self.b.blocks.get(made as usize).statements.push(self.copy(*self.copyOf.get(*x as usize) - 1, *x, h))
+                }
+            }
+            self.lead(p, h, made as u32)
+        }
+    }
+
+    /// The copies on the ways out, of what the loop writes and something outside of it names.
+    fn leave(self, g: *Cfg, loop_: *Vec<bool>) {
+        local out = Vec<u32>()
+        for x in self.inside {
+            if *self.written.get(*x as usize) && self.outside(*x, loop_) { out.push(*x) }
+        }
+        if out.length() == 0 { return }
+        for to in 0..loop_.length() {
+            if *loop_.get(to) || !*g.reachable.get(to) { continue }
+            local ps = g.preds.get(to)
+            local all = ps.length() > 0
+            local some = false
+            for k in 0..ps.length() {
+                if *loop_.get(*ps.get(k) as usize) { some = true } else { all = false }
+            }
+            if !some { continue }
+            if all {
+                for x, i in out {
+                    self.b.blocks.get(to).statements.insert(i, self.copy(*x, *self.copyOf.get(*x as usize) - 1, to as u32))
+                }
+                continue
+            }
+            for k in 0..ps.length() {
+                local p = *ps.get(k)
+                if !*loop_.get(p as usize) { continue }
+                local by = self.blockTo(to as u32)
+                self.after.get(p as usize).push(by)
+                for x in out {
+                    self.b.blocks.get(by as usize).statements.push(self.copy(*x, *self.copyOf.get(*x as usize) - 1, by))
+                }
+                self.lead(p, to as u32, by)
+            }
+        }
+    }
+
+    /// Whether a block outside of the loop names local `x`. The ones of the loop name its copy now.
+    fn outside(self, x: u32, loop_: *Vec<bool>) -> bool {
+        local found = false
+        for i in 0..loop_.length() {
+            if *loop_.get(i) { continue }
+            self.each(i as u32, |id| noteSame(id, x, &found))
+            if found { return true }
+        }
+        return false
+    }
+
+    /// Puts the new blocks where they belong.
+    fn place(self) {
+        if self.b.blocks.length() == self.cameWith { return }
+        local order = Vec<u32>()
+        for i in 0..self.cameWith { self.layOut(i as u32, &order) }
+        reorderBlocks(self.b, &order)
+    }
+
+    fn layOut(self, i: u32, order: *Vec<u32>) {
+        for x in self.before.get(i as usize) { self.layOut(*x, order) }
+        order.push(i)
+        for x in self.after.get(i as usize) { self.layOut(*x, order) }
+    }
+}
+
+fn noteSame(id: *u32, x: u32, found: *bool) {
+    if *id == x { *found = true }
+}
+
+@inline fn eachOf<F: fn(*u32)>(p: *Place, f: F) {
+    f(&p.localId)
+    for pr in p.projections { if pr.kind == PK_INDEX { f(&pr.index) } }
+}
+
+/// Splits the locals `homeless` marks at the innermost loops of `b` that name them. False when nothing changed.
+export fn splitAtLoops(b: *Body, homeless: *Vec<bool>) -> bool {
+    local any = false
+    for x in homeless { if *x { any = true } }
+    if !any || !mayLoop(b) { return false }
+    local g = buildCfg(b)
+    local heads = Vec<u32>()
+    for i in 1..g.n {
+        if !*g.reachable.get(i) { continue }
+        local ps = g.preds.get(i)
+        for k in 0..ps.length() {
+            if *g.reachable.get(*ps.get(k) as usize) && g.dominates(i as u32, *ps.get(k)) {
+                heads.push(i as u32)
+                break
+            }
+        }
+    }
+    local work = Splitter(b, homeless)
+    for h in heads {
+        local loop_ = blocksOfLoop(b, &g, *h)
+        local inner = true
+        for other in heads { if *other != *h && *loop_.get(*other as usize) { inner = false } }
+        // The next loop may begin where this one ends.
+        if inner && work.loopAt(&g, *h, &loop_) { g = buildCfg(b) }
+    }
+    work.place()
+    return work.changed
+}
